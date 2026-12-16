@@ -31,8 +31,9 @@ a laptop and on a GPU-less server. On a terminal too narrow for the whole
 strip, the bar scrolls to keep the active tab whole and marks the tabs scrolled
 off each end, rather than clipping the tab you are on.
 
-Tabs only appear when their source is available — no battery means no Power
-tab, and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
+Tabs only appear when their source is available — the Power tab appears when a
+battery, power rail, platform profile, or mains/USB power source is available,
+and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
 use sysfs, NVIDIA uses NVML when its library is installed and falls back to
 `nvidia-smi`, and Apple silicon uses its system GPU reader. A metric that
 disappears while you are looking at it (an unplugged battery, an unmounted
@@ -46,7 +47,8 @@ macOS stops exposing them, the tab hides rather than showing zeroes.
 When a tab has several panels, `f` and `F` focus the next and previous panel,
 and `z` zooms or unzooms the focused panel. In normal monitor navigation, `Esc`
 leaves zoom before closing the monitor. The footer shows the `f panel` and
-`z zoom` hints only when more than one panel is placed; the tab bar shows
+`z zoom` hints only when more than one panel is placed, and `z unzoom` while a
+panel is zoomed; the tab bar shows
 `+N hidden` when panels do not fit. On a tab with a single panel, these keys do
 nothing, and the footer leaves them out.
 
@@ -216,7 +218,9 @@ next alias and omits the row only when all aliases are unreadable. `disk.slice`
 shows thegn.slice I/O totals,
 interval rates, and their actual history peaks. Each placed panel requests only
 its own collectors; `disk.worktrees` uses the background `[disk]` scanner cache
-and requests no collector.
+and requests no collector. At seven rows tall, `disk.io` keeps separate rows
+for aggregate read and write history and omits device plots that cannot fit
+inside the panel border.
 
 `disk.worktrees` lists each cached worktree's total size, reclaimable `target/`
 size, and measurement age; its title gives the total reclaimable amount. It
@@ -240,10 +244,11 @@ The Disk masthead chip expands into this tab.
 On Linux, `thegn doctor` also reports Disk health from UDisks2 when available,
 including health, critical warnings, wear, spare, read/write totals, power-on
 time, and the last four serial characters. Missing serial or health values
-show `n/a`. A partial report still lists the drives it could read and gives the
-reason; if UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and
-gives the reason. On other platforms the reason is `unsupported on this
-platform`. The check does not prompt.
+show `n/a`; temperature also shows `n/a` when UDisks2 has no valid reading. A
+partial report still lists the drives it could read and gives the reason; if
+UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and gives the
+reason. On other platforms the reason is `unsupported on this platform`. The
+check does not prompt.
 
 ## GPU
 
@@ -312,7 +317,7 @@ and new/exited values unknown until their baselines are available.
   a pane have a worktree. `user`, `ctr`, `s`, `io`, and `thr` are recognized but
   currently ignored; ignored and malformed terms are listed in the header.
   `Esc` backs out of the filter first — it does not close the monitor while a
-  filter is open.
+  filter is open or applied: the first `Esc` clears it, the next one closes.
 - `t` toggles a tree view grouped by the sampled parent chain. Because the tab
   only keeps the heaviest processes, a child whose parent fell outside that set
   is hoisted to a top-level row and marked with a leading `…`, rather than

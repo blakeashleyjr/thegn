@@ -1160,7 +1160,7 @@ impl CompatibleDb {
 fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::thread_name::try_spawn_named("thegn-sem-prune", move || {
         enter_background_worker();
-        match Db::open_connection(&path) {
+        match Db::open_connection(&path, std::time::Duration::from_millis(5000)) {
             Ok(conn) => {
                 if let Err(error) = conn.busy_timeout(std::time::Duration::from_millis(5000)) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1791,9 +1791,11 @@ impl Db {
             // `kaneo_auth` row now holds only a `file:`/`env:` SecretRef.)
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
-        let conn = Self::open_connection(&path).map_err(|error| add_open_context(error, &path))?;
+        let busy_timeout = std::time::Duration::from_millis(5000);
+        let conn = Self::open_connection(&path, busy_timeout)
+            .map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared, &path)
+        let db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
@@ -1838,19 +1840,35 @@ impl Db {
     /// process-global `XDG_STATE_HOME`. Used by tests and by host integration
     /// tests across the workspace, hence `pub`.
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
+        Self::open_at_with_busy_timeout(path, std::time::Duration::from_millis(5000))
+    }
+
+    /// Open a file-backed database with a caller-bounded SQLite busy timeout.
+    /// This is used by deadline-sensitive background work such as lease renewal.
+    pub fn open_at_with_busy_timeout(
+        path: &std::path::Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
         }
-        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
+        let conn = Self::open_connection(path, busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
         if let Some(shared) = canonical_shared_database(path) {
-            let db = Self::init_shared(conn, &shared, path)
+            let db = Self::init_shared(conn, &shared, path, busy_timeout)
                 .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         } else {
-            let db = Self::init_with(conn, schema_downgrade_allowed(), None, Some(path))
+            let db = Self::init_with(
+                conn,
+                schema_downgrade_allowed(),
+                None,
+                Some(path),
+                busy_timeout,
+            )
                 .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
@@ -2059,8 +2077,12 @@ impl Db {
     /// initial connection is only used to read `user_version`; reopening with
     /// read-only flags prevents callers from mutating columns this build does
     /// not understand after the tolerant open succeeds.
-    fn open_connection(path: &std::path::Path) -> Result<Connection> {
+    fn open_connection(
+        path: &std::path::Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Connection> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(busy_timeout)?;
         let ver = query_user_version(&conn).with_context(|| {
             format!(
                 "cannot read schema version from database at {}",
@@ -2080,11 +2102,28 @@ impl Db {
     /// Apply pragmas, migration, and schema to a fresh connection.
     fn init(conn: Connection) -> Result<Db> {
         let file = conn.path().map(PathBuf::from);
-        Self::init_with(conn, schema_downgrade_allowed(), None, file.as_deref())
+        Self::init_with(
+            conn,
+            schema_downgrade_allowed(),
+            None,
+            file.as_deref(),
+            std::time::Duration::from_millis(5000),
+        )
     }
 
-    fn init_shared(conn: Connection, path: &Path, file: &Path) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), Some(path), Some(file))
+    fn init_shared(
+        conn: Connection,
+        path: &Path,
+        file: &Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Db> {
+        Self::init_with(
+            conn,
+            schema_downgrade_allowed(),
+            Some(path),
+            Some(file),
+            busy_timeout,
+        )
     }
 
     /// Open at an explicit path, tolerating a newer on-disk schema (read-only)
@@ -2096,9 +2135,11 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
         }
-        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
+        let busy_timeout = std::time::Duration::from_millis(5000);
+        let conn = Self::open_connection(path, busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref(), Some(path))
+        Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
             .map_err(|error| add_open_context(error, path))
     }
 
@@ -2107,8 +2148,9 @@ impl Db {
         allow_downgrade: bool,
         shared_path: Option<&Path>,
         filesystem_path: Option<&Path>,
+        busy_timeout: std::time::Duration,
     ) -> Result<Db> {
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(busy_timeout)?;
         let initial_ver = query_user_version(&conn).with_context(|| {
             format!(
                 "cannot read state database schema version at {}",
@@ -2341,11 +2383,11 @@ impl Db {
         // next to it first (the schema is forward-only). A failed backup warns but
         // never blocks startup.
         if ver > 0
-            && let Some(file) = conn.path().filter(|p| !p.is_empty())
+            && let Some(file) = filesystem_path.filter(|path| !path.as_os_str().is_empty())
         {
             match crate::db_backup::backup_before_migration(
                 &conn,
-                Path::new(file),
+                file,
                 ver,
                 chrono::Utc::now(),
             ) {

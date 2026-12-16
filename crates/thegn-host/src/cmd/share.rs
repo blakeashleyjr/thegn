@@ -138,7 +138,13 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 }
             };
             if interrupt.fired() {
-                cleanup_interrupted_share(&db, &wt, port, generation, || running.stop())?;
+                let interrupted = HeldShare {
+                    wt: &wt,
+                    port,
+                    generation,
+                    kind: &kind,
+                };
+                cleanup_interrupted_share(&db, &interrupted, || running.stop_verified())?;
                 return Ok(());
             }
             let url = running.public_url.canonical();
@@ -146,21 +152,20 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 let teardown = running.stop_verified();
                 let error = error.context("share: could not record the started provider");
                 return match process_teardown_failure(&teardown) {
-                    Some(teardown_error) => {
-                        let record_error =
-                            mark_unverified_process_teardown(&db, &wt, port, generation, &kind)
-                                .err();
-                        let mut message = format!(
-                            "{error:#}; child teardown could not be verified ({teardown_error}); \
-                             saved share record retained for recovery"
-                        );
-                        if let Some(record_error) = record_error {
-                            message.push_str(&format!(
-                                "; could not mark the pending record failed ({record_error:#}); \
-                                 pending record retained"
-                            ));
-                        }
-                        Err(anyhow::anyhow!(message))
+                    Some(_teardown_error) => {
+                        let record_status =
+                            mark_unverified_process_teardown(&db, &wt, port, generation);
+                        let recovery = match record_status {
+                            Ok(true) => "the failed share record was retained for recovery",
+                            Ok(false) => {
+                                "the share record was replaced or removed, so recovery was not retained"
+                            }
+                            Err(_) => "the recovery record could not be confirmed",
+                        };
+                        Err(crate::public_refusal(format!(
+                            "share: the built-in {kind} provider started on port {port}, but teardown could not be verified; {}",
+                            recovery
+                        )))
                     }
                     None => Err(abandon_pending_with_error(
                         &db, &wt, port, generation, error,
@@ -175,18 +180,26 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
             // CLI path: `thegn share` runs the tunnel in the foreground by design.
             while !running.has_exited() {
                 if interrupt.fired() {
-                    cleanup_interrupted_share(&db, &wt, port, generation, || running.stop())?;
+                    let interrupted = HeldShare {
+                        wt: &wt,
+                        port,
+                        generation,
+                        kind: &kind,
+                    };
+                    cleanup_interrupted_share(&db, &interrupted, || running.stop_verified())?;
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            running.wait();
-            if !db
-                .delete_share_generation(&wt, port, generation)
-                .context("share: could not remove the provider record after teardown")?
-            {
-                bail!("share: provider record changed before removal after teardown");
-            }
+            let exited = HeldShare {
+                wt: &wt,
+                port,
+                generation,
+                kind: &kind,
+            };
+            return finish_exited_share(&db, &exited, interrupt.fired(), || {
+                running.wait_verified()
+            });
         }
         ShareLaunch::SidecarServe(serve) => {
             // tailscale serve persists in the VPN sidecar (--bg); no process to
@@ -285,6 +298,17 @@ fn begin_share(
     generation: u64,
     kind: &str,
 ) -> Result<()> {
+    begin_share_after_read(store, wt, port, generation, kind, || {})
+}
+
+fn begin_share_after_read(
+    store: &dyn WorktreeAuxStore,
+    wt: &str,
+    port: u16,
+    generation: u64,
+    kind: &str,
+    after_preflight: impl FnOnce(),
+) -> Result<()> {
     let rows = store.list_shares().context("share: read the state DB")?;
     if let Some(row) = rows
         .iter()
@@ -296,9 +320,17 @@ fn begin_share(
             row.state
         );
     }
-    store
-        .upsert_share(wt, port, generation, kind, None, "starting")
-        .context("share: could not record the pending share; nothing was started")
+    after_preflight();
+    if store
+        .insert_share_if_absent(wt, port, generation, kind, None, "starting")
+        .context("share: could not record the pending share; nothing was started")?
+    {
+        Ok(())
+    } else {
+        bail!(
+            "share: port {port} already has a recorded share; stop it with `thegn share stop {port}` (or use `--forget` for a stale record) before starting another"
+        )
+    }
 }
 
 fn current_owner() -> Option<ShareOwner> {
@@ -348,15 +380,73 @@ fn begin_share_after_preflight(
     begin_share(store, wt, port, generation, kind)
 }
 
-fn cleanup_interrupted_share(
-    store: &dyn WorktreeAuxStore,
-    wt: &str,
+/// The generation a foreground `share start` owns, so an unverified teardown
+/// can keep a recoverable row.
+struct HeldShare<'a> {
+    wt: &'a str,
     port: u16,
     generation: u64,
-    stop: impl FnOnce(),
+    kind: &'a str,
+}
+
+/// Stop the provider after Ctrl-C and remove this generation's record only
+/// once the child's teardown is verified. An unverified teardown keeps the row
+/// as `failed` and exits non-zero, like a failed `up` commit does: deleting it
+/// would hide a tunnel that may still be reachable.
+fn cleanup_interrupted_share(
+    store: &dyn WorktreeAuxStore,
+    share: &HeldShare<'_>,
+    stop: impl FnOnce() -> thegn_svc::share::ShareTeardown,
 ) -> Result<()> {
-    stop();
+    let teardown = stop();
+    let HeldShare {
+        wt,
+        port,
+        generation,
+        kind,
+    } = *share;
+    if process_teardown_failure(&teardown).is_some() {
+        return Err(unverified_teardown_refusal(
+            store, wt, port, generation, kind, true,
+        ));
+    }
     abandon_pending(store, wt, port, generation)
+}
+
+/// The provider client exited while `share start` was holding it. Remove the
+/// record once the exit is verified, but report the share as down: an exit
+/// nobody asked for must not look like success to a script. An unverified
+/// teardown keeps the row as `failed` for recovery.
+fn finish_exited_share(
+    store: &dyn WorktreeAuxStore,
+    share: &HeldShare<'_>,
+    interrupted: bool,
+    wait: impl FnOnce() -> thegn_svc::share::ShareTeardown,
+) -> Result<()> {
+    let HeldShare {
+        wt,
+        port,
+        generation,
+        kind,
+    } = *share;
+    let teardown = wait();
+    if process_teardown_failure(&teardown).is_some() {
+        return Err(unverified_teardown_refusal(
+            store, wt, port, generation, kind, false,
+        ));
+    }
+    if !store
+        .delete_share_generation(wt, port, generation)
+        .context("share: could not remove the provider record after teardown")?
+    {
+        bail!("share: provider record changed before removal after teardown");
+    }
+    if !interrupted {
+        return Err(crate::public_refusal(format!(
+            "share: the built-in {kind} provider exited; port {port} is no longer shared"
+        )));
+    }
+    Ok(())
 }
 
 fn abandon_pending(
@@ -392,11 +482,35 @@ fn mark_unverified_process_teardown(
     wt: &str,
     port: u16,
     generation: u64,
-    kind: &str,
-) -> Result<()> {
+) -> Result<bool> {
     store
-        .upsert_share(wt, port, generation, kind, None, "failed")
+        .mark_share_failed_if_generation(wt, port, generation)
         .context("share: could not record the unverified process teardown")
+}
+
+fn unverified_teardown_refusal(
+    store: &dyn WorktreeAuxStore,
+    wt: &str,
+    port: u16,
+    generation: u64,
+    kind: &str,
+    interrupted: bool,
+) -> anyhow::Error {
+    let retained = mark_unverified_process_teardown(store, wt, port, generation);
+    let action = if interrupted {
+        "was interrupted"
+    } else {
+        "exited"
+    };
+    let recovery = match retained {
+        Ok(true) => "the failed share record was retained for recovery",
+        Ok(false) => "the share record was replaced or removed, so recovery was not retained",
+        Err(_) => "the recovery record could not be confirmed",
+    };
+    crate::public_refusal(format!(
+        "share: the built-in {kind} provider {action}, but teardown could not be verified; \
+         {recovery}; check the provider and use `thegn share stop {port}` to retry"
+    ))
 }
 
 fn process_teardown_failure(teardown: &thegn_svc::share::ShareTeardown) -> Option<String> {
@@ -484,7 +598,9 @@ fn pending_reader(rows: &[ShareRow]) -> impl Fn(&str) -> Result<Vec<u16>> {
 }
 
 fn stop(cfg: &Config, port: u16, worktree: Option<String>, forget: bool) -> Result<()> {
-    let wt = resolve_worktree(worktree.clone()).to_string_lossy().into_owned();
+    let wt = resolve_worktree(worktree.clone())
+        .to_string_lossy()
+        .into_owned();
     let db = Db::open().context("share: open the state DB")?;
     stop_with_store_target(cfg, &db, &wt, port, forget, worktree.as_deref())
 }
@@ -833,8 +949,10 @@ mod tests {
         let db = isolated_db(&state);
         begin_share(&db, "/worktree/demo", 3000, 7, "bore").expect("persist pending share");
 
-        mark_unverified_process_teardown(&db, "/worktree/demo", 3000, 7, "bore")
-            .expect("retain failed share record");
+        assert!(
+            mark_unverified_process_teardown(&db, "/worktree/demo", 3000, 7)
+                .expect("retain failed share record")
+        );
 
         let rows = db.list_shares().expect("read retained share");
         assert_eq!(rows.len(), 1);
@@ -1160,6 +1278,40 @@ mod tests {
     }
 
     #[test]
+    fn begin_share_loser_cannot_replace_a_claim_after_its_preflight_read() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        let winner_started = std::cell::Cell::new(false);
+        let result = begin_share_after_read(&db, "/worktree/demo", 3000, 9, "bore", || {
+            db.insert_share_if_absent(
+                "/worktree/demo",
+                3000,
+                8,
+                "frp",
+                Some("https://winner.example"),
+                "starting",
+            )
+            .expect("competing start claims the key after preflight");
+        });
+        if result.is_ok() {
+            winner_started.set(true);
+        }
+        assert!(result.is_err(), "the losing claim must fail");
+        assert!(
+            !winner_started.get(),
+            "the loser must fail before provider startup"
+        );
+        let rows = db.list_shares().expect("read winning share");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 8);
+        assert_eq!(rows[0].provider, "frp");
+        assert_eq!(
+            rows[0].public_url.as_deref(),
+            Some("https://winner.example")
+        );
+    }
+
+    #[test]
     fn sidecar_preflight_refusal_leaves_no_share_row() {
         let _state = IsolatedState::new();
         let db = isolated_db(&_state);
@@ -1199,9 +1351,18 @@ mod tests {
         )
         .expect("mark share exposed");
         let stopped = std::cell::Cell::new(false);
+        let interrupted = HeldShare {
+            wt: "/worktree/demo",
+            port: 3000,
+            generation: 7,
+            kind: "frp",
+        };
 
-        cleanup_interrupted_share(&db, "/worktree/demo", 3000, 7, || stopped.set(true))
-            .expect("stop process share and delete its row");
+        cleanup_interrupted_share(&db, &interrupted, || {
+            stopped.set(true);
+            teardown_with(thegn_svc::share::StopOutcome::Terminated, 0)
+        })
+        .expect("stop process share and delete its row");
 
         assert!(stopped.get(), "interrupted cleanup must stop the child");
         assert!(
@@ -1209,6 +1370,183 @@ mod tests {
                 .expect("read shares after cleanup")
                 .is_empty()
         );
+    }
+
+    fn teardown_with(
+        outcome: thegn_svc::share::StopOutcome,
+        leaked_readers: usize,
+    ) -> thegn_svc::share::ShareTeardown {
+        thegn_svc::share::ShareTeardown {
+            outcome,
+            leaked_readers,
+            truncated_lines: 0,
+            dropped_lines: 0,
+            budget_dropped_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn interrupted_cleanup_retains_a_failed_row_when_teardown_is_unverified() {
+        for teardown in [
+            teardown_with(
+                thegn_svc::share::StopOutcome::Failed("still alive".into()),
+                0,
+            ),
+            teardown_with(thegn_svc::share::StopOutcome::Terminated, 1),
+        ] {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            begin_share(&db, "/worktree/demo", 3000, 7, "frp").expect("persist pending share");
+            db.upsert_share(
+                "/worktree/demo",
+                3000,
+                7,
+                "frp",
+                Some("https://share.example"),
+                "up",
+            )
+            .expect("mark share exposed");
+            let interrupted = HeldShare {
+                wt: "/worktree/demo",
+                port: 3000,
+                generation: 7,
+                kind: "frp",
+            };
+
+            let error = cleanup_interrupted_share(&db, &interrupted, || teardown)
+                .expect_err("unverified teardown must exit non-zero");
+
+            assert!(format!("{error:#}").contains("could not be verified"));
+            let rows = db.list_shares().expect("read retained share");
+            assert_eq!(rows.len(), 1, "the record must survive for recovery");
+            assert_eq!(rows[0].generation, 7);
+            assert_eq!(rows[0].state, "failed");
+            assert_eq!(rows[0].public_url.as_deref(), Some("https://share.example"));
+        }
+    }
+
+    #[test]
+    fn stale_teardown_cannot_replace_a_new_generation_or_its_owner() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        begin_share(&db, "/worktree/demo", 3000, 7, "bore").expect("claim generation A");
+        db.upsert_share(
+            "/worktree/demo",
+            3000,
+            7,
+            "bore",
+            Some("https://old.example"),
+            "up",
+        )
+        .expect("mark generation A up");
+        let old = HeldShare {
+            wt: "/worktree/demo",
+            port: 3000,
+            generation: 7,
+            kind: "bore",
+        };
+        let owner = ShareOwner {
+            pid: 42,
+            start_ticks: 99,
+        };
+        let error = cleanup_interrupted_share(&db, &old, || {
+            // Generations are fenced: B can claim the key only after A's row is
+            // forgotten.
+            assert!(
+                db.delete_share_generation("/worktree/demo", 3000, 7)
+                    .expect("forget generation A")
+            );
+            db.upsert_share(
+                "/worktree/demo",
+                3000,
+                8,
+                "frp",
+                Some("https://new.example"),
+                "starting",
+            )
+            .expect("generation B replaces forgotten generation A");
+            db.set_share_owner("/worktree/demo", 3000, 8, owner)
+                .expect("record generation B owner");
+            teardown_with(
+                thegn_svc::share::StopOutcome::Failed("private teardown detail".into()),
+                0,
+            )
+        })
+        .expect_err("unverified old teardown must fail");
+
+        let public_message = crate::user_error_message(&error);
+        assert!(public_message.contains("built-in bore provider"));
+        assert!(public_message.contains("recovery was not retained"));
+        assert!(!public_message.contains("private teardown detail"));
+        let rows = db.list_shares().expect("read generation B");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 8);
+        assert_eq!(rows[0].provider, "frp");
+        assert_eq!(rows[0].public_url.as_deref(), Some("https://new.example"));
+        assert_eq!(rows[0].state, "starting");
+        assert_eq!(rows[0].owner, Some(owner));
+    }
+
+    #[test]
+    fn an_unrequested_client_exit_is_reported_as_a_failure() {
+        let exited = HeldShare {
+            wt: "/worktree/demo",
+            port: 3000,
+            generation: 7,
+            kind: "bore",
+        };
+        let seed = |db: &Db| {
+            begin_share(db, "/worktree/demo", 3000, 7, "bore").expect("persist pending share");
+            db.upsert_share(
+                "/worktree/demo",
+                3000,
+                7,
+                "bore",
+                Some("https://share.example"),
+                "up",
+            )
+            .expect("mark share exposed");
+        };
+
+        // IsolatedState holds a process-wide lock: scope each case so the
+        // previous state is dropped before the next one is created.
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            let error = finish_exited_share(&db, &exited, false, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
+            })
+            .expect_err("a client that dies on its own must exit non-zero");
+            assert!(format!("{error:#}").contains("no longer shared"));
+            assert_eq!(
+                crate::user_error_message(&error),
+                "share: the built-in bore provider exited; port 3000 is no longer shared"
+            );
+            assert!(db.list_shares().expect("read rows").is_empty());
+        }
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            finish_exited_share(&db, &exited, true, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 0)
+            })
+            .expect("an exit after Ctrl-C is the requested stop");
+            assert!(db.list_shares().expect("read rows").is_empty());
+        }
+        {
+            let state = IsolatedState::new();
+            let db = isolated_db(&state);
+            seed(&db);
+            finish_exited_share(&db, &exited, false, || {
+                teardown_with(thegn_svc::share::StopOutcome::AlreadyExited, 2)
+            })
+            .expect_err("leaked readers leave teardown unverified");
+            let rows = db.list_shares().expect("read retained row");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, "failed");
+        }
     }
 
     #[test]
@@ -1241,7 +1579,10 @@ mod tests {
             .expect("first generation claims the canonical key");
         let lost = begin_share(&db, "/worktree/demo", 3000, 8, "tailscale");
 
-        assert!(lost.is_err(), "second generation must lose its atomic insert");
+        assert!(
+            lost.is_err(),
+            "second generation must lose its atomic insert"
+        );
         let rows = db.list_shares().expect("read the claimed row");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].generation, 7);

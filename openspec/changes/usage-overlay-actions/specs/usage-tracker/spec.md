@@ -39,6 +39,14 @@ provider and the window closest to its limit, formatted as
 - **WHEN** a hidden label or home path matches a gathered account
 - **THEN** that account is omitted from the overlay and badge
 
+#### Scenario: Hidden home paths match after path resolution
+
+- **WHEN** a hidden home path differs from the account's credential home only
+  by a leading `~`, trailing separators, `.`/`..` segments, or a symlinked
+  parent directory
+- **THEN** the account is still omitted, and both the overlay and the badge use
+  the same matcher, resolving existing paths before lexical fallback
+
 #### Scenario: Hidden accounts are temporarily revealed
 
 - **WHEN** the user toggles hidden accounts in the Usage overlay

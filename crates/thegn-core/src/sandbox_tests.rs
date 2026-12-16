@@ -10033,8 +10033,8 @@ fn local_prune_skips_paused_and_removes_stopped_container_and_each_owned_tag() {
         removals.into_inner(),
         vec![
             vec![
+                // A stopped container needs no force-remove.
                 String::from("rm"),
-                String::from("-f"),
                 String::from("thegn-stopped"),
             ],
             vec![

@@ -332,6 +332,60 @@ fn seed_stale_database(path: &std::path::Path) {
     std::fs::rename(staging, path).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn file_backed_migration_backs_up_through_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(dir.to_str().is_none(), "fixture must be non-UTF-8");
+    let path = dir.join("thegn.db");
+    seed_stale_database(&path);
+    let seed = Connection::open(&path).unwrap();
+    seed.execute_batch(
+        "CREATE TABLE backup_probe(value TEXT);
+         INSERT INTO backup_probe VALUES ('before-migration');",
+    )
+    .unwrap();
+    seed.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+        .unwrap();
+    seed.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(seed);
+
+    drop(Db::open_at(&path).unwrap());
+
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+    let backup = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::db_backup::is_backup_name)
+        })
+        .expect("production migration must publish its pre-migration backup");
+    let copy =
+        Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        copy.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION - 1
+    );
+    assert_eq!(
+        copy.query_row("SELECT value FROM backup_probe", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "before-migration"
+    );
+}
+
 fn assert_uninstalled_policy_refusal(path: &std::path::Path) {
     let before = std::fs::read(path).unwrap();
     let error = match Db::open_at(path) {
@@ -1163,6 +1217,26 @@ fn shares_upsert_list_and_delete() {
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].local_port, 8080);
+}
+
+#[test]
+fn share_insert_if_absent_does_not_replace_an_existing_owner() {
+    let db = db();
+    assert!(
+        db.insert_share_if_absent("/wt/a", 3000, 7, "bore", None, "starting")
+            .unwrap()
+    );
+
+    assert!(
+        !db.insert_share_if_absent("/wt/a", 3000, 8, "tailscale", None, "starting")
+            .unwrap()
+    );
+
+    let rows = db.list_shares().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].generation, 7);
+    assert_eq!(rows[0].provider, "bore");
+    assert_eq!(rows[0].state, "starting");
 }
 
 #[test]
@@ -2743,6 +2817,72 @@ fn undo_marks_record_dedupe_and_cap() {
 }
 
 #[test]
+fn undo_mark_prune_keeps_the_new_mark_when_the_newest_second_is_crowded() {
+    let db = db();
+    let ts = util::now() + 3600;
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/crowd',?1,?2)",
+                params![format!("a{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    // Pin the new mark into the same (crowded) second as the existing ones.
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+    db.add_undo_mark("/crowd", "zzz-new").unwrap();
+    let marks = db.undo_marks("/crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"zzz-new".to_string()),
+        "the mark just recorded must survive its own prune"
+    );
+    assert_eq!(marks[0], "zzz-new", "newest mark reads first");
+}
+
+#[test]
+fn refreshing_an_old_undo_mark_in_a_crowded_second_keeps_it_after_pruning() {
+    let db = db();
+    let ts = util::now() + 3600;
+    db.conn()
+        .execute(
+            "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd','refresh-me',?1)",
+            [ts - 1],
+        )
+        .unwrap();
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd',?1,?2)",
+                params![format!("crowd{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts_after_insert AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;
+             CREATE TEMP TRIGGER pin_undo_ts_after_update AFTER UPDATE OF ts ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+
+    db.add_undo_mark("/refresh-crowd", "refresh-me").unwrap();
+
+    let marks = db.undo_marks("/refresh-crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"refresh-me".to_string()),
+        "refreshing an old mark must give it a fresh rowid before pruning"
+    );
+}
+
+#[test]
 fn pr_and_diff_caches() {
     let db = db();
     assert!(db.get_pr_cache("/wt").unwrap().is_none());
@@ -3459,6 +3599,22 @@ fn issue_links_crud() {
     // Linking twice is idempotent (no duplicate).
     db.link_issue("/wt/a", "github:42").unwrap();
     assert_eq!(db.linked_issues("/wt/a").unwrap().len(), 1);
+}
+
+#[test]
+fn linked_issues_reports_an_undecodable_row_instead_of_dropping_it() {
+    let db = db();
+    db.link_issue("/wt/a", "linear:A-1").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at) VALUES('/wt/a',X'FF00',1)",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.linked_issues("/wt/a").is_err(),
+        "a non-text issue_id must surface as an error, not vanish"
+    );
 }
 
 #[test]
@@ -4819,6 +4975,100 @@ fn migrate_v6_skips_extra_kind_rows_with_empty_name() {
     assert_eq!(groups[0].active_tab, 0);
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
+    // THE-3457: a legacy row whose focused_pane is non-numeric TEXT used to be
+    // silently skipped, after which `DROP TABLE tab_layout` lost it for good.
+    // A decode error must abort the migration and keep the legacy table.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA user_version = 5;
+            CREATE TABLE tab_layout (
+              session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+              pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER,
+              PRIMARY KEY (session_name, tab_name));
+            CREATE TABLE session_state (
+              session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+            INSERT INTO tab_layout VALUES
+              ('/r', 'app/good', 'branch', '/r/good', '{"leaf":0}', 0, 0),
+              ('/r', 'app/bad',  'branch', '/r/bad',  '{"leaf":1}', 1, 'not-a-number');
+            "#,
+        )
+        .unwrap();
+    }
+    let db = Db::open_at(&path).unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tab_layout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, 2, "legacy tab_layout must survive a decode failure");
+}
+
+#[test]
+fn v82_preserves_legacy_pr_row_when_identity_key_belongs_to_another_checkout() {
+    // THE-3457: the new key can already belong to a different checkout's
+    // legacy PR row, even when that row has no PR URL to disambiguate it.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    drop(Db::open_at(&path).unwrap());
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=81;
+             INSERT INTO pr_queue
+               (key,repo_root,number,branch,forge,status,queued_at,updated_at,
+                pr_url,forge_host,project,checkout_gen)
+             VALUES
+               ('/src/r#github:github.com/acme/repo#7',
+                '/src/r#github:github.com/acme/repo',7,'other','github','watching',1,1,
+                NULL,NULL,NULL,0),
+               ('/src/r#7','/src/r',7,'feature','github','watching',2,2,
+                'https://github.com/acme/repo/pull/7',NULL,NULL,0);",
+        )
+        .unwrap();
+    }
+
+    // Opening from v81 runs the full migration ladder, including v82.
+    let db = Db::open_at(&path).unwrap();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT key,status,detail,pr_url FROM pr_queue WHERE number=7 ORDER BY repo_root",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    assert_eq!(rows.len(), 2, "both unrelated PR queue rows must survive");
+    assert_eq!(rows[0].0, "/src/r#7");
+    assert_eq!(rows[0].1, "needs_human");
+    assert!(
+        rows[0]
+            .2
+            .as_deref()
+            .is_some_and(|detail| detail.contains("collides"))
+    );
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some("https://github.com/acme/repo/pull/7")
+    );
+    assert_eq!(rows[1].0, "/src/r#github:github.com/acme/repo#7");
+    // The occupant has no PR URL either, so v82 holds it for verification.
+    assert_eq!(rows[1].1, "needs_human");
+    assert_eq!(rows[1].3, None);
 }
 
 #[test]

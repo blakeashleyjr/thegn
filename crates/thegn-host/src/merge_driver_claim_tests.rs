@@ -748,10 +748,34 @@ fn cancelled_fixer_returns_row_to_queue_and_releases_its_claim() {
 
     assert_eq!(db.list_merge_queue().unwrap()[0].status, "queued");
     assert_eq!(
-        db.observe_merge_claim(&item.worktree).unwrap().unwrap().phase,
+        db.observe_merge_claim(&item.worktree)
+            .unwrap()
+            .unwrap()
+            .phase,
         "unclaimed"
     );
-    assert!(outcome.warnings.iter().any(|warning| warning.contains("cancelled")));
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("cancelled"))
+    );
+}
+
+#[test]
+fn lease_equal_to_now_is_expired_like_the_db_fence() {
+    // The DB only treats a claim as held while `lease_until > now`, so the
+    // boundary instant is already recoverable (see the decision table).
+    let view = MergeClaimView {
+        worktree: "/worktrees/feature".into(),
+        generation: 2,
+        phase: "claimed_no_child".into(),
+        lease_until_ms: Some(100),
+        owner_hint: None,
+    };
+
+    assert!(expired_recoverable(&view, 100));
+    assert!(!expired_recoverable(&view, 99));
 }
 
 #[test]
@@ -952,4 +976,99 @@ fn persisted_agent_blocked_row_is_retried_after_reopen_without_spending_an_attem
     let row = db.list_merge_queue().unwrap().remove(0);
     assert_eq!(row.status, "ready");
     assert_eq!(row.agent_attempts, 1);
+}
+
+fn held_claim(db: &Db, root: &Path) -> thegn_core::store::MergeClaim {
+    let worktree = root.join("worktree").to_string_lossy().into_owned();
+    let item = registered_row(db, root, &worktree, "feature");
+    db.admit_merge_claim(&MergeClaimRequest {
+        worktree: item.worktree,
+        branch: item.branch,
+        repo_root: root.to_string_lossy().into_owned(),
+        target_branch: "main".into(),
+        location: String::new(),
+        expected_status: "queued".into(),
+        lease_until_ms: util::now_ms() + 60_000,
+        owner_hint: Some("heartbeat".into()),
+    })
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn transient_renewal_error_does_not_mark_the_claim_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
+    let lost = AtomicBool::new(false);
+    let keep_going = claim::renew_tick(&claim, &lost, |_| {
+        Err(anyhow::anyhow!("database is locked"))
+    });
+    assert!(keep_going, "a busy database must not stop the heartbeat");
+    assert!(
+        !lost.load(Ordering::Acquire),
+        "a transient renewal failure is not a lost claim"
+    );
+}
+
+#[test]
+fn repeated_renewal_errors_stop_the_next_attempt_after_the_confirmed_lease_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
+    let lease_until_ms = claim.lock().unwrap().lease_until_ms;
+    let lost = AtomicBool::new(false);
+
+    for _ in 0..4 {
+        assert!(claim::renew_tick(&claim, &lost, |_| {
+            Err(anyhow::anyhow!("database is locked"))
+        }));
+    }
+
+    let claim = claim.lock().unwrap();
+    assert!(
+        !claim::claim_is_lost_at(&claim, &lost, lease_until_ms),
+        "failed renewals must leave the claim usable through its confirmed deadline"
+    );
+    let attempt_called = std::cell::Cell::new(false);
+    let attempt_callback = || attempt_called.set(true);
+    if !claim::claim_is_lost_at(&claim, &lost, lease_until_ms + 1) {
+        attempt_callback();
+    }
+    assert!(
+        !attempt_called.get(),
+        "the next attempt callback must be skipped after the confirmed lease expires"
+    );
+    assert!(
+        !lost.load(Ordering::Acquire),
+        "expiry detection must not depend on a renewal setting the loss flag"
+    );
+}
+
+#[test]
+fn fenced_renewal_refusal_marks_the_claim_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
+    let lost = AtomicBool::new(false);
+    let keep_going = claim::renew_tick(&claim, &lost, |_| {
+        Err(anyhow::anyhow!(thegn_core::store::MERGE_CLAIM_LOST))
+    });
+    assert!(!keep_going);
+    assert!(lost.load(Ordering::Acquire));
+}
+
+#[test]
+fn successful_renewal_extends_the_held_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
+    let before = claim.lock().unwrap().lease_until_ms;
+    let lost = AtomicBool::new(false);
+    let keep_going = claim::renew_tick(&claim, &lost, |current| {
+        db.renew_merge_claim(current, util::now_ms() + 120_000)
+    });
+    assert!(keep_going);
+    assert!(!lost.load(Ordering::Acquire));
+    assert!(claim.lock().unwrap().lease_until_ms > before);
 }

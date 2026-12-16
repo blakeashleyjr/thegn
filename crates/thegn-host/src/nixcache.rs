@@ -89,7 +89,10 @@ impl CacheTrust {
         if let Some(name) = &state.install_key_name {
             return Some(name.clone());
         }
-        if state.retry_after.is_some_and(|until| tokio::time::Instant::now() < until) {
+        if state
+            .retry_after
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+        {
             return None;
         }
         match initialize().await {
@@ -99,9 +102,8 @@ impl CacheTrust {
                 Some(name)
             }
             Err(()) => {
-                state.retry_after = Some(
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(250),
-                );
+                state.retry_after =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
                 None
             }
         }
@@ -196,7 +198,9 @@ fn hash_candidates_in(store_dir: &std::path::Path, hash: &str) -> Option<Vec<Pat
 async fn admitted_path(hash: &str, key_name: &str) -> anyhow::Result<Option<(PathBuf, String)>> {
     let (_, candidates) = scan_candidates(PathBuf::from(STORE_DIR), hash.to_string()).await?;
     admitted_candidate(candidates, |path| async move {
-        narinfo_text(hash, &path, key_name).await.map(|text| text.map(|text| (path, text)))
+        narinfo_text(hash, &path, key_name)
+            .await
+            .map(|text| text.map(|text| (path, text)))
     })
     .await
 }
@@ -267,16 +271,24 @@ async fn narinfo_text(
     key_name: &str,
 ) -> anyhow::Result<Option<String>> {
     let path = path.to_path_buf();
-    let probe_path = path.clone();
+    let mut command = std::process::Command::new("nix");
+    command
+        .args(["--extra-experimental-features", "nix-command"])
+        .arg("path-info")
+        .arg("--json")
+        .arg(&path);
+    narinfo_text_with_command(hash, path, key_name, command).await
+}
+
+async fn narinfo_text_with_command(
+    hash: &str,
+    path: PathBuf,
+    key_name: &str,
+    command: std::process::Command,
+) -> anyhow::Result<Option<String>> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(6),
         tokio::task::spawn_blocking(move || {
-            let mut command = std::process::Command::new("nix");
-            command
-                .args(["--extra-experimental-features", "nix-command"])
-                .arg("path-info")
-                .arg("--json")
-                .arg(probe_path);
             crate::bounded_git_probe::capture_capability(
                 command,
                 std::time::Duration::from_secs(5),
@@ -528,15 +540,51 @@ mod tests {
         assert_eq!(narinfo(object).unwrap(), narinfo(array).unwrap());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_capture_admits_signed_path_info_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("path-info-fixture");
+        let json = serde_json::json!({
+            "/nix/store/0123456789abcdef0123456789abcdef-package": signed_record()
+        })
+        .to_string();
+        std::fs::write(&fixture, format!("#!/bin/sh\nprintf '%s' '{}'\n", json)).unwrap();
+        fn make_executable(path: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        make_executable(&fixture);
+        let command = std::process::Command::new(&fixture);
+        let text = narinfo_text_with_command(
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/nix/store/0123456789abcdef0123456789abcdef-package"),
+            INSTALL_KEY_NAME,
+            command,
+        )
+        .await
+        .unwrap()
+        .expect("signed narinfo");
+        assert!(text.contains("Sig: thegn-0123456789abcdef-1:BBBB\n"));
+    }
+
     #[test]
     fn narinfo_accepts_signed_records_with_large_reference_lists() {
         let mut record = signed_record();
-        record["references"] = serde_json::json!((0..600).map(|i| {
-            format!("/nix/store/{i:032x}-reference-name-that-adds-bytes")
-        }).collect::<Vec<_>>());
+        record["references"] = serde_json::json!(
+            (0..600)
+                .map(|i| { format!("/nix/store/{i:032x}-reference-name-that-adds-bytes") })
+                .collect::<Vec<_>>()
+        );
         let input = serde_json::to_vec(&record).unwrap();
         assert!(input.len() > 16 * 1024);
-        assert!(narinfo(serde_json::json!([record])).unwrap().contains("References:"));
+        assert!(
+            narinfo(serde_json::json!([record]))
+                .unwrap()
+                .contains("References:")
+        );
     }
 
     #[test]
@@ -638,7 +686,9 @@ mod tests {
         }
         assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            trust.install_key_name_with(|| async { Ok("unused".to_string()) }).await,
+            trust
+                .install_key_name_with(|| async { Ok("unused".to_string()) })
+                .await,
             None,
             "cooldown rejects a retry promptly"
         );

@@ -932,10 +932,11 @@ pub(crate) fn load_or_seed_session_with_db(
     let cwd_str = cwd.to_string_lossy().into_owned();
     // One DB handle for both the workspace lookup and the resurrect below —
     // every `open` re-runs pragmas + migration checks, so don't repeat it.
-    // `XDG_STATE_HOME` selects the explicit DB in test/bench scenarios.
-    let db = if let Ok(state_home) = std::env::var("XDG_STATE_HOME") {
-        let path = std::path::Path::new(&state_home).join("thegn/thegn.db");
-        thegn_core::db::Db::open_at(&path)
+    // Use the canonical resolver so empty/relative XDG overrides fall back
+    // exactly as they do for every other state consumer. An explicit
+    // `XDG_STATE_HOME` (test/bench scenarios) keeps the direct opener.
+    let db = if std::env::var_os("XDG_STATE_HOME").is_some_and(|value| !value.is_empty()) {
+        thegn_core::db::Db::open_at(&thegn_core::db::state_db_path())
     } else {
         thegn_core::db::Db::open()
     };
@@ -5661,7 +5662,7 @@ fn pr_refresh_blocking_fenced(
                 let issues_cfg = crate::repo_issues::for_merge_refresh(cfg, local_cwd);
                 let mut router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
                 // Provider-as-plugin: append live plugin issue providers.
-                crate::plugin_providers::extend_issue_router(&mut router);
+                crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
                 if router.is_configured() {
                     for (id, error) in
                         crate::handlers::tracker::move_linked_issues_done(&router, &linked)
@@ -6584,7 +6585,7 @@ pub(crate) fn spawn_my_work_refresh(
         // 1) Issues assigned to me, aggregated across configured providers.
         let mut router = thegn_svc::issue::IssueRouter::from_config_at(&issues_cfg, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
         if router.is_configured() {
             let mut filter = thegn_core::issue::IssueFilter::my_open(issues_cfg.max_issues.max(1));
             filter.repo = nwo.clone(); // GitHub repo scope; other providers ignore it.
@@ -7074,7 +7075,7 @@ pub(crate) fn retarget_diff_watcher(
     session: &crate::session::Session,
     watched: &mut Option<std::path::PathBuf>,
     watcher: &mut Option<notify::RecommendedWatcher>,
-    watcher_tx: &tokio_mpsc::UnboundedSender<(std::path::PathBuf, notify::RecommendedWatcher)>,
+    watcher_tx: &tokio_mpsc::UnboundedSender<crate::diff_watch::WatcherDelivery>,
     refresh_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
@@ -7124,14 +7125,14 @@ pub(crate) fn retarget_diff_watcher(
         };
         // Registration, event filtering and the change generation live in
         // `diff_watch` (moved out of this file, THE-718).
-        if let Some(nw) = crate::diff_watch::build_diff_watcher(
+        if let Some((registration, nw)) = crate::diff_watch::build_diff_watcher_ordered(
             &cwd,
             crate::diff_watch::RefreshSink {
                 tx,
                 wake,
                 revive: Some(revive),
             },
-        ) && wtx.send((cwd, nw)).is_ok()
+        ) && wtx.send((cwd, registration, nw)).is_ok()
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }

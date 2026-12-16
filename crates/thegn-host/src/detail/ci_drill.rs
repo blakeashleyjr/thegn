@@ -144,7 +144,7 @@ impl DetailOverlay {
         });
         self.title = ci_drill_title(run);
         self.cols = 76;
-        self.rows = self.content_rows().clamp(3, 22);
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
         self.hint = None;
         self.scroll = 0;
         self.sel = 0;
@@ -157,6 +157,7 @@ impl DetailOverlay {
         });
         self.live_ci = None;
         self.ci_autofix = None;
+        self.refit_ci_drill();
     }
 
     /// Bind the outstanding drill fetch to the worktree its worker will read.
@@ -306,7 +307,6 @@ impl DetailOverlay {
         }
         self.title = ci_drill_title(run);
         self.content = DetailContent::Sections(SectionsDetail::plain(secs));
-        self.rows = self.content_rows().clamp(3, 22);
         // A live re-fill of the same in-flight run keeps the user's scroll
         // position; a fresh drill starts at the top.
         if self
@@ -316,6 +316,7 @@ impl DetailOverlay {
         {
             self.scroll = 0;
         }
+        self.refit_ci_drill();
         // A single `f` action authorizes the first available failed-job entry;
         // its complete candidate identity is carried into the blocking worker.
         // Entries without text or a head SHA fail closed and never become UI
@@ -603,7 +604,8 @@ mod tests {
         // While the first fetch is in flight, no repoll piles on.
         assert!(ov.live_ci_repoll().is_none());
         // A fill that's still running arms the live repoll…
-        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&running, 0, tail.clone(), None, vec![], None, None);
         ov.scroll = 3;
         let (again, origin) = ov.live_ci_repoll().expect("running run repolls");
         assert_eq!(again.id, "7");
@@ -616,7 +618,7 @@ mod tests {
             "pending re-armed"
         );
         // …a live re-fill of the same run preserves the scroll position…
-        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
+        ov.set_ci_detail(&running, 0, tail, None, vec![], None, None);
         assert_eq!(ov.scroll, 3);
         // …and a terminal fill stops the polling.
         let done = CiRun {
@@ -627,6 +629,115 @@ mod tests {
         assert!(
             ov.live_ci_repoll().is_none(),
             "terminal run stops repolling"
+        );
+    }
+
+    /// THE-3441: the drill's box height was clamped to 22 regardless of the
+    /// screen, so on a short terminal the layer shrank the box while
+    /// `scroll_max` still measured against 22 — the end of a long log tail
+    /// was clipped and unreachable.
+    #[test]
+    fn drill_on_a_short_screen_scrolls_to_the_last_log_line() {
+        let run = thegn_core::ci::CiRun {
+            id: "9".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 18,
+        };
+        let mut ov = overlay_for_run(&run);
+        // The loop records the screen every frame before the fill lands.
+        ov.note_screen(screen);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        let drawn = ov.inner_rect(screen).expect("box fits").rows;
+        assert_eq!(ov.rows, drawn, "rows must match what the layer draws");
+        for _ in 0..500 {
+            ov.handle_wheel(1);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "scrolling must reach the final row"
+        );
+    }
+
+    #[test]
+    fn fill_before_first_paint_fits_the_recorded_short_screen() {
+        let run = thegn_core::ci::CiRun {
+            id: "10".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 18,
+        };
+        let mut ov = overlay_for_run(&run);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        // A panel fill can be applied before the event loop records its first
+        // screen for painting.
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        ov.note_screen(screen);
+
+        let drawn = ov.inner_rect(screen).expect("box fits").rows;
+        assert_eq!(ov.rows, drawn, "first recorded screen must size the drill");
+        for _ in 0..500 {
+            ov.handle_wheel(1);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "the first short screen must allow scrolling to the final row"
+        );
+    }
+
+    #[test]
+    fn completed_drill_refits_and_clamps_scroll_after_resize() {
+        let run = thegn_core::ci::CiRun {
+            id: "11".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let tall_screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 40,
+        };
+        let short_screen = Rect {
+            rows: 18,
+            ..tall_screen
+        };
+        let mut ov = overlay_for_run(&run);
+        ov.note_screen(tall_screen);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        for _ in 0..500 {
+            ov.handle_wheel(1);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.scroll_max(),
+            "the tall-screen drill is at its end"
+        );
+
+        ov.note_screen(short_screen);
+        let drawn = ov.inner_rect(short_screen).expect("box fits").rows;
+        assert_eq!(
+            ov.rows, drawn,
+            "resize must fit the drill to the new screen"
+        );
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "resize must clamp scrolling to the final reachable row"
         );
     }
 

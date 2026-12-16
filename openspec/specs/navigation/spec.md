@@ -52,6 +52,12 @@ within 200 ms of any mouse report SHALL be discarded as possible split SGR
 mouse residue; this SHALL include motion and button reports as well as wheel
 reports. Alt+digit tab selection SHALL remain unguarded.
 
+An incomplete split SGR mouse body SHALL expire on the same short residue
+deadline as its introducer. After expiry, subsequent keys MUST be dispatched as
+ordinary input, even when a key was already ready as the deadline elapsed.
+Coordinate fields SHALL accept zero-padded decimal values of any length that
+the terminal parser accepts.
+
 #### Scenario: Cycle tabs in the active worktree
 
 - **WHEN** the user presses Alt+Right
@@ -73,6 +79,13 @@ reports. Alt+digit tab selection SHALL remain unguarded.
 - **WHEN** an Alt bracket or brace chord arrives within 200 ms of a mouse
   motion, button, or wheel report
 - **THEN** the chord is discarded without switching tabs or rotating a split
+
+#### Scenario: An expired split mouse body releases ordinary typing
+
+- **WHEN** an SGR mouse body is incomplete past its residue deadline and the
+  next key is already ready for dispatch
+- **THEN** the incomplete body is discarded and the ready key is dispatched as
+  ordinary input
 
 ### Requirement: Workspaces and worktrees are openable via a frecency-ranked palette mode
 

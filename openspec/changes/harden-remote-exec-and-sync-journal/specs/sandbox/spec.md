@@ -65,6 +65,20 @@ journal, keeping the sandbox when the pull does not succeed.
 - **WHEN** the journal contains a failed pull-back and a file whose name does not match its worktree
 - **THEN** `env sync-retry` retries the valid failed entry, reports the rejected filename, and retains the mismatched file
 
+#### Scenario: One unreadable entry does not block retry
+
+- **WHEN** `thegn env sync-retry` runs and one journal file cannot be read
+- **THEN** every readable failed entry is retried, the unreadable file is named
+  and the command exits non-zero; `thegn doctor` lists the readable entries and
+  warns about the unreadable file
+
+#### Scenario: Journal writes do not lose a newer upload
+
+- **WHEN** one process records a new upload while another marks the same entry
+  `pulling`
+- **THEN** the writes are serialized by the journal lock and the newer upload
+  baseline is kept
+
 ### Requirement: Exec routes to the owning account
 
 `sprite-exec` MUST use the Sprites env whose provider account matches the

@@ -1,6 +1,6 @@
 use super::*;
 use thegn_core::config::{BoreConfig, FrpConfig, FrpProxyType, ShareConfig, ShareProviderKind};
-use thegn_core::share::build_share_spec;
+use thegn_core::share::{build_share_spec, label_for};
 
 fn spec_with(bore: BoreConfig, port: u16) -> ShareSpec {
     let cfg = ShareConfig {
@@ -556,7 +556,14 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     let long_state = share_state_dir_at(&base, &long_worktree, "bore", 3004, 1)
         .expect("long worktree state directory");
     assert!(long_state.is_dir());
-    assert!(long_state.file_name().expect("component").to_string_lossy().len() < 100);
+    assert!(
+        long_state
+            .file_name()
+            .expect("component")
+            .to_string_lossy()
+            .len()
+            < 100
+    );
 
     let moved = repo.join("renamed");
     let before_rename = share_state_dir_at(&base, &moved, "bore", 3001, 1).expect("before rename");
@@ -648,17 +655,22 @@ fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
     let temp = tempfile::tempdir().expect("temporary root");
     let worktree = temp.path().join("linked-worktree");
     let git_dir = temp.path().join("git-dir");
-    let common_dir = temp.path().join(std::ffi::OsStr::from_bytes(b"common-\xff"));
+    let common_dir = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"common-\xff"));
     std::fs::create_dir_all(&worktree).expect("worktree fixture");
     std::fs::create_dir_all(&git_dir).expect("git dir fixture");
     std::fs::create_dir_all(&common_dir).expect("common dir fixture");
     let mut git_file = b"gitdir: ".to_vec();
     git_file.extend_from_slice(git_dir.as_os_str().as_encoded_bytes());
     std::fs::write(worktree.join(".git"), git_file).expect("linked worktree .git file");
-    let relative_common = std::path::Path::new("..")
-        .join(common_dir.strip_prefix(temp.path()).unwrap());
-    std::fs::write(git_dir.join("commondir"), relative_common.as_os_str().as_encoded_bytes())
-        .expect("commondir file");
+    let relative_common =
+        std::path::Path::new("..").join(common_dir.strip_prefix(temp.path()).unwrap());
+    std::fs::write(
+        git_dir.join("commondir"),
+        relative_common.as_os_str().as_encoded_bytes(),
+    )
+    .expect("commondir file");
 
     let resolved = repository_identity(&worktree);
     assert_eq!(
@@ -831,17 +843,10 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
 
     std::thread::scope(|scope| {
         let creator = scope.spawn(|| {
-            share_state_dir_at_with_staged_hook(
-                &base,
-                &worktree,
-                "bore",
-                3000,
-                8,
-                move || {
-                    staged_tx.send(()).expect("signal staged manifest");
-                    resume_rx.recv().expect("resume staged publisher");
-                },
-            )
+            share_state_dir_at_with_staged_hook(&base, &worktree, "bore", 3000, 8, move || {
+                staged_tx.send(()).expect("signal staged manifest");
+                resume_rx.recv().expect("resume staged publisher");
+            })
         });
         staged_rx.recv().expect("creator staged complete manifest");
 
@@ -851,8 +856,8 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
         let contender = share_state_dir_at(&base, &worktree, "bore", 3000, 8);
         resume_tx.send(()).expect("resume first publisher");
         let contender = contender.expect("contender publishes complete state");
-        let manifest = std::fs::read(contender.join("owner.manifest"))
-            .expect("published owner manifest");
+        let manifest =
+            std::fs::read(contender.join("owner.manifest")).expect("published owner manifest");
         assert!(String::from_utf8_lossy(&manifest).starts_with("share-state-v1\n"));
 
         assert_eq!(
@@ -897,6 +902,69 @@ fn frp_https_materializes_toml_and_derives_subdomain_url() {
     assert!(toml.contains("localPort = 3000"));
     assert!(toml.contains("subdomain = \"app-feat-3000\""));
     assert!(!toml.contains("auth.token")); // unset token → omitted
+}
+
+#[test]
+fn frp_default_web_subdomain_fits_for_a_long_worktree_name() {
+    let worktree = format!("/wt/{}", "a".repeat(70));
+    let label = label_for(&worktree);
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plan = process_plan(&frp_spec(frp, &label, 3000));
+
+    let endpoint = plan
+        .url_rule
+        .fixed()
+        .map(|endpoint| endpoint.canonical())
+        .expect("fixed FRP endpoint");
+    assert!(endpoint.starts_with("https://"));
+    assert!(endpoint.ends_with(".share.example.com"));
+    assert!(
+        plan.files[0]
+            .contents
+            .expose()
+            .contains(&format!("subdomain = \"{label}-3000\""))
+    );
+    assert!(format!("{label}-3000").len() <= 63);
+}
+
+#[test]
+fn frp_generated_worktree_names_and_endpoints_keep_repaired_identities() {
+    let shared_prefix = "feature-".repeat(12);
+    let long_first = format!("/wt/{shared_prefix}one");
+    let long_second = format!("/wt/{shared_prefix}two");
+    let worktrees: [&str; 4] = ["/wt/日本語", "/wt/中文", &long_first, &long_second];
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plans: Vec<_> = worktrees
+        .iter()
+        .map(|worktree| {
+            let label = label_for(worktree);
+            let plan = process_plan(&frp_spec(frp.clone(), &label, 3000));
+            let endpoint = plan
+                .url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .expect("fixed FRP endpoint");
+            let document = plan.files[0].contents.expose().to_string();
+            (label, endpoint, document)
+        })
+        .collect();
+
+    assert_ne!(plans[0].0, plans[1].0);
+    assert_ne!(plans[0].1, plans[1].1);
+    assert_ne!(plans[0].2, plans[1].2);
+    assert_ne!(plans[2].0, plans[3].0);
+    assert_ne!(plans[2].1, plans[3].1);
+    assert_ne!(plans[2].2, plans[3].2);
 }
 
 #[test]
@@ -1649,9 +1717,18 @@ fn serve_down_without_a_record_is_unverified() {
 fn serve_status_parser_cases() {
     for (json, expected) in [
         (r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#, false),
-        (r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#, true),
-        (r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#, true),
-        (r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#, true),
+        (
+            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#,
+            true,
+        ),
         (
             r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}},"AllowFunnel":{}}"#,
             false,
@@ -1801,14 +1878,7 @@ fn serve_status_shows_url_cases() {
     let public_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
     let wrong_target = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}},"AllowFunnel":{}}"#;
     for (json, dns, port, local_port, funnel, expected) in [
-        (
-            private_handler,
-            "node.ts.net",
-            443,
-            3000,
-            false,
-            Some(true),
-        ),
+        (private_handler, "node.ts.net", 443, 3000, false, Some(true)),
         (
             r#"{"Web":{"other.ts.net:443":{}}}"#,
             "node.ts.net",
@@ -1833,22 +1903,8 @@ fn serve_status_shows_url_cases() {
             false,
             Some(false),
         ),
-        (
-            private_handler,
-            "node.ts.net",
-            443,
-            3000,
-            true,
-            Some(false),
-        ),
-        (
-            public_handler,
-            "node.ts.net",
-            443,
-            3000,
-            true,
-            Some(true),
-        ),
+        (private_handler, "node.ts.net", 443, 3000, true, Some(false)),
+        (public_handler, "node.ts.net", 443, 3000, true, Some(true)),
         (wrong_target, "node.ts.net", 443, 3000, false, Some(false)),
         (public_handler, "node.ts.net", 443, 3000, false, Some(false)),
         ("{broken", "node.ts.net", 443, 3000, false, None),
@@ -2442,19 +2498,25 @@ fn stop_barrier_closes_endpoint_and_output_updates() {
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("reader entered its in-flight read");
     let report = running.stop_verified();
-    let retained_bytes = tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let retained_bytes = tracker
+        .forwarded_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
     release_read_tx.send(()).expect("release in-flight read");
     late_reader.join().expect("late reader exits");
 
     assert!(!tracker.conflict.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(tracker.accepted.get().cloned(), accepted_before);
     assert_eq!(
-        tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
         retained_bytes
     );
     assert_eq!(report.leaked_readers, 0);
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         report.truncated_lines
     );
 }
@@ -2494,8 +2556,15 @@ fn teardown_cancels_an_observed_conflict_pending_delivery() {
     *tracker.conflict_hook.lock().expect("hook lock") = Some(Box::new(move || {
         hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
-    tracker.conflict.store(true, std::sync::atomic::Ordering::Release);
-    tracker.update_gate.0.lock().expect("update gate").conflict_pending = true;
+    tracker
+        .conflict
+        .store(true, std::sync::atomic::Ordering::Release);
+    tracker
+        .update_gate
+        .0
+        .lock()
+        .expect("update gate")
+        .conflict_pending = true;
     let delivery_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let paused_delivery = delivery_barrier.clone();
     let delayed_tracker = tracker.clone();
@@ -2563,7 +2632,9 @@ fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("writer remains open after oversized frame");
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
     assert!(
@@ -2573,7 +2644,9 @@ fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
     release_tx.send(()).expect("close writer");
     reader.join().expect("reader exits after EOF");
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
 }
@@ -2622,10 +2695,17 @@ fn shared_stream_flood_coalesces_diagnostics_and_keeps_late_url() {
         "http://late.example:4123"
     );
     let pending = rx.try_iter().collect::<Vec<_>>();
-    assert!(pending.len() <= 1, "coalesced diagnostic queue exceeded one item");
+    assert!(
+        pending.len() <= 1,
+        "coalesced diagnostic queue exceeded one item"
+    );
     assert!(pending.iter().map(String::len).sum::<usize>() <= super::MAX_PROVIDER_LINE);
-    assert!(tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed)
-        <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    assert!(
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES
+    );
     let budget = tracker
         .diagnostic_budget
         .lock()
@@ -3041,11 +3121,16 @@ fn oversized_unterminated_line_is_bounded_and_does_not_hide_late_url() {
     );
 
     assert_eq!(
-        url_rx.recv().expect("late URL after unterminated line").canonical(),
+        url_rx
+            .recv()
+            .expect("late URL after unterminated line")
+            .canonical(),
         "http://after-line.example:4123"
     );
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
     let retained = rx.into_iter().map(|line| line.len()).sum::<usize>();
@@ -3979,4 +4064,229 @@ fn verified_teardown_survives_a_failed_clear() {
 
     // No record: the clear fails, the verified teardown still succeeds.
     assert!(apply_teardown_outcome(Ok(()), "c-missing", worktree.path(), 443, None).is_ok());
+}
+
+// ── THE-3464: share startup follow-ups ──────────────────────────────────────
+
+#[cfg(unix)]
+fn assert_pid_gone(pid: i32, what: &str) {
+    let mut gone = false;
+    for _ in 0..200 {
+        // SAFETY: signal zero checks process existence and does not deliver a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(gone, "{what} must be killed and reaped");
+}
+
+#[cfg(unix)]
+fn fixed_probe_failure_observes_cleanup(grouping: ProcessGrouping, errno: i32, cleaned_up: bool) {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let plan = SharePlan {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::Fixed("http://fixed.example".into()),
+    };
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(Some(errno)));
+    let error = start_with_ambient(
+        &plan,
+        state.path(),
+        Duration::from_secs(3),
+        std::iter::empty(),
+        &AtomicBool::new(false),
+        grouping,
+    )
+    .expect_err("a failed exit probe must fail startup");
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(None));
+    assert!(
+        format!("{error:#}").contains("failed to observe"),
+        "unexpected error: {error:#}"
+    );
+    let pid = super::LAST_EXIT_PROBE_PID
+        .with(std::cell::Cell::take)
+        .expect("injected probe captures spawned child PID") as i32;
+    if cleaned_up {
+        assert_pid_gone(pid, "fixed-URL client after a failed exit probe");
+    } else {
+        assert_pid_alive(pid, "ECHILD must not signal an unverified child PID");
+        // The injected ECHILD leaves this test's real child owned by us; reap
+        // it explicitly after proving startup did not signal its PID/group.
+        // SAFETY: this test captured the PID from the child being started.
+        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(rc, 0, "cleanup of deliberately retained test child");
+        let mut status = 0;
+        // SAFETY: the child is a direct child of this test process and was signaled above.
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid, "reap deliberately retained test child");
+    }
+}
+
+#[cfg(unix)]
+fn assert_pid_alive(pid: i32, what: &str) {
+    // SAFETY: signal zero checks process existence and does not deliver a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, 0, "{what}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_echild_does_not_signal_unverified_foreground_pid() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_echild_does_not_signal_unverified_group() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_foreground_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::EINTR, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_grouped_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::EINTR, true);
+}
+
+#[test]
+fn startup_timeout_message_keeps_sub_second_precision() {
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(500)),
+        "0.500s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_secs(30)),
+        "30.000s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(20)),
+        "0.020s"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn start_timeout_error_reports_sub_second_timeout() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let plan = SharePlan {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "exec sleep 30".into()],
+        env: vec![],
+        files: vec![],
+        url_rule: UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+    };
+    let error = start(&plan, state.path(), Duration::from_millis(500))
+        .expect_err("no URL within the timeout");
+    let text = error.to_string();
+    assert!(text.contains("within 0.500s"), "unexpected error: {text}");
+    assert!(!text.contains("within 0s"), "unexpected error: {text}");
+}
+
+#[cfg(unix)]
+fn unreadable_secret_ref(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("secret");
+    std::fs::write(&path, "world-readable-secret").expect("secret fixture");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    format!("file:{}", path.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
+    let dir = tempfile::tempdir().expect("temporary dir");
+    let refs = [
+        format!("file:{}", dir.path().join("missing").display()),
+        unreadable_secret_ref(dir.path()),
+        "env:THEGN_TEST_3464_BORE_SECRET_UNSET".to_string(),
+    ];
+    for secret in refs {
+        let configured_ref = secret.clone();
+        let spec = spec_with(
+            BoreConfig {
+                secret,
+                ..BoreConfig::default()
+            },
+            3000,
+        );
+        let error = for_provider(&spec)
+            .launch()
+            .expect_err("unresolved configured secret must fail planning");
+        let text = error.to_string();
+        assert!(text.contains("bore") && text.contains("secret"), "{text}");
+        assert!(
+            !text.contains(&configured_ref),
+            "credential reference leaked: {text}"
+        );
+        assert!(!text.contains("world-readable-secret"), "{text}");
+    }
+}
+
+#[test]
+fn bore_default_and_empty_secret_mean_no_secret() {
+    let default_secret = BoreConfig::default().secret;
+    assert!(default_secret.is_empty());
+    let resolved = super::resolve_configured_secret("bore", "secret", &default_secret, "", || None)
+        .expect("omitted secret is not an error");
+    assert_eq!(resolved, None);
+}
+
+#[test]
+fn bore_explicit_default_environment_secret_must_resolve() {
+    let bore: BoreConfig =
+        toml::from_str("secret = \"env:BORE_SECRET\"").expect("explicit Bore secret parses");
+    let spec = spec_with(bore, 3000);
+    let ShareParams::Bore(bore) = &spec.params else {
+        panic!("expected Bore parameters");
+    };
+    let error = super::plan_bore_resolving_secret(&spec, bore, || None)
+        .expect_err("an explicitly configured unresolved secret must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("bore") && text.contains("secret"), "{text}");
+    assert!(
+        !text.contains("env:BORE_SECRET"),
+        "credential reference leaked: {text}"
+    );
+}
+
+#[test]
+fn frp_refuses_a_non_default_token_ref_that_resolves_to_nothing() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: "file:~/.frp/token".into(),
+        ..FrpConfig::default()
+    };
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let error = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect_err("an unresolved token ref must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("frp") && text.contains("token"), "{text}");
+}
+
+#[test]
+fn frp_default_token_ref_unresolved_means_no_auth() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        ..FrpConfig::default()
+    };
+    assert_eq!(frp.token, "env:FRP_TOKEN");
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let plan = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect("default token unset means no token");
+    assert!(!plan.files[0].contents.expose().contains("[auth]"));
 }

@@ -176,6 +176,11 @@ pub fn braille_line(vals: &[f32], w: usize, h: usize) -> Vec<String> {
 /// both. Same shape contract as [`braille_graph`]: `h` strings of `w` chars,
 /// top → bottom, right-aligned when over-supplied.
 pub fn braille_band(lo: &[f32], hi: &[f32], w: usize, h: usize) -> Vec<String> {
+    // Zero rows is an empty plot, as in `braille_graph`/`braille_line`; without
+    // this the `clamp(0, total - 1)` below is `clamp(0, -1)`, which panics.
+    if h == 0 {
+        return Vec::new();
+    }
     let total = (h * 4) as i32;
     let (off_lo, off_hi) = (dot_offset(lo.len(), w), dot_offset(hi.len(), w));
     // Per dot column, the inclusive dot range [bottom, top] to fill. A band of
@@ -726,6 +731,14 @@ mod tests {
         for r in &rows {
             assert_eq!(r.chars().count(), 4);
         }
+    }
+
+    #[test]
+    fn zero_height_plots_are_empty_never_a_panic() {
+        assert!(braille_band(&[0.2, 0.4], &[0.6, 0.8], 1, 0).is_empty());
+        assert!(braille_band(&[], &[], 3, 0).is_empty());
+        assert!(braille_graph(&[0.5, 0.5], 1, 0).is_empty());
+        assert!(braille_line(&[0.5, 0.5], 1, 0).is_empty());
     }
 
     #[test]

@@ -1235,13 +1235,11 @@ fn plan_wireguard(
             }],
         )
     } else if !w.config_path.trim().is_empty() {
-        (
-            vec![(
-                host_config_path(&w.config_path, &thegn_core::util::home())?,
-                dest.clone(),
-            )],
-            Vec::new(),
-        )
+        let host = validate_bind_source(
+            &host_config_path(&w.config_path, &thegn_core::util::home())?,
+            "wireguard config_path",
+        )?;
+        (vec![(host, dest.clone())], Vec::new())
     } else {
         bail!("vpn: wireguard requires either config_path or config");
     };
@@ -1277,10 +1275,11 @@ fn plan_openvpn(
         bail!("vpn: openvpn requires config_path");
     }
     let dest = "/vpn/config.ovpn".to_string();
-    let mut mounts = vec![(
-        host_config_path(&o.config_path, &thegn_core::util::home())?,
-        dest.clone(),
-    )];
+    let host = validate_bind_source(
+        &host_config_path(&o.config_path, &thegn_core::util::home())?,
+        "openvpn config_path",
+    )?;
+    let mut mounts = vec![(host, dest.clone())];
     let mut command = vec!["openvpn".into(), "--config".into(), dest];
     if !o.auth_user_pass.trim().is_empty() {
         let creds = require_secret(&o.auth_user_pass, "openvpn auth_user_pass")?;
@@ -1532,6 +1531,14 @@ fn run_sidecar(rt: &OciRuntime, plan: &SidecarPlan) -> Result<()> {
     remove_stale_sidecar(rt, &plan.container);
 
     let (staged, env_file) = stage_all(plan)?;
+    // `-v host:dest:ro` is colon-delimited: a host path containing ':' would
+    // be split by the runtime and mount the wrong source (or fail to start).
+    for (host, _) in plan.mounts.iter().chain(staged.iter()) {
+        if let Err(error) = validate_bind_source(host, "bind mount source") {
+            cleanup_staged(&plan.container);
+            return Err(error);
+        }
+    }
 
     let args = sidecar_run_args(plan, &staged, env_file.as_deref());
 
@@ -1695,9 +1702,31 @@ fn open_staged_dir(container: &str) -> Result<thegn_core::fsperm::PrivateDir> {
         .context("vpn: open private sidecar staging directory")
 }
 
+/// Refuse a bind-mount host path the `-v host:dest:ro` spec cannot carry:
+/// the OCI runtimes split that argument on ':', so a ':' in the source would
+/// mount the wrong path or fail to start the sidecar.
+fn validate_bind_source(host: &str, what: &str) -> Result<String> {
+    if host.contains(':') {
+        bail!(
+            "vpn: {what} {host:?} contains ':', which container bind mounts cannot express; rename or move the file"
+        );
+    }
+    if host.contains('\0') {
+        bail!("vpn: {what} contains a NUL byte");
+    }
+    Ok(host.to_string())
+}
+
 fn validate_container_name(container: &str) -> Result<()> {
+    // The name is used verbatim in record file names and runtime argv, so it
+    // must be exactly one normal component: `a/` and `a/.` normalise to `a`
+    // under `Path::components` and are refused here by the '/' check.
     let mut components = Path::new(container).components();
-    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+    let sole_is_name = matches!(
+        components.next(),
+        Some(Component::Normal(name)) if name == std::ffi::OsStr::new(container)
+    );
+    if container.contains(['/', '\0']) || !sole_is_name || components.next().is_some() {
         bail!("vpn: invalid sidecar container name");
     }
     Ok(())

@@ -38,6 +38,12 @@ prompt SHALL leave the link unchanged.
 - **WHEN** an issue is linked to a worktree
 - **THEN** its detail view shows the stored account and link time, including for
   legacy unscoped links
+- **AND** the linked issue row shows its link marker at Normal, Half, and Full
+  panel widths when a scoped link matches that issue's tracker account
+- **AND** a legacy unscoped link shows its marker at Normal, Half, and Full
+  widths when its issue ID occurs in only one tracker row
+- **AND** a legacy unscoped link does not attribute its marker to either row
+  when the same issue ID occurs in multiple tracker accounts
 - **AND** selecting the same issue ID from a different account asks before
   replacing the existing scoped link
 

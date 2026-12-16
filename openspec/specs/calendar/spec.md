@@ -41,6 +41,16 @@ ASCII-only, non-colour terminal.
 - **WHEN** the popup is opened on a terminal narrower than the tightest grid
 - **THEN** a date, time and zone readout is shown instead of a broken grid
 
+#### Scenario: The popup's content grows or shrinks while open
+
+- **WHEN** navigation, a delivered month, or a weather change alters the
+  popup's content height (a six-week month, a day with more agenda rows)
+- **THEN** the popup's box height follows the new content, capped to what the
+  terminal can draw
+- **AND** when the full content stack fits within the available interior height,
+  the weather and world-clock blocks are visible and no blank rows are left
+  behind
+
 ### Requirement: Month navigation is immediate and never blocks
 
 The calendar SHALL support moving by day, week, month and year, jumping to
@@ -67,12 +77,25 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection is the 28th in the short month and the 31st in the next
   long one
 
+#### Scenario: Day navigation from the agenda onto an empty day
+
+- **WHEN** the agenda has focus and the user moves to a day with no events
+- **THEN** focus returns to the grid, so the up/down keys move by week instead
+  of walking an empty event list
+
 #### Scenario: Mouse navigation
 
 - **WHEN** the user clicks a day cell, a month chevron, or the today chip, or
   scrolls the wheel over the popup
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
+
+#### Scenario: Clicking an agenda row
+
+- **WHEN** the user clicks a visible agenda row within the popup content
+- **THEN** that event becomes selected
+- **WHEN** the user clicks the popup's padding columns at the same height
+- **THEN** the agenda selection and focus remain unchanged
 
 ### Requirement: World clocks are configurable and timezone-accurate
 

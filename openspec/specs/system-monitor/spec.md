@@ -139,6 +139,25 @@ clear those values so stale data is not presented as a fresh sample.
 Threshold alerts on an absent metric MUST never fire and MUST never report
 recovery.
 
+### Requirement: Paging histories use only space occupied by visible sections
+
+The Memory paging panel SHALL clip its direct-reclaim chart at the first scan
+or refault history section that has enough history and panel height to render.
+When neither section is visible, the reclaim chart SHALL use the remaining
+panel height while retaining at least two chart rows.
+
+#### Scenario: Short panel cannot render scan or refault histories
+
+- **WHEN** the paging panel is too short for its scan and refault sections
+- **THEN** those sections do not reduce the direct-reclaim chart's available
+  rows
+
+#### Scenario: Mixed paging histories render without overlap
+
+- **WHEN** scan and refault histories both have enough samples and panel height
+- **THEN** both labels and charts render after the reclaim chart without
+  overlapping it
+
 #### Scenario: No load average on Windows
 
 - **WHEN** thegn runs on a platform without a load average
@@ -495,7 +514,9 @@ surfaces as scraped targets. A failing or timing-out collector marks its
 target unhealthy exactly like a failed scrape and MUST NOT block the event
 loop or delay other targets. Command collectors MUST be definable in the
 global config only: a repo or workspace overlay attempting to define or
-modify one SHALL be rejected with a visible warning.
+modify one SHALL be rejected with a visible warning. Sidebar metric values
+SHALL promote to the next displayed unit when rounding would otherwise reach
+1000 in the current unit (for example, `999_999` SHALL render as `1.0M`).
 
 #### Scenario: A command collector feeds the sidebar
 
@@ -509,6 +530,15 @@ modify one SHALL be rejected with a visible warning.
 - **WHEN** a collector exceeds its timeout
 - **THEN** it is killed, the target shows an error state, and other targets
   refresh on schedule
+
+#### Scenario: Reload stops the replaced supervisor
+
+- **WHEN** config reload replaces the metrics inbox while the old supervisor
+  waits between collections
+- **THEN** the old supervisor wakes and exits without waiting for the rest of
+  the interval
+- **AND** if a collection is already in flight, it exits when that collection
+  returns
 
 #### Scenario: Repo overlay cannot inject a collector
 
@@ -648,6 +678,22 @@ network, disk, thermal, power when present, and process/container counts.
 Panels without an available source SHALL be omitted and SHALL NOT add their
 collectors to sampler demand. Missing readings SHALL use the terminal absent
 mark rather than a numeric zero.
+The Overview hottest reading SHALL use temperature inputs, with the base CPU
+temperature as fallback. Its battery summary SHALL use system batteries and
+exclude device-scope peripheral batteries.
+
+#### Scenario: Overview summarizes temperature inputs
+
+- **WHEN** the Overview thermal summary has temperature inputs and non-temperature
+  hwmon readings such as fan speed, voltage, power, or frequency
+- **THEN** its hottest reading uses temperature inputs only
+- **AND** it falls back to base CPU temperature when no temperature input exists
+
+#### Scenario: Overview summarizes system batteries
+
+- **WHEN** battery summaries include system batteries and device-scope peripheral
+  batteries
+- **THEN** Overview uses system batteries and excludes peripheral batteries
 
 #### Scenario: Power source is absent
 
@@ -665,6 +711,18 @@ a qualifying source, including a USB-C or USB-PD supply without a battery.
 - **WHEN** a USB-C or USB-PD supply is present and no battery or other
   qualifying power source is present
 - **THEN** the standalone Power tab is visible
+
+### Requirement: Wi-Fi band labels follow the measured frequency
+
+Wi-Fi rows SHALL label the frequency band from the measured centre frequency.
+Sub-1 GHz links SHALL be identified as 0.9 GHz, 2.4 GHz links as 2.4 GHz, and
+the 6 GHz band SHALL begin at 5925 MHz. Wide and compact row formats SHALL use
+the same band classification.
+
+#### Scenario: Wi-Fi HaLow frequency is below 1 GHz
+
+- **WHEN** an associated Wi-Fi interface reports a centre frequency of 915 MHz
+- **THEN** both row formats identify the link as 0.9 GHz
 
 ### Requirement: Frozen Overview frame
 
@@ -764,6 +822,22 @@ be widened for deep monitor data.
 
 - **WHEN** deep monitor readings are collected
 - **THEN** they remain outside `StatsSnapshot`
+
+### Requirement: Compact disk I/O history stays inside its panel
+
+The Disk I/O panel SHALL keep aggregate read and write histories visible in
+its compact seven-row presentation, with separate interior rows for both
+series. Aggregate and per-device plots MUST stay inside the panel body, and a
+per-device plot SHALL be omitted when fewer than two interior rows remain at
+its start.
+
+#### Scenario: Compact disk I/O retains both directions
+
+- **WHEN** the Disk I/O panel is seven rows tall and both aggregate histories
+  contain samples
+- **THEN** the read and write series each occupy an interior chart row
+- **AND** the bottom border remains intact
+- **AND** no per-device plot overwrites the border
 
 ### Requirement: Monitor history is tiered and bounded
 
@@ -875,7 +949,9 @@ the row's home tab; `f`/`F` focuses a panel while unzoomed and preserves the
 selected panel while zoomed; `z` zooms; `w` changes grouping; and Escape clears
 a filter or confirmation, then leaves detail, then zoom, then closes the
 monitor. Containers shell uses `e`, and Containers `t` and `r` require y/n
-confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
+confirmation. The footer keeps `f`/`F` available whenever multiple panels are
+placed, even if a stored zoom target no longer resolves in the current layout.
+The scheme MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 

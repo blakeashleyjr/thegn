@@ -657,6 +657,40 @@ fn openvpn_plan_mounts_config_and_creds() {
     assert!(plan.mounts.iter().any(|(h, _)| h == "/home/me/dev.ovpn"));
 }
 
+/// Regression (THE-3470): `-v host:dest:ro` is colon-delimited, so a config
+/// path containing ':' must be refused at plan time rather than handed to the
+/// runtime as a mis-split mount spec.
+#[test]
+fn bind_mount_sources_with_colons_are_refused_at_plan_time() {
+    let mut c = VpnConfig {
+        provider: VpnProviderKind::Openvpn,
+        ..VpnConfig::default()
+    };
+    c.openvpn.config_path = "/home/u/vpn:dev.conf".into();
+    let error = for_provider(&spec(c))
+        .sidecar_plan("c-tgvpn")
+        .expect_err("a ':' in the openvpn source must be refused");
+    assert!(format!("{error:#}").contains("contains ':'"), "{error:#}");
+
+    let mut c = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        ..VpnConfig::default()
+    };
+    c.wireguard.config_path = "/etc/wire:guard/dev.conf".into();
+    assert!(for_provider(&spec(c)).sidecar_plan("c-tgvpn").is_err());
+    assert!(validate_bind_source("/etc/wireguard/dev.conf", "x").is_ok());
+}
+
+/// Regression (THE-3470): `a/` and `a/.` normalise to the single component
+/// `a` but are used verbatim in record names and argv, so they are refused.
+#[test]
+fn container_names_must_be_a_single_literal_component() {
+    for bad in ["a/", "a/.", "a//", "./a", "a\0b", "", ".", ".."] {
+        assert!(validate_container_name(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(validate_container_name("c-tgvpn").is_ok());
+}
+
 #[test]
 fn netbird_plan_passes_setup_key_and_mgmt_url() {
     let mut c = VpnConfig {
@@ -1320,8 +1354,7 @@ fn bounded_runner_timeout_kills_descendant() {
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     loop {
-        // SAFETY: signal 0 only checks whether the recorded process still exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        let alive = process_alive(pid);
         if !alive || std::time::Instant::now() >= deadline {
             assert!(
                 !alive,
@@ -1331,6 +1364,76 @@ fn bounded_runner_timeout_kills_descendant() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether `pid` is a live (not yet exited) process. A SIGKILLed descendant
+/// is reparented to PID 1; when PID 1 is not a reaping init (as in some
+/// containers) it lingers as a zombie that `kill(pid, 0)` still reports, so
+/// a zombie counts as dead where `/proc` exposes the process state.
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks whether the recorded process still exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat_is_zombie(&stat),
+        Err(_) => true,
+    }
+}
+
+/// Parse the state field of a `/proc/<pid>/stat` line: the first field after
+/// the parenthesised command name (which may itself contain ')' or spaces).
+fn stat_is_zombie(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state == "Z")
+}
+
+#[test]
+fn stat_is_zombie_handles_command_names_with_parentheses() {
+    assert!(stat_is_zombie("4242 (sleep) Z 1 4242 4242 0 -1"));
+    assert!(stat_is_zombie("4242 (odd) name) Z 1 4242"));
+    assert!(!stat_is_zombie("4242 (sleep) S 1 4242 4242 0 -1"));
+    assert!(!stat_is_zombie("garbage"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_alive_reports_current_process_alive() {
+    assert!(process_alive(std::process::id() as i32));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_alive_treats_an_unreaped_zombie_as_dead() {
+    // SAFETY: the child immediately exits without touching shared Rust state;
+    // this process owns its PID and reaps it below.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork failed");
+    if child == 0 {
+        unsafe { libc::_exit(0) };
+    }
+
+    let pid = child as i32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut became_zombie = false;
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat_is_zombie(&stat))
+        {
+            became_zombie = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let considered_alive = process_alive(pid);
+    // SAFETY: `child` is this test's unreaped child and has already exited.
+    let mut status = 0;
+    let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+    assert_eq!(waited, child, "reap the fixture child");
+    assert!(became_zombie, "child did not enter the zombie state");
+    assert!(!considered_alive, "zombie child must count as dead");
 }
 
 // The tests below carry no `#[cfg]` (vpn/tests.rs is cfg-ratcheted): each
@@ -1781,11 +1884,31 @@ fn pending_teardown_cap_fits_the_record_size_limit() {
 fn pending_teardown_updates_under_the_record_lock_keep_both_ports() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let worktree = pending_fixture_worktree();
-    write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 4, Vec::new())
-        .unwrap();
 
-    mark_teardown_pending("c-tgvpn", worktree.path(), 443).unwrap();
-    mark_teardown_pending("c-tgvpn", worktree.path(), 8443).unwrap();
+    // Two concurrent marks: without the record lock, one read-modify-write
+    // overwrites the other and a port is lost.
+    for _ in 0..25 {
+        write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 4, Vec::new())
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let marks: Vec<_> = [443_u16, 8443]
+                .into_iter()
+                .map(|port| {
+                    let barrier = &barrier;
+                    let worktree = worktree.path();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        mark_teardown_pending("c-tgvpn", worktree, port)
+                    })
+                })
+                .collect();
+            for mark in marks {
+                mark.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443, 8443]);
+    }
     clear_teardown_pending("c-tgvpn", worktree.path(), 9999).unwrap();
     assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443, 8443]);
     assert_eq!(read_sidecar_record("c-tgvpn").unwrap().generation, Some(4));

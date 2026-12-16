@@ -768,6 +768,7 @@ fn deprovision(
         .context("route-to-host credential revocation failed; sandbox left intact")?;
     crate::agent::block_on_provider(|| async { provider.destroy(&id).await })
         .map_err(|e| anyhow::anyhow!("destroy {id} failed: {e}"))?;
+    crate::machine0_bridge::clear(&id);
     outln!("destroyed sandbox: {id}");
     Ok(())
 }
@@ -876,6 +877,7 @@ fn destroy_all(
         }
         match destroy(id) {
             Ok(()) => {
+                crate::machine0_bridge::clear(id);
                 outcome.destroyed += 1;
                 out(&format!("destroyed sandbox: {id}"));
             }
@@ -1588,6 +1590,7 @@ fn reset_deferred_journal(id: &str, worktree: &str, env_name: &str) {
 /// Clear local state after a verified destroy. Failures warn: the sandbox is
 /// already gone.
 fn forget_destroyed_sandbox(id: &str, wt: &str, is_vercel: bool) {
+    crate::machine0_bridge::clear(id);
     crate::provider_workdir::clear_provisioned(id);
     if is_vercel {
         crate::vercel_pull_marker::clear(id);

@@ -61,6 +61,42 @@ in the current run, so a preceding plateau does not dilute the climb.
 - **THEN** the forecast uses the 10h plateau endpoint and projects exhaustion
   two hours after the latest sample
 
+### Requirement: Transcript token rollups tolerate damaged and duplicate records
+
+When a transcript contains an undecodable line, the rollup SHALL skip that line
+and continue processing valid lines before and after it. A zero-count placeholder
+SHALL NOT claim a response identity, so a later nonzero record with the same
+identity SHALL contribute exactly once. Token sums SHALL saturate at `u64::MAX`
+rather than overflow or wrap. These host-wide totals SHALL be consistent across
+the rollup's total and its day, model, and project buckets, including CLI JSON.
+
+#### Scenario: Invalid UTF-8 is between valid records
+
+- **WHEN** a transcript has a valid record, an invalid UTF-8 line, and another
+  valid record
+- **THEN** both valid records contribute to the rollup
+
+#### Scenario: A zero-count placeholder precedes its response
+
+- **WHEN** a zero-count record and a nonzero record have the same response
+  identity
+- **THEN** the nonzero record is counted once
+
+#### Scenario: Transcript counters exceed the representable sum
+
+- **WHEN** valid transcript counters sum beyond `u64::MAX`
+- **THEN** the corresponding total saturates at `u64::MAX`
+
+Configured Antigravity homes SHALL provide their own OAuth token and remain
+distinct usage rows, including when quota fetching fails. The default
+`~/.gemini/antigravity-cli` home SHALL be used only when no enabled configured
+home is provided.
+
+The host-wide token rollup SHALL bound transcript line buffering. When a line
+exceeds the cap, or a transcript line contains invalid UTF-8, valid neighboring
+records SHALL still be counted and the affected transcript SHALL be reported as
+incomplete so displayed totals are identified as a floor.
+
 #### Scenario: Claude status-line data is absent or expired
 
 - **WHEN** the documented Claude snapshot has no usable rate-limit window
@@ -108,3 +144,31 @@ a profile root.
   `<root>/<profile>/<provider-default-dir>`
 - **THEN** `<root>` is admitted for profile discovery
 - **AND** each explicitly configured profile root is also admitted
+
+### Requirement: Usage alert recovery follows reset evidence and preserves newer claims
+
+Usage alert latches SHALL retain their fired level when reset metadata first
+appears or changes without evidence that the prior reset deadline has elapsed.
+Recovery SHALL use the configured clear margin and sustain period in those
+cases. A reset rollover is authoritative only when both reset periods are
+known, the rounded period advances, and the prior reset deadline has elapsed.
+When an alert had fired and the new period is below every enabled threshold,
+the evaluator SHALL emit a clear immediately. The clear SHALL carry the ended
+period, and persistence SHALL retire claims and mark their inbox rows read only
+for that ended period, preserving claims already recorded for a later period.
+
+#### Scenario: Reset metadata appears without an elapsed prior deadline
+
+- **WHEN** an alert is active and reset metadata first appears or changes to a
+  later rounded period before the previously known reset deadline
+- **THEN** the alert remains latched and recovery follows its configured clear
+  margin and sustain period
+
+#### Scenario: A reset deadline has elapsed and usage is below threshold
+
+- **WHEN** an active alert observes a later rounded reset period after the
+  previous reset deadline has elapsed
+- **AND** usage is below every enabled alert threshold
+- **THEN** a clear is emitted without the ordinary sustain delay
+- **AND** only inbox claims for the ended period are retired
+- **AND** later-period inbox claims remain unread and deduplicated

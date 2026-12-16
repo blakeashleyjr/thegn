@@ -247,3 +247,24 @@ iroh_home.rs
 # Debt: move open_export_directory/create_export_file_at behind a platform::
 # function.
 handlers/cast_export.rs
+
+# fint-5 lane tests: TEST-ONLY `#[cfg(unix)]`/`cfg(windows)` blocks (Unix mode
+# bits, symlinks, fake executables, non-UTF-8 paths); no production per-OS code.
+bounded_git_probe_tests.rs
+detail/usage_dash.rs
+devcontainer_probe_cache_tests.rs
+lead/login.rs
+loc_scan.rs
+managed_ssh_rotation.rs
+mise_provider.rs
+model_proxy_daemon.rs
+nixcache.rs
+search_everywhere.rs
+statusbar_badges.rs
+# fff_backend.rs (fint-5 lane): path_identity/path_from_identity encode a
+# non-UTF-8 Unix path as raw bytes so distinct paths keep distinct frecency
+# keys; move behind a platform:: OsStr-bytes helper.
+fff_backend.rs
+
+# hydrate_tests.rs (fint-5 lane): TEST-ONLY `#[cfg(unix)]` (symlinked XDG dir).
+hydrate_tests.rs

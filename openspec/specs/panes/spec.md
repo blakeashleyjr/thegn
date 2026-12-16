@@ -154,7 +154,9 @@ operation through the same tree mutations as the keyboard; Esc or release
 over a non-target cancels with no layout change. Drop-target resolution MUST
 be a pure function of the pointer cell and the pane rects, and drag feedback
 MUST render as chrome damage. Every drop outcome MUST also be reachable from
-the keyboard (swap actions; splits + swaps compose to any re-anchor).
+the keyboard (swap actions; splits + swaps compose to any re-anchor). The two
+outer cells on a two-cell axis SHALL remain in their respective edge bands, so
+short and narrow panes retain both opposing anchor targets.
 
 #### Scenario: Drop on a pane center swaps distinct positional slots
 

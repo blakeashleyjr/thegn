@@ -209,6 +209,9 @@ impl Db {
     }
 
     fn add_lane_inner(&self, input: &NewLane<'_>, issue: &str) -> Result<(LaneRow, bool)> {
+        if let Some(existing) = self.first_attempt(input.queue, issue)? {
+            return Ok((existing, false));
+        }
         let now = crate::util::now_ms();
         let inserted = self.conn().execute(
             "INSERT INTO lanes (queue, issue, model, reviewer, base, state, attempt,
@@ -227,33 +230,41 @@ impl Db {
             ],
         )? == 1;
         if inserted {
-            let lane_id: i64 = self.conn().query_row(
-                "SELECT id FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0",
-                params![input.queue, issue],
-                |row| row.get(0),
-            )?;
+            let lane_id = self.conn().last_insert_rowid();
             self.conn().execute(
                 "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (?1, ?2, 'queued')",
                 params![lane_id, now],
             )?;
         }
-        let sql =
-            format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
         let lane = self
-            .conn()
-            .query_row(&sql, params![input.queue, issue], read_row)?;
+            .first_attempt(input.queue, issue)?
+            .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
         Ok((lane, inserted))
+    }
+
+    /// The first attempt for a canonical issue id. Issue keys compare
+    /// using Unicode lowercase conversion, so `ÉQUIPE-1` and `équipe-1` share
+    /// one lane while the stored spelling stays the canonical id every other
+    /// roster table persists.
+    fn first_attempt(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
+        let sql = format!(
+            "SELECT {LANE_COLUMNS} FROM lanes
+             WHERE queue=?1 AND attempt=0
+             ORDER BY id"
+        );
+        let mut statement = self.conn().prepare(&sql)?;
+        let rows = statement.query_map([queue], read_row)?;
+        let candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let wanted = issue.to_lowercase();
+        Ok(candidates
+            .into_iter()
+            .find(|row| row.issue.to_lowercase() == wanted))
     }
 
     /// Look up the first attempt for one normalized issue in a queue.
     pub fn lane_for_issue(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
         let issue = normalized_issue(issue)?;
-        let sql =
-            format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
-        Ok(self
-            .conn()
-            .query_row(&sql, params![queue, issue], read_row)
-            .optional()?)
+        self.first_attempt(queue, &issue)
     }
 
     /// List every lane attempt, optionally restricted to one queue.
@@ -473,14 +484,10 @@ fn valid_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The stored spelling is exactly `canonical_issue_id`, matching every other
+/// roster table so exact-match joins against dispatch/pipeline rows hit.
 fn normalized_issue(issue: &str) -> Result<String> {
-    let canonical = crate::pipeline_identity::canonical_issue_id(issue)?;
-    let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
-    let key = key.to_uppercase();
-    Ok(match provider {
-        Some(provider) => format!("{provider}:{key}"),
-        None => key,
-    })
+    Ok(crate::pipeline_identity::canonical_issue_id(issue)?)
 }
 
 #[cfg(test)]
@@ -564,6 +571,108 @@ mod tests {
             .query_row("SELECT count(*) FROM lane_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    fn lane(issue: &str) -> NewLane<'_> {
+        NewLane {
+            queue: "default",
+            issue,
+            model: None,
+            reviewer: None,
+            base: None,
+            brief_path: None,
+            priority: 0,
+        }
+    }
+
+    #[test]
+    fn stored_issue_is_the_canonical_issue_id() {
+        let db = Db::open_memory().unwrap();
+        for raw in [
+            "plugin:acme:K-1",
+            "linear:THE-1|account=work",
+            " LINEAR:the-7 ",
+        ] {
+            let (row, inserted) = db.add_lane(lane(raw)).unwrap();
+            assert!(inserted, "{raw}");
+            assert_eq!(
+                row.issue,
+                crate::pipeline_identity::canonical_issue_id(raw).unwrap(),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            db.lane_for_issue("default", "plugin:ACME:k-1")
+                .unwrap()
+                .map(|row| row.issue),
+            Some("plugin:acme:K-1".to_string())
+        );
+    }
+
+    #[test]
+    fn issue_keys_dedup_case_insensitively_against_canonical_rows() {
+        let db = Db::open_memory().unwrap();
+        let (first, inserted) = db.add_lane(lane("linear:the-5|account=work")).unwrap();
+        assert!(inserted);
+        assert_eq!(first.issue, "linear:the-5|account=work");
+        let (again, inserted) = db.add_lane(lane("LINEAR:THE-5|ACCOUNT=WORK")).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        let (other_account, inserted) = db.add_lane(lane("linear:THE-5|account=home")).unwrap();
+        assert!(inserted);
+        assert_ne!(other_account.id, first.id);
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unicode_case_variants_share_one_fresh_lane() {
+        let db = Db::open_memory().unwrap();
+        db.add_lane(lane("other-1")).unwrap();
+        let (first, inserted) = db.add_lane(lane("équipe-7")).unwrap();
+        assert!(inserted);
+        assert_eq!(first.issue, "équipe-7");
+
+        let (again, inserted) = db.add_lane(lane("ÉQUIPE-7")).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
+        let event_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 2);
+    }
+
+    #[test]
+    fn unicode_case_lookup_reuses_legacy_uppercase_lane() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'ÉQUIPE-7', 'queued', 0, 1)",
+                [],
+            )
+            .unwrap();
+        let legacy_id = db.conn().last_insert_rowid();
+        db.conn()
+            .execute(
+                "INSERT INTO lane_events (lane_id, at_ms, kind)
+                 VALUES (?1, 1, 'queued')",
+                [legacy_id],
+            )
+            .unwrap();
+
+        let (row, inserted) = db.add_lane(lane("équipe-7")).unwrap();
+        assert!(!inserted);
+        assert_eq!(row.id, legacy_id);
+        // The legacy spelling cannot be recovered, so preserve it on the row.
+        assert_eq!(row.issue, "ÉQUIPE-7");
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 1);
+        let event_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 1);
     }
 
     #[test]

@@ -949,18 +949,19 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
     })
 }
 
-/// Create a fresh file readable/writable only by the owner (mode `0600`),
-/// truncating any prior contents. Session recordings are terminal output and
-/// can contain secrets echoed by tools, so their `.cast` files must never be
-/// group/world readable.
+/// Create a new file readable/writable only by the owner (mode `0600`).
+/// Session recordings are terminal output and can contain secrets echoed by
+/// tools, so their `.cast` files must never be group/world readable. Existing
+/// paths are rejected so open readers of an old recording cannot observe new
+/// terminal output through the same inode.
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    Ok(file)
 }
 
 /// Create a new owner-only file without replacing an existing path.
@@ -1560,6 +1561,8 @@ pub struct DesktopChild {
     child: Child,
     pgid: i32,
     state: DesktopChildState,
+    #[cfg(test)]
+    inject_group_cleanup_error_for_test: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1582,6 +1585,8 @@ impl DesktopChild {
             child,
             pgid,
             state: DesktopChildState::Live,
+            #[cfg(test)]
+            inject_group_cleanup_error_for_test: false,
         })
     }
 
@@ -1642,12 +1647,28 @@ impl DesktopChild {
                 ));
             }
         };
-        let group_error = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .err()
-        .map(io::Error::from);
+        let group_error = {
+            #[cfg(test)]
+            if std::mem::replace(&mut self.inject_group_cleanup_error_for_test, false) {
+                Some(io::Error::other("injected process-group cleanup error"))
+            } else {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+            #[cfg(not(test))]
+            {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+        };
         let child_error = if exited {
             None
         } else {
@@ -1678,6 +1699,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a cleanup-signal
+    /// failure on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine;
     /// this method never signals a process group after ownership is uncertain.
     #[expect(
@@ -1700,6 +1728,12 @@ impl DesktopChild {
         }
     }
 
+    /// Inject a group-cleanup failure before the real direct-child wait.
+    #[cfg(test)]
+    pub(crate) fn inject_group_cleanup_error_for_test(&mut self) {
+        self.inject_group_cleanup_error_for_test = true;
+    }
+
     #[cfg(test)]
     fn mark_wait_uncertain_for_test(&mut self) {
         self.state = DesktopChildState::Uncertain;
@@ -1710,6 +1744,20 @@ impl DesktopChild {
 mod desktop_child_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn group_signal_failure_after_reap_is_reported_as_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = DesktopChild::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child.poll_exit().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.inject_group_cleanup_error_for_test();
+        assert!(child.terminate_and_wait().is_err());
+        assert!(child.is_reaped());
+    }
 
     #[test]
     fn observed_exit_keeps_group_owned_until_cleanup_and_reap() {
@@ -1769,6 +1817,7 @@ mod desktop_child_tests {
         let mut child = DesktopChild::spawn(&mut command).unwrap();
         child.mark_wait_uncertain_for_test();
         assert!(child.terminate_and_wait().is_err());
+        assert!(!child.is_reaped());
         child.child.kill().unwrap();
         child.child.wait().unwrap();
     }
@@ -1870,8 +1919,92 @@ pub fn open_read_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::Fi
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Opening a FIFO for reading blocks until a writer appears, before the
+        // caller's metadata check can reject it. `O_NONBLOCK` is inert for the
+        // regular files callers accept (see `open_nofollow`).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
+}
+
+#[cfg(test)]
+mod private_open_tests {
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
+    fn open_read_nofollow_returns_promptly_for_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("report.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "platform::unix::private_open_tests::fifo_probe_child_opens_nonblocking",
+                "--nocapture",
+            ])
+            .env("THEGN_FIFO_PROBE_PATH", &fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "FIFO probe child failed: {status}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                panic!("FIFO probe child timed out and was reaped: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fifo_probe_child_opens_nonblocking() {
+        let Ok(path) = std::env::var("THEGN_FIFO_PROBE_PATH") else {
+            return;
+        };
+        let file = super::open_read_nofollow(std::path::Path::new(&path)).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert!(!metadata.is_file());
+    }
+
+    #[test]
+    fn create_private_file_rejects_existing_inode_with_open_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.cast");
+        std::fs::write(&path, b"old secret output").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut old_reader = std::fs::File::open(&path).unwrap();
+        let error = super::create_private_file(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let mut observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut observed).unwrap();
+        assert_eq!(observed, b"old secret output");
+
+        let new_path = dir.path().join("session-next.cast");
+        let mut new_recording = super::create_private_file(&new_path).unwrap();
+        std::io::Write::write_all(&mut new_recording, b"new terminal output").unwrap();
+        let mut old_observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut old_observed).unwrap();
+        assert!(
+            old_observed.is_empty(),
+            "the old descriptor cannot read the new inode"
+        );
+        drop(new_recording);
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(metadata.len(), b"old secret output".len() as u64);
+        let new_metadata = std::fs::metadata(new_path).unwrap();
+        assert_eq!(new_metadata.permissions().mode() & 0o777, 0o600);
+    }
 }
 
 pub(crate) fn os_path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {

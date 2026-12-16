@@ -62,11 +62,15 @@ effective profile for locally resolved launches.
 
 A zone groups workspaces under one egress ceiling, sandbox floor and credential
 sub-vault. Zones only tighten: egress is intersected down and the sandbox floor
-only rises. Create zones with `thegn zone create <name>`. When any zone is
-configured and thegn cannot read a worktree's zone membership from its state
-database, the launch is refused rather than run without the zone's limits;
-without `[zone.*]` policy, membership does not affect launch. `thegn doctor`
-checks the database.
+only rises. On launch paths that apply the zone clamp and use a backend that
+supports its deny-all policy, if none of a member's allowed rules is covered by
+the zone ceiling, the effective policy blocks all egress (`*`) instead of
+leaving an unrestricted allow list. `thegn env provision` does not currently
+apply the zone clamp. Create zones with `thegn zone create <name>`. When any
+zone is configured and thegn cannot read a worktree's zone membership from its
+state database, the launch is refused rather than run without the zone's
+limits; without `[zone.*]` policy, membership does not affect launch.
+`thegn doctor` checks the database.
 
 The command palette action **Assign workspace to zone…** (`zone-assign`) lists
 the zones for the active repository workspace. The current zone is marked

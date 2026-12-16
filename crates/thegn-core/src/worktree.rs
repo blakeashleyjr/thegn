@@ -728,7 +728,7 @@ impl BranchSet {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let refs = crate::git_run::git_run(
             root,
-            &["for-each-ref", "refs/heads", "--format=%(refname:short)"],
+            &["for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)"],
             &crate::git_run::GitPolicy::read(worktree_git_deadline()),
             &cancel,
         );
@@ -913,10 +913,13 @@ pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title
 
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
 ///
-/// Never terminates when a taken name is a path ancestor of `base`; check
-/// [`BranchSet::ancestor_taken`] first.
+/// When a taken name is a path ancestor of `base` no suffix can help, so
+/// `base` is returned unchanged (see [`BranchSet::ancestor_taken`]).
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
+    if taken.ancestor_taken(base).is_some() {
+        return candidate;
+    }
     let mut n = 0;
     while taken.taken(&candidate) {
         n += 1;
@@ -1289,6 +1292,13 @@ impl std::fmt::Display for AddError {
 
 impl std::error::Error for AddError {}
 
+/// Keep `.worktrees/` out of git locally (the common dir's `info/exclude`)
+/// without touching a tracked `.gitignore`. Best-effort, through the same
+/// no-follow, newline-terminating writer the core add path uses.
+pub fn exclude_in_repo_worktrees(root: &Path) {
+    append_worktree_exclude(&util::git_common_dir(root));
+}
+
 /// [`add`] with the failure reason returned instead of warned, for callers
 /// that surface errors in their own UI (the new-worktree progress overlay).
 pub fn add_checked(
@@ -1310,18 +1320,6 @@ pub fn add_checked_with_state(
     path: &Path,
     cfg: &Config,
 ) -> Result<(), AddError> {
-    if cfg.worktree_mode == WorktreeMode::InRepo {
-        // Keep .worktrees out of git locally without touching tracked .gitignore.
-        let excl = root.join(".git/info/exclude");
-        if let Ok(contents) = std::fs::read_to_string(&excl)
-            && !contents.lines().any(|l| l == ".worktrees/")
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&excl) {
-                let _ = writeln!(f, ".worktrees/"); // best-effort: exclude-file append: advisory; worst case .worktrees/ shows in git status
-            }
-        }
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent); // best-effort: dir prep: a later write reports the real failure
     }
@@ -1348,6 +1346,15 @@ pub fn add_checked_with_state(
             });
         }
     };
+    if cfg.worktree_mode == WorktreeMode::InRepo {
+        // Keep .worktrees out of git locally without touching tracked .gitignore.
+        // Resolve through Git's checked common-dir probe (including gitdir-file
+        // checkouts), and do the complete read/append while holding the same
+        // mutation lock as worktree creation.
+        if let Ok(common_dir) = repo::canonical_common_dir(root) {
+            append_worktree_exclude(common_dir.as_path());
+        }
+    }
     match reconcile_rename_intent_locked(root) {
         Ok(Some(recovery)) => tracing::info!(
             target: "thegn::worktree",
@@ -1409,7 +1416,17 @@ pub fn add_checked_with_state(
         // lock, but defer materializing its files until after releasing it.
         // Checkout time scales with the repository size and does not mutate
         // shared refs, so it must not serialize otherwise independent creates.
-        .args(["worktree", "add", "--quiet", "--no-checkout", "-b", branch])
+        // `--` ends option parsing: a base (config, symbolic HEAD) or path
+        // starting with `-` must stay an operand, never become a flag.
+        .args([
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-checkout",
+            "-b",
+            branch,
+            "--",
+        ])
         .arg(path)
         .arg(base)
         .output();
@@ -1572,6 +1589,101 @@ pub fn add_checked_with_state(
             branch_probe_failed: false,
         }),
     }
+}
+
+/// Best-effort installation of the in-repository worktree ignore rule.
+/// The leaf is opened without following symlinks and checked as a regular file.
+fn append_worktree_exclude(common_dir: &Path) {
+    use std::io::{Read, Write};
+
+    #[cfg(unix)]
+    let opened = (|| -> std::io::Result<std::fs::File> {
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+        use std::os::fd::OwnedFd;
+
+        let dir: OwnedFd = open(
+            common_dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let info: OwnedFd = openat(
+            &dir,
+            "info",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let fd = openat(
+            &info,
+            "exclude",
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_APPEND | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o666),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let stat = fstat(&fd).map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Git exclude is not a regular file",
+            ));
+        }
+        Ok(std::fs::File::from(fd))
+    })();
+
+    #[cfg(not(unix))]
+    let opened = (|| -> std::io::Result<std::fs::File> {
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = common_dir.join("info").join("exclude");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(windows)]
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Git exclude is not a regular file",
+            ));
+        }
+        Ok(file)
+    })();
+
+    let Ok(mut file) = opened else { return };
+    let mut contents = Vec::new();
+    if file.read_to_end(&mut contents).is_err() || contains_git_exclude_rule(&contents) {
+        return;
+    }
+    let separator = if contents.is_empty() || contents.ends_with(b"\n") {
+        &b""[..]
+    } else {
+        &b"\n"[..]
+    };
+    let _ = file.write_all(separator);
+    let _ = file.write_all(b".worktrees/\n");
+}
+
+/// Git ignores unescaped trailing ASCII spaces in exclude patterns. Keep the
+/// source bytes untouched while comparing the effective pattern.
+fn contains_git_exclude_rule(contents: &[u8]) -> bool {
+    contents.split(|byte| *byte == b'\n').any(|line| {
+        let mut end = line.len();
+        while end > 0 && line[end - 1] == b' ' {
+            let slashes = line[..end - 1]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count();
+            if slashes % 2 == 1 {
+                break;
+            }
+            end -= 1;
+        }
+        line.get(..end) == Some(b".worktrees/".as_slice())
+    })
 }
 
 /// Delete a removed remote/provider worktree's checkout on the box over ssh.
@@ -1993,10 +2105,7 @@ fn legacy_rename_intent_path(root: &Path) -> PathBuf {
 
 fn open_rename_intent_dir(root: &Path) -> std::io::Result<crate::fsperm::PrivateDir> {
     let name = rename_intent_dir_name();
-    crate::fsperm::ensure_private_dir_beneath(
-        &util::git_common_dir(root),
-        Path::new(&name),
-    )
+    crate::fsperm::ensure_private_dir_beneath(&util::git_common_dir(root), Path::new(&name))
 }
 
 fn read_legacy_rename_intent(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -2121,7 +2230,12 @@ pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     };
     if directory
         .entry_exists_nofollow(RENAME_INTENT_FILE)
-        .map_err(|error| format!("could not inspect rename intent at {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "could not inspect rename intent at {}: {error}",
+                path.display()
+            )
+        })?
     {
         return Ok(true);
     }
@@ -2156,7 +2270,10 @@ pub(crate) fn reconcile_rename_intent_locked(
                 directory
                     .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
                     .map_err(|error| {
-                        format!("could not migrate rename intent at {}: {error}", path.display())
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
                     })?;
                 bytes
             }
@@ -3364,6 +3481,197 @@ mod tests {
         let taken = BranchSet::from_names(["a".into(), "a-1".into()]);
         assert_eq!(dedupe("a", &taken), "a-2");
         assert_eq!(dedupe("b", &taken), "b");
+    }
+
+    #[test]
+    fn dedupe_terminates_when_an_ancestor_branch_is_taken() {
+        // `feat` exists, so Git can never create `feat/x` or any `feat/x-N`;
+        // the suffix loop used to spin forever on this input.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let taken = BranchSet::from_names(["feat".into()]);
+            let _ = tx.send(dedupe("feat/x", &taken)); // best-effort: receiver may have timed out
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dedupe must terminate when an ancestor branch is taken");
+        assert_eq!(result, "feat/x");
+        let taken = BranchSet::from_names(["feat/x/y".into()]);
+        assert_eq!(dedupe("feat/x", &taken), "feat/x-1");
+    }
+
+    #[test]
+    fn branch_name_checked_refuses_a_taken_ancestor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = Config {
+            branch_prefix: "lanes/".into(),
+            ..Default::default()
+        };
+        assert!(util::git_ok(&repo, &["branch", "lanes"]));
+        assert!(util::git_ok(&repo, &["tag", "lanes"]));
+        let error = branch_name_checked(&repo, Some("lane"), &cfg).unwrap_err();
+        assert!(
+            error.contains("cannot be created because branch 'lanes' already exists"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn add_keeps_a_dash_base_as_an_operand() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let path = scratch.path().join("lane");
+        // Unfenced, Git parsed this base as the `--no-checkout` flag and
+        // created a worktree off HEAD; it must be refused as a bad ref.
+        let error =
+            add_checked_with_state(&repo, "lane", "--no-checkout", &path, &Config::default())
+                .unwrap_err();
+        assert!(!error.branch_created, "{error:?}");
+        assert!(!path.exists(), "{error:?}");
+        assert_eq!(branch_exists_checked(&repo, "lane"), Ok(false));
+    }
+
+    #[test]
+    fn in_repo_add_keeps_an_unterminated_exclude_pattern_intact() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log").unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines, ["*.log", ".worktrees/"], "{contents:?}");
+    }
+
+    #[test]
+    fn in_repo_add_writes_the_exclude_of_a_gitdir_file_checkout() {
+        // A checkout whose `.git` is a gitdir file (submodule-style) keeps
+        // `info/exclude` in its common dir, not under `<root>/.git/`.
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let separate = scratch.path().join("separate.git");
+        assert!(util::git_ok(
+            &repo,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &separate.to_string_lossy()
+            ]
+        ));
+        for args in [
+            &["config", "user.email", "t@t.t"][..],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(util::git_ok(&repo, args));
+        }
+        assert!(repo.join(".git").is_file());
+        let exclude = separate.join("info/exclude");
+        // Git's init template may ship an exclude file; start without one.
+        let _ = std::fs::remove_file(&exclude);
+        assert!(
+            !exclude.exists(),
+            "Git's absent exclude file must be created"
+        );
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        assert!(
+            contents.lines().any(|line| line == ".worktrees/"),
+            "{contents:?}"
+        );
+        assert!(util::git_ok(
+            &repo,
+            &["check-ignore", "-q", ".worktrees/lane"]
+        ));
+    }
+
+    #[test]
+    fn in_repo_add_does_not_edit_exclude_when_mutation_lock_times_out() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let exclude = util::git_common_dir(&repo).join("info/exclude");
+        let before = std::fs::read(&exclude).unwrap_or_default();
+        let held = util::try_lock_git_mutations(&repo).unwrap();
+        WORKTREE_MUTATION_LOCK_WAIT_OVERRIDE.set(Some(Duration::from_millis(1)));
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        let result =
+            add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg);
+        WORKTREE_MUTATION_LOCK_WAIT_OVERRIDE.set(None);
+        drop(held);
+        assert!(result.unwrap_err().lock_unavailable);
+        assert_eq!(std::fs::read(&exclude).unwrap_or_default(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_repo_add_does_not_follow_a_symlinked_gitdir_exclude() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let separate = scratch.path().join("separate.git");
+        assert!(util::git_ok(
+            &repo,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &separate.to_string_lossy()
+            ]
+        ));
+        for args in [
+            &["config", "user.email", "t@t.t"][..],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(util::git_ok(&repo, args));
+        }
+        let outside = scratch.path().join("outside-exclude");
+        std::fs::write(&outside, b"*.important\n").unwrap();
+        let exclude = separate.join("info/exclude");
+        std::fs::remove_file(&exclude).unwrap();
+        std::os::unix::fs::symlink(&outside, &exclude).unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"*.important\n");
+    }
+
+    #[test]
+    fn git_exclude_rule_matching_uses_trailing_space_semantics() {
+        assert!(contains_git_exclude_rule(b".worktrees/  \n"));
+        assert!(!contains_git_exclude_rule(".worktrees/\u{a0}\n".as_bytes()));
+        assert!(!contains_git_exclude_rule(b".worktrees/\\ \n"));
     }
 
     #[test]
@@ -4787,7 +5095,10 @@ mod tests {
             0o700
         );
         let journal = std::fs::read(rename_intent_path(&repo)).unwrap();
-        assert_eq!(serde_json::from_slice::<RenameIntent>(&journal).unwrap(), intent);
+        assert_eq!(
+            serde_json::from_slice::<RenameIntent>(&journal).unwrap(),
+            intent
+        );
         assert_eq!(
             reconcile_rename_intent(&repo).unwrap(),
             Some(RenameRecovery::NotStarted)

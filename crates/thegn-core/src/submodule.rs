@@ -70,6 +70,20 @@ pub fn validate_submodule_path(path: &str) -> Result<(), String> {
 
 /// Parse a strict `.gitmodules` fixture.
 pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, false)
+}
+
+/// Read validated submodule paths for LOC exclusion, tolerating per-submodule
+/// options that affect Git initialization but do not change the path boundary.
+pub fn parse_gitmodules_loc_boundaries(input: &str) -> Result<Vec<String>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, true)
+        .map(|specs| specs.into_iter().map(|spec| spec.path).collect())
+}
+
+fn parse_gitmodules_with_options(
+    input: &str,
+    allow_options: bool,
+) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
     let mut records: Vec<(usize, String, Option<String>, Option<String>)> = Vec::new();
     let mut current: Option<usize> = None;
 
@@ -108,10 +122,16 @@ pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmodulePars
         if value.is_empty() {
             return Err(parse_error(line_no, format!("{key} value is empty")));
         }
-        match key {
+        // Git config variable names are case-insensitive.
+        let key = key.to_ascii_lowercase();
+        match key.as_str() {
             "path" if record.2.is_none() => record.2 = Some(value.to_string()),
             "url" if record.3.is_none() => record.3 = Some(value.to_string()),
             "path" | "url" => return Err(parse_error(line_no, format!("duplicate {key}"))),
+            // The LOC reader only needs the path boundary; initialization uses
+            // the strict parser because Git also acts on these options.
+            "branch" | "update" | "ignore" | "shallow" | "fetchrecursesubmodules"
+                if allow_options => {}
             _ => {
                 return Err(parse_error(
                     line_no,
@@ -553,6 +573,34 @@ mod tests {
         assert_eq!(specs[0].name, "vendor/lib");
         assert_eq!(specs[0].url, "https://example.test/lib.git");
         assert_eq!(specs[1].path, "vendor/lib/tool");
+    }
+
+    #[test]
+    fn loc_boundaries_tolerate_options_but_initialization_stays_strict() {
+        // `git submodule add -b main` writes `branch`; the LOC reader only
+        // needs the path and can ignore options that affect initialization.
+        let input = "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tbranch = main\n\
+             \tignore = dirty\n\tshallow = true\n\tupdate = rebase\n\tfetchRecurseSubmodules = false\n\
+             [submodule \"tool\"]\n\tPath = tools/x\n\tURL = ../x.git\n";
+        let paths = parse_gitmodules_loc_boundaries(input).unwrap();
+        assert_eq!(
+            paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["vendor/lib", "tools/x"]
+        );
+        // This same metadata is passed to the production initialization policy
+        // by git_worktree::initialize and recursive_submodules_allowed.
+        for update in ["none", "!\"custom command\""] {
+            let metadata = format!(
+                "[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\nupdate = {update}\n"
+            );
+            let err = parse_gitmodules(&metadata).unwrap_err();
+            assert!(err.message.contains("update"), "{err}");
+            let paths = parse_gitmodules_loc_boundaries(&metadata).unwrap();
+            assert_eq!(
+                paths.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["vendor/x"]
+            );
+        }
     }
 
     #[test]

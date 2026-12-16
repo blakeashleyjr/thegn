@@ -329,8 +329,12 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
                             .owner_id()
                             .is_some_and(|id| number_contains(id, expected)),
                 ),
+                // Keywords are a space-separated set ("self thegn"), so an
+                // exact match is against any one keyword, not the whole set.
                 Op::Equal => Some(
-                    equals_case_insensitive(row.owner_keywords(), expected)
+                    row.owner_keywords()
+                        .split_whitespace()
+                        .any(|keyword| equals_case_insensitive(keyword, expected))
                         || row.owner_id().is_some_and(|id| number_equals(id, expected)),
                 ),
                 _ => Some(true),
@@ -537,6 +541,25 @@ mod tests {
         assert!(!Query::parse("!pane:3").matches(&p3));
         assert!(Query::parse("!pane:4").matches(&p3));
         assert!(!Query::parse("pane:3").matches(&row()));
+    }
+
+    #[test]
+    fn owner_equal_matches_any_single_owner_keyword() {
+        let thegn = FakeRow {
+            owner: "self thegn",
+            ..row()
+        };
+        let daemon = FakeRow {
+            owner: "daemon thegn",
+            ..row()
+        };
+        assert!(Query::parse("owner=thegn").matches(&thegn));
+        assert!(Query::parse("owner=self").matches(&thegn));
+        assert!(Query::parse("owner=daemon").matches(&daemon));
+        assert!(Query::parse("owner=thegn").matches(&daemon));
+        assert!(!Query::parse("owner=daemon").matches(&thegn));
+        assert!(!Query::parse("owner=the").matches(&thegn));
+        assert!(Query::parse("owner=pane").matches(&row()));
     }
 
     #[test]

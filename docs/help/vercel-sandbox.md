@@ -121,6 +121,9 @@ lifetime ceiling both run before terminal resume.
   fails because Vercel has expired its snapshot, thegn leaves the sandbox in
   place at that time; the background reaper can still delete it under its own
   rules.
+- If `createdAt` is absent or nonpositive, the sandbox age is unknown. Terminal
+  resume is allowed, and the lifetime reaper skips enforcement because it
+  cannot establish the sandbox's age.
 - Stopping a session that is already stopped counts as success.
 
 This fetches the bundle into `refs/thegn/pull/<worktree>`; only the lane's own
@@ -141,8 +144,11 @@ branch fast-forwards. See [[sandboxing]].
 - **Exec keep-alive.** While a command runs, the exec checks the session once
   at the start and then every 5 minutes (`EXTEND_CHECK_SECS`) and extends it
   when it is due, so a long command is not cut off by the 30 minute session
-  timeout. The lifetime ceiling still bounds it. A failed check is logged at
-  debug level and never fails the exec.
+  timeout. The lifetime ceiling still bounds it. A failed or timed-out check
+  is logged at debug level and does not fail the exec. If the extend reports
+  the session gone (HTTP 404 or 410), the exec ends with that error, because
+  the command can no longer finish. Other 4xx extend responses stop extending
+  and produce one warning.
 - **Live sentinels.** `test/vercel-live.sh` step `3s` checks that the
   `fleet list --json` response shapes parse, and `7s` does the same for
   `fleet cost --json`. Step `4b` checks the exec exit code. Both sentinels
@@ -198,9 +204,14 @@ there).
   actions. Never in capture mode, the reaper, provisioning, doctor, fleet or
   any read.
 - Before the first byte is written, the sandbox egress policy is narrowed to
-  the model hosts plus the env's own `[sandbox.network]` allow domains (plus
-  `registry.npmjs.org` when agents are installed). If the policy cannot be
-  applied, nothing is uploaded. An allow-all policy is replaced in upload mode.
+  the model hosts plus `[env.<name>.sandbox] network_allow` domains, falling
+  back to `[sandbox] network_allow` (plus
+  `registry.npmjs.org` when agents are installed). Allow entries are read in
+  the [[sandbox-network]] host-pattern grammar (`x.com` is the apex and its
+  subdomains, `=x.com` that host only); `*` and entries with a port suffix are
+  left out. An explicit block covered by a widened allow cannot be represented
+  by Vercel and prevents upload. If the policy cannot be applied, nothing is
+  uploaded. An allow-all policy is replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise
   upload is skipped with one warning (mode `none` behaviour).
@@ -235,7 +246,9 @@ cannot. Changes take effect on the next create or resume.
 
 ### Egress policy
 
-The model-login narrowing below is a separate, tighter step. An allow list from `[sandbox.network]` is sent to Vercel as a custom policy;
+The model-login narrowing below is a separate, tighter step. An allow list from
+`[env.<name>.sandbox] network_allow`, falling back to `[sandbox] network_allow`,
+is sent to Vercel as a custom policy;
 `*` means allow everything. An egress change is applied to the sandbox and to
 its running or starting session, and a failed session update is an error.
 

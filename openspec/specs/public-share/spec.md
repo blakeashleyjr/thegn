@@ -161,6 +161,21 @@ absence.
 - **THEN** the old operation cannot mark or clear pending teardown for the new
   generation
 
+### Requirement: Claim a share port before starting its provider
+
+The CLI SHALL atomically claim a persisted `(worktree, local_port)` share key
+before starting a provider. Explicit path aliases that resolve to different
+persisted worktree strings are distinct keys. A concurrent start that loses the claim SHALL fail without
+replacing the winning generation or launching another provider.
+
+#### Scenario: Two starts target the same worktree port
+
+- **WHEN** two `share start` commands concurrently claim the same worktree and
+  local port
+- **THEN** exactly one pending row is inserted
+- **AND** the other command fails before launching its provider
+- **AND** the winning row's generation and provider remain unchanged
+
 ### Requirement: Reconcile uncertain sidecar serve startup
 
 When the command that starts tailscale serve/funnel returns a transport error
@@ -221,6 +236,36 @@ teardown. It SHALL NOT delete the pending row in that case.
 - **WHEN** the provider is running, the `up` row cannot be committed, and child
   teardown is verified
 - **THEN** `share start` exits with an error and removes only its pending row
+
+### Requirement: Verify foreground share teardown on interrupt and client exit
+
+After a foreground provider startup has returned a running client, when
+`share start` is interrupted or its provider client exits without being asked
+to, the CLI SHALL remove the generation's saved row only
+after child teardown is verified. If teardown cannot be verified, it SHALL keep
+the row as `failed` (with any URL it already committed) and exit nonzero. A
+client exit that was not requested by an interrupt SHALL exit nonzero even when
+teardown is verified.
+
+#### Scenario: Interrupted share whose child cannot be confirmed stopped
+
+- **WHEN** `share start` is interrupted and the child teardown reports failure
+  or leaked output readers
+- **THEN** `share start` exits with an error and retains a `failed` row for the
+  same generation
+
+#### Scenario: Provider client exits on its own
+
+- **WHEN** the provider client exits while `share start` is holding it and no
+  interrupt was received
+- **THEN** `share start` removes its verified row and exits with an error that
+  says the port is no longer shared
+
+Provider startup failures before a running client is returned retain their
+existing best-effort cleanup behavior; they may remove the pending row even
+when cleanup cannot establish that every process stopped. Foreground teardown
+does not use a separate process group, so reaping the direct child and joining
+its readers may not stop surviving descendants.
 
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
@@ -288,6 +333,15 @@ The existing FRP share planner SHALL validate server address, worktree label, lo
 
 - **WHEN** the local port is zero, a TCP/UDP remote port is zero, or raw extra fields are supplied
 - **THEN** planning returns an explicit validation error and produces no launch plan
+
+#### Scenario: Generated worktree labels fit web subdomains and stay distinct
+
+- **WHEN** a worktree name needs fallback or truncation to form a generated
+  label for an FRP web share
+- **THEN** the label includes a stable suffix derived from the full worktree
+  identity and leaves room for the `-65535` port suffix in a DNS label
+- **AND** different fallback or truncated worktree identities produce
+  different generated labels
 
 ### Requirement: Serialize a strict typed FRP document
 
@@ -361,6 +415,16 @@ credentials.
 - **WHEN** an FRP client is configured with a token
 - **THEN** its argv and environment contain no token and the token is present
   only in its private generated configuration file
+
+#### Scenario: A configured credential reference that resolves to nothing fails planning
+
+- **WHEN** Bore `secret` is explicitly set to an `env:` or `file:` reference,
+  or FRP `token` is set to a reference other than its default (`env:FRP_TOKEN`),
+  and the variable is unset or the file is missing, empty or refused
+- **THEN** planning fails with an error naming the provider and field, and no
+  client is started without the configured credential
+- **AND** an omitted or empty Bore `secret`, or the default FRP reference left
+  unset, still means "no credential"
 
 #### Scenario: Legacy secret argv configuration is migrated safely
 

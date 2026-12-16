@@ -24,9 +24,20 @@ use super::http::{TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation};
 use super::{IssueBackend, IssueError};
 use futures_util::future::BoxFuture;
 
+/// Blocking lookup of a stored device-flow token for a Kaneo origin. Run only
+/// through `spawn_blocking`, never on the async event loop.
+pub(crate) type StoredTokenLookup = fn(&str) -> Option<String>;
+
 pub struct KaneoBackend {
-    http: Option<TrackerHttpClient>,
-    http_error: Option<&'static str>,
+    /// Built on the first request, so a stored-token fallback (a SQLite read)
+    /// runs off the event loop instead of while a router is being built.
+    http: tokio::sync::OnceCell<Result<TrackerHttpClient, &'static str>>,
+    /// Configured origin, as given, for the HTTP client.
+    origin: String,
+    api_key: String,
+    /// Consulted once, off-loop, when `api_key` is empty.
+    stored_token: Option<StoredTokenLookup>,
+    budget: std::sync::Arc<TrackerHttpBudget>,
     /// Origin without a trailing slash, retained for issue permalink output.
     base_url: String,
     workspace_id: Option<String>,
@@ -56,26 +67,55 @@ impl KaneoBackend {
         project_id: Option<String>,
         budget: std::sync::Arc<TrackerHttpBudget>,
     ) -> Self {
-        let authorization = format!("Bearer {api_key}");
-        let (http, http_error) =
-            match TrackerHttpClient::new("kaneo", &base_url, authorization, budget) {
-                Ok(http) => (Some(http), None),
-                Err(IssueError::Policy(message)) => (None, Some(message)),
-                Err(_) => (None, Some("tracker HTTP client configuration failed")),
-            };
         KaneoBackend {
-            http,
-            http_error,
+            http: tokio::sync::OnceCell::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
+            origin: base_url,
+            api_key,
+            stored_token: None,
+            budget,
             workspace_id: workspace_id.filter(|s| !s.is_empty()),
             project_id: project_id.filter(|s| !s.is_empty()),
         }
     }
 
-    fn http(&self) -> Result<&TrackerHttpClient, IssueError> {
-        self.http.as_ref().ok_or_else(|| {
-            IssueError::Policy(self.http_error.unwrap_or("tracker HTTP origin refused"))
-        })
+    /// Fall back to `lookup` (a blocking read of the token stored by
+    /// `thegn kaneo login`) when no API key is configured. The lookup runs on
+    /// the blocking pool on the first request, not here.
+    pub(crate) fn with_stored_token_fallback(mut self, lookup: StoredTokenLookup) -> Self {
+        self.stored_token = Some(lookup);
+        self
+    }
+
+    async fn http(&self) -> Result<&TrackerHttpClient, IssueError> {
+        self.http
+            .get_or_init(|| async {
+                let mut api_key = self.api_key.clone();
+                if api_key.is_empty()
+                    && let Some(lookup) = self.stored_token
+                {
+                    let base = self.base_url.clone();
+                    api_key = tokio::task::spawn_blocking(move || lookup(&base))
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                }
+                let authorization = format!("Bearer {api_key}");
+                match TrackerHttpClient::new(
+                    "kaneo",
+                    &self.origin,
+                    authorization,
+                    std::sync::Arc::clone(&self.budget),
+                ) {
+                    Ok(http) => Ok(http),
+                    Err(IssueError::Policy(message)) => Err(message),
+                    Err(_) => Err("tracker HTTP client configuration failed"),
+                }
+            })
+            .await
+            .as_ref()
+            .map_err(|message| IssueError::Policy(message))
     }
 
     async fn get<R: for<'de> Deserialize<'de>>(
@@ -600,7 +640,7 @@ impl KaneoBackend {
 
     /// Every project in the configured workspace.
     pub async fn list_projects(&self) -> Result<Vec<KaneoProjectInfo>, IssueError> {
-        let http = self.http()?;
+        let http = self.http().await?;
         let mut op = http.operation();
         op.prepare().await?;
         let ws = self.require_workspace()?;
@@ -622,7 +662,7 @@ impl KaneoBackend {
 
     /// A project's board: columns (in order) each with their issues.
     pub async fn board(&self, project_id: &str) -> Result<Vec<KaneoColumnInfo>, IssueError> {
-        let http = self.http()?;
+        let http = self.http().await?;
         let mut op = http.operation();
         op.prepare().await?;
         checked_id(project_id, "Kaneo project id")?;
@@ -657,7 +697,7 @@ impl KaneoBackend {
         dest_project: &str,
         dest_status: Option<&str>,
     ) -> Result<(), IssueError> {
-        let http = self.http()?;
+        let http = self.http().await?;
         let mut op = http.operation();
         op.prepare().await?;
         let task_id = checked_task_id(id)?;
@@ -786,7 +826,7 @@ impl IssueBackend for KaneoBackend {
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             self.list_issues_with_op(&mut op, filter).await
@@ -795,7 +835,7 @@ impl IssueBackend for KaneoBackend {
 
     fn get_issue<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
@@ -829,7 +869,7 @@ impl IssueBackend for KaneoBackend {
         draft: &'a IssueDraft,
     ) -> BoxFuture<'a, Result<Issue, IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let project_id = draft
@@ -886,7 +926,7 @@ impl IssueBackend for KaneoBackend {
         patch: &'a IssuePatch,
     ) -> BoxFuture<'a, Result<Issue, IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
@@ -1082,7 +1122,7 @@ impl IssueBackend for KaneoBackend {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             // Kaneo has no workspace-wide text search over REST that we rely on, so
@@ -1116,7 +1156,7 @@ impl IssueBackend for KaneoBackend {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
@@ -1141,7 +1181,7 @@ impl IssueBackend for KaneoBackend {
         label: &'a str,
     ) -> BoxFuture<'a, Result<(), IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
@@ -1184,7 +1224,7 @@ impl IssueBackend for KaneoBackend {
         label: &'a str,
     ) -> BoxFuture<'a, Result<(), IssueError>> {
         Box::pin(async move {
-            let http = self.http()?;
+            let http = self.http().await?;
             let mut op = http.operation();
             op.prepare().await?;
             let task_id = checked_task_id(id)?;
@@ -1274,6 +1314,77 @@ mod tests {
             Arc::new(TrackerHttpBudget::with_permits(1)),
         );
         (backend, server, calls)
+    }
+
+    static STORED_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STORED_LOOKUP_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+        std::sync::Mutex::new(None);
+
+    fn fixture_stored_token(base: &str) -> Option<String> {
+        STORED_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *STORED_LOOKUP_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        assert!(!base.ends_with('/'), "lookup gets the trimmed origin");
+        Some("stored-fixture-token".into())
+    }
+
+    #[tokio::test]
+    async fn stored_token_lookup_is_deferred_to_the_blocking_pool() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let route_seen = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_seen = Arc::clone(&route_seen);
+                async move {
+                    let auth = request
+                        .headers()
+                        .get(reqwest::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    route_seen.lock().unwrap().push(auth);
+                    let mut response = (StatusCode::OK, Body::from("[]")).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let backend = KaneoBackend::new_with_budget(
+            format!("http://{address}/"),
+            String::new(),
+            Some("ws-1".into()),
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .with_stored_token_fallback(fixture_stored_token);
+        assert_eq!(
+            STORED_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "building the backend must not read the token store"
+        );
+
+        let filter = IssueFilter::default();
+        assert!(backend.list_issues(&filter).await.unwrap().is_empty());
+        assert!(backend.list_issues(&filter).await.unwrap().is_empty());
+
+        assert_eq!(STORED_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let lookup_thread = STORED_LOOKUP_THREAD.lock().unwrap().expect("lookup ran");
+        assert_ne!(
+            lookup_thread,
+            std::thread::current().id(),
+            "the stored-token lookup must run off the event-loop thread"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["Bearer stored-fixture-token", "Bearer stored-fixture-token"]
+        );
+        server.abort();
     }
 
     #[test]

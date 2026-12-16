@@ -504,15 +504,12 @@ pub(crate) fn spawn_main_checkout_heal(
 ) {
     tokio::task::spawn_blocking(move || {
         // off-loop: inside spawn_blocking
-        #[expect(clippy::disallowed_methods)]
-        let Some(common_parent) = thegn_core::util::git_cmd(&from)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| std::path::PathBuf::from(s.trim()))
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        let Some(common_parent) = thegn_core::util::git_out_path(
+            &from,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()
+        .and_then(|common_dir| common_dir.parent().map(std::path::Path::to_path_buf))
         else {
             return;
         };

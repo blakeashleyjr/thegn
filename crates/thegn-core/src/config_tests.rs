@@ -4650,7 +4650,7 @@ fn config_validate_checks_templates_in_the_per_repo_layer_too() {
     );
     assert!(
         errs.iter()
-            .any(|e| e.contains("workspace.widgets.merge_queue.prompts.gate_failure")),
+            .any(|e| e.contains("project.widgets.merge_queue.prompts.gate_failure")),
         "{errs:?}"
     );
 }

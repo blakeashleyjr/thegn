@@ -201,7 +201,9 @@ fn encode_ioprio(class: IoClass) -> libc::c_int {
 #[cfg(target_os = "linux")]
 fn decode_ioprio(value: u32) -> Result<IoClass, PriorityError> {
     let class = (value >> 13) & 0x7;
-    let data = (value & 0x1fff) as u8;
+    // The 13-bit data field is a 3-bit level plus, since Linux 6.5, a 10-bit
+    // priority hint above it. Only the level is the class's priority.
+    let data = (value & 0x7) as u8;
     match class {
         0 => Ok(IoClass::None),
         1 => Ok(IoClass::RealTime(data)),
@@ -579,6 +581,16 @@ mod tests {
             ticks: None,
         };
         assert!(get_nice(child.0.id(), start).is_ok());
+    }
+
+    #[test]
+    fn ioprio_decode_ignores_priority_hint_bits() {
+        // Best-effort level 4 with priority hint 1 (bit 3 of the data field):
+        // the level is 4, not 12.
+        let value = (2u32 << 13) | (1 << 3) | 4;
+        assert_eq!(super::decode_ioprio(value), Ok(IoClass::BestEffort(4)));
+        let value = (1u32 << 13) | (0x3ff << 3) | 7;
+        assert_eq!(super::decode_ioprio(value), Ok(IoClass::RealTime(7)));
     }
 
     #[test]

@@ -2368,6 +2368,13 @@
       ]
     },
     {
+      "issue": "THE-3283",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "fix-tg-kit-input-followups"
+      ]
+    },
+    {
       "issue": "THE-3314",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -2424,6 +2431,13 @@
       ]
     },
     {
+      "issue": "THE-3438",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "fix-github-worktree-host"
+      ]
+    },
+    {
       "issue": "THE-3477",
       "project": "Host Lifecycle & Reliability",
       "changes": [
@@ -2470,14 +2484,6 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "add-crash-reporting-and-traceability"
-      ]
-
-    },
-    {
-      "issue": "THE-3283",
-      "project": "Plugin UI Platform",
-      "changes": [
-        "fix-tg-kit-input-followups"
       ]
     }
   ]

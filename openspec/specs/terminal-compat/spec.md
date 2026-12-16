@@ -67,6 +67,8 @@ Chrome layout and truncation SHALL measure text by display width (wide glyphs co
 
 The host MAY query the outer terminal (Device Attributes + XTVERSION) before the input reader takes the tty, and SHALL fold a confirmed-modern reply into the env baseline by only upgrading `auto` fields; the probe MUST be tty-gated and time-bounded so a non-responding terminal never stalls launch, and MUST never feed response bytes into the event loop. CLI probes MUST write their query bytes to stderr so machine-readable stdout remains valid JSON when run interactively.
 
+A Primary DA response MUST include a numeric device type. Only a complete XTVERSION response with its DCS introducer and BEL or ST terminator SHALL identify a terminal, and the reported name SHALL be sanitized before display.
+
 #### Scenario: Modern terminal over ssh is upgraded
 
 - **WHEN** `$TERM` is generic but the XTVERSION reply names a modern emulator and config is `auto`
@@ -181,6 +183,11 @@ The corner relay SHALL examine newly received bytes in amortized linear time, re
 
 - **WHEN** an APC exceeds the complete-sequence byte cap
 - **THEN** the relay SHALL discard through its ST and SHALL NOT expose its suffix as emulator text or a graphics command
+
+#### Scenario: Unterminated APC followed by another escape
+
+- **WHEN** an APC within the byte cap contains ESC followed by any byte other than `\`
+- **THEN** the relay SHALL abort that APC as a VT parser does, invalidate any logical transfer only when the aborted APC was a graphics chunk, and pass the new escape sequence and later text to the emulator
 
 #### Scenario: Pane replacement
 

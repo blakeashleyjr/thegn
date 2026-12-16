@@ -637,8 +637,7 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
     } else {
         Tok::Hue(Hue::Red)
     };
-    let budget_us = crate::perf::frame_budget_us();
-    let over = p.frame_samples > 0 && p.render_p50_us > budget_us;
+    let over = p.render_p50_over_budget;
     vec![
         (
             "render".into(),
@@ -726,7 +725,11 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
             format!("{:.1}%", p.render_busy_ratio * 100.0),
             dim,
         ),
-        ("budget".into(), fmt_us(budget_us), Tok::Slot(S::Ghost)),
+        (
+            "budget".into(),
+            fmt_us(crate::perf::frame_budget_us()),
+            Tok::Slot(S::Ghost),
+        ),
         (
             "hot source".into(),
             format!("{} · {:.0}/s", p.hot_source, p.hot_items_per_s),
@@ -1145,6 +1148,23 @@ mod tests {
         assert_eq!(tail_only(0, 0, 0), "no samples");
         assert!(tail_only(3, 0, 8192).contains("n=3 (sparse)"));
         assert_eq!(tail_only(40, 1024, 8192), "p95 1.0ms · p99 8.2ms");
+    }
+
+    #[test]
+    fn over_budget_render_tone_uses_exact_flag_when_bucket_is_below_budget() {
+        let snapshot = PerfSnapshot {
+            frame_samples: 1,
+            render_p50_us: 16_384,
+            render_p50_over_budget: true,
+            ..Default::default()
+        };
+        let cells = loop_cells(&snapshot);
+        let render = cells
+            .iter()
+            .find(|(label, _, _)| label == "render")
+            .expect("render cell");
+        assert_eq!(render.2, Tok::Hue(Hue::Red));
+        assert_eq!(render.1, "p50 16.4ms · n=1 (sparse)");
     }
 
     #[test]

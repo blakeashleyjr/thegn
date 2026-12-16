@@ -723,7 +723,7 @@ mod tests {
             assert!(
                 errors
                     .iter()
-                    .any(|e| e.path == "odd: key" && e.message == "unknown key"),
+                    .any(|e| e.path == "\"odd: key\"" && e.message == "unknown key"),
                 "{format}: {errors:?}"
             );
         }

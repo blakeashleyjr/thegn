@@ -9,7 +9,6 @@ use thegn_core::channel::Feature;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
-use thegn_core::repo;
 use thegn_core::store::WorkspaceStore;
 
 use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
@@ -27,15 +26,57 @@ use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
 /// `prepare_sandbox_env` / the native relay, which flip the health flag so the
 /// next spawn halts here. An unreadable selection always halts rather than
 /// resolving a default environment.
+///
+/// The repo root comes from the worktree's DB row; without one it falls back to
+/// the MEMOISED `repo::main_worktree` answer only (never a `git` subprocess),
+/// and to the worktree path itself on a memo miss. Worker threads that can
+/// afford a `git rev-parse` call [`env_halt_reason_off_loop`] instead.
 pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(cfg, worktree, Db::open, true, |dir| {
+        thegn_core::repo::main_worktree_memoised(dir).flatten()
+    })
+}
+
+/// [`env_halt_reason`] for callers OFF the event loop (`spawn_blocking`, the
+/// materialize/prewarm workers): a worktree with no `repo_root` row may resolve
+/// its repo through `git rev-parse --git-common-dir` on a memo miss.
+pub fn env_halt_reason_off_loop(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(
+        cfg,
+        worktree,
+        Db::open,
+        false,
+        thegn_core::repo::main_worktree,
+    )
+}
+
+fn env_halt_reason_with(
+    cfg: &Config,
+    worktree: &str,
+    open_db: impl FnOnce() -> anyhow::Result<Db>,
+    loop_safe: bool,
+    main_worktree: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<SandboxHalt> {
     use thegn_core::config::ProviderExecMode;
-    let loc = GitLoc::for_worktree(Path::new(worktree));
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
+    // One DB open serves the location, repo-root, and selection reads below.
+    let db = open_db();
+    let loc = match &db {
+        Ok(db) => match db.location_for(worktree) {
+            Ok(Some(location)) => GitLoc::from_db(worktree, Some(&location)),
+            Ok(None) | Err(_) => GitLoc::from_db(worktree, None),
+        },
+        Err(_) => GitLoc::from_db(worktree, None),
+    };
+    let recorded_root = match &db {
+        Ok(db) => match db.repo_root_for(worktree) {
+            Ok(root) => root.filter(|root| !root.is_empty()),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let repo_root: PathBuf = recorded_root
         .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
+        .or_else(|| main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
     // Refuse to silently ignore a malformed repo `.thegn.*` overlay that was
     // SELECTING a non-local env: `load_repo_overlay` drops a file that fails to
@@ -86,7 +127,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             sealed_home: false,
         });
     }
-    let selection = match Db::open()
+    let selection = match db
         .and_then(|db| db.effective_env_selection(worktree, &repo_root.to_string_lossy()))
     {
         Ok(selection) => selection,
@@ -101,7 +142,11 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             return Some(halt);
         }
     };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
+    let environment = if loop_safe {
+        cfg.resolve_env_loop_safe(&repo_root, &loc, Path::new(worktree), &selection)
+    } else {
+        cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection)
+    };
     // A non-default env was SELECTED (per-worktree pin, repo `.thegn.*` overlay, or
     // `default_env`) but didn't resolve to an `[env.<name>]` table, so resolution
     // fell back to Local carrying the requested name (`unresolved_selection`). That
@@ -167,19 +212,33 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
         // with its existing provider resolution behavior.
         let token_present = crate::secret::resolve_present_nonblocking(&var);
         let healthy = native_exec_healthy(&pc.provider);
-        tracing::debug!(
-            target: "thegn::sandbox",
-            env = %environment.name, %placement, provider = %pc.provider,
-            token_var = %var, token_present, native_exec_healthy = healthy,
-            exec = ?pc.exec,
-            "env_halt_reason: evaluating provider env"
-        );
+        if var.is_empty() {
+            tracing::debug!(
+                target: "thegn::sandbox",
+                env = %environment.name, %placement, provider = %pc.provider,
+                token_setting = "missing", token_present, native_exec_healthy = healthy,
+                exec = ?pc.exec,
+                "env_halt_reason: evaluating provider env"
+            );
+        } else {
+            tracing::debug!(
+                target: "thegn::sandbox",
+                env = %environment.name, %placement, provider = %pc.provider,
+                token_var = %var, token_present, native_exec_healthy = healthy,
+                exec = ?pc.exec,
+                "env_halt_reason: evaluating provider env"
+            );
+        }
         if token_present == Some(false) {
-            tracing::warn!(target: "thegn::sandbox", env = %environment.name, token_var = %var, "HALT: API token not set");
+            if var.is_empty() {
+                tracing::warn!(target: "thegn::sandbox", env = %environment.name, "HALT: API token setting is missing");
+            } else {
+                tracing::warn!(target: "thegn::sandbox", env = %environment.name, token_var = %var, "HALT: API token not set");
+            }
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),
                 placement,
-                reason: format!("API token {var} could not be resolved"),
+                reason: missing_token_reason(&environment.name, &pc.provider, &var),
                 ask,
                 dormant: None,
                 sealed_home: false,
@@ -210,6 +269,20 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
         tracing::debug!(target: "thegn::sandbox", env = %environment.name, "env_halt_reason: provider OK, no halt");
     }
     None
+}
+
+/// The halt reason for a provider env whose API token is unavailable. An empty
+/// `var` means there is nothing to resolve at all: no `api_key_env` and no
+/// built-in default for the provider, so name the missing setting instead of a
+/// blank variable.
+fn missing_token_reason(env_name: &str, provider: &str, var: &str) -> String {
+    if var.is_empty() {
+        format!(
+            "no api_key_env set in [env.{env_name}.provider] and provider '{provider}' has no default token variable"
+        )
+    } else {
+        format!("API token {var} could not be resolved")
+    }
 }
 
 /// An unreadable worktree selection is a typed halt: the sandbox pin cannot be
@@ -301,6 +374,9 @@ pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
         return HaltClass::LocalRuntime;
     }
     let r = reason.to_ascii_lowercase();
+    if r.contains("no api_key_env set in [env.") {
+        return HaltClass::ProviderAuth;
+    }
     let has = |keys: &[&str]| keys.iter().any(|k| r.contains(k));
     if has(&["insufficient_funds", "available: $", "balance"]) {
         HaltClass::ProviderFunds
@@ -339,7 +415,8 @@ pub(crate) fn remedy_text(class: HaltClass, env_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        HaltClass, classify_halt, remedy_text, unreadable_selection_halt, unresolved_env_reason,
+        HaltClass, classify_halt, missing_token_reason, remedy_text, remedy_text_for,
+        unreadable_selection_halt, unresolved_env_reason,
     };
     use crate::agent::SandboxHalt;
 
@@ -402,11 +479,43 @@ mod tests {
     }
 
     #[test]
+    fn halt_resolution_opens_the_state_database_once_for_location_root_and_selection() {
+        use std::cell::Cell;
+
+        let opens = Cell::new(0);
+        let cfg = thegn_core::config::Config::default();
+        assert!(
+            super::env_halt_reason_with(
+                &cfg,
+                "/wt/check",
+                || {
+                    opens.set(opens.get() + 1);
+                    thegn_core::db::Db::open_memory()
+                },
+                true,
+                |_| None,
+            )
+            .is_none()
+        );
+        assert_eq!(opens.get(), 1);
+    }
+
+    #[test]
     fn provider_funds_halt_display_has_no_container_runtime() {
         let text = halt("sprites:sb-1", "INSUFFICIENT_FUNDS", false).to_string();
         assert!(!text.contains("container runtime"), "{text}");
         assert!(text.contains("top up the provider account"));
         assert!(!text.contains("backend = \"none\""));
+    }
+
+    #[test]
+    fn missing_token_setting_stays_auth_even_when_env_name_contains_balance() {
+        let reason = missing_token_reason("balance", "custom", "");
+        let class = classify_halt("custom:instance", &reason);
+        assert_eq!(class, HaltClass::ProviderAuth);
+        let remedy = remedy_text_for(class, "balance", &reason);
+        assert!(remedy.contains("check the provider token"), "{remedy}");
+        assert!(!remedy.contains("top up the provider account"), "{remedy}");
     }
 
     #[test]

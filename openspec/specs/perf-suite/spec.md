@@ -95,9 +95,25 @@ Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zer
 - **THEN** a `thegn::perf` rollup with wake-source and per-subsystem CPU
   attribution is produced, warning on a wake storm
 
+### Requirement: In-process profiler reports use the state directory
+
+When the in-process profiler publishes a flamegraph, thegn SHALL write it under
+`$XDG_STATE_HOME/thegn/profiles/`. An unset, empty, or relative
+`XDG_STATE_HOME` SHALL resolve to `$HOME/.local/state` before appending that
+directory, so profiler publication never targets a path relative to the launch
+working directory.
+
+#### Scenario: Invalid state-home values use the home-state default
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative while the profiler publishes a report
+- **THEN** the report is written under `$HOME/.local/state/thegn/profiles/`
+
 ### Requirement: Slow-frame warning on cost-per-frame regressions
 
-The runtime SHALL emit a slow-frame warning when `render_p50_us` exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and report a render busy ratio.
+The runtime SHALL emit a slow-frame warning when the exact median rank of
+observed render durations exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and
+report a render busy ratio. The emitted `render_p50_us` is a histogram bucket
+lower bound and may be below the threshold even when the exact median exceeds it.
 
 #### Scenario: Frames exceed the budget
 

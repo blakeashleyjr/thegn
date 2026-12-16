@@ -234,6 +234,18 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 - **WHEN** session state is persisted while daemon-backed panes are running
 - **THEN** their cwd, foreground command, and scrollback tail are captured just like in-process panes
 
+#### Scenario: Foreground argv capture is bounded and best effort
+
+- **WHEN** a foreground command is captured from Linux `/proc/<pid>/cmdline`
+- **THEN** interior empty argv entries are retained, trailing empty entries may
+  be trimmed with NUL padding, and shell replay through `PaneCmd::display` may
+  still lose empty entries because it joins argv without shell quoting
+
+On macOS, capture SHALL return only complete NUL-terminated strings and no more
+than `argc`; an unterminated final fragment is ignored. Empty `argv[0]` remains
+ambiguous with the kernel's padding after the executable path and is not
+reliably captured.
+
 ### Requirement: Attach streams begin with a protocol greeting
 
 A WebSocket attach stream SHALL expose a `Hello` frame as its first
@@ -363,6 +375,11 @@ and Events terminate with `PERMISSION_DENIED`.
   character
 - **THEN** the redeem is refused as a bad request before the code is
   consumed, and the rejected redemption mints no token
+
+#### Scenario: Approving or revoking an unmatched pairing is refused
+
+- **WHEN** `POST /v1/pairings/{id}/approve` names a pairing that does not exist, or one that is not a live parked token (already approved, revoked, expired, or a pairing code), or `DELETE /v1/pairings/{id}` names a missing or already-revoked pairing
+- **THEN** the control API answers 404 for a missing id and 409 for an existing one in the wrong state, stamps nothing, and publishes no pairing lifecycle frame
 
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 

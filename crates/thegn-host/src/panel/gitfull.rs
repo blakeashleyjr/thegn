@@ -289,7 +289,7 @@ fn status_rows(model: &FrameModel, ui: &PanelUi, _focused: bool) -> Vec<PanelRow
 /// continuation lines — the display width of the fixed prefix (gutter, status
 /// glyph / head marker / stash index) before the primary text, so wrapped text
 /// aligns under the name rather than the gutter. No tint/hit — the caller
-/// attaches those and wraps via [`item_block`].
+/// attaches those and wraps via `item_block`.
 fn item_segs(data: &PanelData, view: GitView, src: usize) -> (Vec<Seg>, usize) {
     match view {
         GitView::Files => {
@@ -443,7 +443,7 @@ fn allocate_side(needs: &[usize; 4], focus: usize, body: usize) -> [usize; 4] {
 
 /// The four stacked side lists: `[n] NAME` headers (accent when focused),
 /// items with `PanelHit::Row(section, display_idx)`, cursor/range tints on
-/// the focused list, and [`allocate_side`] spreading the column's full
+/// the focused list, and `allocate_side` spreading the column's full
 /// height across them.
 fn side_rows(
     model: &FrameModel,
@@ -818,15 +818,46 @@ fn commits_region(data: &PanelData, ui: &PanelUi, _w: usize, avail: usize) -> Ve
     out
 }
 
+/// Tracks whether a patch line sits inside a hunk body. `---`/`+++` are file
+/// headers only between a `diff ` line and the first `@@`; inside a hunk a
+/// deleted `-- comment` or added `++x` line starts with the same three bytes
+/// and is content.
+#[derive(Default)]
+struct HunkState {
+    in_hunk: bool,
+}
+
+impl HunkState {
+    /// Feed one line; true when it is a `---`/`+++` file header.
+    fn is_file_header(&mut self, line: &str) -> bool {
+        if line.starts_with("diff ") {
+            self.in_hunk = false;
+        } else if line.starts_with("@@") {
+            self.in_hunk = true;
+        }
+        !self.in_hunk && (line.starts_with("+++") || line.starts_with("---"))
+    }
+}
+
 fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
     let lines: Vec<&str> = text.lines().collect();
     let start = scroll.min(lines.len().saturating_sub(1));
+    if body == 0 {
+        return Vec::new();
+    }
+    // A scrolled window needs the hunk state of preceding lines, but only
+    // lines in the visible window need classification and rendering.
+    let mut state = HunkState::default();
+    for line in lines.iter().take(start) {
+        state.is_file_header(line);
+    }
     lines
         .iter()
         .skip(start)
         .take(body)
         .map(|line| {
-            let tok = if line.starts_with("+++") || line.starts_with("---") {
+            let header = state.is_file_header(line);
+            let tok = if header {
                 d()
             } else if line.starts_with('+') {
                 hue(Hue::Green)
@@ -839,7 +870,7 @@ fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
             } else {
                 f()
             };
-            PanelRow::plain(Line::segs(vec![seg(tok, (*line).to_string())]))
+            PanelRow::plain(Line::segs(vec![seg(tok, line.to_string())]))
         })
         .collect()
 }
@@ -848,7 +879,9 @@ fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
 fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
     let mut files: Vec<(String, u32, u32)> = Vec::new();
     let mut current: Option<(String, u32, u32)> = None;
+    let mut state = HunkState::default();
     for line in text.lines() {
+        let header = state.is_file_header(line);
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(file) = current.take() {
                 files.push(file);
@@ -860,9 +893,12 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
                 .to_string();
             current = Some((path, 0, 0));
         } else if let Some((_, added, deleted)) = current.as_mut() {
-            if line.starts_with('+') && !line.starts_with("+++") {
+            if header {
+                continue;
+            }
+            if line.starts_with('+') {
                 *added = added.saturating_add(1);
-            } else if line.starts_with('-') && !line.starts_with("---") {
+            } else if line.starts_with('-') {
                 *deleted = deleted.saturating_add(1);
             }
         }
@@ -978,7 +1014,7 @@ fn half_commits_rows(data: &PanelData, ui: &PanelUi, focused: bool, body: usize)
 }
 
 /// The selected stash's display index and stable SHA (filter-aware) — this
-/// MUST mirror [`stash_region`]'s selection exactly.
+/// MUST mirror `stash_region`'s selection exactly.
 pub(crate) fn selected_stash(ui: &PanelUi, data: &PanelData) -> Option<(usize, String)> {
     let ix = list_indices(ui, data, GitView::Stash);
     let cur = ui
@@ -1406,7 +1442,7 @@ fn blame_region(ui: &PanelUi, focused: bool, avail: usize) -> Vec<PanelRow> {
         .enumerate()
         .map(|(i, r)| {
             let src_i = win_start + i;
-            let is_cur = focused && src_i == cur;
+            let is_cur = src_i == cur;
             // FNV1a hash of the author name → deterministic colour per author.
             let author_hue = {
                 let mut h: u32 = 0x811c9dc5;
@@ -1558,7 +1594,7 @@ fn help_row(view: GitView) -> PanelRow {
     PanelRow::plain(Line::Segs(segs))
 }
 
-/// [`help_row`] with the panel-width word right-aligned when it fits (these
+/// `help_row` with the panel-width word right-aligned when it fits (these
 /// frames have no tab bar). The returned `ColHit` sits on `row` and resolves
 /// to `Expand`, the same as the tab-row chip.
 fn help_row_with_chip(
@@ -1656,14 +1692,16 @@ pub(super) fn build_git_full(
         }
         if ui.width == crate::layout::PanelWidth::Half && cols < SIDE_W + 40 {
             let side_rows_count = (body / 3).max(4).min(body.saturating_sub(1));
-            out.extend(side_rows(model, ui, focused, side_rows_count, cols));
-            out.extend(main_rows(
-                model,
-                ui,
-                focused,
-                cols,
-                body.saturating_sub(side_rows_count),
-            ));
+            let main_avail = body.saturating_sub(side_rows_count);
+            // Clamp each stack to its share: some regions (the Files summary's
+            // hunk lines) are not windowed, and an overflow here would push
+            // the help bar past the final `truncate`.
+            let mut side = side_rows(model, ui, focused, side_rows_count, cols);
+            side.truncate(side_rows_count);
+            out.extend(side);
+            let mut main = main_rows(model, ui, focused, cols, main_avail);
+            main.truncate(main_avail);
+            out.extend(main);
             let (help, chip) = help_row_with_chip(ui, cols, out.len());
             out.push(help);
             out.truncate(rows);
@@ -1725,6 +1763,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            staged_new: false,
             dir,
             name,
             path: path.into(),
@@ -2908,5 +2947,119 @@ mod tests {
             !rendered.contains("feat: change"),
             "failed log has no commits: {rendered}"
         );
+    }
+
+    #[test]
+    fn narrow_half_stash_patch_keeps_the_help_bar_visible() {
+        // The Half-width Files view uses the accordion, but Stash reaches the
+        // stacked git frame and can overflow its main share with a long patch.
+        let m = model();
+        let mut u = ui(GitView::Stash);
+        u.open = Section::Stash;
+        u.width = PanelWidth::Half;
+        u.git.stash_diff = Some((
+            m.panel.stashes[0].sha.clone(),
+            (0..20)
+                .map(|i| format!("+patch line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+
+        let frame = super::super::frame::build_panel(&m, &u, 60, 10, true);
+        let last = text_of(&frame.rows.last().expect("rows").line);
+        assert!(
+            last.contains("enter diff"),
+            "help bar must be the last row, got {last:?}\n{}",
+            all_text(&frame)
+        );
+    }
+
+    #[test]
+    fn commit_stat_counts_content_lines_that_look_like_file_headers() {
+        // Deleting `-- sql comment` renders as `--- sql comment`; adding
+        // `++counter` renders as `+++counter`. Inside a hunk those are content
+        // lines and must be counted, not mistaken for `---`/`+++` headers.
+        let text = concat!(
+            "commit abc\n",
+            "diff --git a/q.sql b/q.sql\n",
+            "--- a/q.sql\n",
+            "+++ b/q.sql\n",
+            "@@ -1,2 +1,2 @@\n",
+            "--- sql comment\n",
+            "+++counter\n",
+            " keep\n",
+            "diff --git a/next.rs b/next.rs\n",
+            "index 1234567..89abcde 100644\n",
+            "--- a/next.rs\n",
+            "+++ b/next.rs\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|r| text_of(&r.line)).collect();
+        assert_eq!(rendered[0], "FILES · 2", "{rendered:?}");
+        assert_eq!(rendered[1], "q.sql|+1 −1", "{rendered:?}");
+        assert_eq!(rendered[2], "next.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn diff_text_colours_header_lookalike_content_lines_by_origin() {
+        let text = concat!(
+            "diff --git a/q.sql b/q.sql\n",
+            "--- a/q.sql\n",
+            "+++ b/q.sql\n",
+            "@@ -1 +1 @@\n",
+            "--- sql comment\n",
+            "+++counter\n",
+            "diff --git a/next.rs b/next.rs\n",
+            "index 1234567..89abcde 100644\n",
+            "--- a/next.rs\n",
+            "+++ b/next.rs\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+        // A body tall enough for every line the assertions index.
+        let rows = diff_text_rows(text, 0, 20);
+        let tok = |i: usize| match &rows[i].line {
+            Line::Segs(v) => v[0].fg,
+            other => panic!("unexpected line {other:?}"),
+        };
+        assert_eq!(tok(1), d(), "real file header stays dim");
+        assert_eq!(tok(2), d(), "real file header stays dim");
+        assert_eq!(tok(4), hue(Hue::Red), "deleted content line");
+        assert_eq!(tok(5), hue(Hue::Green), "added content line");
+        assert_eq!(tok(8), d(), "next file's old header stays dim");
+        assert_eq!(tok(9), d(), "next file's new header stays dim");
+        assert_eq!(tok(10), hue(Hue::Blue), "next file's hunk header");
+        assert_eq!(tok(11), hue(Hue::Red), "next file deletion is red");
+        assert_eq!(tok(12), hue(Hue::Green), "next file addition is green");
+        // Scrolled past the hunk header, state still holds.
+        let rows = diff_text_rows(text, 4, 10);
+        match &rows[0].line {
+            Line::Segs(v) => assert_eq!(v[0].fg, hue(Hue::Red)),
+            other => panic!("unexpected line {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blame_cursor_stays_tinted_when_the_panel_is_unfocused() {
+        let mut u = ui(GitView::Blame);
+        u.git.blame_rows = (1..=3)
+            .map(|lineno| crate::panel::BlameRow {
+                sha: "abcdef0".into(),
+                author: "Author".into(),
+                date: 1_700_000_000,
+                lineno,
+                content: format!("line {lineno}"),
+            })
+            .collect();
+        u.git.blame_cursor = 1;
+        let unfocused = blame_region(&u, false, 10);
+        assert_eq!(unfocused[1].bg, Some(range_tint()), "unfocused cursor row");
+        assert_eq!(unfocused[0].bg, None);
+        let focused = blame_region(&u, true, 10);
+        assert_eq!(focused[1].bg, Some(Tok::SelAccent), "focused cursor row");
     }
 }

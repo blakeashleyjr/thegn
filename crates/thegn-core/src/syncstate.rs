@@ -2,7 +2,8 @@
 //! boundary. Both directions move the same artifact triple:
 //!
 //! - `bundle` — commits not on any remote (`git bundle create … HEAD --not --remotes`)
-//! - `patch`  — uncommitted tracked changes (`git diff HEAD --binary`)
+//! - `patch`  — uncommitted tracked changes (`git diff HEAD --binary`; against
+//!   the empty tree on an unborn branch, so staged-but-uncommitted files survive)
 //! - `tar`    — untracked, non-ignored files
 //!
 //! Local→remote ("local parity", provision-time) captures on the host and
@@ -56,7 +57,8 @@ pub struct CaptureArtifact {
 pub struct CaptureReport {
     /// `HEAD` at capture time; `None` for an unborn branch (no commits yet).
     pub head: Option<String>,
-    /// `git rev-parse --abbrev-ref HEAD` — `"HEAD"` when detached.
+    /// `git symbolic-ref --short HEAD` — `"HEAD"` when detached. An unborn
+    /// branch still reports its name.
     pub branch: String,
     /// Only the artifacts that came out non-empty.
     pub artifacts: Vec<CaptureArtifact>,
@@ -161,13 +163,14 @@ pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
         "cd {wd} || exit 1; git rev-parse --git-dir >/dev/null 2>&1 || exit 1; \
          if git rev-parse --verify HEAD >/dev/null 2>&1; then \
            git bundle create {bundle} HEAD --not --remotes >/dev/null 2>&1 || exit 1; \
-           git diff HEAD --binary > {patch} 2>/dev/null || exit 1; \
+           tg_base=HEAD; \
            head=$(git rev-parse HEAD 2>/dev/null) || exit 1; \
            branch=$(git symbolic-ref --short HEAD 2>/dev/null) || branch=HEAD; \
          else \
            head=none; branch=$(git symbolic-ref --short HEAD 2>/dev/null) || exit 1; \
-           : > {patch} || exit 1; \
+           tg_base=$(git hash-object -t tree /dev/null 2>/dev/null) || exit 1; \
          fi; \
+         git diff --binary \"$tg_base\" -- > {patch} 2>/dev/null || exit 1; \
          git ls-files --others --exclude-standard -z > {list} 2>/dev/null || exit 1; \
          if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || exit 1; fi; \
          rm -f -- {list} || exit 1; \
@@ -199,7 +202,13 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
             complete = true;
         } else if let Some(rest) = line.strip_prefix("TG-HEAD ") {
             let h = rest.trim();
-            head = Some((h != "none" && !h.is_empty()).then(|| h.to_string()));
+            if h == "none" {
+                head = Some(None);
+            } else if is_hex_oid(h) {
+                head = Some(Some(h.to_ascii_lowercase()));
+            } else {
+                return Err(format!("bad HEAD in capture report: {line:?}"));
+            }
         } else if let Some(rest) = line.strip_prefix("TG-BRANCH ") {
             branch = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("TG-ART ") {
@@ -210,6 +219,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
             };
             if !ARTIFACT_NAMES.contains(&name) {
                 return Err(format!("unknown artifact {name:?} in capture report"));
+            }
+            if artifacts.iter().any(|a: &CaptureArtifact| a.name == name) {
+                return Err(format!("duplicate artifact {name:?} in capture report"));
             }
             let bytes: u64 = bytes
                 .parse()
@@ -739,7 +751,10 @@ mod tests {
         let s = capture_script_staged("/work/tree", "/tmp/tg-parity-op");
         assert!(s.starts_with("cd /work/tree || exit 1;"));
         assert!(s.contains("git bundle create /tmp/tg-parity-op/bundle HEAD --not --remotes"));
-        assert!(s.contains("git diff HEAD --binary > /tmp/tg-parity-op/patch"));
+        assert!(s.contains("git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch"));
+        assert!(s.contains(
+            "git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch 2>/dev/null || exit 1"
+        ));
         assert!(s.contains("git ls-files --others --exclude-standard -z > /tmp/tg-parity-op/list"));
         assert!(s.contains(
             "tar -C /work/tree --null -T /tmp/tg-parity-op/list -czf /tmp/tg-parity-op/tar"
@@ -854,6 +869,145 @@ mod tests {
         }
         // The transient untracked list is removed after the tar stage.
         assert!(!std::path::Path::new(&staged_artifact_path(dir, "list")).exists());
+    }
+
+    #[test]
+    fn staged_capture_handles_a_file_named_after_head_oid() {
+        use std::process::Command;
+
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("command -v git >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 && command -v tar >/dev/null 2>&1")
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            crate::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Capture Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "capture@example.invalid"])
+                .status
+                .success()
+        );
+        std::fs::write(repo.path().join("tracked.txt"), "before\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "initial"]).status.success());
+        let oid = String::from_utf8(run_git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.path().join(oid.as_str()), "oid-named file\n").unwrap();
+        std::fs::write(repo.path().join("tracked.txt"), "after\n").unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("stage");
+        let dir = dir.to_str().unwrap();
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            for var in crate::util::GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(sh(&stage_dir_script(dir)).status.success());
+        let out = sh(&capture_script_staged(repo.path().to_str().unwrap(), dir));
+        assert!(out.status.success(), "{out:?}");
+        let report = parse_capture_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let patch = report.artifact("patch").expect("patch artifact");
+        let data = std::fs::read(staged_artifact_path(dir, "patch")).unwrap();
+        assert_eq!(patch.bytes, data.len() as u64);
+        assert!(
+            String::from_utf8_lossy(&data).contains("+after"),
+            "{}",
+            String::from_utf8_lossy(&data)
+        );
+    }
+
+    #[test]
+    fn staged_capture_on_unborn_branch_keeps_staged_files_and_reports_no_head() {
+        use std::process::Command;
+
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("command -v git >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1")
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let init = crate::util::git_cmd(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["init", "-q", "-b", "trunk"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        std::fs::write(repo.path().join("staged.txt"), "staged only\n").unwrap();
+        let add = crate::util::git_cmd(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["add", "staged.txt"])
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{add:?}");
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("stage");
+        let dir = dir.to_str().unwrap();
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            for var in crate::util::GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(sh(&stage_dir_script(dir)).status.success());
+        let out = sh(&capture_script_staged(repo.path().to_str().unwrap(), dir));
+        assert!(out.status.success(), "{out:?}");
+        let report = parse_capture_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        // An unborn branch has no HEAD commit; `git rev-parse HEAD` would have
+        // printed the literal "HEAD" and been recorded as the snapshot head.
+        assert_eq!(report.head, None);
+        assert_eq!(report.branch, "trunk");
+        // The staged-but-uncommitted file is neither untracked nor in a
+        // `git diff HEAD` (which fails without HEAD); it must be in the patch.
+        let patch = report.artifact("patch").expect("patch artifact");
+        let data = std::fs::read(staged_artifact_path(dir, "patch")).unwrap();
+        assert_eq!(patch.bytes, data.len() as u64);
+        assert!(
+            String::from_utf8_lossy(&data).contains("+staged only"),
+            "{}",
+            String::from_utf8_lossy(&data)
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_non_oid_head_and_duplicate_artifacts() {
+        // The literal `HEAD` git prints for an unborn branch is not an oid.
+        assert!(parse_capture_output("TG-HEAD HEAD\nnone\nTG-BRANCH HEAD\n").is_err());
+        let head = format!("TG-HEAD {}\n", "c".repeat(40));
+        let sha = "d".repeat(64);
+        let dup = format!("{head}TG-ART patch 12 {sha}\nTG-ART patch 12 {sha}\n");
+        let err = parse_capture_output(&dup).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
     }
 
     #[test]

@@ -291,6 +291,19 @@ fn revoke_tab_token_in(
     Ok(revoked)
 }
 
+/// Revoke only `caller`'s token and file after a launch fails post-mint.
+/// Unlike a close, this does not shift tab indices or revoke higher tabs.
+pub(super) fn revoke_launch_token_in(
+    store: &dyn ControlStore,
+    state_home: &Path,
+    now: i64,
+    caller: &str,
+) -> Result<usize> {
+    let revoked = revoke_lead_pairings(store, now, caller)?;
+    remove_mcp_files_in(state_home, &[caller.to_string()])?;
+    Ok(revoked)
+}
+
 /// Remove the `mcp-<label>.json` of each label, through the held control-dir
 /// handle only (`unlinkat` beneath it, never following a link; a sanitized
 /// file name can never leave it). An absent control dir is never created
@@ -344,7 +357,7 @@ pub(crate) fn mcp_file_name(caller: &str) -> String {
 /// The token expires `ttl_secs` after mint (`[lead] token_ttl_secs`, b155);
 /// active use slides it forward (`auth::slide_lead_expiry`), capped at
 /// mint + 7 days. `0` (only reachable from tests) mints without an expiry.
-fn mint_lead_token(
+pub(super) fn mint_lead_token(
     store: &dyn ControlStore,
     scopes: ScopeSet,
     now: i64,
@@ -521,7 +534,7 @@ pub(crate) fn wire_cli(cfg: &Config, remove: bool) -> Result<()> {
             .join(mcp_file_name(PAIRING_LABEL))
             .display()
     );
-    thegn_core::outln!("(older Lead tokens were revoked: a running Lead must be reopened)");
+    thegn_core::outln!("(only the bare `lead` pairing was rotated; running tab Leads keep working)");
     Ok(())
 }
 
@@ -755,6 +768,39 @@ mod tests {
             revoke_tab_token_in(&db, state.path(), 3, "lead:lead/1").unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn a_failed_launch_revokes_only_its_own_token_and_file() {
+        let state = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let ro = ScopeSet::of(&[Scope::Read]);
+        let labels = ["lead:lead/0", "lead:lead/1", "lead:lead/2"];
+        for label in labels {
+            mint_lead_token(&db, ro, 1, label, 0).unwrap();
+        }
+        let dir = control_dir_in(state.path()).unwrap();
+        for label in labels {
+            dir.write_owner_only_atomic(&mcp_file_name(label), b"{}")
+                .unwrap();
+        }
+        // Tab 1's respawn fails after its mint: tabs 0 and 2 keep running and
+        // must keep their tokens (a close would revoke tab 2 too).
+        let revoked = revoke_launch_token_in(&db, state.path(), 2, "lead:lead/1").unwrap();
+        assert_eq!(revoked, 1);
+        let mut live: Vec<String> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.revoked_at.is_none())
+            .map(|r| r.label)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["lead:lead/0", "lead:lead/2"]);
+        let ctl = state.path().join(CONTROL_DIR_REL);
+        assert!(ctl.join(mcp_file_name("lead:lead/0")).exists());
+        assert!(!ctl.join(mcp_file_name("lead:lead/1")).exists());
+        assert!(ctl.join(mcp_file_name("lead:lead/2")).exists());
     }
 
     #[test]

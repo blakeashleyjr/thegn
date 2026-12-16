@@ -13,7 +13,58 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static INTERRUPT_SEEN: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_COUNT: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn note_console_interrupt(event: u32) -> windows_sys::core::BOOL {
+    if event == windows_sys::Win32::System::Console::CTRL_C_EVENT {
+        INTERRUPT_SEEN.store(true, Ordering::SeqCst);
+        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// While alive, Ctrl-C sets a cancellation flag instead of terminating the
+/// process. Dropping the guard unregisters this temporary console handler.
+pub struct InterruptGuard {
+    registered: bool,
+}
+
+impl InterruptGuard {
+    pub fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        INTERRUPT_SEEN.store(false, Ordering::SeqCst);
+        INTERRUPT_COUNT.store(0, Ordering::SeqCst);
+        let registered = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 1) } != 0;
+        Self { registered }
+    }
+
+    pub fn fired(&self) -> bool {
+        INTERRUPT_SEEN.load(Ordering::SeqCst)
+    }
+
+    pub fn count(&self) -> u32 {
+        INTERRUPT_COUNT.load(Ordering::SeqCst)
+    }
+
+    pub fn flag(&self) -> &'static AtomicBool {
+        &INTERRUPT_SEEN
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            let _ = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 0) };
+        }
+    }
+}
 
 /// Stable account identity for local audit records, read from the process token.
 pub(crate) fn current_actor_identity() -> Option<String> {
@@ -184,13 +235,18 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
 
 /// Is a process with this pid alive?
 pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
+    // An out-of-range pid (e.g. a corrupt pidfile) names no process; never
+    // truncate it onto an unrelated live one.
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
         return false;
     }
     // SAFETY: probing a foreign pid with the narrowest access right; the
     // handle is closed on every path.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return false;
         }
@@ -1223,6 +1279,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a termination failure
+    /// on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine and
     /// never attempts a PID or Job Object signal after ownership is uncertain.
     #[expect(
@@ -1317,6 +1380,17 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A pid past `u32::MAX` must not wrap onto a live process: our own pid
+    /// plus 2^32 used to truncate back to this process and report alive.
+    #[test]
+    fn out_of_range_pid_is_not_alive() {
+        let own = i64::from(std::process::id());
+        assert!(pid_alive(own));
+        assert!(!pid_alive(own + (1_i64 << 32)));
+        assert!(!pid_alive(i64::MAX));
+        assert!(!pid_alive(-1));
+    }
 
     /// The whole tree dies on `terminate()`: spawn `cmd /C ping -n 30 …`
     /// (cmd.exe parent + ping child), terminate the job, and verify the

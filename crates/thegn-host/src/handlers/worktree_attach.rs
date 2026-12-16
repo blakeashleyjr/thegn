@@ -220,6 +220,10 @@ pub(crate) async fn probe(
 /// split is again an ordinary daemon pane. Labeled with the agent program the
 /// daemon recorded at open, not the fallback shell the graft's spec argv
 /// names. Returns how many landed.
+///
+/// Surplus grafts never take focus: they land asynchronously, after the
+/// worktree has opened and the user may already be typing in its primary
+/// pane, so the tab's focused pane is kept (THE-3462).
 pub(crate) fn graft_surplus(
     surplus: &[AttachTarget],
     gi: usize,
@@ -240,6 +244,7 @@ pub(crate) fn graft_surplus(
             cfg,
             center,
             Some(&target.program),
+            false,
         ) {
             landed += 1;
         }
@@ -310,6 +315,53 @@ mod tests {
             vec!["hidden"],
             "the AlreadyShown rule"
         );
+    }
+
+    #[test]
+    fn surplus_grafts_keep_the_live_focused_pane_selected() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "")],
+            active: 0,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(16);
+        let mut panes = Panes::new(pane_tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_test_daemon_spawn(|panes, sid| {
+            let sid = sid.ok_or_else(|| anyhow::anyhow!("attach target missing"))?;
+            Ok(panes.insert_test_daemon_pane(sid.to_string()))
+        });
+        let typing = panes.insert_test_daemon_pane("user-shell".into());
+        let tab = &mut session.worktrees[0].tabs[0];
+        tab.center = crate::center::CenterTree::Leaf(typing);
+        tab.focused_pane = typing;
+
+        let landed = graft_surplus(
+            &[AttachTarget {
+                session: "surplus-agent".into(),
+                program: "claude".into(),
+            }],
+            0,
+            0,
+            &mut session,
+            &mut panes,
+            &thegn_core::config::Config::default(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        assert_eq!(landed, 1, "the surplus daemon session is grafted");
+        let tab = &session.worktrees[0].tabs[0];
+        assert_eq!(tab.center.pane_ids().len(), 2);
+        assert_eq!(tab.focused_pane, typing, "surplus attachment keeps user focus");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use thegn_core::managed_ssh::AuthorizedKeyRecord;
 
-use super::{RotationRemote, public_path, rotate_scope};
+use super::{RotationRemote, ScopeOutcome, public_path, rotate_scope};
 
 const INSTANCES: [&str; 2] = ["alpha", "beta"];
 const PRIVATE_PREFIX: &str = "fake-private ";
@@ -344,7 +344,7 @@ fn recovery_pending() -> bool {
 }
 
 enum Run {
-    Completed(Result<()>),
+    Completed(Result<ScopeOutcome>),
     Crashed,
 }
 
@@ -514,7 +514,7 @@ fn uninterrupted_rotation_retires_the_old_key_everywhere() {
     };
     let remote = FakeRemote::new(&fixture.homes, Fault::None, 1);
     match run_rotation(&remote, &fixture.key_path) {
-        Run::Completed(result) => result.unwrap(),
+        Run::Completed(result) => assert_eq!(result.unwrap(), ScopeOutcome::Rotated),
         Run::Crashed => unreachable!("no fault is armed"),
     }
     let (rotated, leftovers) = assert_consistent(&fixture, "uninterrupted");
@@ -526,6 +526,40 @@ fn uninterrupted_rotation_retires_the_old_key_everywhere() {
         6,
         "authorize, verify, retire per instance"
     );
+}
+
+#[test]
+fn a_pass_that_only_recovers_reports_recovered_not_rotated() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    // Crash right after the recovery plan is recorded: the next pass rolls the
+    // scope back to the old key and must not claim a rotation happened.
+    let crashing = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(1), 1);
+    assert!(matches!(
+        run_rotation(&crashing, &fixture.key_path),
+        Run::Crashed
+    ));
+    let resume = FakeRemote::new(&fixture.homes, Fault::None, 50);
+    let outcome = match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    };
+    let (rotated, _) = assert_consistent(&fixture, "recovery-only pass");
+    assert!(
+        !rotated,
+        "the interrupted rotation rolled back to the old key"
+    );
+    assert_eq!(outcome, ScopeOutcome::Recovered);
+
+    let again = FakeRemote::new(&fixture.homes, Fault::None, 100);
+    let outcome = match run_rotation(&again, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    };
+    assert_eq!(outcome, ScopeOutcome::Rotated);
+    let (rotated, _) = assert_consistent(&fixture, "rotation after recovery");
+    assert!(rotated);
 }
 
 #[test]
@@ -672,7 +706,7 @@ fn a_remote_failure_at_every_step_rolls_back_to_exactly_one_authorized_key() {
             };
             let context = format!("{fault:?} during {operation}");
             let error = match result {
-                Ok(()) => panic!("{context}: an injected failure must surface"),
+                Ok(_) => panic!("{context}: an injected failure must surface"),
                 Err(error) => format!("{error:#}"),
             };
             assert!(
@@ -718,7 +752,7 @@ fn recovery_fails_closed_when_neither_key_can_prove_the_primary_is_authorized() 
     let resume = FakeRemote::new(&fixture.homes, Fault::None, 100);
     let error = match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(Err(error)) => format!("{error:#}"),
-        Run::Completed(Ok(())) => panic!("recovery must not report success"),
+        Run::Completed(Ok(_)) => panic!("recovery must not report success"),
         Run::Crashed => unreachable!("no crash is armed"),
     };
     assert!(
@@ -759,7 +793,7 @@ fn recovery_restores_primary_private_half_stranded_by_interrupted_promotion() {
     match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(result) => result.unwrap(),
         Run::Crashed => unreachable!("no fault is armed"),
-    }
+    };
     let (_, leftovers) = assert_consistent(&fixture, "interrupted private-half promotion");
     assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
 }
@@ -780,7 +814,7 @@ fn recovery_probes_primary_when_auxiliary_transport_cannot_be_built() {
     match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(result) => result.unwrap(),
         Run::Crashed => unreachable!("no crash is armed"),
-    }
+    };
     assert!(
         resume.runs.get() > 0,
         "the primary probe and recovery commands should run after auxiliary connect fails"

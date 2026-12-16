@@ -104,6 +104,9 @@ apply-backend rebase or `git am` state is present, thegn reports an error and
 leaves recovery to you; inspect the repository, then use the appropriate
 `git rebase --continue`, `git rebase --abort`, `git am --continue`, or
 `git am --abort` command.
+If a patch cannot be reapplied after it is moved, the error says to undo with
+`z`; if `rebase --abort` fails after an edit stop, the error gives the command
+to run.
 A rebase, move, retag, reword or amend whose oldest commit is the shallow-clone
 boundary is refused with a hint to fetch more history first; it is not rewritten
 as a root.
@@ -121,8 +124,10 @@ delete, pull, push, fast-forward, and rebase actions apply only to suitable
 local branch rows. Open-PR badges ride local branch rows. At Normal width, `↵`
 widens to Half. The selected ref's recent commits appear at Half and Full width.
 `p` pulls HEAD when its local branch row is selected, or fast-forwards another
-selected local branch without checking it out; `P` pushes HEAD or the selected
-local branch without changing its upstream. `n` opens the new-branch name input.
+selected local branch from its tracked upstream (remote and branch name from
+`branch.<name>.remote` and `.merge`, else `origin` and the same name) without
+checking it out; `P` pushes HEAD or the selected local branch without changing
+its upstream. `n` opens the new-branch name input.
 The menu's pull and push actions still operate on HEAD only.
 `W` opens the read-only diff viewer for the selected branch ref, including
 staged and unstaged tracked changes, without changing the index.
@@ -310,9 +315,17 @@ TTL, which defaults to ten minutes.
 
 ## Rollback
 
-`rollback` restores a worktree to a prior snapshot when a run goes wrong
-— the undo for "the agent made a mess". It is palette-runnable and
-bindable like the sync actions.
+`rollback` opens a discard window over the worktree's uncommitted changes
+— the cleanup for "the agent made a mess". It is palette-runnable and
+bindable like the sync actions. `space` marks a file, `a` marks all, `c`
+clears the marks, and `enter` discards the marked files (or the file under
+the cursor when nothing is marked); `esc` cancels. Discarding is permanent:
+tracked files go back to their HEAD version (index and working tree), and
+untracked or newly added files are **deleted**. Rows marked `(delete)` and
+the delete count in the header show which. Conflicted files are left out.
+The window is bound to the worktree whose rows it opened; if the active
+worktree changes, reopen it. Enter does not confirm while the terminal is too
+small to show the window.
 If snapshot creation fails, thegn restores the index; if that restoration also
 fails, the error says the changes are staged. If moving a patch to the index
 stops on a conflict, the patch is kept and staged once you resolve and continue
@@ -354,4 +367,6 @@ combine their behavior before restarting.
 Diffs are where a branch starts; [[merge-queue]] is where it ends. The
 fold-actor merges queued branches entirely in the git object database
 without checking anything out, so it works even while you are using the
-repo. See also [[review-a-pr]].
+repo. When it snapshots uncommitted work, a failed snapshot restores the index;
+if that restoration also fails, the error says the changes may still be staged.
+See also [[review-a-pr]].

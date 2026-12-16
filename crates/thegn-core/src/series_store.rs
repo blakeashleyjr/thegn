@@ -502,7 +502,8 @@ impl SeriesStore {
         if last < first {
             return true;
         }
-        let start = last.saturating_sub(len as u64 - 1).max(first);
+        let oldest_retained = last_committed.saturating_sub(len as u64 - 1);
+        let start = oldest_retained.max(first);
         for bucket in start..=last {
             let idx = bucket as usize % len;
             let value = mean[idx];
@@ -691,6 +692,23 @@ mod tests {
         assert_eq!(out.rows.len(), T1_LEN);
         assert_eq!(out.rows.last().unwrap().at_ms, 3_690_000);
         assert!(out.rows.iter().all(|row| row.at_ms < 3_700_000));
+    }
+
+    #[test]
+    fn t0_reads_exclude_expired_buckets_after_wrap() {
+        let mut store = SeriesStore::new();
+        let id = store.intern(key(8), Class::C).unwrap();
+        assert!(store.push(id, 0, 1.0));
+        assert!(store.push(id, 120_000, 2.0));
+        let mut out = SeriesBuf::default();
+
+        assert!(store.read(id, Tier::T0, 0, 0, &mut out));
+        assert!(out.rows.is_empty(), "the overwritten slot is expired");
+
+        assert!(store.read(id, Tier::T0, 0, 120_000, &mut out));
+        assert_eq!(out.rows.first().map(|row| row.at_ms), Some(1_000));
+        assert_eq!(out.rows.last().map(|row| (row.at_ms, row.mean)), Some((120_000, 2.0)));
+        assert!(out.rows.iter().all(|row| row.mean != 1.0));
     }
 
     #[test]

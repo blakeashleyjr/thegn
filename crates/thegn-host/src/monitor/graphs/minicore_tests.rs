@@ -116,7 +116,7 @@ fn minicore_percent_is_right_aligned_and_clamped() {
         for (pct, tail) in [
             (250.0, "100%"),
             (-5.0, "  0%"),
-            (f64::NAN, "  0%"),
+            (f64::NAN, "   —"),
             (7.0, "  7%"),
             (100.0, "100%"),
         ] {

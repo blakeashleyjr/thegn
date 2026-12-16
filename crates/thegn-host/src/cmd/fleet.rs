@@ -34,6 +34,11 @@
 //! - `cost.budget[]`: `provider`, `level` (`"warn"` | `"max"`), `hourly`,
 //!   `limit` — providers whose burn reached a `[placement.fleet_budget]`
 //!   limit (empty under `fleet list --env`, which reads only one env).
+//! - `cost.sprites` (`null` when no Sprites usage was read, or when a
+//!   configured Sprites rate already prices a row): `today_usd`,
+//!   `mtd_usd`, `burn_usd_per_hour` (an estimate), `unrecorded`, `partial`
+//!   (`true` when the usage API reported an incomplete window: the amounts
+//!   are a lower bound).
 //!
 //! - `vercel_usage[]` (`fleet cost` only; absent when no `provider = "vercel"`
 //!   env is configured): `envs`, `complete`, `error`, `rows[]` with `name`,
@@ -1279,7 +1284,7 @@ fn render_cost(view: &FleetView, cost: &FleetCost) -> String {
     }
     if let Some(spend) = &cost.sprites {
         out.push(format!(
-            "sprites (from usage): today {} · MTD {} · burn ~{}/h est.{}",
+            "sprites (from usage): today {} · MTD {} · burn ~{}/h est.{}{}",
             usd(spend.today_usd, 2),
             usd(spend.mtd_usd, 2),
             usd(spend.burn_usd_per_hour, 2),
@@ -1290,6 +1295,11 @@ fn render_cost(view: &FleetView, cost: &FleetCost) -> String {
                 )
             } else {
                 String::new()
+            },
+            if spend.partial {
+                " · partial usage window (lower bound)"
+            } else {
+                ""
             },
         ));
     }
@@ -1549,6 +1559,34 @@ mod tests {
         assert!(
             !text.contains("budget:"),
             "no budget, no breach line: {text}"
+        );
+    }
+
+    /// THE-3460: an incomplete Sprites usage window is called out as a lower
+    /// bound on the sprites line; a complete one prints no such note.
+    #[test]
+    fn cost_summary_marks_a_partial_sprites_window_as_a_lower_bound() {
+        use thegn_core::placement::fleet_cost::SpritesSpend;
+        let view = view();
+        let mut cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        cost.sprites = Some(SpritesSpend {
+            today_usd: 0.5,
+            ..SpritesSpend::default()
+        });
+        assert!(!render_cost(&view, &cost).contains("partial"));
+        cost.sprites = Some(SpritesSpend {
+            today_usd: 0.5,
+            partial: true,
+            ..SpritesSpend::default()
+        });
+        let text = render_cost(&view, &cost);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("sprites (from usage):"))
+            .unwrap_or_default();
+        assert!(
+            line.ends_with(" · partial usage window (lower bound)"),
+            "{text}"
         );
     }
 

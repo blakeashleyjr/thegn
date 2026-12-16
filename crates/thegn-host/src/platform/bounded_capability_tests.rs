@@ -141,6 +141,7 @@ mod unix {
 
     #[test]
     fn capability_hung_helper_returns_with_bounded_capture() {
+        let _lane = crate::bounded_git_probe::capability_lane_test_lock();
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let dir = tempfile::tempdir().unwrap();
         let mut command = private_shell(dir.path(), "exec \"$1\" 5");
@@ -217,6 +218,7 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_out_capability_child_is_killed_and_reaped() {
+        let _lane = crate::bounded_git_probe::capability_lane_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
         let mut command = private_shell(

@@ -83,6 +83,8 @@ struct Mock {
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
     read_status: Arc<Mutex<Option<u16>>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
+    drop_reads: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,8 @@ struct State {
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
     read_status: Arc<Mutex<Option<u16>>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
+    drop_reads: Arc<Mutex<Option<String>>>,
     scripts: Arc<Mutex<VecDeque<Script>>>,
 }
 
@@ -115,6 +119,8 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let missing_parent = Arc::new(Mutex::new(None));
     let absent = Arc::new(Mutex::new(false));
     let read_status = Arc::new(Mutex::new(None));
+    let fail_reads = Arc::new(Mutex::new(None));
+    let drop_reads = Arc::new(Mutex::new(None));
     let state = State {
         fs: Arc::clone(&fs),
         execs: Arc::clone(&execs),
@@ -127,6 +133,8 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         missing_parent: Arc::clone(&missing_parent),
         absent: Arc::clone(&absent),
         read_status: Arc::clone(&read_status),
+        fail_reads: Arc::clone(&fail_reads),
+        drop_reads: Arc::clone(&drop_reads),
         scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
     };
     thread::spawn(move || {
@@ -148,6 +156,8 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         missing_parent,
         absent,
         read_status,
+        fail_reads,
+        drop_reads,
     }
 }
 
@@ -171,6 +181,17 @@ fn deny_writes(mock: &Mock, status: u16) {
 /// fs write API behaves when the parent directory does not exist.
 fn require_parent(mock: &Mock, dir: &str) {
     *mock.missing_parent.lock().unwrap() = Some(dir.to_owned());
+}
+
+/// Answer `status` to every `fs/read` of a path ending in `suffix`, the way a
+/// provider fault (a 5xx) looks to the reader.
+fn fail_reads(mock: &Mock, suffix: &str, status: u16) {
+    *mock.fail_reads.lock().unwrap() = Some((suffix.to_owned(), status));
+}
+
+/// Close the connection for every `fs/read` of a path ending in `suffix`.
+fn drop_reads(mock: &Mock, suffix: &str) {
+    *mock.drop_reads.lock().unwrap() = Some(suffix.to_owned());
 }
 
 /// Make the sprite itself not exist: every fs call and the sprite lookup answer `404`.
@@ -337,6 +358,17 @@ fn serve(mut stream: TcpStream, state: State) {
     if head.method == "GET" && head.target.contains("/fs/read?") {
         let status = *state.read_status.lock().unwrap();
         if let Some(status) = status {
+            respond(&mut stream, status, b"");
+            return;
+        }
+        let dropped = state.drop_reads.lock().unwrap().clone();
+        if dropped.as_ref().is_some_and(|suffix| path.ends_with(suffix)) {
+            return;
+        }
+        let failing = state.fail_reads.lock().unwrap().clone();
+        if let Some((suffix, status)) = failing
+            && path.ends_with(&suffix)
+        {
             respond(&mut stream, status, b"");
             return;
         }
@@ -687,6 +719,77 @@ fn fs_has_under(mock: &Mock, dir: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_fault_is_unreadable_not_missing() {
+    let misleading_path = "target/debug/app (404 Not Found)";
+    let mut build = script(vec![session_info(), Out::Exit(0)]);
+    build.produces = vec![(misleading_path, b"\x7fELF the built binary")];
+    let mock = start_mock(vec![build]);
+    fail_reads(&mock, misleading_path, 503);
+    let (_dir, store) = store();
+    let mut options = outputs_options(DEADLINE);
+    options.outputs = vec![misleading_path.to_owned()];
+    let runner = runner_for(&mock, binding(), store, options);
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
+    assert!(!receipt.outputs_fenced);
+    assert!(receipt.outputs.is_empty());
+    assert_eq!(
+        receipt.outputs_missing,
+        Vec::<String>::new(),
+        "a provider fault is not proof the build produced nothing"
+    );
+    let error = receipt
+        .outputs_unreadable
+        .get(misleading_path)
+        .expect("the unreadable output is reported");
+    assert!(error.contains("503"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_transport_failure_is_redacted_in_the_receipt() {
+    let mut build = script(vec![session_info(), Out::Exit(0)]);
+    build.produces = vec![(OUTPUT, b"\x7fELF the built binary")];
+    let mock = start_mock(vec![build]);
+    drop_reads(&mock, OUTPUT);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert!(receipt.outputs_missing.is_empty());
+    let error = receipt
+        .outputs_unreadable
+        .get(OUTPUT)
+        .expect("the transport failure is reported as unreadable");
+    assert!(error.contains("provider endpoint"), "{error}");
+    assert!(!error.contains(&mock.base), "transport URL leaked: {error}");
+    assert!(!error.contains("/fs/read?path="), "transport URL leaked: {error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_the_build_never_wrote_is_missing() {
+    let mock = start_mock(vec![script(vec![session_info(), Out::Exit(0)])]);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.outputs_missing, vec![OUTPUT.to_owned()]);
+    assert!(receipt.outputs_unreadable.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     let mut build = script(vec![
         session_info(),
@@ -736,6 +839,7 @@ async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     assert_eq!(receipt.files_transferred, 2);
     assert_eq!(receipt.bytes_transferred, content.total_bytes());
     assert_eq!(receipt.outputs_missing, Vec::<String>::new());
+    assert!(receipt.outputs_unreadable.is_empty());
     let hashed = receipt.outputs.get(OUTPUT).expect("output was hashed");
     assert_eq!(hashed.len(), 64);
     assert!(receipt.stdout_tail.contains("Compiling demo"));

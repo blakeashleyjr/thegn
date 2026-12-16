@@ -342,6 +342,18 @@ per-sprite USD value is unavailable.
 - **THEN** the time left before `max_lifetime_secs` counts from the later of
   the two, as `env reap` and the lifetime reaper age it
 
+#### Scenario: Partial Sprites usage window is a lower bound
+
+- **WHEN** the Sprites usage API marks any of the account usage windows
+  (today, month to date, recent) as `partial`
+- **THEN** the account-usage spend is still priced from the readings, but the
+  masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
+  "sprites usage: partial window: lower bound" total, `thegn fleet cost`
+  appends "partial usage window (lower bound)" to its sprites line, and the
+  JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
+  partial hourly lower bound down to cents and keeps a zero-valued partial
+  reading visible, even when the fleet has no rows
+
 #### Scenario: Fleet list hides down records by default
 
 - **WHEN** the fleet contains down records and the user runs `fleet list`
@@ -530,6 +542,10 @@ pattern: a payment failure parks the provider until the ledger clears it
 failure cools down with capped escalation — and every marker fails back
 automatically on expiry, in original preference order. A spilled worktree is
 sticky: fail-back affects new placements only.
+When a provider error includes both a process exit status and an HTTP status,
+health classification SHALL ignore three-digit values in the process exit
+code range (100–255) and use the provider response status; an explicit HTTP
+status supplied by the caller remains authoritative.
 
 #### Scenario: Budget-dead provider is skipped, then fails back
 
@@ -545,6 +561,12 @@ sticky: fail-back affects new placements only.
   spare
 - **THEN** the spare remains claimable (a start, not a create) while new
   creates on that provider wait out the cooldown
+
+#### Scenario: Process exit status does not hide a quota response
+
+- **WHEN** a provider error reports process exit status 127 before HTTP status
+  429 and the caller has no separate HTTP status
+- **THEN** the provider is marked quota-cooled rather than create-failed
 
 ### Requirement: Compute spend is capped by its own ledger with fixed and metered categories
 
@@ -567,6 +589,15 @@ kill-switch.
 - **WHEN** the monthly compute cap is reached mid-period
 - **THEN** autoscale and spillover creates are refused (or queued per
   `on_exhaustion`) while new sandboxes still pack onto existing hosts
+
+#### Scenario: An unreadable ledger fails closed
+
+- **WHEN** reading a compute budget row errors (database busy past its
+  timeout, missing or corrupt table)
+- **THEN** paid creates are refused (or queued per `on_exhaustion`) exactly as
+  on a cap breach, never allowed as if no budget existed, and the operator sees
+  the failing scope and underlying database error in the refusal or queue
+  diagnostic
 
 #### Scenario: Accrual is idempotent across gaps
 

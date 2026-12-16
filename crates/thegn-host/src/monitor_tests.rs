@@ -1040,6 +1040,61 @@ fn slash_opens_the_filter_and_esc_clears_it_without_closing() {
     assert!(!ov.filtering && ov.filter.is_empty());
 }
 
+/// The spec's Escape order is "clear a filter, … then close": an APPLIED
+/// filter (input mode left with Enter) is still active state, so Esc clears it
+/// first instead of closing the monitor and discarding it with the overlay.
+#[test]
+fn esc_clears_an_applied_filter_before_closing() {
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, 'z');
+    key(&mut ov, KeyCode::Enter);
+    assert!(!ov.filtering && ov.filter == "z");
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Pending);
+    assert!(ov.filter.is_empty());
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+
+    // On another tab the Processes filter is not on screen, so Esc closes.
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, 'z');
+    key(&mut ov, KeyCode::Enter);
+    key(&mut ov, KeyCode::Tab);
+    assert_ne!(ov.tab, MonitorTab::Procs);
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+}
+
+#[test]
+fn esc_closes_after_applying_a_whitespace_only_filter() {
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, ' ');
+    key(&mut ov, KeyCode::Enter);
+    assert!(!ov.filtering && ov.filter == " ");
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+}
+
+/// A zoomed board places a single panel; the footer must still name the
+/// `z unzoom` way back rather than dropping every board hint.
+#[test]
+fn zoomed_board_footer_names_unzoom() {
+    let (mut ov, _m, _h) = open();
+    assert!(
+        ov.placed_panels().len() > 1,
+        "the CPU fixture must place several panels for zoom to mean anything"
+    );
+    assert!(line_text(&ov.footer()).contains("z zoom"));
+    assert_eq!(ch(&mut ov, 'z'), MonitorOutcome::Pending);
+    assert!(ov.board.is_zoomed());
+    assert_eq!(ov.placed_panels().len(), 1);
+    let footer = line_text(&ov.footer());
+    assert!(footer.contains("z unzoom"), "footer: {footer}");
+    assert!(!footer.contains("f panel"), "footer: {footer}");
+}
+
 #[test]
 fn filter_narrows_the_displayed_rows() {
     let screen = Rect::full(120, 40);

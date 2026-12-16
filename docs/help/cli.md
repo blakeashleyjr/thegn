@@ -299,7 +299,11 @@ managed SSH fingerprints in OpenSSH `SHA256:` form and labels older stored
 forms "legacy, unverified" (`fingerprint_verified` in `--json`).
 Only one `thegn secret ssh rotate` runs per key at a time; a second is refused
 before changes, and a custody record changed mid-rotation stops further remote
-changes.
+changes. Recovery is per key scope: a scope with an interrupted rotation is
+only settled (rolled back or finished forward), while other selected scopes
+rotate normally. A retry processes the full original selection again. Keep the
+same `--account` filter when one was supplied; an unfiltered retry after a mixed
+run rotates the scopes that already succeeded again.
 The custody ledger refuses symlinked rows, rows with more than one hard link,
 rows larger than 64 KiB, inventories with more than 1024 rows, and custody
 directories that are not owner-only; the refusal names the problem.

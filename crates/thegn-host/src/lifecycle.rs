@@ -62,6 +62,65 @@ fn orphaned_claim_action(age: Option<u64>, probe: impl FnOnce() -> LeaseProbe) -
         LeaseProbe::Busy | LeaseProbe::Error => ClaimingAction::Keep,
     }
 }
+
+/// Probe a spare's provision/claim lease without blocking.
+fn spare_lease_probe(name: &str, what: &str) -> LeaseProbe {
+    match crate::pool_lease::spare_lease(name) {
+        Ok(lease) => LeaseProbe::Free(lease),
+        Err(crate::pool_lease::LeaseError::Busy) => LeaseProbe::Busy,
+        Err(crate::pool_lease::LeaseError::Io(error)) => {
+            thegn_core::msg::warn(&format!(
+                "warm pool: cannot check {what} lease for spare {name}: {error}; keeping row"
+            ));
+            LeaseProbe::Error
+        }
+    }
+}
+
+/// A `provisioning` row whose creation time is invalid or in the future has no
+/// usable age. If its provision lease is free (no live provisioner), persist
+/// the quarantine so `thegn doctor` lists it for review and the warning fires
+/// once, never deleting anything. Returns whether the row still counts as an
+/// in-flight provision this pass (lease busy/unknown, or the quarantine write
+/// failed).
+fn undated_provisioning_still_counts(
+    db: &thegn_core::db::Db,
+    name: &str,
+    probe: impl FnOnce() -> LeaseProbe,
+) -> bool {
+    let LeaseProbe::Free(_lease) = probe() else {
+        return true;
+    };
+    match db.quarantine_pool_spare(name, "provisioning", "invalid or future provisioning time") {
+        Ok(()) => {
+            thegn_core::msg::warn(&format!(
+                "warm pool: quarantined {name}: invalid/future provisioning time; reconcile inventory; no deletion attempted"
+            ));
+            false
+        }
+        Err(error) => {
+            thegn_core::msg::warn(&format!(
+                "warm pool: cannot quarantine {name} (invalid/future provisioning time): {error:#}; keeping row"
+            ));
+            true
+        }
+    }
+}
+
+/// The production reconcile decision for one `provisioning` ledger row. The
+/// returned bool is whether it occupies a refill slot after this pass.
+fn reconcile_provisioning_row(
+    db: &thegn_core::db::Db,
+    spare: &PoolSpare,
+    now: i64,
+    probe: impl FnOnce() -> LeaseProbe,
+) -> bool {
+    if thegn_core::time_policy::age_seconds(now, spare.created_at).is_none() {
+        return undated_provisioning_still_counts(db, &spare.sandbox_name, probe);
+    }
+    true
+}
+
 /// Per-worktree "last seen active/busy" timestamps, so the reconcile can apply the
 /// idle TTL (the activity FSM persists state strings but not a host-clock idle
 /// duration). Process-global, mirroring `hydrate::glyph_cache`.
@@ -617,11 +676,11 @@ where
     let mut provisioning = 0usize;
     for s in spares.iter().filter(|s| s.state == "provisioning") {
         let Some(age) = thegn_core::time_policy::age_seconds(now, s.created_at) else {
-            thegn_core::msg::warn(&format!(
-                "warm pool: quarantined {}: invalid/future provisioning time; reconcile inventory; no deletion attempted",
-                s.sandbox_name
-            ));
-            provisioning += 1;
+            if reconcile_provisioning_row(&db, s, now, || {
+                spare_lease_probe(&s.sandbox_name, "undated provisioning")
+            }) {
+                provisioning += 1;
+            }
             continue;
         };
         match stale_provisioning_action(Some(age), || {
@@ -1016,6 +1075,18 @@ fn delete_disposition(
     env_name: &str,
     name: &str,
 ) -> DeleteRecycle {
+    delete_disposition_with(db, cfg, env_name, name, |cfg, env_name, spare, lock| {
+        recycle_spare(cfg, env_name, spare, lock)
+    })
+}
+
+fn delete_disposition_with(
+    db: &thegn_core::db::Db,
+    cfg: &Config,
+    env_name: &str,
+    name: &str,
+    recycle: impl FnOnce(&Config, &str, &PoolSpare, &str) -> bool,
+) -> DeleteRecycle {
     let spare = match db.pool_spare_by_name(name) {
         Ok(Some(spare)) => spare,
         Ok(None) => return DeleteRecycle::Destroy { pool_spare: false },
@@ -1033,7 +1104,7 @@ fn delete_disposition(
     // worktree's rows/files are already being torn down concurrently.
     let current_lock = crate::provision_gate::flake_lock_hash(Path::new(&spare.repo_path));
     if claimed_recycle_checkpoint(&spare, env_name, &current_lock).is_some()
-        && recycle_spare(cfg, env_name, &spare, &current_lock)
+        && recycle(cfg, env_name, &spare, &current_lock)
     {
         return DeleteRecycle::Recycled;
     }
@@ -1704,6 +1775,81 @@ mod tests {
         clear_pool_pre_reconcile_failure(worktree);
         assert!(pool_selection_read_failed(worktree, &error).is_some());
         clear_pool_pre_reconcile_failure(worktree);
+    }
+
+    #[test]
+    fn recycle_ledger_failure_is_not_reported_as_recycled() {
+        // The restore succeeded but the row cannot be returned to `ready`: the
+        // recycle must fail so the caller destroys the sandbox, never report
+        // `Recycled` and strand a restored VM behind a dead `claimed` row.
+        let db = Db::open_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("flake.lock"), b"{}").unwrap();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let lock = crate::provision_gate::flake_lock_hash(repo.path());
+        db.insert_pool_spare("tg-spare-restore", &repo_path, "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("tg-spare-restore", Some("cp-1"), &lock)
+            .unwrap();
+        db.claim_pool_spare(&repo_path, "sprites", "/wt/restore")
+            .unwrap();
+        let disposition = delete_disposition_with(
+            &db,
+            &Config::default(),
+            "sprites",
+            "tg-spare-restore",
+            |_, _, _, _| {
+                // Provider restore succeeded; the subsequent ledger update
+                // fails, so the production delete decision must destroy.
+                false
+            },
+        );
+        assert_eq!(disposition, DeleteRecycle::Destroy { pool_spare: true });
+    }
+
+    #[test]
+    fn undated_provisioning_row_with_free_lease_is_persisted_as_quarantined() {
+        let db = Db::open_memory().unwrap();
+        db.insert_pool_spare("tg-undated-free", "/repo", "sprites")
+            .unwrap();
+        let now = thegn_core::util::now();
+        let mut row = db.pool_spare_by_name("tg-undated-free").unwrap().unwrap();
+        row.created_at = 0;
+        let counts = reconcile_provisioning_row(&db, &row, now, || {
+            LeaseProbe::Free(crate::pool_lease::spare_lease("tg-undated-free").unwrap())
+        });
+        assert!(!counts, "a quarantined row no longer blocks the refill");
+        assert_eq!(
+            db.pool_spare_by_name("tg-undated-free")
+                .unwrap()
+                .unwrap()
+                .state,
+            "quarantined",
+            "the quarantine the warning announces is recorded (visible in doctor)"
+        );
+    }
+
+    #[test]
+    fn undated_provisioning_row_with_busy_lease_is_kept_in_flight() {
+        let db = Db::open_memory().unwrap();
+        db.insert_pool_spare("tg-undated-busy", "/repo", "sprites")
+            .unwrap();
+        let now = thegn_core::util::now();
+        let mut row = db.pool_spare_by_name("tg-undated-busy").unwrap().unwrap();
+        row.created_at = now + 3600;
+        assert!(reconcile_provisioning_row(&db, &row, now, || {
+            LeaseProbe::Busy
+        }));
+        assert!(reconcile_provisioning_row(&db, &row, now, || {
+            LeaseProbe::Error
+        }));
+        assert_eq!(
+            db.pool_spare_by_name("tg-undated-busy")
+                .unwrap()
+                .unwrap()
+                .state,
+            "provisioning"
+        );
     }
 
     #[test]

@@ -87,6 +87,9 @@ explains how settings are layered.
 | Log file         | `$XDG_STATE_HOME/thegn/logs/thegn.log` (`[log] file = true` or `THEGN_LOG` set) |
 | New worktrees    | `~/.thegn/worktrees/<repo>/<label>--<digest>` by default                        |
 
+On Unix, an empty or relative `XDG_CONFIG_HOME` or `XDG_STATE_HOME` is ignored
+and the corresponding default under `$HOME` is used.
+
 By default, worktree panes run in a sandbox. The `standard` profile makes files
 outside the worktree read-only, while your home directory and its credentials
 remain readable, as do `~/.ssh`, cloud credentials and the network, so

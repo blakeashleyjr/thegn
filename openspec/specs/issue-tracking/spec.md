@@ -107,8 +107,8 @@ row, so callers do not treat an incomplete provider response as complete.
 
 Linear issue reads SHALL map blocking relations to the shared `blocked_by`
 field. A Linear issue that is blocked by another issue SHALL include the
-blocker's `linear:<identifier>` ID in both list and detail results. Relations
-of other types SHALL NOT appear as blockers. The provider SHALL follow
+blocker's `linear:<identifier>` ID in list, detail and update results.
+Relations of other types SHALL NOT appear as blockers. The provider SHALL follow
 relation cursors and SHALL fail a read when it cannot establish that the
 blocker connection is complete.
 
@@ -205,3 +205,100 @@ SHALL be resolved to the provider's issue id before the create mutation.
 - **WHEN** a caller requests a label that does not exist in the configured
   Linear account
 - **THEN** creation returns an error before sending the create mutation
+
+
+### Requirement: Router reads validate tracker identity per row and per request
+
+The issue router SHALL validate each returned row's provider/id identity
+individually. A row that fails validation SHALL be dropped with a warning and
+SHALL NOT remove the account's other rows from merged listings or search
+results. A per-account listing used for caching that dropped a row SHALL be
+reported as a partial listing carrying the remaining rows, never as complete.
+If a complete nonempty listing has no rows left after identity validation, the
+router SHALL return an identity error. A genuinely empty complete listing SHALL
+remain a successful empty result.
+
+By-ref reads and updates SHALL refuse a tracker response for any id other than
+the ref's. By-id reads and updates SHALL follow a tracker that answers with a
+renamed key (for example a Linear issue moved to another team) but SHALL
+refuse a response from a provider other than the one the id routed to.
+
+#### Scenario: One malformed row does not blank an account
+
+- **WHEN** an account's complete listing contains one row whose id does not
+  match its provider
+- **THEN** `list` and `search` return the account's other rows
+- **AND** the per-account listing is partial with those rows
+
+#### Scenario: A complete listing contains only invalid rows
+
+- **WHEN** a complete listing contains one or more rows and every row fails
+  identity validation
+- **THEN** the per-account listing returns an identity error rather than an
+  empty successful result
+
+#### Scenario: A complete listing is genuinely empty
+
+- **WHEN** a complete listing contains no rows
+- **THEN** the per-account listing succeeds with an empty result
+
+#### Scenario: A by-id read follows a renamed key
+
+- **WHEN** a by-id read for `github:owner/repo#1` returns `github:owner/repo#2`
+- **THEN** the router returns the renamed issue, while the same response to a
+  by-ref read is refused
+
+#### Scenario: A by-id read crosses providers
+
+- **WHEN** a by-id read routed to the GitHub account returns a Linear issue
+- **THEN** the router refuses the response
+
+### Requirement: Kaneo stored login tokens resolve off the event loop
+
+When a Kaneo account has no configured API key, the backend SHALL fall back to
+the token stored by `thegn kaneo login`. Building an issue router SHALL NOT read
+the token store; the backend SHALL read it on the blocking pool on its first
+request. The stored value SHALL be resolved as a secret reference like
+configured tokens, so a `keyring:` reference reaches the host broker or fails
+closed and is never sent as a literal bearer token.
+
+#### Scenario: Router construction does no token-store I/O
+
+- **WHEN** a router is built for a Kaneo account with no API key
+- **THEN** no token-store read happens until the account's first request, and
+  that read runs off the event-loop thread
+
+#### Scenario: A keyring reference without a broker fails closed
+
+- **WHEN** the stored Kaneo token is a `keyring:` reference and no host
+  resolver is installed
+- **THEN** the backend sends no bearer derived from the reference text
+
+
+#### Scenario: An update result keeps the issue's blockers
+
+- **WHEN** a Linear issue update is verified and the issue has a `blocks`
+  relation
+- **THEN** the returned issue includes that blocker in `blocked_by`
+- **AND** when the blocker read-back fails after the write, the provider
+  reports a partial update with every requested field applied
+
+### Requirement: Linear issue connections and workflow states are read completely
+
+Linear issue reads SHALL follow attachment cursors so `integration_urls`
+includes links past the first attachment page, and SHALL fail a read when
+attachment pagination metadata is missing or a follow-up page cannot be read.
+A status update SHALL request the issue's team workflow states at Linear's page
+maximum and SHALL fail with a clear error, without writing, when Linear reports
+more states than one page holds or omits the pagination metadata.
+
+#### Scenario: A PR link appears on a later attachment page
+
+- **WHEN** a Linear issue has more attachments than the first page holds
+- **THEN** the issue's `integration_urls` include the links from every page
+
+#### Scenario: The team workflow-state catalog is incomplete
+
+- **WHEN** Linear reports another page of the issue's team workflow states
+- **THEN** the status update fails before the write instead of choosing a
+  state from the partial catalog

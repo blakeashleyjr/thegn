@@ -207,7 +207,11 @@ scope, verify connectivity with the new key before de-authorizing the old one,
 and roll back replacement authorization on authorization/verification failure.
 Before any remote mutation, a value-free recovery entry SHALL persist the
 replacement path/fingerprint and planned retiring path; any interrupted or
-incomplete cleanup remains visible and retryable. A later de-authorization
+incomplete cleanup remains visible and retryable; a scope pass that only
+settles an interrupted rotation SHALL report it as recovered, not rotated,
+while other selected scopes may rotate in the same invocation. Retry advice
+SHALL preserve the original account filter and explain that it processes the
+full selection again. A later de-authorization
 failure SHALL re-authorize the old key everywhere before local rollback; if
 that repair is incomplete, the verified replacement stays canonical and the
 retiring key remains recorded as auxiliary recovery custody so no instance is
@@ -218,7 +222,10 @@ staged identity through `sprite-proxy`, bind that proxy resolution to the exact
 provider/account/instance tuple, and disable ControlMaster reuse; legacy records
 missing that context SHALL refuse before mutation. Provider destroy SHALL
 retire the exact provider/account/instance custody record only after remote
-deletion succeeds or is confirmed already absent.
+deletion succeeds or is confirmed already absent. A VPS destroy SHALL refuse
+before any remote request when the ledger record and the configured
+credentials both carry a provider account and the two differ, keeping the
+ledger record and custody: another account's inventory cannot confirm absence.
 
 Custody reads and complete inventory enumeration SHALL distinguish a missing
 record from an unreadable or malformed record. Rotation, revocation, destroy,
@@ -253,6 +260,13 @@ evidence of a potentially live remote authorization.
   instance is provisioned
 - **THEN** it authorizes the DigitalOcean account's key, and rotating or
   retiring that key does not affect instances of other provider accounts
+
+#### Scenario: Destroy under another provider account keeps the record
+
+- **WHEN** a VPS ledger record is stamped with provider account A and destroy
+  runs with credentials for account B
+- **THEN** destroy refuses before sending the DELETE, and the ledger record
+  and SSH custody remain
 
 #### Scenario: Corrupt custody is not treated as absent
 

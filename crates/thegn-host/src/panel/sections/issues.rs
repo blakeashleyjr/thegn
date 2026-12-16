@@ -310,7 +310,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             .saturating_sub(account_width)
             .saturating_sub(project_width)
             .saturating_sub(1) // space
-            .saturating_sub(link_mark.len());
+            .saturating_sub(UnicodeWidthStr::width(link_mark));
         let title = display_clip(&issue.title, budget);
 
         let row = PanelRow::plain(Line::segs(vec![
@@ -418,7 +418,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     );
 
     for (i, issue) in issues.iter().enumerate() {
-        let linked = data.tracker_links.contains(&issue.id);
+        let linked = linked_for_identity(data, issue);
         let selected = i == cursor;
 
         // Line 1: status glyph (⊘ if blocked) + number + title
@@ -599,15 +599,23 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         .iter()
         .enumerate()
         .map(|(i, issue)| {
-            let linked = data.tracker_links.contains(&issue.id);
+            let linked = linked_for_identity(data, issue);
             let sel_mark = if i == cursor { "▶ " } else { "  " };
             let link_mark = if linked { "◈" } else { " " };
             let number = display_clip(&issue.number, 10);
             let account_tag =
                 account_tag(shared.contains(issue.id.as_str()), issue.account.as_deref());
             let account_width = UnicodeWidthStr::width(account_tag.as_str());
-            let num_w = UnicodeWidthStr::width(number.as_str()) + account_width + 1;
-            let title_w = list_w.saturating_sub(2 + num_w + 1 + 1);
+            let status_width =
+                unicode_width::UnicodeWidthChar::width(issue.status.glyph()).unwrap_or(1);
+            let fixed_width = UnicodeWidthStr::width(sel_mark)
+                + status_width
+                + 1 // space after status
+                + UnicodeWidthStr::width(number.as_str())
+                + account_width
+                + 1 // space before title
+                + UnicodeWidthStr::width(" ◈");
+            let title_w = list_w.saturating_sub(fixed_width);
             (
                 vec![
                     seg(if i == cursor { t() } else { g() }, sel_mark.to_string()),
@@ -905,7 +913,20 @@ fn linked_for_identity(data: &crate::panel::PanelData, issue: &Issue) -> bool {
     data.tracker_link_metadata
         .iter()
         .any(|(path, id, stored, _)| {
-            path == &data.tracker_link_worktree && id == &issue.id && stored == &identity
+            if path != &data.tracker_link_worktree || id != &issue.id {
+                return false;
+            }
+            match (stored, identity.as_ref()) {
+                (Some(stored), Some(identity)) => stored == identity,
+                (None, _) => {
+                    data.tracker_issues
+                        .iter()
+                        .filter(|candidate| candidate.id == issue.id)
+                        .count()
+                        == 1
+                }
+                (Some(_), None) => false,
+            }
         })
 }
 
@@ -1774,5 +1795,180 @@ mod tests {
         assert!(text.contains("scope [team THE] · T switches"), "{text}");
         assert!(text.contains("THE-1"), "{text}");
         assert!(!text.contains("AGE-1"), "{text}");
+    }
+
+    #[test]
+    fn half_and_full_link_marks_follow_the_linked_account() {
+        let mut home = issue("linear:AGE-67", IssuePriority::High, IssueStatus::Todo, "");
+        home.number = "AGE-67".into();
+        home.provider = "linear".into();
+        home.account = Some("home".into());
+        let mut work = home.clone();
+        work.account = Some("work".into());
+        work.title = "x".repeat(32);
+        let mut panel = panel_with(vec![home, work.clone()]);
+        // The id-only link list names the issue; only the work account's
+        // identity is actually linked to this worktree.
+        panel.tracker_links = vec!["linear:AGE-67".into()];
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![(
+            "/repo".into(),
+            work.id.clone(),
+            thegn_core::issue::IssueRef::of(&work),
+            1,
+        )];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+        for (width, cols) in [
+            (crate::layout::PanelWidth::Normal, 60),
+            (crate::layout::PanelWidth::Half, 75),
+            (crate::layout::PanelWidth::Full, 150),
+        ] {
+            let ui = crate::panel::PanelUi {
+                open: Section::Issues,
+                width,
+                cursor: 1,
+                ..Default::default()
+            };
+            let text = rendered_text(&content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 24,
+            }));
+            let row = |account: &str| {
+                text.lines()
+                    .find(|line| line.contains(account))
+                    .unwrap_or_else(|| panic!("{account} row missing at {width:?}: {text}"))
+                    .to_string()
+            };
+            let work_row = row("(work)");
+            assert!(work_row.contains('◈'), "{width:?}: {text}");
+            assert!(!row("(home)").contains('◈'), "{width:?}: {text}");
+            if width == crate::layout::PanelWidth::Full {
+                let marker = work_row.find('◈').expect("linked marker in left list row");
+                assert_eq!(
+                    UnicodeWidthStr::width(&work_row[..marker + '◈'.len_utf8()]),
+                    50
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_unscoped_link_marks_a_unique_issue_at_every_width() {
+        let mut linked = issue("linear:AGE-67", IssuePriority::High, IssueStatus::Todo, "");
+        linked.number = "AGE-67".into();
+        linked.provider = "linear".into();
+        linked.account = Some("work".into());
+        let mut panel = panel_with(vec![linked.clone()]);
+        panel.tracker_links = vec![linked.id.clone()];
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![("/repo".into(), linked.id.clone(), None, 1)];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+
+        for (width, cols) in [
+            (crate::layout::PanelWidth::Normal, 60),
+            (crate::layout::PanelWidth::Half, 75),
+            (crate::layout::PanelWidth::Full, 150),
+        ] {
+            let ui = crate::panel::PanelUi {
+                open: Section::Issues,
+                width,
+                ..Default::default()
+            };
+            let text = rendered_text(&content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 24,
+            }));
+            let row = text
+                .lines()
+                .find(|line| line.contains("AGE-67"))
+                .unwrap_or_else(|| panic!("AGE-67 row missing at {width:?}: {text}"));
+            assert!(row.contains('◈'), "{width:?}: {row}");
+        }
+    }
+
+    #[test]
+    fn legacy_unscoped_link_does_not_choose_between_accounts() {
+        let mut home = issue("linear:AGE-67", IssuePriority::High, IssueStatus::Todo, "");
+        home.number = "AGE-67".into();
+        home.provider = "linear".into();
+        home.account = Some("home".into());
+        let mut work = home.clone();
+        work.account = Some("work".into());
+        let mut panel = panel_with(vec![home, work]);
+        panel.tracker_links = vec!["linear:AGE-67".into()];
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![("/repo".into(), "linear:AGE-67".into(), None, 1)];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+
+        for (width, cols) in [
+            (crate::layout::PanelWidth::Normal, 60),
+            (crate::layout::PanelWidth::Half, 75),
+            (crate::layout::PanelWidth::Full, 150),
+        ] {
+            let ui = crate::panel::PanelUi {
+                open: Section::Issues,
+                width,
+                ..Default::default()
+            };
+            let text = rendered_text(&content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 24,
+            }));
+            let issue_rows: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("AGE-67"))
+                .collect();
+            assert_eq!(issue_rows.len(), 2, "{width:?}: {text}");
+            assert!(
+                issue_rows.iter().all(|row| !row.contains('◈')),
+                "{width:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_view_title_budget_counts_link_mark_columns_not_bytes() {
+        let mut linked = issue("ENG-1", IssuePriority::High, IssueStatus::Todo, "");
+        linked.title = "abcdefghij".into();
+        let mut panel = panel_with(vec![linked.clone()]);
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![("/repo".into(), linked.id.clone(), None, 1)];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Issues,
+            ..Default::default()
+        };
+        // glyph + space + "◈ " (2 columns) + "ENG-1" + space + 10-column title.
+        let cols = 1 + 1 + 2 + 5 + 1 + 10;
+        let text = rendered_text(&content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        }));
+        let row = text
+            .lines()
+            .find(|line| line.contains("ENG-1"))
+            .expect("issue row");
+        assert!(row.contains("◈ ENG-1 abcdefghij"), "{row:?}");
+        assert!(UnicodeWidthStr::width(row) <= cols, "{row:?}");
     }
 }

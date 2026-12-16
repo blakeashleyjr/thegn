@@ -63,6 +63,9 @@ and a dot marks a day with events.
 | `r`                            | re-fetch the visible month                         |
 | `Esc` `q`                      | close                                              |
 
+With the agenda focused, `j` `k` walk the day's events instead. Moving to a day
+with no events hands focus back to the grid, so `j` `k` move by week again.
+
 Month arithmetic is instant — the grid never waits on anything, so you can page
 through a year as fast as you can hold a key. If you land on a month whose
 events aren't cached yet, the grid appears immediately and the dots and agenda

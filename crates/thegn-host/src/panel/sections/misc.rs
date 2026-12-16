@@ -92,7 +92,11 @@ pub(super) fn files(ctx: &SectionCtx) -> Vec<PanelRow> {
     // Hit indices count every visible row (dirs AND files are actionable).
     // Dirs toggle collapse; files open in bat.
     for (fi, (_, e)) in visible.iter().enumerate() {
-        let indent = 2 * e.depth as usize;
+        // Saturated tree depths must not push the actionable label off-screen.
+        // Leave room for the directory chevron and at least one label cell.
+        let indent = (2 * e.depth as usize)
+            .min(16)
+            .min(ctx.cols.saturating_sub(4));
         let line = if e.is_dir {
             let collapsed = ctx.ui.files_collapsed.contains(&e.path);
             let chevron = if collapsed { "▸ " } else { "▾ " };
@@ -482,7 +486,13 @@ fn share_full(ctx: &SectionCtx) -> Vec<PanelRow> {
             }
         }
         None if s.failed => {
-            let err = s.error.as_deref().unwrap_or("failed");
+            // Same fallback as the Normal row: an empty captured error must
+            // still say "failed" rather than leave the detail blank.
+            let err = s
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .unwrap_or("failed");
             for chunk in wrap_text(err, detail_w) {
                 detail.push(vec![seg(hue(Hue::Red), chunk)]);
             }
@@ -706,11 +716,11 @@ pub(super) fn tests(ctx: &SectionCtx) -> Vec<PanelRow> {
             rows.push(PanelRow::plain(Line::segs(bar)));
             if !t.failures.is_empty() {
                 rows.push(PanelRow::blank());
-                for (i, (name, at)) in t.failures.iter().enumerate() {
+                for (i, (name, _, display)) in t.failures.iter().enumerate() {
                     rows.push(
                         PanelRow::plain(Line::split(
                             vec![seg(hue(Hue::Red), "✗ "), seg(d(), name.clone())],
-                            vec![seg(g(), at.clone())],
+                            vec![seg(g(), display.clone())],
                         ))
                         .with_hit(PanelHit::Row(Section::Tests, i)),
                     );
@@ -899,7 +909,11 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
                         TestState::Unknown => ("·", g2()),
                     };
                     let indent = if node.depth > 0 { 2 } else { 0 };
-                    let name_w = list_w.saturating_sub(indent + glyph.len() + 1);
+                    // Measure the glyph in terminal cells, not UTF-8 bytes:
+                    // `✓` is 3 bytes but 1 cell, so a byte count clipped every
+                    // label two columns early.
+                    let glyph_w = thegn_core::ui_text::text_cells(glyph);
+                    let name_w = list_w.saturating_sub(indent + glyph_w + 1);
                     let label = display_cell(&node.label);
                     let label = crate::seg::clip_end(&label, name_w);
                     let mut segs = Vec::new();
@@ -916,22 +930,14 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
         .collect();
 
     // Build right column: detail for the cursor's node.
-    let detail_rows: Vec<Vec<crate::seg::Seg>> = if let Some(node) = ts.selected_node() {
+    let selected_idx = visible.get(ts.cursor).copied();
+    let detail_rows: Vec<Vec<crate::seg::Seg>> = if let Some(node_idx) = selected_idx
+        && let Some(node) = ts.nodes.get(node_idx)
+    {
         let mut d_rows: Vec<Vec<crate::seg::Seg>> = Vec::new();
         match node.kind {
             TestNodeKind::Group => {
-                let group_tests: Vec<&crate::testkit::model::TestNode> = ts
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        n.kind == TestNodeKind::Test
-                            && crate::testkit::model::test_name_of(&n.id) != n.label
-                            || {
-                                // simple: check group prefix
-                                n.kind != TestNodeKind::Group && n.id.starts_with(&node.label)
-                            }
-                    })
-                    .collect();
+                let group_tests = group_members(&ts.nodes, node_idx);
                 let p = group_tests
                     .iter()
                     .filter(|n| n.state == TestState::Pass)
@@ -1016,6 +1022,23 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("↵", "open"),
     ]));
     rows
+}
+
+/// The tests listed under the group header at `group_idx`: every following
+/// non-group node up to the next group header. This is exactly the set the
+/// tree shows beneath the header, so the group's `✓`/`✗` counts can never
+/// include another group's tests (the old id-prefix/name predicate matched
+/// nearly every test in the suite, and `foo` also matched `foobar::*`).
+fn group_members(
+    nodes: &[crate::testkit::model::TestNode],
+    group_idx: usize,
+) -> Vec<&crate::testkit::model::TestNode> {
+    use crate::testkit::model::TestNodeKind;
+    nodes
+        .iter()
+        .skip(group_idx.saturating_add(1))
+        .take_while(|n| n.kind != TestNodeKind::Group)
+        .collect()
 }
 
 // ---- sandbox ----------------------------------------------------------------
@@ -1783,6 +1806,97 @@ mod tests {
         assert!(!rendered.chars().any(char::is_control));
     }
 
+    #[test]
+    fn share_full_failed_with_empty_error_still_says_failed() {
+        let rendered = render_share(
+            PanelWidth::Full,
+            crate::share::ShareView {
+                port: 3000,
+                failed: true,
+                error: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        assert!(rendered.contains("failed"), "{rendered}");
+    }
+
+    fn test_node(
+        id: &str,
+        kind: crate::testkit::model::TestNodeKind,
+        state: crate::testkit::model::TestState,
+    ) -> crate::testkit::model::TestNode {
+        crate::testkit::model::TestNode {
+            id: id.into(),
+            label: id.into(),
+            depth: usize::from(kind != crate::testkit::model::TestNodeKind::Group),
+            kind,
+            state,
+            location: None,
+            message: None,
+            placeholder: false,
+        }
+    }
+
+    fn render_tests_full(ui: &PanelUi, cols: usize) -> String {
+        let model = FrameModel::default();
+        let ctx = SectionCtx {
+            model: &model,
+            ui,
+            cols,
+            rows: 40,
+        };
+        text(&tests_full_tree(&ctx))
+    }
+
+    #[test]
+    fn tests_full_group_detail_counts_only_its_own_members() {
+        use crate::testkit::model::{TestNodeKind as K, TestState as S};
+        let mut ui = PanelUi {
+            open: Section::Tests,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        ui.tests.nodes = vec![
+            test_node("foo", K::Group, S::Unknown),
+            test_node("foo::a", K::Test, S::Pass),
+            test_node("foobar", K::Group, S::Unknown),
+            test_node("foobar::b", K::Test, S::Fail),
+            test_node("foobar::c", K::Test, S::Fail),
+            test_node("zeta", K::Group, S::Unknown),
+            test_node("zeta::d", K::Test, S::Pass),
+            test_node("zeta::e", K::Test, S::Pass),
+        ];
+        ui.tests.cursor = 0;
+        let rendered = render_tests_full(&ui, 120);
+        assert!(rendered.contains("✓ 1"), "{rendered}");
+        assert!(rendered.contains("✗ 0"), "{rendered}");
+
+        ui.tests.cursor = 2;
+        let rendered = render_tests_full(&ui, 120);
+        assert!(rendered.contains("✓ 0"), "{rendered}");
+        assert!(rendered.contains("✗ 2"), "{rendered}");
+    }
+
+    #[test]
+    fn tests_full_label_clip_measures_the_glyph_in_cells() {
+        use crate::testkit::model::{TestNodeKind as K, TestState as S};
+        let mut ui = PanelUi {
+            open: Section::Tests,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        // cols 48 ⇒ list column 24; depth-1 indent 2 + `✓` 1 cell + space 1
+        // leaves exactly 20 cells for the label.
+        let label = "abcdefghijklmnopqrst";
+        assert_eq!(label.len(), 20);
+        ui.tests.nodes = vec![
+            test_node("g", K::Group, S::Unknown),
+            test_node(label, K::Test, S::Pass),
+        ];
+        let rendered = render_tests_full(&ui, 48);
+        assert!(rendered.contains(label), "{rendered}");
+    }
+
     fn files_model(load: crate::panel::gitui::DocLoad) -> FrameModel {
         let mut model = FrameModel::default();
         model.panel.files_load = load;
@@ -1831,6 +1945,30 @@ mod tests {
         assert!(rendered.contains("a.rs"));
         assert!(rows[0].hit.is_none(), "note row has no hit");
         assert_eq!(files_len(&ctx), ready_len);
+    }
+
+    #[test]
+    fn deeply_nested_file_keeps_its_label_visible_in_files_render() {
+        let mut model = files_model(crate::panel::gitui::DocLoad::Ready);
+        model.panel.file_tree = vec![crate::panel::FileEntry {
+            path: format!("{}/leaf.rs", vec!["d"; 256].join("/")),
+            name: "leaf.rs".into(),
+            depth: u8::MAX,
+            is_dir: false,
+        }];
+        let ui = PanelUi {
+            open: Section::Files,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 20,
+        };
+
+        let rendered = text(&files(&ctx));
+        assert!(rendered.contains("leaf.rs"), "deep file label was clipped: {rendered}");
     }
 
     #[test]

@@ -150,7 +150,10 @@ The findings behind these choices are recorded in the
 [usage source review](https://github.com/blakeashleyjr/thegn/blob/main/docs/usage-source-review.md).
 
 `[usage] hidden` is a list of account labels or credential-home paths excluded
-from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
+from the overlay and statusbar badge. It defaults to `[]`. Path entries may
+start with `~`; existing paths are resolved through symlinks before comparison,
+and paths that cannot be resolved are compared after dropping trailing slashes
+and `.`/`..` segments. Press `t` in the
 overlay to reveal or hide those accounts for the current session without
 changing the saved list.
 
@@ -174,9 +177,14 @@ one entry per account, window, alert level and reset period; repeats update its
 message in place without changing its read state. Dismissing or deleting a row
 stays in effect until the window resets or usage retreats below the clear line,
 which re-arms the alert even when clear notifications are disabled. A one-poll
-gap in reset metadata preserves the last known period. `repeat_secs` controls
-in-app toast reminders; inbox repeats still update the existing row. The other
-knobs are the same ones `[stats.alerts]` uses and mean the same things:
+gap or correction in reset metadata preserves the active alert until the normal
+clear margin and sustain rules are met. A reset immediately clears the alert
+only when the previous reset deadline has elapsed and the provider reports a
+later period below every alert threshold; that clear re-arms claims for the
+ended period while preserving claims already recorded for the new period.
+`repeat_secs` controls in-app toast reminders; inbox repeats still update the
+existing row. The other knobs are the same ones `[stats.alerts]` uses and mean
+the same things:
 
 - `sustain_secs` — how long a crossing must persist before it fires.
 - `repeat_secs` — how often a standing alert reminds you. `0` never repeats.
@@ -212,8 +220,8 @@ locally available usage sources and does not send saved credentials to
 provider endpoints. Providers whose usage is only available from a live
 endpoint are reported as unavailable.
 
-`--tokens` appends the host-wide token totals, with `(floor: N transcripts
-skipped)` when the transcript cap was hit and the totals are a lower bound.
+`--tokens` appends the host-wide token totals, with `(floor: N incomplete
+transcripts)` when transcript data was omitted and the totals are a lower bound.
 `--json` emits one document with `generated_ms`, `enabled`, `accounts[]`
 (`provider`, `account`, `plan`, `state`, `note`, `email`, `org`, `home`,
 `windows[]` of `label` / `used_pct` / `resets_at`) and `tokens`. With
@@ -473,6 +481,6 @@ A Lead token is confined whatever its scopes. In short:
 The full list is in [[sandboxing]].
 
 To debug the wiring, `thegn mcp wire --lead` writes `mcp.json` and prints its
-path without starting anything. Because it mints a new token, a Lead that is
-already running must be reopened. `thegn mcp wire --lead --remove` deletes the
-file and revokes every Lead token.
+path without starting anything. It rotates only the bare `lead` pairing;
+already-running tab Leads keep working. `thegn mcp wire --lead --remove` deletes
+the file and revokes every Lead token.

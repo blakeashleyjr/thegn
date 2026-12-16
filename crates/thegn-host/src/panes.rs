@@ -21,6 +21,9 @@ type TestDaemonSpawnRecord = (Vec<String>, Vec<(String, String)>);
 /// forces an account-read refusal for it with `(reason, plain_shell_argv)`.
 #[cfg(test)]
 type TestAccountRefusal = Box<dyn FnMut(u32) -> Option<(String, Vec<String>)>>;
+#[cfg(test)]
+type TestArgvSpawn =
+    Box<dyn FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>>;
 
 /// The shell argv used for new panes. Non-login interactive shells are the
 /// default because login startup files are expensive and can trigger user
@@ -1123,6 +1126,8 @@ pub(crate) struct Panes {
     /// Test-only account-read refusal per leaf (see `TestAccountRefusal`).
     #[cfg(test)]
     test_account_refusal: Option<TestAccountRefusal>,
+    #[cfg(test)]
+    test_argv_spawn: Option<TestArgvSpawn>,
     /// Spawn-progress trackers (THE-213) for panes waiting for their first
     /// shell prompt, keyed by pane id. Created at the materialize fork from
     /// a pending leaf tracker; retired by the drain on the pane's first
@@ -1140,6 +1145,22 @@ enum NativeRestoreAction {
     UseNative(Box<crate::agent::NativeShell>),
     OpenPlainShell(String),
     ProviderFallback,
+}
+
+/// The persisted session a native provider-exec pane may reattach: only one
+/// recorded by the same provider in the same sandbox. A `daemon` session (the
+/// leaf ran through the pane daemon last time) or one from a replaced sandbox
+/// names nothing on this exec API, so the leaf opens fresh instead.
+fn native_reattach_session(
+    persisted: Option<&crate::session::ProviderSession>,
+    provider_name: &str,
+    sandbox_id: &str,
+) -> Option<String> {
+    persisted
+        .filter(|s| {
+            s.provider.trim().eq_ignore_ascii_case(provider_name.trim()) && s.id == sandbox_id
+        })
+        .map(|s| s.session.clone())
 }
 
 fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestoreAction {
@@ -1202,6 +1223,8 @@ impl Panes {
             test_daemon_spawn_log: Vec::new(),
             #[cfg(test)]
             test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1263,6 +1286,8 @@ impl Panes {
             test_daemon_spawn_log: Vec::new(),
             #[cfg(test)]
             test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1333,6 +1358,15 @@ impl Panes {
         refusal: impl FnMut(u32) -> Option<(String, Vec<String>)> + 'static,
     ) {
         self.test_account_refusal = Some(Box::new(refusal));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_argv_spawn(
+        &mut self,
+        effect: impl FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>
+        + 'static,
+    ) {
+        self.test_argv_spawn = Some(Box::new(effect));
     }
 
     /// Attach a fresh recording ring to a just-spawned pane when replay is on.
@@ -1414,6 +1448,13 @@ impl Panes {
                 )
             },
         );
+        #[cfg(test)]
+        if let Some(mut spawn) = self.test_argv_spawn.take() {
+            let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
+            let result = spawn(self, argv, cwd, center);
+            self.test_argv_spawn = Some(spawn);
+            return result;
+        }
         let (argv, env, _admission) = admit_scrubbed_open(argv, env, root)?;
         if self.daemon_cfg.is_some() {
             if let Some(request_id) = self.active_request_id {
@@ -1723,7 +1764,10 @@ impl Panes {
     /// Release per-pane bookkeeping when an explicit close or process exit
     /// removes the pane from the live table.
     pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
-        self.spawn_times.remove(&id);
+        self.forget_spawn_time(id);
+        // A pane closed before its first output never reaches
+        // `record_first_output_proxy`, so its readiness stamp is retired here.
+        self.launch_started_at.remove(&id);
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);
@@ -1770,6 +1814,7 @@ impl Panes {
             }
         }
         self.table.remove(&id);
+        self.forget_pane_metadata(id);
     }
 
     /// Undo a materialize batch that did not complete (THE-2004): detach the
@@ -1786,6 +1831,7 @@ impl Panes {
         }
         for id in kill {
             self.table.remove(&id);
+            self.forget_pane_metadata(id);
         }
     }
 
@@ -2132,7 +2178,11 @@ impl Panes {
                 NativeRestoreAction::ProviderFallback => None,
             };
             if let Some((n, program)) = native {
-                let session = tab.pane_sessions.get(old).map(|s| s.session.clone());
+                let session = native_reattach_session(
+                    tab.pane_sessions.get(old),
+                    &n.provider_name,
+                    &n.sandbox_id,
+                );
                 let reattach = session.is_some();
                 match self.spawn_for_leaf(*old, |panes| {
                     panes.spawn_native_shell(n, session, program, center)
@@ -2273,10 +2323,18 @@ impl Panes {
         let old_focus = tab.focused_pane;
         tab.center
             .remap(&mut |old| map.get(&old).copied().unwrap_or(old));
-        tab.remap_focus_history(&mut |old| map.get(&old).copied());
-        let next = map
-            .get(&old_focus)
-            .copied()
+        // Leaves this batch did not spawn (already live, or skipped) keep
+        // their ids: focus and focus history on them must survive, or a
+        // partial materialize (a split, a retry) yanks focus to the first
+        // leaf and forgets where focus should return on close.
+        let tree: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
+        let keep = |old: u32| {
+            map.get(&old)
+                .copied()
+                .or_else(|| tree.contains(&old).then_some(old))
+        };
+        tab.remap_focus_history(&mut |old| keep(old));
+        let next = keep(old_focus)
             .or_else(|| tab.center.pane_ids().first().copied())
             .unwrap_or(0);
         tab.focus_pane(next);
@@ -2894,6 +2952,22 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_pane_before_first_output_clears_launch_timestamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+
+        assert!(
+            !panes.launch_started_at.contains_key(&7),
+            "reaping a pane before its first output must clear its timing entry"
+        );
+    }
+
+    #[test]
     fn closing_a_tab_retires_and_rekeys_pending_trackers_by_full_key() {
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let mut panes = Panes::new(tx);
@@ -3257,11 +3331,119 @@ mod tests {
             0,
             "the first leaf's pane is rolled back after a partial batch"
         );
+        // Its spawn bookkeeping goes with it: a stale spawn time would make
+        // the crash debounce age a pane that no longer exists.
+        assert!(
+            panes.pane_age(first).is_none(),
+            "a rolled-back pane keeps no spawn time"
+        );
+        assert!(panes.launch_started_at.is_empty());
         // Dropping it starts the detached terminate-and-reap; every in-flight
         // reaper settling proves the first leaf's child was reaped, not leaked.
         assert!(
             crate::pane_pty::drain_detached_reapers(std::time::Duration::from_secs(5)),
             "the rolled-back pane's child must be terminated and reaped"
+        );
+    }
+
+    #[test]
+    fn native_reattach_only_uses_a_session_from_the_same_provider_and_sandbox() {
+        let session = |provider: &str, id: &str| crate::session::ProviderSession {
+            provider: provider.into(),
+            id: id.into(),
+            session: "sess-1".into(),
+        };
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string())
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("Sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string()),
+            "provider identity matches the factory's case-insensitive normalization"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("daemon", "sb-1")), "sprites", "sb-1"),
+            None,
+            "a pane-daemon session is not a provider exec session"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-old")), "sprites", "sb-1"),
+            None,
+            "a session from a replaced sandbox cannot be reattached"
+        );
+        assert_eq!(native_reattach_session(None, "sprites", "sb-1"), None);
+    }
+
+    #[test]
+    fn closing_a_pane_before_first_output_forgets_its_launch_stamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+        assert!(
+            panes.launch_started_at.is_empty(),
+            "an explicit close must not leak the readiness stamp"
+        );
+    }
+
+    #[test]
+    fn detaching_a_pane_forgets_its_spawn_metadata() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.spawn_times.insert(7, std::time::Instant::now());
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+
+        panes.detach_pane(7);
+
+        assert!(!panes.table.contains_key(&7));
+        assert!(panes.pane_age(7).is_none());
+        assert!(!panes.launch_started_at.contains_key(&7));
+    }
+
+    #[test]
+    fn partial_materialize_keeps_focus_and_history_on_live_leaves() {
+        // The middle leaf is missing; the first and last leaves are already
+        // live. Materialization must preserve the previously focused live leaf
+        // in history so closing the current focus returns to it.
+        let _state = crate::testenv::IsolatedState::new();
+        let mut session = one_tab_session();
+        let path = session.worktrees[0].path.clone();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let first = tab.center.pane_ids()[0];
+        let second = first + 1000;
+        let third = first + 2000;
+        assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        assert!(tab.center.split(second, crate::center::Dir::Row, third));
+        tab.focus_history.clear();
+        tab.focus_pane(third);
+        tab.focus_pane(first);
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(first);
+        panes.insert_test_pane(third);
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(second, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .expect("materialize the missing leaf");
+
+        assert!(panes.table.contains_key(&second));
+        assert_eq!(tab.focused_pane, first, "focus stays on the live leaf");
+
+        assert!(
+            tab.remove_pane_and_refocus(first),
+            "close focused first leaf"
+        );
+        assert_eq!(tab.focused_pane, third, "focus returns to prior live leaf");
+        assert_ne!(
+            tab.focused_pane, first,
+            "return target is not first tree leaf"
         );
     }
 
@@ -3848,7 +4030,11 @@ mod tests {
     fn tool_drawer_argv_runs_configured_command_inside_shell() {
         let argv = tool_drawer_argv("${EDITOR:-vi} .");
         assert_eq!(argv[1], "-lc");
-        assert_eq!(argv[2], "exec ${EDITOR:-vi} .");
+        // A parameter expansion as the command word is not provably a simple
+        // external command, so it keeps the shell rather than `exec`.
+        assert_eq!(argv[2], "${EDITOR:-vi} .");
+        let argv = tool_drawer_argv("lazygit");
+        assert_eq!(argv[2], "exec lazygit");
     }
 
     #[test]

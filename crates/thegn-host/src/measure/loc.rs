@@ -101,12 +101,8 @@ pub(crate) fn spawn_scan_with_generation(
     // open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
     let active = super::active_key(active.as_deref());
-    let (trigger, watch_path) = select_trigger(
-        watch,
-        active.as_deref(),
-        &super::LOC_GATE,
-        &WATCH_PENDING,
-    );
+    let (trigger, watch_path) =
+        select_trigger(watch, active.as_deref(), &super::LOC_GATE, &WATCH_PENDING);
     if !super::LOC_GATE.admit(now, fp, trigger) {
         return;
     }
@@ -222,24 +218,17 @@ pub(crate) fn spawn_scan_with_generation(
             walked += 1;
             // loc_scan owns the repository boundary rule: a gitlink's checked
             // out source is not part of the superproject's LOC total.
-            if apply_scan_result(
-                &db,
-                path_s,
-                crate::loc_scan::scan(path),
-                generation.as_ref(),
-            ) {
+            let (did_count, still_current) =
+                handle_walk_result(&db, path_s, is_active, now, generation.as_ref(), || {
+                    crate::loc_scan::scan(path)
+                });
+            if did_count {
                 counted += 1;
             }
-            if is_active {
-                ACTIVE_COUNTED
-                    .get_or_init(|| Mutex::new(HashMap::new()))
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(path_s.clone(), now);
-            } else {
-                // Also covers an incomplete or empty walk: it is retried on
-                // the next window's examination, not on every pump.
-                remember_examined(path_s, now);
+            if !still_current {
+                // A newer schedule superseded this round mid-walk and the
+                // result was discarded: the newer round owns this row.
+                return;
             }
             processed.insert(path_s.as_str());
         }
@@ -311,6 +300,46 @@ fn examined() -> std::sync::MutexGuard<'static, HashMap<String, i64>> {
 
 fn remember_examined(path: &str, at: i64) {
     examined().insert(path.to_owned(), at);
+}
+
+/// Note a finished walk in the process memos so later rounds and the watch
+/// pre-gate treat the row as fresh. Refused (`false`) once `generation` is
+/// stale: `apply_scan_result` discarded that walk's result, so recording it
+/// would hide a never-written row from the superseding round for a whole TTL.
+fn record_walk(
+    path: &str,
+    is_active: bool,
+    now: i64,
+    generation: Option<&crate::hydrate_schedule::ScheduleFence>,
+) -> bool {
+    if !crate::hydrate_schedule::generation_is_current(generation) {
+        return false;
+    }
+    if is_active {
+        ACTIVE_COUNTED
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_owned(), now);
+    } else {
+        // Also covers an incomplete or empty walk: it is retried on the next
+        // window's examination, not on every pump.
+        remember_examined(path, now);
+    }
+    true
+}
+
+fn handle_walk_result(
+    db: &Db,
+    path: &str,
+    is_active: bool,
+    now: i64,
+    generation: Option<&crate::hydrate_schedule::ScheduleFence>,
+    walk: impl FnOnce() -> crate::loc_scan::ScanOutcome,
+) -> (bool, bool) {
+    let did_count = apply_scan_result(db, path, walk(), generation);
+    let still_current = record_walk(path, is_active, now, generation);
+    (did_count, still_current)
 }
 
 /// Non-active rows take `max(db stamp, examined)`; the active row keeps its DB
@@ -435,7 +464,10 @@ fn expire_watched(
     if window_secs == 0 || watch_path.is_none() {
         return;
     }
-    for t in targets.iter_mut().filter(|t| Some(t.path.as_str()) == watch_path) {
+    for t in targets
+        .iter_mut()
+        .filter(|t| Some(t.path.as_str()) == watch_path)
+    {
         if t.measured_at
             .is_some_and(|at| !thegn_core::time_policy::is_fresh(now, Some(at), window_secs))
         {
@@ -528,15 +560,18 @@ mod tests {
         let shape = scan_sched::lane_shape(targets.len(), &params);
         let plan = scan_sched::plan_round(&targets, NOW, &shape, trigger);
         assert_eq!(plan.due, ["/wt/a"]);
-        assert!(needs_walk(Some(NOW), path.as_deref() == Some("/wt/a"), || true));
+        assert!(needs_walk(
+            Some(NOW),
+            path.as_deref() == Some("/wt/a"),
+            || true
+        ));
     }
 
     #[test]
     fn early_watch_retry_keeps_original_worktree_through_debounce_and_switch() {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
-        let mut memo: HashMap<String, i64> =
-            [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
+        let mut memo: HashMap<String, i64> = [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
         let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
         restore_refused_trigger(
             trigger,
@@ -577,7 +612,10 @@ mod tests {
             path.as_deref(),
         );
 
-        assert_eq!(select_trigger(false, None, &gate, &pending).0, RoundTrigger::Kick);
+        assert_eq!(
+            select_trigger(false, None, &gate, &pending).0,
+            RoundTrigger::Kick
+        );
     }
 
     fn targets() -> Vec<ScanTarget> {
@@ -709,6 +747,82 @@ mod tests {
         let mut other = cfg.clone();
         other.max_scan_per_round = 3;
         assert_ne!(loc_fingerprint(&cfg), loc_fingerprint(&other));
+    }
+
+    /// Regression: when the schedule changes during the production walk path,
+    /// neither the discarded result nor its process memos can make the next
+    /// round treat the background row as warm or close the active watch gate.
+    #[test]
+    fn generation_change_during_walk_keeps_rows_cold_and_watchable() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        let generation = Arc::new(AtomicU64::new(1));
+        let fence = (Arc::clone(&generation), 1);
+        let db = Db::open_memory().unwrap();
+        let bg = "/wt/hunt-107-superseded-bg";
+        let outcome =
+            crate::loc_scan::ScanOutcome::Complete(Some(thegn_core::loc::LocReport::total_only(8)));
+        let (_, still_current) = handle_walk_result(&db, bg, false, NOW, Some(&fence), || {
+            generation.store(2, std::sync::atomic::Ordering::Release);
+            outcome
+        });
+        assert!(!still_current, "a superseded walk must be discarded");
+        assert!(db.get_loc_cache_entry(bg).unwrap().is_none());
+        assert!(!examined().contains_key(bg), "discarded walk must stay due");
+        assert!(needs_walk(None, false, || unreachable!(
+            "a cold row does not probe"
+        )));
+
+        let active = "/wt/hunt-107-superseded-active";
+        let active_generation = Arc::new(AtomicU64::new(1));
+        let active_fence = (Arc::clone(&active_generation), 1);
+        let (_, active_current) =
+            handle_walk_result(&db, active, true, NOW, Some(&active_fence), || {
+                active_generation.store(2, std::sync::atomic::Ordering::Release);
+                crate::loc_scan::ScanOutcome::Complete(Some(
+                    thegn_core::loc::LocReport::total_only(9),
+                ))
+            });
+        assert!(!active_current, "active result is superseded too");
+        let memo = ACTIVE_COUNTED
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !watch_recently_counted(&memo, active, NOW, 60),
+            "the watch pre-gate must not skip a discarded active count"
+        );
+
+        assert!(record_walk(bg, false, NOW, None));
+        assert_eq!(examined().get(bg).copied(), Some(NOW));
+    }
+
+    #[test]
+    fn loc_orphan_sweep_preserves_rows_when_registry_iteration_fails() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("loc-row-error.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_loc_cache("/wt/a", 10, r#"{"total_code":10}"#)
+            .unwrap();
+        db.put_loc_cache("/wt/gone", 10, r#"{"total_code":10}"#)
+            .unwrap();
+        drop(db);
+
+        let sql = rusqlite::Connection::open(&db_path).unwrap();
+        sql.execute("UPDATE workspaces SET repo_path=NULL", [])
+            .unwrap();
+        drop(sql);
+
+        let db = Db::open_at(&db_path).unwrap();
+        assert_eq!(sweep_orphans(&db), 0);
+        assert!(db.get_loc_cache_entry("/wt/a").unwrap().is_some());
+        assert!(db.get_loc_cache_entry("/wt/gone").unwrap().is_some());
     }
 
     #[test]

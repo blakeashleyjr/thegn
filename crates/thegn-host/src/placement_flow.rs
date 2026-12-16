@@ -384,7 +384,14 @@ fn record_event(db: &Db, worktree: &str, decision_tag: &str, chosen: &str, trace
     });
 }
 
-/// Reserve `worktree` on `host` (mode per the decision). `true` on success.
+/// Reserve `worktree` on `host` (mode per the decision). Returns the host the
+/// worktree's live tenancy is on afterwards, or `None` when the reservation was
+/// refused.
+///
+/// That host is NOT always `host`: when a concurrent placer already reserved
+/// this worktree, the guarded insert reports `AlreadyPlaced` with the host it
+/// chose, and the caller must bind to that one — binding to `host` instead
+/// would run the sandbox on a machine the ledger never charged.
 fn try_reserve(
     db: &Db,
     hosts: &[HostSnapshot],
@@ -393,10 +400,8 @@ fn try_reserve(
     zone: &str,
     mode: TenancyMode,
     resolved: &ResolvedPlacement,
-) -> bool {
-    let Some(snap) = hosts.iter().find(|h| &h.host == host) else {
-        return false;
-    };
+) -> Option<HostId> {
+    let snap = hosts.iter().find(|h| &h.host == host)?;
     // Dedicated placements on a spec-less host reserve against a nominal
     // ceiling (exclusivity is the real guarantee; the guarded insert still
     // enforces zone/dedicated conflicts).
@@ -413,9 +418,58 @@ fn try_reserve(
         activated_at: None,
         released_at: None,
     };
-    matches!(
-        db.tenancy_reserve(&row, ceilings, unix_now()),
-        Ok(ReserveOutcome::Reserved) | Ok(ReserveOutcome::AlreadyPlaced(_))
+    match db.tenancy_reserve(&row, ceilings, unix_now()) {
+        Ok(ReserveOutcome::Reserved) => Some(host.clone()),
+        Ok(ReserveOutcome::AlreadyPlaced(placed)) => Some(placed),
+        _ => None,
+    }
+}
+
+/// Bind to the host a concurrent placer already reserved this worktree on,
+/// resolved exactly like the sticky path at the top of `place`. Never
+/// releases a reservation it can still resolve, and never one this call did
+/// not make unless its host is gone from config and catalog alike.
+fn adopt_concurrent(
+    cfg: &Config,
+    db: &Db,
+    worktree: &str,
+    on_exhaustion: OnExhaustion,
+) -> Result<Option<HostBinding>, HostFailure> {
+    // Reserve diagnostics may race a release. Re-read a few times so a
+    // transiently missing row returns to the outer placement retry instead of
+    // falling through to unaccounted legacy provisioning.
+    for _ in 0..RESERVE_ROUNDS {
+        match db.tenancy_for(worktree) {
+            Ok(Some(t)) if t.state != TenancyState::Released => {
+                match sticky_binding(cfg, db, &t, on_exhaustion)? {
+                    StickyBinding::Found(binding) => return Ok(Some(binding)),
+                    StickyBinding::Missing => continue,
+                    StickyBinding::Unavailable => {
+                        return Err(HostFailure {
+                            step: HostStep::Connect,
+                            error: "placement: could not resolve concurrent reservation host"
+                                .into(),
+                            retryable: true,
+                        });
+                    }
+                }
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                return Err(HostFailure {
+                    step: HostStep::Connect,
+                    error: format!(
+                        "placement: could not resolve concurrent reservation: {error:#}"
+                    ),
+                    retryable: true,
+                });
+            }
+        }
+    }
+    fresh_host_unreserved(
+        on_exhaustion,
+        "concurrent placement",
+        "its reservation disappeared",
     )
 }
 
@@ -594,7 +648,14 @@ pub(crate) fn place(
                     _ => unreachable!("outer match arm"),
                 };
                 for candidate in std::iter::once(host.clone()).chain(alternates) {
-                    if try_reserve(&db, &hosts, &candidate, worktree, &zone, mode, &resolved) {
+                    if let Some(placed) =
+                        try_reserve(&db, &hosts, &candidate, worktree, &zone, mode, &resolved)
+                    {
+                        if placed != candidate {
+                            // A concurrent placer won this worktree on another
+                            // host: follow its reservation, never ours.
+                            return adopt_concurrent(cfg, &db, worktree, resolved.on_exhaustion);
+                        }
                         record_event(&db, worktree, mode_tag(mode), candidate.as_str(), &trace);
                         crate::autoscale::forget_queued_worktree(worktree);
                         if let Some(b) = binding_for(cfg, &candidate) {
@@ -619,6 +680,9 @@ pub(crate) fn place(
                         }
                         record_event(&db, worktree, "queued", "budget", &trace);
                         return match verdict {
+                            ComputeVerdict::Allow => {
+                                unreachable!("Allow is handled by the outer match")
+                            }
                             ComputeVerdict::Refuse(why)
                                 if resolved.on_exhaustion == OnExhaustion::Error =>
                             {
@@ -632,10 +696,10 @@ pub(crate) fn place(
                                 thegn_core::msg::warn(&format!("placement: {why}"));
                                 Ok(None)
                             }
-                            _ => {
-                                thegn_core::msg::warn(
-                                    "placement: compute cap reached; queued (paid lanes paused)",
-                                );
+                            ComputeVerdict::Queue(why) => {
+                                thegn_core::msg::warn(&format!(
+                                    "placement: {why}; queued (paid lanes paused)"
+                                ));
                                 crate::autoscale::queue_worktree(worktree);
                                 Ok(None)
                             }
@@ -675,7 +739,7 @@ pub(crate) fn place(
                         );
                         let hosts =
                             with_fresh_host(build_snapshot(cfg, &db, &resolved, false), fresh);
-                        if try_reserve(
+                        if let Some(placed) = try_reserve(
                             &db,
                             &hosts,
                             &binding.id,
@@ -684,6 +748,14 @@ pub(crate) fn place(
                             TenancyMode::Packed,
                             &resolved,
                         ) {
+                            if placed != binding.id {
+                                return adopt_concurrent(
+                                    cfg,
+                                    &db,
+                                    worktree,
+                                    resolved.on_exhaustion,
+                                );
+                            }
                             crate::autoscale::forget_queued_worktree(worktree);
                             record_event(
                                 &db,
@@ -1440,28 +1512,122 @@ mod tests {
         let (hc, binding) = crate::autoscale::db_host_def(&db, name).unwrap().unwrap();
         let resolved = resolve_placement(&Config::default(), None, None);
 
-        assert!(!try_reserve(
-            &db,
-            &[],
-            &binding.id,
-            "/wt/a",
-            "",
-            TenancyMode::Packed,
-            &resolved,
-        ));
+        assert_eq!(
+            try_reserve(
+                &db,
+                &[],
+                &binding.id,
+                "/wt/a",
+                "",
+                TenancyMode::Packed,
+                &resolved,
+            ),
+            None
+        );
         let hosts = with_fresh_host(
             Vec::new(),
             snapshot_host(&db, &hc, &binding, &resolved, 100, 60, false),
         );
-        assert!(try_reserve(
+        assert_eq!(
+            try_reserve(
+                &db,
+                &hosts,
+                &binding.id,
+                "/wt/a",
+                "",
+                TenancyMode::Packed,
+                &resolved,
+            ),
+            Some(binding.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_reservation_lost_to_a_concurrent_placer_reports_the_winners_host() {
+        // Another placer reserved this worktree on host-a between our snapshot
+        // and our insert. Our reserve on host-b must report host-a, not
+        // "success on host-b" — binding to host-b would run the sandbox on a
+        // machine the tenancy ledger never charged.
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let host_a = HostId::named("build-host-1");
+        let host_b = HostId::named("build-host-2");
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: host_a.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let hosts = vec![managed_snapshot(host_b.clone())];
+
+        let placed = try_reserve(
             &db,
             &hosts,
-            &binding.id,
-            "/wt/a",
+            &host_b,
+            "/wt/raced",
             "",
             TenancyMode::Packed,
             &resolved,
-        ));
+        );
+
+        assert_eq!(placed, Some(host_a.clone()));
+        assert_eq!(db.tenancy_for("/wt/raced").unwrap().unwrap().host, host_a);
+    }
+
+    #[test]
+    fn concurrent_adoption_returns_the_winning_host_binding() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let host_a_name = "build-host-1";
+        let host_a = HostId::named(host_a_name);
+        let resolved = resolve_placement(&Config::default(), None, None);
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: host_a.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        // A default host reaches over SSH and needs a target; a local host
+        // binds without one.
+        cfg.host.insert(
+            host_a_name.into(),
+            HostConfig {
+                reach: HostReach::Local,
+                ..HostConfig::default()
+            },
+        );
+
+        let binding = adopt_concurrent(&cfg, &db, "/wt/raced", OnExhaustion::Error)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(binding.id, host_a);
+        assert_eq!(
+            db.tenancy_for("/wt/raced").unwrap().unwrap().host,
+            binding.id
+        );
     }
 
     #[test]

@@ -25,6 +25,25 @@ requirement before spawning a runtime command.
 - **THEN** provisioning proceeds and the image build runs through that control
   transport
 
+### Requirement: Devcontainer CLI discovery is bounded and stable
+
+CLI discovery and the demand-only diagnostic cache SHALL use the same PATH
+candidate ordering. Relative PATH entries SHALL be anchored to the discovery
+working directory, Windows candidates SHALL follow PATHEXT, and oversized
+candidate lists SHALL be rejected before filesystem probing.
+
+#### Scenario: Relative PATH discovery is independent of pane cwd
+
+- **WHEN** PATH contains `./bin` and the devcontainer CLI is discovered from a
+  working directory different from the pane's worktree
+- **THEN** discovery and the cache select the executable under the discovery
+  working directory, regardless of the pane cwd
+
+#### Scenario: Oversized Windows candidate lists are refused
+
+- **WHEN** PATHEXT contains more candidates than the fixed search bound
+- **THEN** discovery refuses the input without probing or truncating it
+
 ### Requirement: Diagnostic CLI probes follow eligible demand
 
 Model hydration SHALL avoid discovering or executing the devcontainer CLI when its existing selected-config status classifier determines that no selected config is eligible for that provider. Trust and source precedence SHALL remain authoritative.
@@ -101,6 +120,16 @@ The actual launch decision SHALL distinguish positively not-started outcomes fro
 
 - **WHEN** a successful result is not committed to the session registry
 - **THEN** the same fixed entry retains the snapshot and uncertain operation instead of treating result delivery as accepted completion.
+
+#### Scenario: Retry overlaps disposal after a pre-spawn refusal
+
+- **WHEN** a previous startup reports `NOT_STARTED` while its owner is still disposing resources and another retry arrives
+- **THEN** the retry preserves the `NotStarted` disposition, waits only within the bounded disposal interval without holding the reservation mutex, and revalidates the prior slot before admitting a new operation.
+
+#### Scenario: Startup failure diagnostics contain terminal formatting
+
+- **WHEN** bounded stderr contains blank or formatting-only lines, Unicode control characters, or terminal control strings
+- **THEN** startup selects the last useful sanitized diagnostic line and keeps interim processing proportional to newly read bytes while publishing the completed summary under a short diagnostic lock.
 
 #### Scenario: Registry insertion unwinds before acknowledgement
 

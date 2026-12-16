@@ -202,31 +202,31 @@ pub(crate) fn claim_disabled_daemon_sessions(
 }
 
 /// Daemon sessions whose kill was dispatched fire-and-forget but not yet
-/// confirmed, plus the config to reach the daemon. Latched so the quit path
-/// can flush them ([`flush_orphan_kills`]): `main` runs the loop under
-/// `rt.block_on` and calls `shutdown_background()` on return, which ABORTS
-/// in-flight spawned tasks — a quit right after a daemon-disabled resurrect
-/// would otherwise drop the kill after the `pane_sessions` record was already
-/// consumed, silently recreating the permanent invisible orphan.
+/// confirmed, each batch with the config to reach the daemon it was dispatched
+/// against. Latched so the quit path can flush them ([`flush_orphan_kills`]):
+/// `main` runs the loop under `rt.block_on` and calls `shutdown_background()` on
+/// return, which ABORTS in-flight spawned tasks — a quit right after a
+/// daemon-disabled resurrect would otherwise drop the kill after the
+/// `pane_sessions` record was already consumed, silently recreating the
+/// permanent invisible orphan. One batch per dispatch (THE-3463): a config
+/// reload that moves the daemon socket while kills are pending must not flush
+/// later sids against the first batch's stale endpoint.
 #[allow(clippy::type_complexity)]
-static PENDING_ORPHAN_KILLS: Mutex<Option<(thegn_core::config::DaemonConfig, Vec<String>)>> =
-    Mutex::new(None);
+static PENDING_ORPHAN_KILLS: Mutex<Vec<(thegn_core::config::DaemonConfig, Vec<String>)>> =
+    Mutex::new(Vec::new());
 
 fn latch_orphan_kills(dcfg: &thegn_core::config::DaemonConfig, sids: &[String]) {
     if let Ok(mut latch) = PENDING_ORPHAN_KILLS.lock() {
-        let (_, pending) = latch.get_or_insert_with(|| (dcfg.clone(), Vec::new()));
-        pending.extend(sids.iter().cloned());
+        latch.push((dcfg.clone(), sids.to_vec()));
     }
 }
 
 fn unlatch_orphan_kills(sids: &[String]) {
-    if let Ok(mut latch) = PENDING_ORPHAN_KILLS.lock()
-        && let Some((_, pending)) = latch.as_mut()
-    {
-        pending.retain(|sid| !sids.contains(sid));
-        if pending.is_empty() {
-            *latch = None;
+    if let Ok(mut latch) = PENDING_ORPHAN_KILLS.lock() {
+        for (_, pending) in latch.iter_mut() {
+            pending.retain(|sid| !sids.contains(sid));
         }
+        latch.retain(|(_, pending)| !pending.is_empty());
     }
 }
 
@@ -300,21 +300,56 @@ pub(crate) fn kill_orphaned_daemon_sessions_on(
 /// worst — killing an already-dead session is a best-effort no-op. Returns
 /// how many kills landed.
 pub(crate) async fn flush_orphan_kills(timeout: std::time::Duration) -> usize {
-    let pending = match PENDING_ORPHAN_KILLS.lock() {
-        Ok(mut latch) => latch.take(),
-        Err(_) => None,
+    let batches = match PENDING_ORPHAN_KILLS.lock() {
+        Ok(mut latch) => std::mem::take(&mut *latch),
+        Err(_) => Vec::new(),
     };
-    let Some((dcfg, sids)) = pending else {
+    if batches.is_empty() {
         return 0;
-    };
-    tokio::time::timeout(timeout, async move {
-        match crate::daemon::client::connect_daemon(&dcfg).await {
-            Some(client) => kill_sessions(&client, &sids).await,
-            None => 0,
-        }
+    }
+    flush_orphan_batches(batches, timeout, |dcfg, sids| {
+        Box::pin(async move {
+            let Some(client) = crate::daemon::client::connect_daemon(&dcfg).await else {
+                return 0;
+            };
+            kill_sessions(&client, &sids).await
+        }) as OrphanBatchFuture
     })
     .await
-    .unwrap_or(0)
+}
+
+type OrphanBatchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send>>;
+
+async fn flush_orphan_batches<F>(
+    batches: Vec<(thegn_core::config::DaemonConfig, Vec<String>)>,
+    timeout: std::time::Duration,
+    flush: F,
+) -> usize
+where
+    F: Fn(thegn_core::config::DaemonConfig, Vec<String>) -> OrphanBatchFuture
+        + Send
+        + Sync
+        + 'static,
+{
+    let flush = std::sync::Arc::new(flush);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (dcfg, sids) in batches {
+        let flush = flush.clone();
+        tasks.spawn(async move { flush(dcfg, sids).await });
+    }
+    let mut landed = 0usize;
+    // Endpoints progress independently, but the complete flush remains under
+    // the caller's single quit-time bound.
+    let _ = tokio::time::timeout(timeout, async {
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(killed) = result {
+                landed += killed;
+            }
+        }
+    })
+    .await;
+    tasks.abort_all();
+    landed
 }
 
 /// A daemon pane's warm reattach found its persisted session gone (lease
@@ -679,8 +714,7 @@ mod tests {
         .unwrap();
 
         let pending = PENDING_ORPHAN_KILLS.lock().unwrap();
-        let (_, latched) = pending.as_ref().unwrap();
-        assert!(latched.contains(&sid));
+        assert!(pending.iter().any(|(_, latched)| latched.contains(&sid)));
         drop(pending);
         unlatch_orphan_kills(std::slice::from_ref(&sid));
 
@@ -691,10 +725,80 @@ mod tests {
             vec![absent_sid.clone()],
         );
         let pending = PENDING_ORPHAN_KILLS.lock().unwrap();
+        assert!(!pending.iter().any(|(_, sids)| sids.contains(&absent_sid)));
+    }
+
+    /// THE-3463: kills latched across a config reload that moved the daemon
+    /// socket keep their OWN endpoint — the second batch is not flushed against
+    /// the first batch's stale socket.
+    #[test]
+    fn orphan_kill_latch_keeps_each_batchs_daemon_config() {
+        let pid = std::process::id();
+        let (sid_old, sid_new) = (format!("cfg-old-{pid}"), format!("cfg-new-{pid}"));
+        let old_cfg = thegn_core::config::DaemonConfig {
+            socket: format!("/tmp/thegn-old-{pid}.sock"),
+            ..Default::default()
+        };
+        let new_cfg = thegn_core::config::DaemonConfig {
+            socket: format!("/tmp/thegn-new-{pid}.sock"),
+            ..Default::default()
+        };
+        latch_orphan_kills(&old_cfg, std::slice::from_ref(&sid_old));
+        latch_orphan_kills(&new_cfg, std::slice::from_ref(&sid_new));
+
+        let socket_of = |sid: &str| {
+            PENDING_ORPHAN_KILLS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, sids)| sids.iter().any(|s| s == sid))
+                .map(|(dcfg, _)| dcfg.socket.clone())
+        };
+        assert_eq!(socket_of(&sid_old), Some(old_cfg.socket.clone()));
+        assert_eq!(socket_of(&sid_new), Some(new_cfg.socket.clone()));
+
+        unlatch_orphan_kills(&[sid_old.clone(), sid_new.clone()]);
+        assert_eq!(socket_of(&sid_old), None);
+        assert_eq!(socket_of(&sid_new), None);
         assert!(
-            !pending
-                .as_ref()
-                .is_some_and(|(_, sids)| sids.contains(&absent_sid))
+            !PENDING_ORPHAN_KILLS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, sids)| sids.is_empty()),
+            "emptied batches are dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn quit_flush_attempts_healthy_endpoint_while_old_batch_stalls() {
+        let old = thegn_core::config::DaemonConfig {
+            socket: "old-stalled.sock".into(),
+            ..Default::default()
+        };
+        let new = thegn_core::config::DaemonConfig {
+            socket: "new-healthy.sock".into(),
+            ..Default::default()
+        };
+        let landed = flush_orphan_batches(
+            vec![(old, vec!["old-sid".into()]), (new, vec!["new-sid".into()])],
+            std::time::Duration::from_millis(100),
+            |dcfg, sids| {
+                Box::pin(async move {
+                    if dcfg.socket == "old-stalled.sock" {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        0_usize
+                    } else {
+                        assert_eq!(sids, vec![String::from("new-sid")]);
+                        1
+                    }
+                }) as OrphanBatchFuture
+            },
+        )
+        .await;
+        assert_eq!(
+            landed, 1,
+            "the new endpoint gets a chance within the shared bound"
         );
     }
 }

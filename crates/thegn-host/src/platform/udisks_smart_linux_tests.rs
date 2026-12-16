@@ -119,6 +119,44 @@ fn ata_wire_properties_decode_float_temperature_and_signed_bad_sector_count() {
 }
 
 #[test]
+fn unknown_zero_kelvin_temperatures_are_absent_not_minus_273() {
+    // UDisks2 reports SmartTemperature as 0 when unknown (ATA: `d`, NVMe: `q`).
+    let ata_unknown = interfaces(vec![(
+        ATA,
+        properties(vec![("SmartTemperature", Value::F64(0.0))]),
+    )]);
+    let drive = decode_drive("/drive/ata0", &ata_unknown, &Properties::new());
+    assert_eq!(drive.temperature_c, None);
+
+    // An unknown ATA reading must not shadow a known NVMe one in the `.or` chain.
+    let mixed = interfaces(vec![
+        (ATA, properties(vec![("SmartTemperature", Value::F64(0.0))])),
+        (
+            NVME,
+            properties(vec![("SmartTemperature", Value::U16(313))]),
+        ),
+    ]);
+    let drive = decode_drive("/drive/mixed", &mixed, &Properties::new());
+    assert_eq!(drive.temperature_c, Some(40));
+
+    // An unimplemented first sensor (0 K) falls through to the next one.
+    let nvme_unknown = interfaces(vec![(
+        NVME,
+        properties(vec![("SmartTemperature", Value::U16(0))]),
+    )]);
+    let attributes = properties(vec![(
+        "temp_sensors",
+        Value::Array(vec![0_u16, 320].into()),
+    )]);
+    let drive = decode_drive("/drive/nvme0", &nvme_unknown, &attributes);
+    assert_eq!(drive.temperature_c, Some(47));
+
+    let all_unknown = properties(vec![("temp_sensors", Value::Array(vec![0_u16].into()))]);
+    let drive = decode_drive("/drive/nvme0", &nvme_unknown, &all_unknown);
+    assert_eq!(drive.temperature_c, None);
+}
+
+#[test]
 fn nonempty_nvme_critical_warning_names_are_reported_as_critical() {
     let interfaces = interfaces(vec![(
         NVME,

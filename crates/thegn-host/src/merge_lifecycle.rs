@@ -797,6 +797,36 @@ fn audit_cleanup_outcome(worktree: &str, landed: Option<&str>, outcome: &Cleanup
     );
 }
 
+/// Record the post-removal branch hold only if the row still matches the
+/// selection whose checkout was physically removed.
+fn hold_removed_branch_if_unchanged(
+    db: &Db,
+    expected_queue: &thegn_core::db::MergeQueueRow,
+) -> anyhow::Result<bool> {
+    if db.hold_merge_cleanup(expected_queue)? {
+        return Ok(true);
+    }
+    // The bookkeeping transaction may already have placed the hold on this
+    // exact observed row; that is the retained state we want, not a mismatch.
+    let held = thegn_core::merge_sweep::CleanupHold::BranchRetained;
+    Ok(db.list_merge_queue()?.into_iter().any(|row| {
+        row.worktree == expected_queue.worktree
+            && row.branch == expected_queue.branch
+            && row.target_branch == expected_queue.target_branch
+            && row.status == expected_queue.status
+            && row.queued_at == expected_queue.queued_at
+            && row.result_oid == expected_queue.result_oid
+            && row.location == expected_queue.location
+            && row.updated_at == expected_queue.updated_at
+            && thegn_core::merge_sweep::CleanupHold::from_detail(
+                expected_queue.error_detail.as_deref(),
+            )
+            .is_none()
+            && thegn_core::merge_sweep::CleanupHold::from_detail(row.error_detail.as_deref())
+                == Some(held)
+    }))
+}
+
 fn remove_landed_unaudited(
     db: &Db,
     repo_root: &Path,
@@ -889,17 +919,41 @@ pub(crate) fn remove_landed_with_config(
 }
 
 /// The checkout is already gone: retire the proven landed queue row, keep the
-/// branch, and report it as a removal that deleted nothing but the row.
-fn retire_row_of_gone_checkout(db: &Db, worktree: &str, landed: Option<&str>) -> CleanupOutcome {
+/// branch, and report it as a removal that deleted nothing but the row. The
+/// row is retired only while it still equals the caller's observation. This
+/// projection has no durable row-generation identity, so an identical row
+/// re-enqueued within the timestamp resolution can still compare equal.
+fn retire_row_of_gone_checkout(
+    db: &Db,
+    worktree: &str,
+    landed: Option<&str>,
+    expected_queue: &thegn_core::db::MergeQueueRow,
+) -> CleanupOutcome {
     let mut bookkeeping_errors = Vec::new();
-    let queue_removed =
-        match db.remove_merge_entry_as(worktree, "landed cleanup: checkout already gone") {
-            Ok(_) => true,
-            Err(error) => {
-                bookkeeping_errors.push(format!("queue row retained for retry: {error}"));
-                false
-            }
-        };
+    let retired = db.transaction_immediate(|db| {
+        let current = db
+            .list_merge_queue()?
+            .into_iter()
+            .find(|row| row.worktree == worktree);
+        if current.as_ref() != Some(expected_queue) {
+            return Ok(false);
+        }
+        db.remove_merge_entry_as(worktree, "landed cleanup: checkout already gone")?;
+        Ok(true)
+    });
+    let queue_removed = match retired {
+        Ok(true) => true,
+        Ok(false) => {
+            return CleanupOutcome::Refused {
+                class: CleanupRefusal::Identity,
+                reason: "selected landed queue entry changed or was revoked".into(),
+            };
+        }
+        Err(error) => {
+            bookkeeping_errors.push(format!("queue row retained for retry: {error}"));
+            false
+        }
+    };
     tracing::info!(
         target: "thegn::git_audit",
         worktree = %worktree,
@@ -1003,7 +1057,7 @@ fn remove_landed_with_config_unaudited(
             Ok(false)
         )
     {
-        return retire_row_of_gone_checkout(db, worktree, landed);
+        return retire_row_of_gone_checkout(db, worktree, landed, expected_queue);
     }
     // `worktree::remove` escalates to `git worktree remove --force`, which
     // discards uncommitted work. That is fine for an explicit `wt rm`, but this
@@ -1242,22 +1296,13 @@ fn remove_landed_with_config_unaudited(
         }
     };
     if delete_branch && !queue_removed {
-        match db.list_merge_queue() {
-            Ok(rows) => {
-                if let Some(row) = rows.into_iter().find(|row| row.worktree == worktree)
-                    && thegn_core::merge_sweep::CleanupHold::from_detail(
-                        row.error_detail.as_deref(),
-                    )
-                    .is_none()
-                    && let Err(error) = db.hold_merge_cleanup(&row)
-                {
-                    bookkeeping_errors.push(format!(
-                        "{branch}: retained branch cleanup hold could not be persisted: {error}"
-                    ));
-                }
-            }
+        match hold_removed_branch_if_unchanged(db, expected_queue) {
+            Ok(true) => {}
+            Ok(false) => bookkeeping_errors.push(format!(
+                "{branch}: branch-retained hold comparison failed; cleanup bookkeeping is incomplete"
+            )),
             Err(error) => bookkeeping_errors.push(format!(
-                "{branch}: retained branch cleanup hold could not be checked: {error}"
+                "{branch}: retained branch cleanup hold could not be persisted: {error}"
             )),
         }
     }
@@ -3184,6 +3229,110 @@ mod tests {
             "{outcome:?}"
         );
         assert!(db.list_merge_queue().unwrap().is_empty(), "row retired");
+        let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    /// The already-gone path retires the row only while it still equals the
+    /// caller's observation: a stale selection (here another sweep deferred
+    /// the row in between) is refused and the current row is kept.
+    #[test]
+    fn crash_recovery_keeps_a_row_that_changed_since_selection() {
+        let _isolation = TestIsolation::new();
+        let db = Db::open_memory().unwrap();
+        let (root, feat) = repo_with_feat(&db, "crash-stale");
+        let feat_s = feat.to_string_lossy().to_string();
+        let commit = record_private_land(&db, &root, &feat_s, "feat");
+        git(
+            &root,
+            &["worktree", "remove", "--force", feat.to_str().unwrap()],
+        );
+        let selected = db
+            .list_merge_queue()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == feat_s)
+            .expect("landed queue row");
+        assert!(
+            db.defer_merge_cleanup(
+                &selected,
+                thegn_core::merge_sweep::CleanupRetry {
+                    attempts: 1,
+                    next_at: 1,
+                    class_id: None,
+                },
+            )
+            .unwrap(),
+            "concurrent sweep deferred the row"
+        );
+        let rows_before = db.list_merge_queue().unwrap();
+        assert_ne!(
+            rows_before.iter().find(|r| r.worktree == feat_s),
+            Some(&selected)
+        );
+        let outcome = remove_landed_with_config(
+            &Config::default(),
+            &db,
+            &root,
+            &feat_s,
+            "feat",
+            "main",
+            Some(&commit),
+            &selected,
+            false,
+        );
+        assert!(
+            matches!(
+                outcome,
+                CleanupOutcome::Refused {
+                    class: CleanupRefusal::Identity,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(db.list_merge_queue().unwrap(), rows_before, "row kept");
+        let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn post_removal_hold_does_not_adopt_a_changed_queue_row() {
+        let _isolation = TestIsolation::new();
+        let db = Db::open_memory().unwrap();
+        let (root, feat) = repo_with_feat(&db, "hold-stale");
+        let feat_s = feat.to_string_lossy().to_string();
+        let commit = record_private_land(&db, &root, &feat_s, "feat");
+        let selected = db
+            .list_merge_queue()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == feat_s)
+            .expect("landed queue row");
+        assert!(
+            db.defer_merge_cleanup(
+                &selected,
+                thegn_core::merge_sweep::CleanupRetry {
+                    attempts: 1,
+                    next_at: 1,
+                    class_id: None,
+                },
+            )
+            .unwrap()
+        );
+
+        assert!(!hold_removed_branch_if_unchanged(&db, &selected).unwrap());
+        let current = db
+            .list_merge_queue()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == feat_s)
+            .unwrap();
+        assert!(
+            current
+                .error_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("thegn-cleanup-retry:"))
+        );
+        assert_eq!(current.result_oid.as_deref(), Some(commit.as_str()));
         let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 

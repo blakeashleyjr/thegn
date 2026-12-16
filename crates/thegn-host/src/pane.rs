@@ -1824,6 +1824,8 @@ async fn relay_exec_owned(
     let mut dead = 0u32;
     let mut pending_control = None;
     let mut current_size = (cols, rows);
+    // The session id whose child pid `pid_cell` currently describes.
+    let mut pid_sid: Option<String> = None;
     loop {
         // Publish the (re)connected session's local child pid, when the source
         // knows it (the pane daemon) — persist-time cwd/cmd capture reads it.
@@ -1831,10 +1833,17 @@ async fn relay_exec_owned(
         // in the watch here; provider sources just answer `None`. (Bound
         // before the await: the watch's borrow guard is !Send.)
         let sid_now = session.session_id.borrow().clone();
-        if let Some(sid) = sid_now
-            && let Some(pid) = source.session_pid(&sid).await
-        {
-            pid_cell.store(pid, std::sync::atomic::Ordering::Relaxed);
+        let pid = match &sid_now {
+            Some(sid) => source.session_pid(sid).await,
+            None => None,
+        };
+        // A reattach to the same session keeps a known pid through a failed
+        // lookup, but a DIFFERENT session (a fresh reopen) must never inherit
+        // the previous child's pid: that process is gone, its pid can be
+        // recycled, and a worktree delete would signal its group.
+        if pid.is_some() || sid_now != pid_sid {
+            pid_cell.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+            pid_sid = sid_now;
         }
         match relay_session_pending(
             id,
@@ -1885,7 +1894,14 @@ async fn relay_exec_owned(
                     pane = id, sandbox = %sandbox_id, progressed, dead,
                     "exec session dropped (socket closed, no exit); reconnecting"
                 );
-                if dead < MAX_DEAD_RECONNECTS {
+                // The reattach/reopen ladder. Each failed REOPEN round spends
+                // one unit of the `dead` budget and tries again: a parked
+                // sandbox may need several rounds before an open succeeds, so
+                // one failed open must not end the pane while budget remains.
+                let next = loop {
+                    if dead >= MAX_DEAD_RECONNECTS {
+                        break None;
+                    }
                     // Back off before reconnecting: a half-broken socket
                     // (accepts-then-resets) must not spin the loop / re-flood
                     // the pane with replayed scrollback at full speed. Grows
@@ -1923,10 +1939,16 @@ async fn relay_exec_owned(
                                 tracing::debug!(target: "thegn::sandbox", pane = id, "reattached exec session");
                                 let _ = tx.send(PaneEvent::Reattached(id)).await; // best-effort: pane may be gone
                                 wake();
-                                session = s;
-                                continue;
+                                break Some(s);
                             }
-                            crate::pane_recovery::Recovery::Absent => true,
+                            crate::pane_recovery::Recovery::Absent => {
+                                // The old session's process is gone. Clear its
+                                // pid before any fresh-open await, so delete
+                                // cannot signal a recycled process group while
+                                // recovery is in flight or has exhausted.
+                                pid_cell.store(0, std::sync::atomic::Ordering::Relaxed);
+                                true
+                            }
                             crate::pane_recovery::Recovery::Cancelled => {
                                 crate::pane_recovery::close_owned(
                                     source.as_ref(),
@@ -1974,11 +1996,14 @@ async fn relay_exec_owned(
                             }
                         }
                     }
-                    if may_reopen && let Some(spec) = &reopen_spec {
-                        let mut spec = spec.clone();
-                        spec.cols = current_size.0;
-                        spec.rows = current_size.1;
-                        if let Ok(s) = source.open(&spec).await {
+                    let Some(spec) = reopen_spec.as_ref().filter(|_| may_reopen) else {
+                        break None;
+                    };
+                    let mut spec = spec.clone();
+                    spec.cols = current_size.0;
+                    spec.rows = current_size.1;
+                    match source.open(&spec).await {
+                        Ok(s) => {
                             tracing::debug!(
                                 target: "thegn::sandbox",
                                 pane = id, sandbox = %sandbox_id,
@@ -1995,10 +2020,32 @@ async fn relay_exec_owned(
                             // that shape.
                             let _ = tx.send(PaneEvent::SessionFallback(id)).await;
                             wake();
-                            session = s;
-                            continue;
+                            break Some(s);
+                        }
+                        Err(error) => {
+                            // Same health feedback as a failed initial open, so
+                            // `exec=auto` panes fall back during the cooldown.
+                            source.report_health(false);
+                            if !source.retry_open_after_error(&error) {
+                                tracing::warn!(
+                                    target: "thegn::sandbox",
+                                    pane = id, sandbox = %sandbox_id, dead, %error,
+                                    "fresh exec open outcome is unknown; refusing to retry"
+                                );
+                                break None;
+                            }
+                            dead += 1;
+                            tracing::warn!(
+                                target: "thegn::sandbox",
+                                pane = id, sandbox = %sandbox_id, dead, %error,
+                                "re-opening a fresh exec session failed; retrying"
+                            );
                         }
                     }
+                };
+                if let Some(s) = next {
+                    session = s;
+                    continue;
                 }
                 tracing::warn!(
                     target: "thegn::sandbox",
@@ -3895,6 +3942,343 @@ mod tests {
             ["fresh-sid-2".to_string()],
             "close must kill the reopened session"
         );
+    }
+
+    /// Relay source with scripted `open` outcomes (in order), an always-absent
+    /// `attach`, per-session pids, and recorded health reports.
+    struct ScriptedSource {
+        opens: Mutex<std::collections::VecDeque<Option<ExecSession>>>,
+        pids: Vec<(&'static str, u32)>,
+        health: Arc<Mutex<Vec<bool>>>,
+        retry_open_failures: bool,
+        open_calls: Arc<std::sync::atomic::AtomicUsize>,
+        launched_on_ambiguous_failure: Arc<std::sync::atomic::AtomicUsize>,
+        ambiguous_failure: bool,
+    }
+
+    impl crate::pane_source::ExecSource for ScriptedSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                self.open_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let result = self.opens
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .flatten();
+                match result {
+                    Some(session) => Ok(session),
+                    None => {
+                        if self.ambiguous_failure {
+                            self.launched_on_ambiguous_failure
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(anyhow::anyhow!("sandbox not back yet"))
+                    }
+                }
+            })
+        }
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("session gone")) })
+        }
+        fn session_absent<'a>(
+            &'a self,
+            _session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn report_health(&self, ok: bool) {
+            self.health.lock().unwrap().push(ok);
+        }
+        fn retry_open_after_error(&self, _error: &anyhow::Error) -> bool {
+            self.retry_open_failures
+        }
+        fn session_pid<'a>(
+            &'a self,
+            session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Option<u32>> {
+            let pid = self
+                .pids
+                .iter()
+                .find(|(s, _)| *s == session)
+                .map(|(_, p)| *p);
+            Box::pin(async move { pid })
+        }
+    }
+
+    fn scripted_session(
+        sid: &str,
+    ) -> (
+        ExecSession,
+        tokio_mpsc::Sender<ExecFrame>,
+        tokio_mpsc::Receiver<ExecControl>,
+    ) {
+        let (frames_tx, frames) = tokio_mpsc::channel::<ExecFrame>(8);
+        let (control, control_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some(sid.to_string()));
+        (
+            ExecSession {
+                frames,
+                control,
+                session_id,
+            },
+            frames_tx,
+            control_rx,
+        )
+    }
+
+    fn recv_event(
+        rt: &tokio::runtime::Runtime,
+        rx: &mut tokio_mpsc::Receiver<PaneEvent>,
+    ) -> Option<PaneEvent> {
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("timed out waiting for pane event")
+        })
+    }
+
+    fn sh_spec() -> thegn_svc::provider::ExecSpec {
+        thegn_svc::provider::ExecSpec {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![],
+            cwd: None,
+        }
+    }
+
+    struct PausedReopenSource {
+        first: Mutex<Option<ExecSession>>,
+        replacement: Mutex<Option<ExecSession>>,
+        open_calls: std::sync::atomic::AtomicUsize,
+        replacement_started: tokio::sync::Notify,
+        allow_replacement: tokio::sync::Notify,
+    }
+
+    impl crate::pane_source::ExecSource for PausedReopenSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                if self.open_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    self.first
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("missing first session"))
+                } else {
+                    self.replacement_started.notify_one();
+                    self.allow_replacement.notified().await;
+                    self.replacement
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("missing replacement session"))
+                }
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("session gone")) })
+        }
+
+        fn session_absent<'a>(
+            &'a self,
+            _session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn session_pid<'a>(
+            &'a self,
+            session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Option<u32>> {
+            Box::pin(async move { (session == "first-sid").then_some(4242) })
+        }
+    }
+
+    /// A reopen onto a FRESH session whose pid is unknown must clear the old
+    /// session's pid: that child is dead, and `delete_stop` would otherwise
+    /// signal whatever process group later reuses its pid.
+    #[test]
+    fn ladder_reopen_does_not_keep_the_dead_sessions_pid() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first, frames_tx, _c1) = scripted_session("first-sid");
+        let (second, frames_tx2, _c2) = scripted_session("second-sid");
+        let source = Arc::new(PausedReopenSource {
+            first: Mutex::new(Some(first)),
+            replacement: Mutex::new(Some(second)),
+            open_calls: std::sync::atomic::AtomicUsize::new(0),
+            replacement_started: tokio::sync::Notify::new(),
+            allow_replacement: tokio::sync::Notify::new(),
+        });
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        rt.spawn(relay_exec(
+            9,
+            source.clone(),
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            tx,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pid_cell.clone(),
+        ));
+        frames_tx
+            .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
+            .unwrap();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert_eq!(pid_cell.load(std::sync::atomic::Ordering::Relaxed), 4242);
+
+        drop(frames_tx);
+        rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                source.replacement_started.notified(),
+            )
+            .await
+            .expect("replacement open did not start");
+        });
+        assert_eq!(
+            pid_cell.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "authoritative absence must clear the old pid before awaiting replacement"
+        );
+        source.allow_replacement.notify_one();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::SessionFallback(9))));
+        // Output from the reopened session confirms the paused open completed.
+        frames_tx2
+            .blocking_send(ExecFrame::Stdout(b"fresh".to_vec()))
+            .unwrap();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert_eq!(
+            pid_cell.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the dead session's pid must not describe the fresh session"
+        );
+    }
+
+    /// A source-proven pre-launch failure must not end the pane while the
+    /// reconnect budget remains: the ladder retries and reports unhealthy.
+    #[test]
+    fn ladder_retries_a_failed_reopen_within_the_budget() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first, frames_tx, _c1) = scripted_session("first-sid");
+        let (second, frames_tx2, _c2) = scripted_session("second-sid");
+        let health = Arc::new(Mutex::new(Vec::new()));
+        let source = Arc::new(ScriptedSource {
+            opens: Mutex::new([Some(first), None, Some(second)].into()),
+            pids: vec![],
+            health: health.clone(),
+            retry_open_failures: true,
+            open_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            launched_on_ambiguous_failure: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ambiguous_failure: false,
+        });
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        rt.spawn(relay_exec(
+            9,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            tx,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        frames_tx
+            .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
+            .unwrap();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+
+        drop(frames_tx);
+        match recv_event(&rt, &mut rx) {
+            Some(PaneEvent::SessionFallback(9)) => {}
+            other => panic!("expected a retried reopen, got {other:?}"),
+        }
+        frames_tx2
+            .blocking_send(ExecFrame::Stdout(b"fresh".to_vec()))
+            .unwrap();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert_eq!(*health.lock().unwrap(), vec![true, false, true]);
+    }
+
+    /// An open error after a launch has an unknown outcome. The relay must not
+    /// open again and leave the first replacement shell without a pane owner.
+    #[test]
+    fn ladder_does_not_retry_an_ambiguous_failed_open() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first, frames_tx, _c1) = scripted_session("first-sid");
+        let open_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = Arc::new(ScriptedSource {
+            opens: Mutex::new([Some(first), None, None].into()),
+            pids: vec![],
+            health: Arc::new(Mutex::new(Vec::new())),
+            retry_open_failures: false,
+            open_calls: open_calls.clone(),
+            launched_on_ambiguous_failure: launched.clone(),
+            ambiguous_failure: true,
+        });
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        rt.spawn(relay_exec(
+            9,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            tx,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        frames_tx
+            .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
+            .unwrap();
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        drop(frames_tx);
+        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Exit(9, None))));
+        assert_eq!(open_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(launched.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// The quit path marks panes detached — dropping one must NOT kill its

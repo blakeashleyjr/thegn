@@ -1,6 +1,6 @@
 # spawn-ownership-core-ratchet — files in crates/thegn-core/src that throw away
 # a spawned child process (`let _ = …spawn()`, `…spawn().ok();`,
-# `…spawn().is_ok()`, `drop(…spawn())`).
+# `…spawn().is_ok()` / `…spawn().is_err()`, `drop(…spawn())`).
 #
 # `std::process::Child` does NOT wait on drop, so a discarded handle leaves a
 # zombie in the process table for the life of the process. One thegn instance

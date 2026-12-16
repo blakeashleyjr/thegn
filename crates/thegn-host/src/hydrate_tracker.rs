@@ -581,12 +581,13 @@ fn refresh_repo_inner(
         return summary;
     }
     let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
+    let cfg = app_cfg.repo_issues(Some(&repo_root));
     // Only the background producer yields; an explicit refresh (report set) runs as before.
     let yield_to_daemon = site == RefreshSite::Ui
         && report.is_none()
         && crate::producer_yield::daemon_owns(thegn_core::producer_lease::ProducerKind::Tracker);
     let plugin_accounts: std::collections::HashSet<String> =
-        crate::plugin_providers::issue_backends()
+        crate::plugin_providers::issue_backends_for_scope(&cfg)
             .into_iter()
             .map(|(account, _)| account)
             .collect();
@@ -604,7 +605,6 @@ fn refresh_repo_inner(
             return RefreshSummary::YIELDED;
         }
     }
-    let cfg = app_cfg.repo_issues(Some(&repo_root));
     let accounts = cfg.active_accounts();
     if accounts.is_empty() && plugin_accounts.is_empty() {
         if let Some(report) = report {
@@ -655,7 +655,7 @@ fn refresh_repo_inner(
         scoped.accounts_restricted = true;
         let mut router = IssueRouter::from_config_at(&scoped, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &cfg);
         if !router.is_configured() {
             return Some(Vec::new());
         }
@@ -1121,7 +1121,14 @@ pub(crate) fn populate_tracker(
     app_cfg: &thegn_core::config::Config,
     panel: &mut crate::panel::PanelData,
 ) {
-    let cached = db.get_all_issue_cache(repo_key);
+    let issues_cfg = app_cfg.repo_issues(Some(std::path::Path::new(repo_key)));
+    let allowed_accounts: std::collections::HashSet<String> = issues_cfg
+        .active_accounts()
+        .into_iter()
+        .map(|account| account.name)
+        .chain(issues_cfg.account_scope_names.iter().cloned())
+        .collect();
+    let cached = db.get_all_issue_cache_with_accounts(repo_key);
     // Failures are recorded (and cleared) under the refreshing worktree's own
     // path, not the shared repo cache key, so read them back the same way: a
     // linked worktree's failed refresh must not read as "loading…" forever.
@@ -1135,11 +1142,50 @@ pub(crate) fn populate_tracker(
     );
     panel.tracker_load = load;
     if let Ok(cached) = cached {
-        for (_provider, json) in cached {
+        for (provider, cache_account, json) in cached {
             if let Some(mut entry) = IssueCacheEntry::parse(&json) {
                 entry
                     .issues
                     .retain(|issue| thegn_svc::issue::validate_issue_identity(issue).is_ok());
+                if issues_cfg.accounts_restricted {
+                    let provider_names = provider_scope_names(&provider);
+                    let fallback_account = entry
+                        .partial
+                        .as_ref()
+                        .map(|partial| partial.account.as_str())
+                        .filter(|account| !account.is_empty())
+                        .or_else(|| {
+                            entry
+                                .issues
+                                .iter()
+                                .find_map(|issue| issue.account.as_deref())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if cache_account.is_empty() {
+                                provider_names.first().cloned().unwrap_or_default()
+                            } else {
+                                cache_account.clone()
+                            }
+                        });
+                    entry.issues.retain(|issue| {
+                        let account = issue.account.as_deref().unwrap_or(&fallback_account);
+                        allowed_accounts.contains(account)
+                            || allowed_accounts.contains(&cache_account)
+                            || provider_names
+                                .iter()
+                                .any(|name| allowed_accounts.contains(name))
+                    });
+                    if entry.partial.as_ref().is_some_and(|partial| {
+                        !allowed_accounts.contains(&partial.account)
+                            && !allowed_accounts.contains(&cache_account)
+                            && !provider_names
+                                .iter()
+                                .any(|name| allowed_accounts.contains(name))
+                    }) {
+                        entry.partial = None;
+                    }
+                }
                 panel.tracker_issues.append(&mut entry.issues);
                 if let Some(partial) = entry.partial {
                     panel.tracker_partial.push(partial);
@@ -1157,7 +1203,19 @@ pub(crate) fn populate_tracker(
     // Pure config check (no secrets, no network): is any issue account active
     // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
     // panel say "off" (unconfigured) vs "clear" (empty) honestly.
-    panel.issues_configured = !app_cfg.issues.active_accounts().is_empty();
+    panel.issues_configured =
+        !issues_cfg.active_accounts().is_empty() || !issues_cfg.account_scope_names.is_empty();
+}
+
+fn provider_scope_names(provider: &str) -> Vec<String> {
+    match provider.strip_prefix("plugin:") {
+        Some(plugin) => vec![
+            provider.to_owned(),
+            plugin.to_owned(),
+            format!("plugin-{plugin}"),
+        ],
+        None => vec![provider.to_owned()],
+    }
 }
 
 #[cfg(test)]
@@ -1742,6 +1800,77 @@ mod tests {
             panel.tracker_partial,
             entry.partial.into_iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn repo_account_scope_filters_preexisting_issue_cache_rows() {
+        use thegn_core::store::CacheStore;
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[issues]\naccounts = [\"plugin-demo\"]\n",
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let entry = |provider: &str, cache_account: &str, route_account: &str, id: &str| {
+            thegn_core::issue::IssueCacheEntry {
+                issues: vec![thegn_core::issue::Issue {
+                    id: format!("{provider}:{id}"),
+                    number: id.into(),
+                    provider: provider.into(),
+                    url: "https://example.invalid/issue".into(),
+                    account: Some(route_account.into()),
+                    ..Default::default()
+                }],
+                partial: Some(thegn_core::issue::IssueCachePartial {
+                    account: cache_account.into(),
+                    reason: "page cap".into(),
+                    checked_at_ms: 7,
+                    showing_last_good: Some(false),
+                }),
+            }
+        };
+        for (provider, cache_account, route_account, id) in [
+            ("plugin:demo", "Demo account", "plugin-demo", "DEMO-1"),
+            ("plugin:other", "Other account", "plugin-other", "OTHER-1"),
+        ] {
+            db.put_issue_cache(
+                &repo.path().to_string_lossy(),
+                provider,
+                cache_account,
+                &entry(provider, cache_account, route_account, id)
+                    .to_json()
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let app_cfg = thegn_core::config::Config::default();
+        let mut panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            &repo.path().to_string_lossy(),
+            repo.path(),
+            &app_cfg,
+            &mut panel,
+        );
+        assert_eq!(panel.tracker_issues.len(), 1);
+        assert_eq!(panel.tracker_issues[0].id, "plugin:demo:DEMO-1");
+        assert_eq!(panel.tracker_partial.len(), 1);
+        assert_eq!(panel.tracker_partial[0].account, "Demo account");
+
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n").unwrap();
+        let mut empty_panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            &repo.path().to_string_lossy(),
+            repo.path(),
+            &app_cfg,
+            &mut empty_panel,
+        );
+        assert!(empty_panel.tracker_issues.is_empty());
+        assert!(empty_panel.tracker_partial.is_empty());
     }
 
     #[test]

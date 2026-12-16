@@ -174,6 +174,14 @@ Chrome geometry SHALL be recomputed (`layout::compute`) only on startup, sidebar
 - **WHEN** the sidebar or panel is toggled, or the terminal is resized
 - **THEN** chrome geometry is recomputed
 
+#### Scenario: Hidden Full panel restores an eligible sidebar
+
+- **WHEN** a Full-width panel is hidden by toggle or auto-hidden after a resize
+  below its visibility threshold, while the sidebar otherwise meets its
+  visibility threshold
+- **THEN** the sidebar is shown and the panel's remembered Full width is
+  retained for when the panel is shown again
+
 ### Requirement: Tabbar background and label regions are separated
 
 The tabbar SHALL fill its full width as background while drawing labels only within the center content rectangle (`tabbar_content()`, aligned to the center pane), so labels never flash in the sidebar-owned far-left columns.
@@ -216,6 +224,20 @@ an ellipsis.
 
 - **WHEN** a loading hint or detail exceeds the configured wrapped-line limit
 - **THEN** the last line permitted by that limit ends with the active caps ellipsis
+
+### Requirement: Splash text stays inside its drawing rectangle
+
+Every splash text row SHALL budget cells according to the surface painter's
+grapheme advancement, including a standalone zero-width grapheme that occupies
+one painted cell. Text and neighboring cells outside the supplied splash
+rectangle MUST remain untouched.
+
+#### Scenario: A combining mark begins a clipped Text splash label
+
+- **WHEN** a Text splash label begins with a standalone combining mark and
+  continues to the rectangle's right edge
+- **THEN** the painted label stays inside the rectangle and the adjacent cell
+  remains unchanged
 
 ### Requirement: No stale cells survive a geometry change
 
@@ -306,3 +328,22 @@ incremental or full composition, without changing the render decision.
 - **WHEN** an incremental frame performs the periodic full-screen resync
 - **THEN** telemetry identifies that extra work without classifying it as a
   chrome recompose or asserting a cause for a slow-frame warning
+
+### Requirement: Summoned menus keep their active choice visible
+
+When a menu has more selectable rows than its clamped layer can display, the
+rendered window SHALL include the selected row. Custom command hotkeys that
+conflict with menu navigation or cancellation (`j`, `k`, or `q`, case
+insensitively) SHALL be omitted while their commands remain selectable by
+navigation and Enter.
+
+#### Scenario: The selected choice moves beyond the visible menu rows
+
+- **WHEN** the user navigates beyond the rows that fit in a short terminal
+- **THEN** the menu scrolls to display the selected row before Enter can pick it
+
+#### Scenario: A configured custom command uses a menu-owned key
+
+- **WHEN** a custom command is configured with `j`, `k`, or `q` in either case
+- **THEN** its hotkey is omitted and the command remains reachable by selection
+  and Enter

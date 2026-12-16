@@ -1077,3 +1077,64 @@ fn physical_device_rows_paint_read_write_minicores_and_degrade_when_narrow() {
         drop(render(&model, cols, 30));
     }
 }
+
+#[test]
+fn io_history_plots_do_not_overwrite_the_trend_scale_line() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    for tick in 0..240_u32 {
+        let factor = f64::from(tick % 7 + 1);
+        frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0 * factor);
+        frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0 * factor);
+        for device in &mut frame.parts.diskstats.devices {
+            device.read_bps = Some(2_000_000.0 * factor);
+            device.write_bps = Some(500_000.0 * factor);
+        }
+        model.absorb_frame(&frame);
+    }
+    let (cols, rows) = (80, 24);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+    });
+    let line: String = (1..cols - 1)
+        .map(|x| grid.get(x, 4).map_or(' ', |cell| cell.ch))
+        .collect();
+    assert!(
+        line.starts_with("device trend scale: each row peak, labeled"),
+        "history plots must start below the header lines: {line:?}"
+    );
+}
+
+#[test]
+fn compact_io_history_keeps_both_series_inside_the_panel_border() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0);
+    frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0);
+    model.absorb_frame(&frame);
+
+    let (cols, rows) = (80, 7);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+        let blank = crate::caps::raster_table().blank;
+        for row in [4, 5] {
+            assert!(
+                (40..cols - 1).any(|col| {
+                    grid.get(col, row)
+                        .is_some_and(|cell| {
+                            cell.ch != blank && ('\u{2800}'..='\u{28ff}').contains(&cell.ch)
+                        })
+                }),
+                "aggregate history row {row} should contain its series"
+            );
+        }
+        let border = crate::caps::active_glyphs()
+            .box_h
+            .chars()
+            .next()
+            .unwrap_or('-');
+        assert!((1..cols - 1).all(|col| grid.get(col, 6).is_some_and(|cell| cell.ch == border)));
+    });
+}

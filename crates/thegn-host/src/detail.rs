@@ -527,6 +527,22 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
+    /// The Info popup's per-open ticket: a worker's report lands only on the
+    /// popup it was spawned for, so a stale report for an earlier open with the
+    /// same title cannot replace a fresh one. `None` outside the Info popup.
+    info_ticket: Option<u64>,
+
+    /// The `(cols, rows)` content cap for the latest screen size observed by
+    /// `fit_to_screen` or key handling, kept so an in-place drill stays within
+    /// what the layer will draw. `None` until the overlay has been fitted.
+    screen_cap: Option<(usize, usize)>,
+
+    /// The tallest content height the layer can draw on the last screen this
+    /// overlay was sized or painted against (`screen.rows - 3`, mirroring
+    /// `layer::box_dims`). Popups whose content height changes after open —
+    /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
+    /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
+    max_rows: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,6 +600,53 @@ impl DetailOverlay {
             DetailContent::Log(lg) => lg.match_count(),
             _ => 0,
         }
+    }
+
+    /// Record the screen this overlay is drawn on, and re-fit any popup whose
+    /// box height tracks its content (the calendar) to it.
+    ///
+    /// The loop calls this every frame before [`DetailOverlay::render`], so a
+    /// terminal resize re-clamps the box too.
+    pub fn note_screen(&mut self, screen: Rect) {
+        let max_rows = screen.rows.saturating_sub(3).max(1);
+        if self.max_rows == max_rows {
+            return;
+        }
+        self.max_rows = max_rows;
+        self.refit_calendar();
+        self.refit_ci_drill();
+    }
+
+    /// Re-derive a calendar popup's box height from its current content.
+    ///
+    /// The calendar's content height moves after open — the agenda grows with
+    /// the selected day's events and the grid with the month's week count —
+    /// and the calendar never scrolls (every key and wheel notch navigates),
+    /// so a height frozen at open clips the weather and clock blocks off the
+    /// bottom, or leaves blank rows. No-op for any other content.
+    fn refit_calendar(&mut self) {
+        if let DetailContent::Calendar(c) = &self.content {
+            self.rows = calendar::content_height(&c.st).min(self.max_rows).max(1);
+        }
+    }
+
+    /// Re-derive a CI drill's box height from its content and the last screen.
+    /// CI detail can arrive before the first paint, and its log tail can be
+    /// taller than a later resized viewport. Keep the scroll offset within the
+    /// rows the layer can actually draw.
+    fn refit_ci_drill(&mut self) {
+        if !self.title.starts_with("CI ") {
+            return;
+        }
+        // A drill scrolled to its last row stays there when the box changes
+        // height; any other offset is only clamped.
+        let at_end = self.scroll > 0 && self.scroll >= self.scroll_max();
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
+        self.scroll = if at_end {
+            self.scroll_max()
+        } else {
+            self.scroll.min(self.scroll_max())
+        };
     }
 
     /// Total stacked row height of a Sections popup (0 otherwise).
@@ -794,7 +857,9 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            let out = calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            self.refit_calendar();
+            return out;
         }
         if key == &KeyCode::Char('f')
             && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
@@ -928,6 +993,19 @@ impl DetailOverlay {
             },
             _ => DetailOutcome::Pending,
         }
+    }
+
+    /// Handle a key using the current terminal dimensions for in-place drills.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        if self.screen_cap.is_some() {
+            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+        }
+        self.handle_key(key, mods)
     }
 
     /// The Enter action for the selected row (if any).
@@ -1120,6 +1198,16 @@ impl DetailOverlay {
         l.lines.get(idx).map(|ln| ln.raw.clone())
     }
 
+    /// Re-clamp `cols`/`rows` to the latest screen cap, so key-driven scroll
+    /// state (`scroll_max`/`scroll_to_sel`) reasons about the box actually drawn.
+    /// No-op for an overlay never fitted.
+    fn apply_screen_cap(&mut self) {
+        if let Some((cols, rows)) = self.screen_cap {
+            self.cols = self.cols.min(cols).max(1);
+            self.rows = self.rows.min(rows).max(1);
+        }
+    }
+
     /// Swap this overlay's content in place for the log viewer over `lines`
     /// (the notification → log drilldown). Opens error-gated and pinned to the
     /// most-recent matching line; grows the box to the log size.
@@ -1135,6 +1223,7 @@ impl DetailOverlay {
         self.title = log_title(level);
         self.cols = 72;
         self.rows = 18;
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1169,6 +1258,7 @@ impl DetailOverlay {
         self.title = "Notification".into();
         self.cols = 72;
         self.rows = (n + 2).clamp(5, 22);
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1251,16 +1341,20 @@ impl DetailOverlay {
         let DetailContent::Calendar(c) = &mut self.content else {
             return DetailOutcome::Pending;
         };
-        match calendar::hit(inner, scroll, &c.st, x, y) {
+        let out = match calendar::hit(inner, scroll, &c.st, x, y) {
             Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
             None => DetailOutcome::Pending,
-        }
+        };
+        self.note_screen(screen);
+        out
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
     pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            let out = calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            self.refit_calendar();
+            return out;
         }
         let max = self.scroll_max();
         self.scroll = if delta < 0 {
@@ -1706,6 +1800,11 @@ fn graph(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1730,6 +1829,11 @@ fn keyval(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1748,6 +1852,11 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1798,6 +1907,11 @@ fn sections_detail(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1831,6 +1945,11 @@ fn list(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -2748,8 +2867,9 @@ fn row_width(r: &DetailRow) -> usize {
 /// `screen` (mirrors [`layer::box_dims`]), so `rows` — which `scroll_max`
 /// measures the content against — never exceeds the visible window.
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
-    ov.cols = ov.cols.min(screen.cols.saturating_sub(6)).max(1);
-    ov.rows = ov.rows.min(screen.rows.saturating_sub(3)).max(1);
+    ov.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+    ov.apply_screen_cap();
+    ov.max_rows = screen.rows.saturating_sub(3).max(1);
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the

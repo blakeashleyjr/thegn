@@ -124,6 +124,9 @@ impl FrameModel {
             && self.loc == other.loc
             && self.active_container_name == other.active_container_name
             && self.active_sandbox_backend == other.active_sandbox_backend
+            && self.active_sandbox_profile_pin == other.active_sandbox_profile_pin
+            && self.active_sandbox_profile == other.active_sandbox_profile
+            && self.connectivity == other.connectivity
             && self.active_placement_kind == other.active_placement_kind
             && self.active_placement_label == other.active_placement_label
             && self.active_preview_ssh == other.active_preview_ssh
@@ -233,6 +236,33 @@ mod tests {
         let mut loc_changed = base.clone();
         loc_changed.loc = Some(thegn_core::loc::LocReport::total_only(42));
         assert!(!base.hydration_eq(&loc_changed), "loc change must repaint");
+    }
+
+    /// Regression: `build_model` populates the isolation pin/profile (tab-bar
+    /// `(backend:profile)` chip) and the connectivity snapshot (offline chip);
+    /// a hydration changing only one of them must not take the no-repaint path.
+    #[test]
+    fn hydration_eq_detects_profile_pin_and_connectivity_changes() {
+        let base = FrameModel::default();
+
+        let mut pin_changed = base.clone();
+        pin_changed.active_sandbox_profile_pin = Some("sealed".into());
+        assert!(
+            !base.hydration_eq(&pin_changed),
+            "isolation pin change must repaint the env chip"
+        );
+
+        let mut profile_changed = base.clone();
+        profile_changed.active_sandbox_profile = Some(thegn_core::config::SandboxProfile::Sealed);
+        assert!(!base.hydration_eq(&profile_changed));
+
+        let mut offline = base.clone();
+        offline.connectivity = thegn_core::connectivity::Connectivity::Offline;
+        assert_ne!(base.connectivity, offline.connectivity);
+        assert!(
+            !base.hydration_eq(&offline),
+            "connectivity change must repaint the offline chip"
+        );
     }
 
     #[test]

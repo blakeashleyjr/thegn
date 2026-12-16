@@ -411,10 +411,10 @@ fn device_prompt_lines(code: &kaneo_auth::DeviceCode) -> Vec<String> {
 
 /// Persist a freshly-obtained device-flow token WITHOUT putting the raw token in
 /// the state DB (THE-66 hard rule: no secret material in the SQLite cache). The
-/// raw token is stored in the broker as a `0600` file — chosen over the keyring
-/// so the svc-side read path (`kaneo_stored_token` → `expand_env_ref`) can
-/// resolve it today, before the svc keyring-capable resolver lands — and only
-/// the returned `file:<path>` SecretRef is recorded in `kaneo_auth`.
+/// raw token is stored in the broker as a `0600` file, and only the returned
+/// `file:<path>` SecretRef is recorded in `kaneo_auth`. The svc-side reader
+/// resolves that reference through the same typed resolver used for configured
+/// account tokens, including broker-backed keyring references.
 fn persist_kaneo_token(db: &thegn_core::db::Db, base: &str, token: &str) -> Result<()> {
     persist_kaneo_token_with(db, base, token, crate::secret::store_file)
 }

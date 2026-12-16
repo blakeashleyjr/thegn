@@ -1088,6 +1088,7 @@ fn spawn_session_after_release(
 }
 
 /// One one-shot run to start on a poll worker: an initial run or a due scheduled poll.
+#[derive(Clone)]
 struct PollJob {
     plugin: String,
     command: Vec<String>,
@@ -1268,7 +1269,7 @@ fn admit_initial_runs(
     pending: &mut Vec<PollJob>,
     disabled: &Disabled,
     gate: &OneShotGate,
-    start: &mut dyn FnMut(OneShotTicket, PollJob),
+    start: &mut dyn FnMut(OneShotTicket, PollJob) -> bool,
 ) {
     let mut kept = Vec::new();
     for job in std::mem::take(pending) {
@@ -1277,7 +1278,13 @@ fn admit_initial_runs(
             continue;
         }
         match gate.try_begin(&job.plugin) {
-            Ok(ticket) => start(ticket, job),
+            Ok(ticket) => {
+                // A worker that failed to start leaves the run pending: the
+                // plugin's only run must not be lost to a transient failure.
+                if !start(ticket, job.clone()) {
+                    kept.push(job);
+                }
+            }
             Err(refusal @ (GateRefusal::Busy | GateRefusal::Overloaded)) => {
                 tracing::debug!(target: "thegn::plugin", plugin = %job.plugin, ?refusal, "initial one-shot run deferred by admission gate");
                 kept.push(job);
@@ -1294,7 +1301,7 @@ fn start_poll_worker(
     waker: Option<&TerminalWaker>,
     failed_poll_starts: &mut BTreeSet<String>,
     late: &LateResultGuard,
-) {
+) -> bool {
     let plugin = job.plugin.clone();
     let command = job.command;
     let env = job.env;
@@ -1330,10 +1337,12 @@ fn start_poll_worker(
     }) {
         Ok(_handle) => {
             failed_poll_starts.remove(&job.plugin);
+            true
         }
         Err(error) => {
             tracing::warn!(target: "thegn::plugin", plugin = %job.plugin, error = %error, "one-shot poll thread failed to start");
             report_poll_start_failure(failed_poll_starts, &job.plugin, &error, tx, waker);
+            false
         }
     }
 }
@@ -1390,12 +1399,17 @@ fn setup_and_schedule_with_waker(
     let discovered = match admitted.startable() {
         Ok(discovered) => discovered,
         Err(problems) => {
-            for problem in problems {
+            for problem in &problems {
                 tracing::warn!(target: "thegn::plugin", error = %problem, "plugin set rejected before startup");
             }
             // Publish an empty set for this failed admission. Crucially, this
             // return precedes the resident and one-shot process spawn paths.
             let _ = tx.send(PluginMsg::Loaded(Vec::new()));
+            // Surface why nothing runs: a log-only rejection leaves every
+            // plugin silently absent.
+            if let Err(error) = tx.send(PluginMsg::Refused(problems)) {
+                tracing::debug!(target: "thegn::plugin", %error, "refusal message consumer is gone");
+            }
             if let Some(waker) = &waker {
                 let _ = waker.wake(); // best-effort: an input nudge must never fail this path
             }
@@ -1547,19 +1561,6 @@ fn setup_and_schedule_with_waker(
     if sched.is_empty() && pending.is_empty() {
         return;
     }
-    const SCHED_MIN_WAIT: Duration = Duration::from_secs(1);
-    // Sleep granularity: the smallest interval, floored at 1s so a plugin
-    // asking for a 50ms cadence cannot spin this thread.
-    let granularity = if sched.is_empty() {
-        SCHED_MIN_WAIT
-    } else {
-        sched
-            .iter()
-            .map(|e| e.interval)
-            .min()
-            .unwrap_or(SCHED_MIN_WAIT)
-            .max(SCHED_MIN_WAIT)
-    };
     let mut failed_poll_starts = BTreeSet::new();
     let late = LateResultGuard {
         disabled: disabled.clone(),
@@ -1577,7 +1578,7 @@ fn setup_and_schedule_with_waker(
                 waker.as_ref(),
                 &mut failed_poll_starts,
                 &late,
-            );
+            )
         });
         run_due(
             &mut sched,
@@ -1605,15 +1606,43 @@ fn setup_and_schedule_with_waker(
         if sched.is_empty() && pending.is_empty() {
             return;
         }
-        let wait = if pending.is_empty() {
-            granularity
-        } else {
-            granularity.min(SCHED_MIN_WAIT)
-        };
+        let wait = scheduler_wait(&sched, Instant::now(), &disabled, !pending.is_empty());
         if stop.wait_timeout(wait) {
             return;
         }
     }
+}
+
+/// Retry cadence for refused initial runs.
+const SCHED_PENDING_WAIT: Duration = Duration::from_secs(1);
+/// Lower bound on one scheduler sleep so a deadline at `now` cannot spin.
+const SCHED_MIN_SLEEP: Duration = Duration::from_millis(10);
+/// Sleep when no enabled entry has a deadline (every entry disabled).
+const SCHED_IDLE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long the scheduler sleeps: until the earliest enabled entry is due, so
+/// entries whose intervals are not multiples of the smallest one keep their
+/// own cadence. Disabled entries never fire, so their stale deadlines are
+/// ignored. Pending initial runs are retried at least every second.
+fn scheduler_wait(
+    sched: &[SchedEntry],
+    now: Instant,
+    disabled: &Disabled,
+    pending: bool,
+) -> Duration {
+    let disabled = lock(disabled);
+    let until_due = sched
+        .iter()
+        .filter(|entry| !disabled.contains(&entry.plugin))
+        .map(|entry| entry.next.saturating_duration_since(now))
+        .min()
+        .unwrap_or(SCHED_IDLE_WAIT);
+    let wait = if pending {
+        until_due.min(SCHED_PENDING_WAIT)
+    } else {
+        until_due
+    };
+    wait.max(SCHED_MIN_SLEEP)
 }
 
 fn initial_run_ids(loaded: &[LoadedState], sched: &[SchedEntry]) -> BTreeSet<String> {
@@ -1744,6 +1773,7 @@ mod tests {
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |ticket, job| {
             started.push(job.plugin);
             tickets.push(ticket);
+            true
         });
 
         assert_eq!(started, vec!["a".to_string(), "b".to_string()]);
@@ -1762,6 +1792,7 @@ mod tests {
 
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert!(started.is_empty());
         assert_eq!(
@@ -1775,6 +1806,7 @@ mod tests {
         drop(held);
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert_eq!(started, vec!["a".to_string()]);
         assert!(pending.is_empty());
@@ -1792,6 +1824,7 @@ mod tests {
 
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert!(started.is_empty());
         assert_eq!(
@@ -1805,6 +1838,7 @@ mod tests {
         drop(held.pop());
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert_eq!(started, vec!["a".to_string()]);
         assert!(pending.is_empty());
@@ -1821,6 +1855,7 @@ mod tests {
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |ticket, job| {
             started.push(job.plugin);
             tickets.push(ticket);
+            true
         });
 
         assert_eq!(started, vec!["b".to_string()]);
@@ -1828,6 +1863,34 @@ mod tests {
         let ticket = gate.try_begin("a").unwrap();
         drop(ticket);
         drop(tickets);
+    }
+
+    #[test]
+    fn initial_run_whose_worker_fails_to_start_stays_pending() {
+        // Regression: a poll worker that failed to start consumed the job, so
+        // a one-shot plugin without an interval never got its single run.
+        let disabled: Disabled = Arc::new(Mutex::new(BTreeSet::new()));
+        let gate = OneShotGate::default();
+        let mut pending = vec![poll_job("a")];
+
+        admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, _| false);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|job| job.plugin.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        // The failed start released its gate slot.
+        drop(gate.try_begin("a").unwrap());
+
+        let mut started = Vec::new();
+        admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
+            started.push(job.plugin);
+            true
+        });
+        assert_eq!(started, vec!["a".to_string()]);
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -3025,6 +3088,14 @@ mod tests {
         );
 
         assert!(matches!(rx.try_recv().unwrap(), PluginMsg::Loaded(loaded) if loaded.is_empty()));
+        // Regression: the set-wide rejection reached only the log, so the
+        // user saw no plugin run and no reason why.
+        match rx.try_recv() {
+            Ok(PluginMsg::Refused(problems)) => assert!(problems.iter().any(|problem| {
+                problem.plugin == "duplicate" && problem.problem == "duplicate plugin id"
+            })),
+            _ => panic!("expected the set rejection to be surfaced"),
+        }
         assert!(lock(&sessions).is_empty());
         assert!(!marker.exists());
         assert!(rx.try_recv().is_err());
@@ -3070,6 +3141,16 @@ mod tests {
         );
 
         assert!(matches!(rx.try_recv().unwrap(), PluginMsg::Loaded(loaded) if loaded.is_empty()));
+        match rx.try_recv() {
+            Ok(PluginMsg::Refused(problems)) => {
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem.plugin == "incompatible-api")
+                );
+            }
+            _ => panic!("expected the set rejection to be surfaced"),
+        }
         assert!(lock(&sessions).is_empty());
         assert!(!marker.exists());
         assert!(rx.try_recv().is_err());

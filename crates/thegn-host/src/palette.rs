@@ -114,6 +114,13 @@ fn order_by_frecency_at(
 /// Maximum visible rows in the palette list at one time.
 const MAX_ITEMS: usize = 10;
 
+/// Rows the live palette layer (`PaletteSession::render`) draws at once. The
+/// keyboard scroll window must match it, or the selection walks off-screen.
+pub(crate) const LIVE_VISIBLE_ROWS: usize = 8;
+
+/// Recently opened files surfaced as Files rows in the main palette.
+const MAX_RECENT_FILES: usize = 10;
+
 #[derive(Debug)]
 struct PaletteLabels {
     title: String,
@@ -297,14 +304,15 @@ impl Palette {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1).min(self.matches.len() - 1);
             // Keep the cursor visible: scroll down when it passes the bottom.
-            self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
+            // Main and picker palettes share the live layer's row budget.
+            self.clamp_scroll(LIVE_VISIBLE_ROWS);
         }
     }
 
     pub fn move_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
         // Keep the cursor visible: scroll up when it passes the top.
-        self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
+        self.clamp_scroll(LIVE_VISIBLE_ROWS);
     }
 
     /// Adjust scroll_offset so `selected` stays within [offset, offset+visible).
@@ -766,7 +774,12 @@ pub(crate) fn build_palette(
     // directly to a worktree and persist that target workspace's active tab.
     if let Ok(worktrees) = db.worktrees() {
         for wt in worktrees {
-            if session.worktrees.iter().any(|g| g.name == wt.tab_name) {
+            // Tab names are unique only within one workspace, so a same-named
+            // worktree in another workspace is still a distinct jump target.
+            if session.worktrees.iter().any(|g| {
+                (!g.path.is_empty() && g.path == wt.worktree)
+                    || (wt.repo_root == session.id && g.name == wt.tab_name)
+            }) {
                 continue;
             }
             let label = if wt.branch.trim().is_empty() {
@@ -784,6 +797,12 @@ pub(crate) fn build_palette(
     // Terminals: jump directly to an existing terminal session.
     if let Ok(terms) = db.terminals() {
         for t in terms {
+            // An open terminal is already listed as a session group row with
+            // the same `tab:` key; a second row would be a duplicate target.
+            let key = format!("tab:{}", t.name);
+            if items.iter().any(|item| item.key == key) {
+                continue;
+            }
             let label = if t.connection_string.starts_with("ssh") {
                 format!("🌐 {}", t.name)
             } else if t.connection_string.starts_with("mosh") {
@@ -791,7 +810,7 @@ pub(crate) fn build_palette(
             } else {
                 format!("💻 {}", t.name)
             };
-            items.push(PaletteItem::new(format!("tab:{}", t.name), label));
+            items.push(PaletteItem::new(key, label));
         }
     }
 
@@ -830,16 +849,35 @@ pub(crate) fn build_palette(
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
     // We surface up to 10 recently opened files so they appear immediately.
     let usage = db.palette_usage().unwrap_or_default();
-    for (key, _count, _last) in &usage {
-        if let Some(payload) = key.strip_prefix("open-file:") {
-            // payload = "{rel_path}:{line_no}"
-            if let Some((rel_path, _)) = payload.rsplit_once(':') {
-                // Avoid duplicates (the key itself is unique, but the path label might overlap).
-                let full_key = key.clone();
-                if !items.iter().any(|i| i.key == full_key) {
-                    items.push(PaletteItem::new(full_key, format!("📄 {rel_path}")));
-                }
-            }
+    let now = thegn_core::util::now();
+    let recent_files = thegn_core::frecency::rank(
+        usage
+            .iter()
+            .filter(|(key, _, _)| key.starts_with("open-file:"))
+            .map(|(key, count, last)| (key, *count, *last))
+            .collect(),
+        now,
+    );
+    // One file may have many persisted locations (content and symbol results
+    // retain their line numbers). Count distinct usable paths toward the cap,
+    // and keep that file's highest-ranked location as its dispatch target.
+    let mut recent_paths = HashSet::new();
+    for key in recent_files {
+        let Some(payload) = key.strip_prefix("open-file:") else {
+            continue;
+        };
+        // payload = "{rel_path}:{line_no}"
+        let Some((rel_path, _line_no)) = payload.rsplit_once(':') else {
+            continue;
+        };
+        if rel_path.is_empty() || !recent_paths.insert(rel_path.to_string()) {
+            continue;
+        }
+        if !items.iter().any(|item| item.key == *key) {
+            items.push(PaletteItem::new(key.clone(), format!("📄 {rel_path}")));
+        }
+        if recent_paths.len() >= MAX_RECENT_FILES {
+            break;
         }
     }
     append_help_topics(&mut items, cfg);
@@ -2411,6 +2449,173 @@ mod tests {
                 "DB-backed palette omitted its immediate row: {row:?}"
             );
         }
+    }
+
+    fn group(
+        name: &str,
+        kind: crate::session::GroupKind,
+        path: &str,
+    ) -> crate::session::WorktreeGroup {
+        crate::session::WorktreeGroup {
+            name: name.into(),
+            kind,
+            path: path.into(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            epoch: 0,
+            git_identity: None,
+        }
+    }
+
+    #[test]
+    fn picker_scroll_keeps_selection_inside_the_live_layer_rows() {
+        let rows = (0..12)
+            .map(|index| PaletteItem::new(format!("pick-{index}"), format!("Pick {index:02}")))
+            .collect::<Vec<_>>();
+        let mut session = crate::search_everywhere::PaletteSession::new(rows.clone());
+        for _ in 0..9 {
+            session.move_down();
+        }
+        assert_eq!(session.selected_key(), Some("pick-9".to_string()));
+        let mut surface = Surface::new(90, 30);
+        session.render(&mut surface, Rect::full(90, 30));
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("Pick 09"),
+            "the selected picker row is drawn: {text}"
+        );
+
+        let mut short_session = crate::search_everywhere::PaletteSession::new(rows);
+        for _ in 0..5 {
+            short_session.move_down();
+        }
+        assert_eq!(short_session.selected_key(), Some("pick-5".to_string()));
+        let mut short_surface = Surface::new(90, 12);
+        short_session.render(&mut short_surface, Rect::full(90, 12));
+        let short_text = short_surface.screen_chars_to_string();
+        assert!(
+            short_text.contains("Pick 05"),
+            "the selected row remains visible in a short layer: {short_text}"
+        );
+    }
+
+    #[test]
+    fn same_named_worktree_in_another_workspace_stays_a_jump_target() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo/app", "app", "repo").unwrap();
+        db.put_workspace("/repo/svc", "svc", "repo").unwrap();
+        db.put_worktree("feat", "/repo/app", "/wt/app-feat", "feat", None, None)
+            .unwrap();
+        db.put_worktree("feat", "/repo/svc", "/wt/svc-feat", "feat", None, None)
+            .unwrap();
+        let session = crate::session::Session {
+            id: "/repo/app".into(),
+            worktrees: vec![group(
+                "feat",
+                crate::session::GroupKind::Branch,
+                "/wt/app-feat",
+            )],
+            active: 0,
+        };
+        let items = build_palette(
+            &session,
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let keys = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>();
+        assert!(keys.contains(&"wt:/repo/svc\tfeat"), "{keys:?}");
+        assert!(!keys.contains(&"wt:/repo/app\tfeat"), "{keys:?}");
+        assert!(keys.contains(&"tab:feat"), "{keys:?}");
+    }
+
+    #[test]
+    fn open_terminal_is_listed_once() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_terminal("prod", "ssh", "ssh build-host-1", None)
+            .unwrap();
+        db.put_terminal("idle", "local", "", None).unwrap();
+        let session = crate::session::Session {
+            id: String::new(),
+            worktrees: vec![group("prod", crate::session::GroupKind::Terminal, "")],
+            active: 0,
+        };
+        let items = build_palette(
+            &session,
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let count = |key: &str| items.iter().filter(|i| i.key == key).count();
+        assert_eq!(count("tab:prod"), 1, "{items:?}");
+        assert_eq!(count("tab:idle"), 1, "{items:?}");
+    }
+
+    #[test]
+    fn recent_files_are_capped_to_ten() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        for index in 0..25 {
+            db.bump_palette_usage(&format!("open-file:src/f{index}.rs:1"))
+                .unwrap();
+        }
+        // The heaviest-used file must survive the cap.
+        for _ in 0..3 {
+            db.bump_palette_usage("open-file:src/f24.rs:1").unwrap();
+        }
+        let items = build_palette(
+            &crate::session::Session::default(),
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let files = items
+            .iter()
+            .filter(|i| i.key.starts_with("open-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), MAX_RECENT_FILES, "{files:?}");
+        assert!(files.iter().any(|i| i.key == "open-file:src/f24.rs:1"));
+    }
+
+    #[test]
+    fn recent_file_cap_counts_distinct_paths_not_locations() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        for line in 1..=10 {
+            for _ in 0..3 {
+                db.bump_palette_usage(&format!("open-file:src/lib.rs:{line}"))
+                    .unwrap();
+            }
+        }
+        db.bump_palette_usage("open-file:src/main.rs:1").unwrap();
+
+        let items = build_palette(
+            &crate::session::Session::default(),
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let files = items
+            .iter()
+            .filter(|item| item.key.starts_with("open-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(
+            files
+                .iter()
+                .filter(|item| item.label == "📄 src/lib.rs")
+                .count(),
+            1,
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|item| item.key == "open-file:src/main.rs:1"),
+            "the lower-ranked second file survives: {files:?}"
+        );
     }
 
     #[test]

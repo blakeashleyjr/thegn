@@ -27,6 +27,12 @@ A `PinSupervisor` SHALL own pinned program panes independently of the active tab
 
 A pin keybind SHALL launch the pin if not running or focus it if running, and on PTY exit the supervisor MUST apply the pin's `on_exit` policy (never / always / on-failure).
 
+The tabbar chip for a pin SHALL show its current health: `●` while an instance
+is running, `○` when it is stopped, and `✖` when its latest down outcome is a
+failure. A configured respawn that fails to create a new pane SHALL be shown as
+failed. A live instance SHALL take precedence over down instances when a pin
+allows multiple instances.
+
 #### Scenario: Toggle a pin
 
 - **WHEN** the user invokes a pin's keybind and the pin is not running
@@ -36,6 +42,21 @@ A pin keybind SHALL launch the pin if not running or focus it if running, and on
 
 - **WHEN** a pin with `on_exit = always` exits
 - **THEN** the supervisor restarts it
+
+#### Scenario: Pin chip shows an unsuccessful respawn
+
+- **WHEN** a pin is configured to restart after an exit but its respawn fails
+- **THEN** its tabbar chip shows the failed `✖` glyph
+
+#### Scenario: Pin chip shows the latest down outcome
+
+- **WHEN** multiple instances of one pin are down and the latest exit failed
+- **THEN** the chip shows `✖`, even if an earlier exit stopped cleanly
+
+#### Scenario: A live pin instance takes chip precedence
+
+- **WHEN** at least one instance of a pin is still running
+- **THEN** the chip shows the running `●` glyph
 
 ### Requirement: Pins have scope and location
 

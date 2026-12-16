@@ -105,7 +105,10 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
                     focused: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 })
             })?;
-            rows.filter_map(|r| r.ok()).collect()
+            // A row that fails to decode aborts the transaction (keeping the
+            // legacy table via the warn path below) rather than being silently
+            // skipped and then lost to `DROP TABLE tab_layout`.
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         // Group rows by (session, base name) preserving first-seen order; track
@@ -1524,6 +1527,86 @@ pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
                 Some(&identity),
                 number.max(0) as u64,
             );
+            let occupying_row = if new_key != old_key {
+                tx.query_row(
+                    "SELECT repo_root,number,forge,forge_host,project,pr_url
+                       FROM pr_queue WHERE key=?1",
+                    params![new_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let Some((
+                occupied_root,
+                occupied_number,
+                occupied_forge,
+                occupied_host,
+                occupied_project,
+                occupied_url,
+            )) = occupying_row
+            {
+                let occupied_identity_matches = occupied_url.as_deref().map_or_else(
+                    || {
+                        occupied_host
+                            .as_deref()
+                            .is_some_and(|stored_host| stored_host.eq_ignore_ascii_case(&host))
+                            && occupied_project
+                                .as_deref()
+                                .is_some_and(|path| path.eq_ignore_ascii_case(&project))
+                    },
+                    |url| {
+                        crate::pr_queue::pr_url_number_matches(url, number.max(0) as u64)
+                            && crate::forge::model::repo_identity_from_pr_url(url)
+                                .is_some_and(|occupied| occupied.matches(&identity))
+                    },
+                );
+                let is_same_pr = occupied_root == root
+                    && occupied_number == number
+                    && occupied_forge.eq_ignore_ascii_case(&forge)
+                    && occupied_identity_matches;
+                if is_same_pr {
+                    // The identity-key row already tracks this verified PR;
+                    // discard only the verified legacy duplicate.
+                    tracing::warn!(
+                        target: "thegn::db",
+                        legacy_key = %old_key,
+                        key = %new_key,
+                        "v82: dropping legacy pr_queue row that duplicates an identity-keyed row"
+                    );
+                    tx.execute("DELETE FROM pr_queue WHERE key=?1", params![old_key])?;
+                    continue;
+                }
+
+                // The primary-key occupant belongs to another checkout or PR.
+                // Preserve the source row under its legacy key for explicit
+                // human review rather than deleting data or failing init.
+                let detail = format!(
+                    "legacy PR key collides with a different repository or pull request; run `thegn pr queue rebind --pr {}`",
+                    number.max(0)
+                );
+                tracing::warn!(
+                    target: "thegn::db",
+                    legacy_key = %old_key,
+                    key = %new_key,
+                    "v82: preserving legacy pr_queue row after an unrelated key collision"
+                );
+                tx.execute(
+                    "UPDATE pr_queue SET status='needs_human',blocker='needs_human',detail=?2 WHERE key=?1",
+                    params![old_key, detail],
+                )?;
+                continue;
+            }
             tx.execute(
                 "UPDATE pr_queue SET key=?2,forge_host=?3,project=?4 WHERE key=?1",
                 params![old_key, new_key, host, project],
@@ -8271,6 +8354,36 @@ mod tests {
             .unwrap();
         assert_eq!(mismatch.0, "needs_human");
         assert!(mismatch.1.contains("thegn pr queue rebind --pr 11"));
+    }
+
+    #[test]
+    fn v82_drops_legacy_row_that_collides_with_identity_key() {
+        // THE-3457: an older build (allow-old-build override) wrote a legacy
+        // "{root}#{n}" row for a PR that already has an identity-keyed row.
+        // Re-keying it used to hit the PRIMARY KEY and fail every init.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE pr_queue(key TEXT PRIMARY KEY,repo_root TEXT NOT NULL,number INTEGER NOT NULL,forge TEXT,status TEXT NOT NULL,blocker TEXT,detail TEXT,pr_url TEXT);
+            INSERT INTO pr_queue VALUES('r#github:github.com/acme/repo#7','r',7,'github','watching',NULL,'identity','https://github.com/acme/repo/pull/7');
+            INSERT INTO pr_queue VALUES('r#7','r',7,'github','watching',NULL,'legacy','https://github.com/acme/repo/pull/7');").unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::verify_v82_schema(&conn).unwrap();
+        let rows: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT key,detail FROM pr_queue WHERE number=7")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![(
+                "r#github:github.com/acme/repo#7".to_string(),
+                Some("identity".to_string())
+            )]
+        );
     }
 
     #[test]

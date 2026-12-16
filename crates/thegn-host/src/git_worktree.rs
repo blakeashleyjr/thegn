@@ -135,15 +135,7 @@ pub(crate) fn add_checked(
     cfg: &Config,
 ) -> Result<(), String> {
     if cfg.worktree_mode == WorktreeMode::InRepo {
-        let exclude = root.join(".git/info/exclude");
-        if let Ok(contents) = std::fs::read_to_string(&exclude)
-            && !contents.lines().any(|line| line == ".worktrees/")
-        {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&exclude) {
-                let _ = writeln!(file, ".worktrees/");
-            }
-        }
+        thegn_core::worktree::exclude_in_repo_worktrees(root);
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

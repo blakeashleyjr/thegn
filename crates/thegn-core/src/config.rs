@@ -4423,7 +4423,7 @@ impl Default for BoreConfig {
     fn default() -> Self {
         BoreConfig {
             to: String::new(),
-            secret: "env:BORE_SECRET".into(),
+            secret: String::new(),
             remote_port: 0,
             local_host: "127.0.0.1".into(),
             extra_args: Vec::new(),
@@ -8084,6 +8084,26 @@ impl Config {
         selected: &crate::sandbox_pin::EnvSelection,
     ) -> Environment {
         crate::config_resolve::resolve_environment(
+            self,
+            repo_root,
+            loc,
+            worktree,
+            selected,
+            &crate::config_resolve::Approvals::deny_all(),
+        )
+        .0
+    }
+
+    /// Loop-safe environment resolution that never probes Git for a branch
+    /// answer. A cold linked-checkout answer is treated as a feature branch.
+    pub fn resolve_env_loop_safe(
+        &self,
+        repo_root: &Path,
+        loc: &GitLoc,
+        worktree: &Path,
+        selected: &crate::sandbox_pin::EnvSelection,
+    ) -> Environment {
+        crate::config_resolve::resolve_environment_loop_safe(
             self,
             repo_root,
             loc,

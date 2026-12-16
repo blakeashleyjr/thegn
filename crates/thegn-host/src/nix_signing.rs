@@ -34,10 +34,8 @@ impl InstallKeyStatus {
     }
 }
 
-pub(crate) const HOST_CACHE_SCOPE: &str =
-    "installation-signed paths (no per-worktree manifest)";
-pub(crate) const HOST_CACHE_SHARING_SCOPE: &str =
-    "provider store and checkpoints";
+pub(crate) const HOST_CACHE_SCOPE: &str = "installation-signed paths (no per-worktree manifest)";
+pub(crate) const HOST_CACHE_SHARING_SCOPE: &str = "provider store and checkpoints";
 
 /// Facts from the provider's pure environment plan that affect the host cache
 /// signing boundary. `require_sigs` follows the same `host_cache_url` gate as
@@ -154,6 +152,27 @@ pub(crate) fn install_key_status() -> InstallKeyStatus {
 }
 
 pub(crate) fn install_key_status_in(dir: &Path) -> InstallKeyStatus {
+    let metadata = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return InstallKeyStatus::Missing;
+        }
+        Err(error) => {
+            return InstallKeyStatus::Invalid(format!("cannot inspect {}: {error}", dir.display()));
+        }
+    };
+    if let Err(reason) = validate_signing_directory(
+        &metadata,
+        thegn_core::fsperm::owned_by_current_user(&metadata),
+    ) {
+        return InstallKeyStatus::Invalid(reason.to_string());
+    }
+    let _lock = match lock_install_key(dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return InstallKeyStatus::Invalid(format!("cannot lock signing key: {error}"));
+        }
+    };
     install_key_status_in_with_owner_check(dir, thegn_core::fsperm::owned_by_current_user)
 }
 
@@ -198,7 +217,7 @@ fn install_key_status_in_with_owner_check(
             Err(error) => InstallKeyStatus::Invalid(format!("{error:#}")),
         },
         (false, true) => InstallKeyStatus::Invalid(
-            "public key without its secret (an interrupted key generation; the next host-cache provision replaces it)".to_string(),
+            "public key without its secret (generation stopped after publishing the public half; the next host-cache provision replaces the incomplete pair)".to_string(),
         ),
     }
 }
@@ -223,6 +242,36 @@ fn load_or_create_in(
 ) -> anyhow::Result<InstallKey> {
     thegn_core::fsperm::ensure_private_dir(dir)
         .with_context(|| format!("prepare private Nix signing directory {}", dir.display()))?;
+    let _lock = lock_install_key(dir)?;
+    load_or_create_locked(dir, &mut generator, converter)
+}
+
+fn lock_install_key(dir: &Path) -> anyhow::Result<std::fs::File> {
+    let path = dir.join("install.lock");
+    let file = match thegn_core::fsperm::create_owner_only_exclusive(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            thegn_core::fsperm::open_regular_file_nofollow(&path)
+                .with_context(|| format!("open Nix signing lock {}", path.display()))?
+        }
+        Err(error) => return Err(error).context("create Nix signing lock"),
+    };
+    let metadata = file.metadata().context("inspect Nix signing lock")?;
+    anyhow::ensure!(
+        thegn_core::fsperm::owned_by_current_user(&metadata),
+        "Nix signing lock is not owned by the current user"
+    );
+    thegn_core::fsperm::ensure_single_link_regular_file(&metadata)
+        .context("Nix signing lock has multiple hardlinks")?;
+    file.lock().context("lock Nix signing key installation")?;
+    Ok(file)
+}
+
+fn load_or_create_locked(
+    dir: &Path,
+    generator: &mut impl FnMut() -> anyhow::Result<(String, String)>,
+    converter: impl Fn(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<InstallKey> {
     let secret = dir.join("secret-key");
     let public = dir.join("public-key");
     if secret.exists() {
@@ -362,10 +411,7 @@ fn load_pair(secret: &Path, public: &Path) -> anyhow::Result<InstallKey> {
 }
 
 fn generate_key() -> anyhow::Result<(String, String)> {
-    generate_key_with_deadline(
-        Command::new("nix"),
-        std::time::Duration::from_secs(5),
-    )
+    generate_key_with_deadline(Command::new("nix"), std::time::Duration::from_secs(5))
 }
 
 pub(crate) fn generate_key_with_deadline(
@@ -396,11 +442,7 @@ pub(crate) fn generate_key_with_deadline(
         ));
     }
     let secret = String::from_utf8(output.stdout).context("Nix secret key output is not UTF-8")?;
-    let public = convert_secret_to_public_with_deadline(
-        Command::new("nix"),
-        &secret,
-        deadline,
-    )?;
+    let public = convert_secret_to_public_with_deadline(Command::new("nix"), &secret, deadline)?;
     Ok((secret.trim().to_string(), public.trim().to_string()))
 }
 
@@ -844,6 +886,66 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(first.secret, second.secret);
         assert_eq!(first.public, second.public);
+    }
+
+    #[test]
+    fn concurrent_key_creation_serializes_pair_inspection_and_publication() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = state.root().join("keys");
+        let first_dir = dir.clone();
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            load_or_create_in(
+                &first_dir,
+                || {
+                    first_started_tx.send(()).unwrap();
+                    release_first_rx.recv().unwrap();
+                    Ok((SECRET.into(), PUBLIC.into()))
+                },
+                |_| Ok(PUBLIC.into()),
+            )
+        });
+        first_started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        let second_dir = dir.clone();
+        let (second_thread_started_tx, second_thread_started_rx) = std::sync::mpsc::channel();
+        let (second_generated_tx, second_generated_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            second_thread_started_tx.send(()).unwrap();
+            load_or_create_in(
+                &second_dir,
+                || {
+                    second_generated_tx.send(()).unwrap();
+                    Ok((
+                        "thegn-fedcba9876543210-1:c2VjcmV0".into(),
+                        "thegn-fedcba9876543210-1:cHVibGlj".into(),
+                    ))
+                },
+                |_| Ok(PUBLIC.into()),
+            )
+        });
+        second_thread_started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        let second_generated_early = second_generated_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_ok();
+        release_first_tx.send(()).unwrap();
+        let first_key = first.join().unwrap().unwrap();
+        let second_key = second.join().unwrap().unwrap();
+
+        assert!(
+            !second_generated_early,
+            "second generator passed the key lock"
+        );
+        assert_eq!(first_key.public, second_key.public);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("secret-key")).unwrap(),
+            SECRET
+        );
     }
 
     #[test]

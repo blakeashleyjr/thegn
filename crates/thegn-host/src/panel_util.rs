@@ -91,11 +91,17 @@ pub(crate) fn open_editor(
     }
 }
 
-/// Parse a `path:line` failure location; bare messages yield `None`.
-pub(crate) fn parse_file_line(at: &str) -> Option<(String, usize)> {
-    let (path, line) = at.rsplit_once(':')?;
-    let line: usize = line.trim().parse().ok()?;
-    (!path.is_empty()).then(|| (path.to_string(), line))
+/// Compact Tests snapshot navigation target. Display text is deliberately
+/// excluded: only a captured source location can open an editor target.
+pub(crate) fn compact_test_target(
+    tests: &crate::panel::TestsLite,
+    index: usize,
+) -> Option<(String, usize)> {
+    tests
+        .failures
+        .get(index)
+        .and_then(|(_, location, _)| location.as_ref())
+        .map(|location| (location.path.clone(), location.line))
 }
 
 /// The cursor-th row of the files accordion tree (dir or file), matching the
@@ -237,23 +243,5 @@ mod tests {
             0,
             None
         ));
-    }
-
-    #[test]
-    fn parse_file_line_splits_path_and_line() {
-        assert_eq!(
-            parse_file_line("src/main.rs:42"),
-            Some(("src/main.rs".to_string(), 42))
-        );
-        // rsplit means the last colon wins — a path containing colons is kept.
-        assert_eq!(parse_file_line("a:1:2"), Some(("a:1".to_string(), 2)));
-    }
-
-    #[test]
-    fn parse_file_line_rejects_bad_inputs() {
-        assert_eq!(parse_file_line("just a message"), None);
-        assert_eq!(parse_file_line("src/main.rs:notanumber"), None);
-        assert_eq!(parse_file_line(":42"), None, "empty path");
-        assert_eq!(parse_file_line(""), None);
     }
 }

@@ -39,6 +39,22 @@ of the ledger's own proof, because the route cannot tell what the runner did.
   reserved cap stays committed, outputs are fenced, and no second dispatch
   occurs
 
+#### Scenario: A declared output cannot be read after a proven exit
+
+- **WHEN** reading a declared output fails with anything other than a provider
+  404 (a 5xx or a timeout), even after one retry
+- **THEN** the receipt reports that output as unreadable with its error, never
+  as missing; only a 404 reports an output as missing
+
+#### Scenario: The owner writes while a recovery settles the row
+
+- **WHEN** a recovery's compare-and-swap and the owning run's own ledger write
+  race on one attempt row
+- **THEN** both take the ledger lock (the owner waits briefly and boundedly
+  rather than failing on contention), so the recovery's check and write never
+  straddle the owner's write; confirming cleanup likewise reads and writes the
+  row under the lock
+
 #### Scenario: Provider rejects the dispatch
 
 - **WHEN** the provider answers the upgrade with an HTTP 4xx such as failed

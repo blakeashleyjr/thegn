@@ -62,7 +62,10 @@ impl std::fmt::Display for StartFailure {
                     "devcontainer startup outcome unknown ({reason:?}); automatic fallback/retry held; work may still be running"
                 )?;
                 if *reason == StartReason::Nonzero {
-                    write!(f, "; up failed with exit code {:?}", diagnostic.exit_code)?;
+                    match diagnostic.exit_code {
+                        Some(code) => write!(f, "; up failed with exit code {code}")?,
+                        None => write!(f, "; up was terminated by a signal")?,
+                    }
                 }
                 if diagnostic.len > 0 {
                     write!(
@@ -94,15 +97,107 @@ impl Default for Diagnostic {
     }
 }
 impl Diagnostic {
-    fn first_line(&mut self, bytes: &[u8]) {
-        let prefix = &bytes[..bytes.len().min(self.bytes.len())];
-        let first = prefix
-            .split(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        self.len = first.len();
-        self.bytes[..self.len].copy_from_slice(first);
+    /// Keeps the most useful stderr line: the last line mentioning "error"
+    /// (case-insensitive), else the last non-blank line. CLIs often print a
+    /// version/log banner first, and blank leading lines must not hide the
+    /// failure. Control bytes (CR, ANSI escapes, tabs) are removed so the text
+    /// is safe to show; long lines are truncated to the fixed buffer.
+    fn summarize(&mut self, bytes: &[u8]) {
+        self.len = 0;
+        let text = String::from_utf8_lossy(bytes);
+        let text = strip_terminal_controls(&text);
+        let mut chosen: Option<String> = None;
+        let mut error_line: Option<String> = None;
+        for line in text.split('\n') {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            chosen = Some(line.to_owned());
+            if line.to_ascii_lowercase().contains("error") {
+                error_line = Some(line.to_owned());
+            }
+        }
+        let Some(line) = error_line.or(chosen) else {
+            return;
+        };
+        let mut end = line.len().min(self.bytes.len());
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.bytes[..end].copy_from_slice(&line.as_bytes()[..end]);
+        self.len = end;
     }
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clean = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        if ch == '\u{1b}' || ch == '\u{009b}' {
+            let introducer = if ch == '\u{1b}' {
+                let Some(next) = chars.get(index).copied() else {
+                    continue;
+                };
+                index += 1;
+                next
+            } else {
+                '['
+            };
+            match introducer {
+                '[' => {
+                    while index < chars.len() {
+                        let final_byte = chars[index];
+                        index += 1;
+                        if ('\u{40}'..='\u{7e}').contains(&final_byte) {
+                            break;
+                        }
+                    }
+                }
+                ']' | 'P' | 'X' | '^' | '_' => {
+                    while index < chars.len() {
+                        let item = chars[index];
+                        index += 1;
+                        if item == '\u{7}' || item == '\u{009c}' {
+                            break;
+                        }
+                        if item == '\u{1b}' && chars.get(index) == Some(&'\\') {
+                            index += 1;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\u{009d}'
+            || matches!(
+                ch,
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+            )
+        {
+            while index < chars.len() {
+                let item = chars[index];
+                index += 1;
+                if item == '\u{7}' || item == '\u{009c}' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\n' {
+            clean.push(ch);
+            continue;
+        }
+        if !ch.is_control() {
+            clean.push(ch);
+        }
+    }
+    clean
 }
 impl StartFailure {
     fn held(reason: StartReason) -> Self {
@@ -258,7 +353,21 @@ impl StartupController {
             .slot
             .try_lock()
             .map_err(|_| StartFailure::held(StartReason::Busy))?;
-        if let Some(previous) = slot.as_ref() {
+        if let Some(previous) = slot.as_ref().cloned() {
+            if previous.state.load(Ordering::Acquire) == NOT_STARTED {
+                drop(slot);
+                settle_not_started(&previous, deadline)?;
+                slot = self
+                    .slot
+                    .try_lock()
+                    .map_err(|_| StartFailure::held(StartReason::Busy))?;
+                if !slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &previous))
+                {
+                    return Err(StartFailure::held(StartReason::Busy));
+                }
+            }
             if !previous.clean.load(Ordering::Acquire) {
                 return Err(StartFailure::held(StartReason::Busy));
             }
@@ -359,6 +468,37 @@ impl StartupController {
                 return Err(operation.failure());
             }
         }
+    }
+}
+
+/// Longest a new start waits for a previous NotStarted owner to dispose of its
+/// (never-started) resources before refusing.
+const NOT_STARTED_SETTLE: Duration = Duration::from_millis(500);
+
+/// A previous operation that reported NOT_STARTED has spawned nothing, but its
+/// owner publishes `clean` and exits only after dropping its resources. Wait,
+/// bounded by the caller deadline and `NOT_STARTED_SETTLE`, for that owner;
+/// if it is still disposing (or never existed), refuse as `NotStarted(Busy)` so
+/// callers may fall back instead of reporting possibly-running work.
+fn settle_not_started(previous: &Operation, deadline: Instant) -> Result<(), StartFailure> {
+    let bound = deadline.min(Instant::now() + NOT_STARTED_SETTLE);
+    loop {
+        if previous.state.load(Ordering::Acquire) != NOT_STARTED {
+            // Includes a late owner panic (HELD): the caller's checks refuse.
+            return Ok(());
+        }
+        if let Ok(owner) = previous.owner.try_lock() {
+            match owner.as_ref() {
+                // No owner ever ran: nothing will settle this generation.
+                None => return Err(StartFailure::NotStarted(StartReason::Busy)),
+                Some(handle) if handle.is_finished() => return Ok(()),
+                Some(_) => {}
+            }
+        }
+        if Instant::now() >= bound {
+            return Err(StartFailure::NotStarted(StartReason::Busy));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -708,12 +848,19 @@ fn read_stderr(
             match pipe.read(&mut completion.bytes[completion.len..]) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let previous_len = completion.len;
                     completion.len += n;
-                    operation
-                        .diagnostic
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .first_line(&completion.bytes[..completion.len]);
+                    // Each interim summary scans only the bytes from this read.
+                    let mut interim = Diagnostic::default();
+                    interim.summarize(&completion.bytes[previous_len..completion.len]);
+                    if interim.len > 0 {
+                        let mut diagnostic = operation
+                            .diagnostic
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        diagnostic.bytes = interim.bytes;
+                        diagnostic.len = interim.len;
+                    }
                     if completion.len > STDERR_LIMIT {
                         completion.failure = Some(StartReason::Overflow);
                         break;
@@ -726,6 +873,14 @@ fn read_stderr(
                 }
             }
         }
+        let mut summary = Diagnostic::default();
+        summary.summarize(&completion.bytes[..completion.len.min(STDERR_LIMIT)]);
+        let mut diagnostic = operation
+            .diagnostic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        diagnostic.bytes = summary.bytes;
+        diagnostic.len = summary.len;
     }));
     if let Err(payload) = result {
         completion._panic = Some(payload);

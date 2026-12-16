@@ -82,6 +82,30 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     assert!(rendered.contains("LAYOUT KEYS"));
 }
 
+#[test]
+fn layout_hint_label_budget_matches_the_rendered_keycap_padding() {
+    let mut model = layout_hint_model();
+    model
+        .chord_hints
+        .insert("resize-left".into(), "Ctrl Alt Shift Left".into());
+    let pairs = crate::panel::layout_hints::rows(&model, 30, 4);
+    let resize_index = pairs
+        .iter()
+        .position(|(chord, label)| chord.starts_with("Ctrl") && label.ends_with('…'))
+        .expect("resize hint is clipped to the producer's width budget");
+    let expected_label = &pairs[resize_index].1;
+
+    let rect = Rect::full(30, pairs.len() + 1);
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_panel_hints(&mut surface, rect, " LAYOUT KEYS ", &pairs);
+
+    assert!(
+        lines(&surface)[resize_index + 1].contains(expected_label),
+        "label {expected_label:?} must survive painter fitting: {:?}",
+        lines(&surface)[resize_index + 1]
+    );
+}
+
 fn lines(s: &Surface) -> Vec<String> {
     s.screen_chars_to_string()
         .lines()
@@ -6855,6 +6879,65 @@ fn fleet_widget_shows_sprites_usage_spend_as_an_estimate() {
     assert_eq!(
         fleet_widget(&idle, false),
         Some(("$0.00/h".to_string(), false))
+    );
+}
+
+/// THE-3460: an incomplete Sprites usage window makes the bar figure a lower
+/// bound (`≥`), so a partial read is never shown as the whole burn.
+#[test]
+fn fleet_widget_marks_a_partial_sprites_window_as_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.0, 0, 0);
+    snap.cost.total_hourly = 0.12;
+    snap.cost.sprites = Some(SpritesSpend {
+        today_usd: 0.5,
+        burn_usd_per_hour: 0.12,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.12/h est.".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_keeps_zero_partial_sprites_usage_visible_without_fleet_rows() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, true),
+        Some(("≥$0.00/h".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_rounds_partial_burn_down_to_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.004, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.004,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.00/h est.".to_string(), false))
+    );
+
+    snap.cost.total_hourly = 0.116;
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.116,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.11/h est.".to_string(), false))
     );
 }
 

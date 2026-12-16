@@ -3639,6 +3639,79 @@ async fn cancelled_pair_request_still_publishes_requested_after_redemption() {
     .expect("cancelled pair request lost the Requested event");
 }
 
+/// THE-3454: approve/revoke of a missing, revoked, already-approved, expired
+/// or code pairing must not answer 200 nor publish a lifecycle frame — the
+/// approval overlay would otherwise show a token approved that cannot auth.
+#[tokio::test]
+async fn approve_and_revoke_refuse_unmatched_pairings_without_publishing() {
+    use thegn_core::store::ControlStore;
+    let r = rig(true); // local_admin: no bearer needed
+
+    // Missing ids: 404.
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/bogus/approve", None).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&r, "DELETE", "/v1/pairings/bogus", None).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let parked = |id: &str, kind: &str, expires_at: Option<i64>| thegn_core::store::PairingRow {
+        pairing_id: id.into(),
+        kind: kind.into(),
+        token_hash: "h".into(),
+        scope: "read".into(),
+        label: "phone".into(),
+        parent_id: None,
+        created_at: 1_000,
+        expires_at,
+        redeemed_at: None,
+        approved_at: None,
+        revoked_at: None,
+    };
+    {
+        let db = r.db.lock().unwrap();
+        db.put_pairing(&parked("tok-ok", "token", None)).unwrap();
+        db.put_pairing(&parked("tok-rev", "token", None)).unwrap();
+        db.put_pairing(&parked("tok-exp", "token", Some(2_000)))
+            .unwrap();
+        db.put_pairing(&parked("code-1", "code", None)).unwrap();
+        assert!(db.revoke_pairing("tok-rev", 1_500).unwrap());
+    }
+
+    // Existing but not approvable: 409.
+    for id in ["tok-rev", "tok-exp", "code-1"] {
+        assert_eq!(
+            call(&r, "POST", &format!("/v1/pairings/{id}/approve"), None).await,
+            StatusCode::CONFLICT,
+            "{id}"
+        );
+    }
+    // First approve succeeds; a second is a conflict.
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/tok-ok/approve", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/tok-ok/approve", None).await,
+        StatusCode::CONFLICT
+    );
+    // Revoking an already-revoked pairing is a conflict.
+    assert_eq!(
+        call(&r, "DELETE", "/v1/pairings/tok-rev", None).await,
+        StatusCode::CONFLICT
+    );
+
+    let published: Vec<String> = r
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("publish_pairing:"))
+        .collect();
+    assert_eq!(published, vec!["publish_pairing:Approved".to_string()]);
+}
+
 /// The two client-API verbs that used to be SURFACE_GAPS excuses: the PR
 /// status projection answers reads, and a pushed note reaches the API with
 /// the parsed body and returns the stored row id.
@@ -4394,7 +4467,27 @@ mod audit_capture {
         });
     }
 
+    /// Install a thread-local capture for this test's `thegn::control::audit`
+    /// records, robustly against the parallel test harness.
+    ///
+    /// tracing-core caches each callsite's interest the first time any thread
+    /// hits it. While only one dispatcher is live it takes a shortcut and asks
+    /// just the *hitting thread's* default — so a parallel test with no capture
+    /// that reaches the shared audit callsite first caches `never`, and every
+    /// capture installed later sees no records (THE-3418). A second dispatcher
+    /// kept alive for the whole process disables that shortcut: callsite
+    /// registration then consults every live dispatcher, this capture
+    /// included, and installing a capture rebuilds every cached interest.
     pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        install_with_setup(captured, || {})
+    }
+
+    pub fn install_with_setup(
+        captured: &Captured,
+        during_setup: impl FnOnce(),
+    ) -> tracing::subscriber::DefaultGuard {
+        let _setup = crate::control::http::AUDIT_CAPTURE_SETUP.lock().unwrap();
+        during_setup();
         prepare_registry();
         let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
         tracing::callsite::rebuild_interest_cache();
@@ -4450,6 +4543,44 @@ fn audit_capture_survives_callsite_registered_on_another_thread() {
     let recs = captured.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0].get("probe").map(String::as_str), Some("the-3416"));
+}
+
+/// THE-3418: an audit callsite first reached by a parallel test thread that has
+/// no capture must still deliver to this thread's capture. Without the
+/// keep-alive dispatcher in `audit_capture::install`, the other thread caches
+/// `never` for the callsite and the record below is silently dropped.
+#[test]
+fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
+    let captured = audit_capture::Captured::default();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let mut emitter = None;
+    let _guard = audit_capture::install_with_setup(&captured, || {
+        emitter = Some(std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            super::http::audit_lead_refusal(
+                "pairing",
+                "test",
+                thegn_core::control::Verb::OpenSession,
+                "worktree",
+            );
+        }));
+        started_rx.recv().unwrap();
+    });
+    // The other thread hit the callsite first, with no capture of its own; the
+    // capture is thread-local, so only this thread's record lands in it.
+    emitter.unwrap().join().unwrap();
+    super::http::audit_lead_refusal(
+        "pairing",
+        "test",
+        thegn_core::control::Verb::OpenSession,
+        "worktree",
+    );
+    let recs = captured.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        recs[0].get("outcome").map(String::as_str),
+        Some("lead_confined")
+    );
 }
 
 /// Every mutating control call, the network-reaching read-scoped preview fetch,

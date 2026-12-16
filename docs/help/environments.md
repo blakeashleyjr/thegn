@@ -194,10 +194,13 @@ On the dev channel, if the worktree location cannot be read, pane launches and
 provider connections are refused when a remote placement is configured
 (`[placement]`, `[sandbox.remote]`, or a non-local or host-pinned `[env.*]`);
 without one, panes use the local path.
-On the dev channel, if the environment selection itself cannot be read while a
-remote placement is configured, the launch stops in the halt modal with the
-read error instead of using the default environment. Without a remote
-placement, a local shell is not refused for that read error. For host
+On any channel, if a worktree launch that resolves its execution environment
+cannot read the worktree environment or sandbox profile selection, it stops
+in the halt modal with the read error instead of using the default environment.
+This applies to local worktrees too: the sandbox pin cannot be inferred safely,
+so that launch is refused as well. Explicit command splits launch directly and
+do not resolve the worktree environment. Run `thegn doctor`, or clear the pin
+once the database opens. For host
 placement, if another provisioning run for the same container is active, this
 open skips provisioning; when `THEGN_LOG` is set, the warning is written to
 `thegn.log`. The next open checks again.
@@ -422,7 +425,8 @@ N`, or `not found`; exit 75 when the session is gone). A detached command has
   by this controller/account; it is not a provider-wide spend limit.
 - **Cost.** `thegn fleet cost` also prices Sprites from the account usage
   API (today, month to date, and an `est.` burn from recent usage at the
-  published rates, including sprites this host did not record). It shows a Sprites block with CPU hours and
+  published rates, including sprites this host did not record); an incomplete
+  usage window adds "partial usage window (lower bound)" to that line. It shows a Sprites block with CPU hours and
   reserved GB-hours per recorded sprite, read from the Sprites usage API only
   when you run that verb. It is priced only when `[placement.price]` has a
   `sprites` entry; otherwise it is labelled "usage from the Sprites API;
@@ -1148,9 +1152,17 @@ On the dev channel, an unreadable or malformed VPS or Fly ledger record is
 refused rather than treated as absent. Destroy, retarget, address lookup,
 `vps-ssh` and managed-key selection refuse it; a refused destroy keeps SSH
 custody and tells you to fix or remove the record before retrying. SSH keys
-registered with Hetzner, DigitalOcean and machine0 use `thegn-managed-`
-followed by the first 32 hexadecimal characters of the SHA-256 digest of the
-decoded public key. An invalid OpenSSH public key is refused.
+that thegn registers with Hetzner, DigitalOcean and machine0 are named
+`thegn-managed-` followed by the first 32 hexadecimal characters of a
+domain-separated SHA-256 digest over the domain tag, the length-prefixed
+provider and account, and the decoded public key. The same key gets a different
+name for each provider and account, so you cannot recompute the name from the
+public key alone. For Hetzner and DigitalOcean the VPS account input is derived
+from the environment's credential reference and API authority (scheme, host,
+and port), and is empty when no credential reference is set. For machine0 it is
+the managed key's account label. If a key with the same material is already
+registered under any name, thegn reuses it instead of adding another. An
+invalid OpenSSH public key is refused.
 
 On the dev channel, the Fly backend strictly parses an app's machine list and
 rejects malformed lists or duplicate machine IDs. If more than one live

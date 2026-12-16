@@ -55,6 +55,9 @@ impl std::error::Error for BatchError {}
 pub fn parse_batch(text: &str) -> Result<Vec<BatchLane>, BatchError> {
     let mut lanes = Vec::new();
     let mut names = std::collections::HashMap::<&str, usize>::new();
+    // Editors that save "UTF-8 with BOM" prefix U+FEFF, which `trim` keeps; it
+    // would otherwise turn a leading comment into a lane named "\u{feff}#".
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     for (line_index, line) in text.lines().enumerate() {
         let line_number = line_index + 1;
@@ -116,6 +119,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_does_not_hide_a_comment_or_name() {
+        assert_eq!(
+            parse_batch("\u{feff}# lanes\nalpha\n").unwrap(),
+            vec![super::BatchLane {
+                name: "alpha".into(),
+                base: None,
+                line: 2,
+            }]
+        );
+        assert_eq!(parse_batch("\u{feff}beta\n").unwrap()[0].name, "beta");
     }
 
     #[test]

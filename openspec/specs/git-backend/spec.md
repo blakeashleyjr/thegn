@@ -219,6 +219,31 @@ their separate semantics.
 - **WHEN** the keep-index stash cannot acquire the repository mutation lock
 - **THEN** it fails without changing the stash, index, or worktree
 
+### Requirement: Non-current fast-forward resolves one configured upstream
+
+A fast-forward of a non-current local branch SHALL use its configured
+`branch.<name>.remote` and its single `branch.<name>.merge` value when both
+are present. The merge value SHALL name a `refs/heads/` branch. Missing both
+upstream keys SHALL retain the `origin/<local-branch>` fallback. Partial,
+multi-valued, unreadable, or unsupported upstream configuration SHALL fail
+before changing refs; configured sources MUST NOT be replaced by the fallback.
+Fast-forward of the current branch SHALL use `merge --ff-only @{u}` without
+probing upstream configuration separately.
+
+#### Scenario: Upstream branch has a different name
+
+- **WHEN** local `feat` tracks `upstream/feature-x` and a non-current
+  fast-forward is requested
+- **THEN** the operation fetches `feature-x` from `upstream` and updates
+  `feat` only when the update is fast-forwardable
+
+#### Scenario: Configured upstream cannot be resolved
+
+- **WHEN** upstream configuration is unreadable, incomplete, ambiguous, or
+  names an unsupported source
+- **THEN** the operation reports an error before changing any ref, even when
+  `origin/<local-branch>` is available
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept

@@ -577,6 +577,13 @@ fn build_sections_with(
             Tok::Hue(Hue::Amber),
         ));
     }
+    if cost.sprites.is_some_and(|s| s.partial) {
+        totals.push((
+            "sprites usage".to_string(),
+            "partial window: lower bound".to_string(),
+            Tok::Hue(Hue::Amber),
+        ));
+    }
     secs.push(Section::KeyVal(totals));
     secs.extend(ai_sections(&snap.ai));
 
@@ -860,6 +867,29 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with(
             "orphan: not bound to a worktree; remove it with the provider's console"
         )));
+        assert_theme_tokens_only(&secs);
+    }
+
+    /// THE-3460: a partial Sprites usage window shows in the totals as a
+    /// lower bound, in the amber warning hue.
+    #[test]
+    fn partial_sprites_usage_is_flagged_in_the_totals() {
+        let mut s = snap(FleetView::default());
+        s.cost.sprites = Some(fleet_cost::SpritesSpend::default());
+        let lines = texts(&build_sections(&s, NOW).sections);
+        assert!(!lines.iter().any(|l| l.starts_with("sprites usage=")));
+        s.cost.sprites = Some(fleet_cost::SpritesSpend {
+            partial: true,
+            ..fleet_cost::SpritesSpend::default()
+        });
+        let secs = build_sections(&s, NOW).sections;
+        let lines = texts(&secs);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "sprites usage=partial window: lower bound"),
+            "{lines:?}"
+        );
         assert_theme_tokens_only(&secs);
     }
 

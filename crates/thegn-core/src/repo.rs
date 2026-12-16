@@ -165,15 +165,24 @@ pub fn worktree_root_for_cwd(cwd: &Path) -> Option<PathBuf> {
 /// an answer that cannot have changed (THE-718). A path with no `.git` entry
 /// cannot be fingerprinted and still spawns every call, as before.
 pub fn main_worktree(dir: &Path) -> Option<PathBuf> {
-    static MEMO: Mutex<Option<git_memo::Memo<Option<PathBuf>>>> = Mutex::new(None);
     git_memo::memoised_checked(
-        &MEMO,
+        &MAIN_WORKTREE_MEMO,
         MAIN_WORKTREE_MEMO_CAP,
         dir,
         git_memo::fingerprint(dir),
         || main_worktree_checked(dir),
     )
 }
+
+/// [`main_worktree`]'s memoised answer for `dir`, without ever spawning git:
+/// `Some(answer)` when a previous [`main_worktree`] call stored one under the
+/// path's current fingerprint, `None` on a miss. Only stats/reads the `.git`
+/// entry, so it is safe on the host event loop.
+pub fn main_worktree_memoised(dir: &Path) -> Option<Option<PathBuf>> {
+    git_memo::peek(&MAIN_WORKTREE_MEMO, dir, git_memo::fingerprint(dir))
+}
+
+static MAIN_WORKTREE_MEMO: Mutex<Option<git_memo::Memo<Option<PathBuf>>>> = Mutex::new(None);
 
 /// Sized above the registry of a many-worktree install: hydration walks every
 /// registry row of every workspace each pass, and a memo smaller than that
@@ -1101,6 +1110,26 @@ mod tests {
         assert_eq!(run(), Some(first.clone()));
         assert_eq!(run(), Some(first));
         assert_eq!(spawns.get(), 1, "two hits must not spawn git");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn main_worktree_memoised_never_spawns_and_sees_a_stored_answer() {
+        let root = tmp("mw-peek");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q"]);
+        assert_eq!(main_worktree_memoised(&root), None, "a miss stays a miss");
+        assert_eq!(
+            main_worktree_memoised(&root),
+            None,
+            "the peek itself stores nothing (no git ran)"
+        );
+        let answer = main_worktree(&root);
+        assert!(answer.is_some());
+        assert_eq!(main_worktree_memoised(&root), Some(answer));
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&root);
     }

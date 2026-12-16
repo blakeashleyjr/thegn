@@ -51,7 +51,7 @@ pub(crate) fn rows(model: &FrameModel, cols: usize, max_rows: usize) -> Vec<(Str
         .filter_map(|(id, label)| model.chord_hints.get(*id).map(|c| (c.clone(), *label)))
         .take(max_rows - 1)
         .collect();
-    // 1 col left margin, chord, 1 col gap, label.
+    // 1 col left margin, chord plus two keycap padding cells, 1 col gap, label.
     let inner = cols.saturating_sub(1);
     let chord_w = chords
         .iter()
@@ -62,7 +62,9 @@ pub(crate) fn rows(model: &FrameModel, cols: usize, max_rows: usize) -> Vec<(Str
     chords
         .into_iter()
         .map(|(c, l)| {
-            let label_w = inner.saturating_sub(chord_w + 1);
+            // `draw_panel_hints` reserves two spaces around the chord and one
+            // additional cell between its keycap and the action label.
+            let label_w = inner.saturating_sub(chord_w + 3);
             (clip(&c, chord_w), clip(l, label_w))
         })
         .collect()

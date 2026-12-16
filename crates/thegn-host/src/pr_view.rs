@@ -10,8 +10,10 @@
 //! comments / reviews. Writes never touch the loop: `handle_key` returns a
 //! [`PrViewAction`] the loop runs off-thread via `spawn_pr_action`.
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::surface::Surface;
+use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::S;
 use crate::compositor::Rect;
@@ -93,10 +95,19 @@ impl TextArea {
         self.buf.push(c);
     }
     /// Paste keeps newlines (a comment body is multi-line), unlike the single
-    /// line picker field.
+    /// line picker field. Terminals commonly deliver pasted line breaks as a
+    /// bare CR, so CRLF and lone CR both become one `\n`.
     fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| *c != '\r') {
-            self.buf.push(c);
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                self.buf.push('\n');
+            } else {
+                self.buf.push(c);
+            }
         }
     }
     fn backspace(&mut self) -> bool {
@@ -413,9 +424,28 @@ impl PrView {
     }
 
     fn visible_threads(&self) -> Vec<thegn_core::forge::model::ReviewThread> {
-        self.anchored_review()
-            .map(|review| thegn_core::review::visible_threads(&review, self.include_resolved))
-            .unwrap_or_default()
+        if let Some(review) = self.anchored_review() {
+            return thegn_core::review::visible_threads(&review, self.include_resolved);
+        }
+        // No review snapshot (a read-only by-number view, or a partial fetch
+        // with no cache): only the Conversation tab lists these fetched
+        // threads. Files navigation needs anchored review rows.
+        if self.tab != PrTab::Conversation {
+            return Vec::new();
+        }
+        let mut threads: Vec<_> = self
+            .conversation
+            .as_ref()
+            .map(|c| {
+                c.threads
+                    .iter()
+                    .filter(|t| self.include_resolved || !t.resolved)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        threads.sort_by_key(|t| t.resolved);
+        threads
     }
 
     fn switch_tab(&mut self, tab: PrTab) {
@@ -1456,20 +1486,17 @@ impl PrView {
         // Body: the text field, split into lines, cursor bar on the last. The
         // bar is its own seg rather than a char pushed onto the string so it
         // can claim the real terminal cursor (see `crate::caret`).
-        let text = comp.field.as_str();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let last_row = lines.len().saturating_sub(1);
         let inner_w = rect.cols.saturating_sub(2);
+        let window = composer_window(comp.field.as_str(), rect.rows - 1, inner_w);
         for row in 1..rect.rows {
             let y = rect.y + row;
-            let line = match lines.get(row - 1) {
-                Some(s) if row - 1 == last_row => Line::segs(vec![
+            let line = match window.get(row - 1) {
+                Some((s, true)) => Line::segs(vec![
                     sp(1),
-                    // Reserve the caret's cell so it survives truncation.
-                    seg(Tok::Slot(S::Text), trunc(s, inner_w.saturating_sub(1))),
+                    seg(Tok::Slot(S::Text), s.clone()),
                     crate::seg::caret(),
                 ]),
-                Some(s) => Line::segs(vec![sp(1), seg(Tok::Slot(S::Text), trunc(s, inner_w))]),
+                Some((s, false)) => Line::segs(vec![sp(1), seg(Tok::Slot(S::Text), s.clone())]),
                 None => Line::Blank,
             };
             crate::seg::draw_line(surface, rect.x, y, rect.cols, &line, bg);
@@ -1505,6 +1532,62 @@ pub(crate) fn pr_view_action_refusal(view: &PrView, action: &PrViewAction) -> Op
 }
 
 // --- free helpers ----------------------------------------------------------
+
+/// The composer body rows to paint in `visible` rows of `width` cells: the
+/// tail of the text, so the caret line (flagged `true`) is always on screen.
+/// The caret line keeps its end (where typing happens) and reserves one cell
+/// for the caret; earlier lines keep their start.
+fn composer_window(text: &str, visible: usize, width: usize) -> Vec<(String, bool)> {
+    if visible == 0 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = lines.len().saturating_sub(visible);
+    let last = lines.len() - 1;
+    lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .map(|(i, s)| {
+            if i == last {
+                (trunc_head(s, width.saturating_sub(1)), true)
+            } else {
+                (trunc(s, width), false)
+            }
+        })
+        .collect()
+}
+
+/// Keep the END of `s` within `max` terminal cells, with a leading ellipsis
+/// when cut. Grapheme clusters and display width match `seg::draw_line`.
+fn trunc_head(s: &str, max: usize) -> String {
+    let width = |text: &str| {
+        Graphemes::new(text)
+            .map(UnicodeWidthStr::width)
+            .sum::<usize>()
+    };
+    if width(s) <= max {
+        return s.to_string();
+    }
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let ellipsis_width = width(ellipsis);
+    if max <= ellipsis_width {
+        return crate::seg::take_cols(ellipsis, max).to_string();
+    }
+    let suffix_budget = max - ellipsis_width;
+    let mut start = s.len();
+    let mut used = 0;
+    let graphemes: Vec<&str> = Graphemes::new(s).collect();
+    for grapheme in graphemes.into_iter().rev() {
+        let grapheme_width = width(grapheme);
+        if used + grapheme_width > suffix_budget {
+            break;
+        }
+        used += grapheme_width;
+        start -= grapheme.len();
+    }
+    format!("{ellipsis}{}", &s[start..])
+}
 
 fn submodule_diff(f: &DiffFile) -> thegn_core::submodule::SubmoduleDiff {
     let mut old_sha = String::new();
@@ -2533,6 +2616,122 @@ mod tests {
 
         assert_eq!(v.sel, v.row_count() - 1);
         assert!(v.files_body(80).iter().any(|(_, selected)| *selected));
+    }
+
+    #[test]
+    fn composer_paste_turns_bare_cr_line_breaks_into_newlines() {
+        let mut v = sample();
+        v.start_comment();
+        v.handle_paste("first\rsecond\r\nthird\nfourth");
+        let body = v.composer.as_ref().unwrap().field.as_str().to_string();
+        assert_eq!(body, "first\nsecond\nthird\nfourth");
+    }
+
+    #[test]
+    fn composer_window_keeps_the_caret_line_visible() {
+        let text = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let window = composer_window(&text, 3, 40);
+        assert_eq!(
+            window,
+            vec![
+                ("line 8".to_string(), false),
+                ("line 9".to_string(), false),
+                ("line 10".to_string(), true),
+            ]
+        );
+        // A caret line wider than the box keeps its typed end, not its start.
+        let long = format!("{}TAIL", "x".repeat(50));
+        let window = composer_window(&long, 3, 12);
+        assert_eq!(window.len(), 1);
+        let (shown, caret) = &window[0];
+        assert!(*caret);
+        assert!(shown.ends_with("TAIL"), "{shown}");
+        assert!(shown.chars().count() <= 11, "{shown}");
+        assert!(composer_window("", 0, 10).is_empty());
+        assert_eq!(composer_window("", 2, 10), vec![(String::new(), true)]);
+    }
+
+    #[test]
+    fn composer_render_keeps_wide_suffix_and_caret_visible_after_vertical_overflow() {
+        let view = sample();
+        let mut composer = Composer {
+            target: ComposerTarget::PrComment,
+            field: TextArea::default(),
+        };
+        composer
+            .field
+            .insert_str(&format!("hidden\nsecond\nthird\n{}TAIL", "界".repeat(20)));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 24,
+            rows: 4,
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+
+        crate::caret::begin_frame();
+        view.render_composer(&mut surface, rect, &composer);
+
+        let final_row = surface.screen_cells()[3]
+            .iter()
+            .map(|cell| cell.str())
+            .collect::<String>();
+        assert!(final_row.contains("TAIL"), "{final_row:?}");
+        assert_eq!(crate::caret::resolve_frame(None), Some((22, 3)));
+    }
+
+    #[test]
+    fn thread_navigation_walks_conversation_threads_without_a_review_snapshot() {
+        let mut v = PrView::for_number(
+            "acme".into(),
+            "widget".into(),
+            42,
+            "https://github.com/acme/widget/pull/42".into(),
+        );
+        v.apply_data(PrViewData {
+            generation: 0,
+            conversation: Some(PrConversation {
+                comments: vec![PrComment::default()],
+                threads: vec![
+                    ReviewThread {
+                        id: "t1".into(),
+                        path: "src/a.rs".into(),
+                        line: Some(3),
+                        ..ReviewThread::default()
+                    },
+                    ReviewThread {
+                        id: "t2".into(),
+                        path: "src/b.rs".into(),
+                        line: Some(9),
+                        ..ReviewThread::default()
+                    },
+                ],
+                ..PrConversation::default()
+            }),
+            diff: Some(PrDiff {
+                files: vec![DiffFile {
+                    path: "src/a.rs".into(),
+                    ..DiffFile::default()
+                }],
+            }),
+            review: None,
+            review_status: None,
+        });
+        v.switch_tab(PrTab::Conversation);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.status, None);
+        // Rows: comment(0), thread t1(1), thread t2(2). `n` from thread 0 steps to t2.
+        assert_eq!(v.sel, 2);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.sel, 1);
+
+        v.switch_tab(PrTab::Files);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.open_file, None);
+        assert_eq!(v.status.as_deref(), Some("no review threads"));
     }
 
     #[test]

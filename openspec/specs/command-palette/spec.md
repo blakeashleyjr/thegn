@@ -44,7 +44,11 @@ values treated as 0. Settings results SHALL use the generated
 configuration-reference page from the existing help registry. Settings matching
 SHALL use documented setting keys, their section names and the reference title,
 not arbitrary prose from the page. A matching setting row SHALL identify its key
-and open the generated reference when selected.
+and open the generated reference when selected. Before query matching, the
+All-mode Files snapshot SHALL include at most the ten highest-frecency distinct
+usable recent-file paths, retaining the highest-ranked persisted line location
+for each path. This candidate budget is separate from the four-row Files
+section display cap.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
@@ -69,6 +73,13 @@ selectable; the selected index SHALL continue to refer only to result rows.
 
 - **WHEN** the action query is empty
 - **THEN** actions remain in their existing input frecency order
+
+#### Scenario: Bound recent-file candidates before matching
+
+- **WHEN** more than ten distinct recent-file paths are persisted, including
+  several line locations for one path
+- **THEN** only the ten highest-frecency distinct usable paths are candidates
+  for All-mode Files matches, with one dispatch location retained per path
 
 #### Scenario: Search one source without its All-mode cap
 
@@ -103,6 +114,15 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 
 - **WHEN** the user edits the content query while the previous query's search is still walking the tree
 - **THEN** the previous search is cancelled and stops walking, and only the current query's matches are shown
+
+#### Scenario: Open a result with a non-UTF-8 path
+
+- **WHEN** a Files or Content result has a path that is not valid UTF-8,
+  including a git-ignored Files result
+- **THEN** selection and editor launch preserve the exact OS path bytes while
+  the palette may display a lossy replacement-character label
+- **AND** distinct paths with the same display label retain separate file
+  frecency identities
 
 ### Requirement: Bounded file provider work
 

@@ -487,12 +487,19 @@ pub(crate) fn bind_env_blocking(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TestDecision {
     NotProvider(String),
+    /// The panel row outlived its `[env.<name>]` table (removed, or config
+    /// reloaded before hydration refreshed the snapshot): nothing to test.
+    Vanished(String),
     Provider,
 }
 
-pub(crate) fn test_decision(env: &EnvSnapshot) -> TestDecision {
+pub(crate) fn test_decision(env: &EnvSnapshot, cfg: &Config) -> TestDecision {
     if env.placement == "provider" {
-        TestDecision::Provider
+        if cfg.env.contains_key(&env.name) {
+            TestDecision::Provider
+        } else {
+            TestDecision::Vanished(format!("env '{}' is no longer configured", env.name))
+        }
     } else {
         TestDecision::NotProvider(format!(
             "env '{}' is a {} env — `t` tests provider tokens only",
@@ -664,19 +671,16 @@ pub fn panel_key(
             true
         }
         KeyCode::Char('t') => {
-            if let TestDecision::NotProvider(message) = test_decision(&env) {
-                model.status = message;
+            let Some(pc) = env_test_provider(&env, cfg, &mut model.status) else {
                 return true;
-            }
+            };
             model.status = format!("testing env '{}'…", env.name);
-            let pc = cfg.env.get(&env.name).map(|e| e.provider.clone());
             let name = env.name.clone();
             let toast = refresh_tx.clone();
             let wk = waker.clone();
             // Off-loop: a provider `list()` can take seconds; never block the frame.
             thegn_core::thread_name::spawn_named("thegn-env-test", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility); // Utility: user-requested provider reachability test.
-                let Some(pc) = pc else { return };
                 use thegn_core::notification::Priority;
                 // The outcome pops as a toast where the user is looking; the
                 // log line stays for history (System ▸ Logs).
@@ -711,6 +715,26 @@ pub fn panel_key(
             true
         }
         _ => false,
+    }
+}
+
+/// Resolve the provider for the panel's `t` handler. Non-provider and stale
+/// rows update status synchronously and must never leave a pending test label.
+fn env_test_provider(
+    env: &EnvSnapshot,
+    cfg: &Config,
+    status: &mut String,
+) -> Option<EnvProviderConfig> {
+    match (test_decision(env, cfg), cfg.env.get(&env.name)) {
+        (TestDecision::Provider, Some(envc)) => Some(envc.provider.clone()),
+        (TestDecision::NotProvider(message) | TestDecision::Vanished(message), _) => {
+            *status = message;
+            None
+        }
+        (TestDecision::Provider, None) => {
+            *status = format!("env '{}' is no longer configured", env.name);
+            None
+        }
     }
 }
 
@@ -1104,10 +1128,26 @@ mod tests {
         let provider = snaps.iter().find(|env| env.name == "provider").unwrap();
 
         assert!(matches!(
-            test_decision(local),
+            test_decision(local, &cfg),
             TestDecision::NotProvider(message) if message.contains("provider tokens only")
         ));
-        assert_eq!(test_decision(provider), TestDecision::Provider);
+        assert_eq!(test_decision(provider, &cfg), TestDecision::Provider);
+    }
+
+    #[test]
+    fn test_key_reports_an_env_that_left_the_config() {
+        // THE-3459: the panel snapshot can still list an env whose `[env.<name>]`
+        // table is gone; `t` used to set "testing env…" and spawn a thread that
+        // returned silently, leaving that status forever.
+        let mut cfg = Config::default();
+        cfg.env.insert("gone".into(), provider_env("fly", "", ""));
+        let snaps = env_snapshots(&cfg, None);
+        let gone = snaps.iter().find(|env| env.name == "gone").unwrap();
+        cfg.env.remove("gone");
+        let mut status = "testing env 'gone'…".to_string();
+        let consumed = env_test_provider(gone, &cfg, &mut status).is_none();
+        assert!(consumed, "the `t` action is consumed for a vanished row");
+        assert_eq!(status, "env 'gone' is no longer configured");
     }
 
     #[test]

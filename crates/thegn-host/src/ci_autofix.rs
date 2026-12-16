@@ -1489,6 +1489,31 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_head_after_autofix_holds_the_row_for_a_human() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = true;
+        handoff.config.pr_queue.agent_command = [
+            "git -c user.name=Agent -c user.email=agent@example.invalid -c commit.gpgsign=false",
+            "commit --allow-empty -m agent && printf broken > .git/HEAD",
+        ]
+        .join(" ");
+
+        consider(&handoff, false);
+
+        // Post-agent authorship revalidation cannot read the checkout, so the
+        // row is held rather than recorded as a finished BlockedCi attempt.
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.status, PrqStatus::NeedsHuman.as_str());
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains("CI autofix finished"), "{detail}");
+        assert!(
+            !detail.contains("the next refresh re-evaluates the row"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn foreign_push_head_note_reaches_finish_detail() {
         let fixture = Fixture::new();
         let admitted = fixture.pr.head_ref_oid.clone();

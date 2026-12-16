@@ -20,42 +20,92 @@ use thegn_core::store::WorkspaceStore;
 const MAX_ROOTS: usize = 64;
 const MAX_PATHS_PER_ROOT: usize = 50_000;
 
-fn insert_root(
-    registry: &mut HashMap<PathBuf, Arc<Vec<String>>>,
-    root: &Path,
-    value: Arc<Vec<String>>,
-) {
-    if !registry.contains_key(root)
-        && registry.len() >= MAX_ROOTS
-        && let Some(oldest) = registry.keys().next().cloned()
-    {
-        registry.remove(&oldest);
+/// One cached relative path: the exact OS path (what gets opened) and its lossy,
+/// forward-slashed text (what gets shown and fuzzy-matched). A non-UTF-8 name
+/// keeps its real bytes in `rel` while `display` carries U+FFFD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedPath {
+    rel: PathBuf,
+    display: String,
+}
+
+impl CachedPath {
+    fn new(rel: PathBuf) -> Self {
+        let display = rel.to_string_lossy().replace('\\', "/");
+        Self { rel, display }
     }
-    registry.insert(root.to_path_buf(), value);
+}
+
+type PathList = Arc<Vec<CachedPath>>;
+
+/// Per-root cache bounded at `MAX_ROOTS` that evicts the least recently used
+/// root: every hit and insert stamps the entry from a monotonic counter.
+struct RootCache {
+    entries: HashMap<PathBuf, (u64, PathList)>,
+    clock: u64,
+}
+
+impl RootCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// The cached list for `root`, marking it most recently used.
+    fn get(&mut self, root: &Path) -> Option<PathList> {
+        let stamp = self.tick();
+        let (used, value) = self.entries.get_mut(root)?;
+        *used = stamp;
+        Some(value.clone())
+    }
+
+    /// Cache `value` for `root`, evicting the least recently used root when a
+    /// new root would exceed `MAX_ROOTS`.
+    fn insert(&mut self, root: &Path, value: PathList) {
+        if !self.entries.contains_key(root)
+            && self.entries.len() >= MAX_ROOTS
+            && let Some(lru) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&lru);
+        }
+        let stamp = self.tick();
+        self.entries.insert(root.to_path_buf(), (stamp, value));
+    }
 }
 
 // ── Global state: per-root path caches ───────────────────────────────────────
 
-fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<RootCache> {
+    static REGISTRY: OnceLock<Mutex<RootCache>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(RootCache::new()))
 }
 
 /// Per-root cache of git-ignored relative paths (pass two of [`file_search`]).
 /// Ignored files are gathered separately (once per `rebuild`) and fuzzy-ranked
 /// in memory per keystroke.
-fn ignored_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<String>>>> {
-    static IGNORED: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> = OnceLock::new();
-    IGNORED.get_or_init(|| Mutex::new(HashMap::new()))
+fn ignored_registry() -> &'static Mutex<RootCache> {
+    static IGNORED: OnceLock<Mutex<RootCache>> = OnceLock::new();
+    IGNORED.get_or_init(|| Mutex::new(RootCache::new()))
 }
 
 /// Cap on cached ignored paths per root — a heavy `node_modules`/`target` tree
 /// can hold hundreds of thousands; bound memory and per-keystroke fuzzing cost.
 const MAX_IGNORED: usize = 50_000;
 
-/// List the paths git ignores under `root` (relative, forward-slashed), bounded
-/// at `MAX_IGNORED`. Empty off a git repo or on any error. Blocking.
-fn compute_ignored(root: &Path) -> Vec<String> {
+/// List the paths git ignores under `root` (relative), bounded at
+/// `MAX_IGNORED`. Empty off a git repo or on any error. Blocking.
+fn compute_ignored(root: &Path) -> Vec<CachedPath> {
     // `--others --ignored --exclude-standard` = files present but git-ignored;
     // `-z` = NUL-separated so paths with odd bytes survive. This is the precise
     // complement of the non-ignored set.
@@ -78,27 +128,30 @@ fn compute_ignored(root: &Path) -> Vec<String> {
     out.stdout
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
+        // Keep the raw bytes as the path; a name the OS cannot represent is
+        // skipped rather than replaced by a lossy one that does not exist.
+        .filter_map(|s| crate::platform::path_from_git_bytes(s).ok())
         .take(MAX_IGNORED)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .map(CachedPath::new)
         .collect()
 }
 
 /// Cached ignored-path list for `root`, computing (and caching) it on first use.
 /// Blocking on first use per root.
-fn ignored_for(root: &Path) -> Arc<Vec<String>> {
-    if let Ok(reg) = ignored_registry().lock()
+fn ignored_for(root: &Path) -> PathList {
+    if let Ok(mut reg) = ignored_registry().lock()
         && let Some(v) = reg.get(root)
     {
-        return v.clone();
+        return v;
     }
     let v = Arc::new(compute_ignored(root));
     if let Ok(mut reg) = ignored_registry().lock() {
-        insert_root(&mut reg, root, v.clone());
+        reg.insert(root, v.clone());
     }
     v
 }
 
-fn walk_paths(root: &Path) -> Vec<String> {
+fn walk_paths(root: &Path) -> Vec<CachedPath> {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -115,43 +168,52 @@ fn walk_paths(root: &Path) -> Vec<String> {
                 .path()
                 .strip_prefix(root)
                 .ok()
-                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .map(|path| CachedPath::new(path.to_path_buf()))
         })
         .take(MAX_PATHS_PER_ROOT)
         .collect()
 }
 
 /// Force a fresh synchronous, watcher-free scan of `root`. Blocking.
-pub fn rebuild(root: &Path) -> Option<Arc<Vec<String>>> {
+pub fn rebuild(root: &Path) {
+    refresh(root);
+}
+
+/// Re-walk `root` and re-list its git-ignored paths, caching both and
+/// returning the walked list. Blocking.
+fn refresh(root: &Path) -> PathList {
     let handle = Arc::new(walk_paths(root));
     if let Ok(mut reg) = registry().lock() {
-        insert_root(&mut reg, root, handle.clone());
+        reg.insert(root, handle.clone());
     }
     // Refresh the git-ignored set (pass two of `file_search`) on the same beat.
     let ignored = Arc::new(compute_ignored(root));
     if let Ok(mut reg) = ignored_registry().lock() {
-        insert_root(&mut reg, root, ignored);
+        reg.insert(root, ignored);
     }
-    Some(handle)
+    handle
 }
 
 /// Get the cached paths for `root`, building (and caching) them if absent.
 /// Blocking on first use per root.
-fn paths_for(root: &Path) -> Option<Arc<Vec<String>>> {
-    if let Ok(reg) = registry().lock()
+fn paths_for(root: &Path) -> PathList {
+    if let Ok(mut reg) = registry().lock()
         && let Some(handle) = reg.get(root)
     {
-        return Some(handle.clone());
+        return handle;
     }
-    rebuild(root)
+    refresh(root)
 }
 
 // ── Searches (all blocking; call from spawn_blocking) ─────────────────────────
 
-/// A fuzzy path match: relative path + a display-order score (higher first).
+/// A fuzzy path match: the relative path as display text (lossy for a
+/// non-UTF-8 name), the exact relative path to open, and a display-order score
+/// (higher first).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathHit {
     pub path: String,
+    pub rel_path: PathBuf,
     pub score: u32,
 }
 
@@ -178,10 +240,10 @@ pub fn file_search(root: &Path, query: &str, limit: usize) -> Vec<PathHit> {
 /// ignored hit — including at an equal fuzzy score — under any stable re-sort.
 /// Pure over its inputs (unit-tested); each pass arrives already best-first.
 pub fn merge_two_pass(pass1: Vec<PathHit>, pass2: Vec<PathHit>, limit: usize) -> Vec<PathHit> {
-    let seen: std::collections::HashSet<&str> = pass1.iter().map(|h| h.path.as_str()).collect();
+    let seen: HashSet<&Path> = pass1.iter().map(|h| h.rel_path.as_path()).collect();
     let mut out = pass1.clone();
     for h in pass2 {
-        if !seen.contains(h.path.as_str()) {
+        if !seen.contains(h.rel_path.as_path()) {
             out.push(h);
         }
     }
@@ -202,30 +264,31 @@ fn file_search_paths(
     frecency: &HashMap<PathBuf, u32>,
     combo: &HashMap<String, u32>,
 ) -> Vec<PathHit> {
-    let Some(paths) = paths_for(root) else {
-        return Vec::new();
-    };
+    let paths = paths_for(root);
     let ignored_paths = ignored_for(root);
-    let ignored: HashSet<&str> = ignored_paths.iter().map(String::as_str).collect();
+    // Membership by exact OS path: two distinct non-UTF-8 names can share one
+    // lossy display string.
+    let ignored: HashSet<&Path> = ignored_paths.iter().map(|p| p.rel.as_path()).collect();
     let source = if only_ignored {
         ignored_paths.as_ref()
     } else {
         paths.as_ref()
     };
-    let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+    let refs: Vec<&str> = source.iter().map(|p| p.display.as_str()).collect();
     let mut hits: Vec<PathHit> = fuzzy_rank(query, &refs)
         .into_iter()
-        .filter(|(index, _)| only_ignored || !ignored.contains(source[*index].as_str()))
+        .filter(|(index, _)| only_ignored || !ignored.contains(source[*index].rel.as_path()))
         .map(|(index, score)| {
-            let path = source[index].clone();
-            let abs = root.join(&path);
+            let entry = &source[index];
+            let abs = root.join(&entry.rel);
             let boost = frecency
                 .get(&abs)
                 .copied()
                 .unwrap_or(0)
-                .saturating_add(combo.get(&path).copied().unwrap_or(0));
+                .saturating_add(combo.get(&path_identity(&entry.rel)).copied().unwrap_or(0));
             PathHit {
-                path,
+                path: entry.display.clone(),
+                rel_path: entry.rel.clone(),
                 score: u32::from(score).saturating_add(boost),
             }
         })
@@ -253,7 +316,9 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
     for (key, count, last_used) in usage {
         let score = thegn_core::frecency::score(count, last_used, now);
         if let Some(path) = key.strip_prefix(&path_prefix) {
-            frecency.insert(root.join(path), (score * 20.0).min(20_000.0) as u32);
+            if let Some(path) = path_from_identity(path) {
+                frecency.insert(root.join(path), (score * 20.0).min(20_000.0) as u32);
+            }
         } else if let Some(path) = key.strip_prefix(&query_prefix) {
             combo.insert(path.to_string(), (score * 1000.0).min(100_000.0) as u32);
         }
@@ -265,6 +330,7 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
 #[derive(Clone)]
 pub struct ContentHit {
     pub path: String,
+    pub rel_path: PathBuf,
     pub line_no: u64,
     pub line_text: String,
 }
@@ -310,8 +376,9 @@ pub fn content_search_with_batches(
         &walk,
         20,
         on_batch,
-        |path, line_no, line_text| ContentHit {
-            path,
+        |entry, line_no, line_text| ContentHit {
+            path: entry.display.clone(),
+            rel_path: entry.rel.clone(),
             line_no,
             line_text,
         },
@@ -357,7 +424,7 @@ fn grep_collect<T>(
     walk: &GrepWalk<'_>,
     batch_size: usize,
     mut on_batch: impl FnMut(Vec<T>),
-    mut f: impl FnMut(String, u64, String) -> T,
+    mut f: impl FnMut(&CachedPath, u64, String) -> T,
 ) -> Vec<T>
 where
     T: Clone,
@@ -418,8 +485,8 @@ where
                 let text = String::from_utf8_lossy(line);
                 if matcher.is_match(&text) {
                     let relative = relative
-                        .get_or_insert_with(|| relative_path.to_string_lossy().replace('\\', "/"));
-                    hits.push(f(relative.clone(), index as u64 + 1, text.into_owned()));
+                        .get_or_insert_with(|| CachedPath::new(relative_path.to_path_buf()));
+                    hits.push(f(relative, index as u64 + 1, text.into_owned()));
                     if batch_size > 0 && hits.len() % batch_size == 0 {
                         on_batch(hits[hits.len() - batch_size..].to_vec());
                     }
@@ -446,7 +513,7 @@ pub fn regex_grep(root: &Path, pattern: &str, limit: usize) -> Vec<(String, u64,
         &FULL_WALK,
         0,
         |_| {},
-        |path, line, text| (path, line, text),
+        |entry, line, text| (entry.display.clone(), line, text),
     )
 }
 
@@ -521,15 +588,70 @@ fn glob_match(glob: &str, path: &str) -> bool {
 
 /// Record that `rel_path` (relative to `root`) was opened for `query`.
 /// Best-effort; never fails the open.
-pub fn record_open(root: &Path, query: &str, rel_path: &str) {
+pub fn record_open(root: &Path, query: &str, rel_path: &Path) {
     let Ok(db) = thegn_core::db::Db::open() else {
         return;
     };
     let root_key = root.to_string_lossy();
-    let path_key = format!("file-search:path:{root_key}:{rel_path}");
-    let query_key = format!("file-search:query:{root_key}:{query}:{rel_path}");
+    let identity = path_identity(rel_path);
+    let path_key = format!("file-search:path:{root_key}:{identity}");
+    let query_key = format!("file-search:query:{root_key}:{query}:{identity}");
     let _ = db.bump_palette_usage(&path_key);
     let _ = db.bump_palette_usage(&query_key);
+}
+
+/// Preserve distinct OS paths in frecency keys. New UTF-8 keys are tagged so
+/// they cannot collide with the non-UTF-8 byte encoding.
+fn path_identity(path: &Path) -> String {
+    if let Some(path) = path.to_str() {
+        return format!("@utf8:{path}");
+    }
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+        let mut encoded = String::from("@raw:");
+        for byte in path.as_os_str().as_bytes() {
+            write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        encoded
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn path_from_identity(identity: &str) -> Option<PathBuf> {
+    if let Some(path) = identity.strip_prefix("@utf8:") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(hex) = identity.strip_prefix("@raw:") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let encoded = hex.as_bytes();
+            if encoded.len() % 2 != 0 {
+                return None;
+            }
+            let bytes = encoded
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let pair = std::str::from_utf8(pair).ok()?;
+                    u8::from_str_radix(pair, 16).ok()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = hex;
+            return None;
+        }
+    }
+    Some(PathBuf::from(identity))
 }
 
 // ── In-memory list fuzzing (nucleo replacement, via neo_frizbee) ──────────────
@@ -563,7 +685,139 @@ mod tests {
         std::fs::write(root.join(".hidden"), "hidden").unwrap();
         std::fs::write(root.join(".git/config"), "metadata").unwrap();
 
-        assert_eq!(walk_paths(root), vec![".hidden".to_string()]);
+        let walked = walk_paths(root);
+        assert_eq!(
+            walked
+                .iter()
+                .map(|p| p.display.as_str())
+                .collect::<Vec<_>>(),
+            vec![".hidden"]
+        );
+    }
+
+    /// THE-3460: a non-UTF-8 file name stays its real OS path in the path
+    /// cache (lossy `caf\u{FFFD}.txt` only for display and matching), so the
+    /// file search hit's `rel_path` names a file that exists.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
+    fn non_utf8_file_names_keep_their_exact_path_in_the_path_cache() {
+        let Some(name) = crate::platform::test_non_utf8_file_name() else {
+            return; // the OS cannot represent a non-UTF-8 file name
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            thegn_core::util::git_cmd(root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join(".gitignore"), b"caf\xe9.txt\n").unwrap();
+        if let Err(error) = std::fs::write(root.join(&name), "needle\n") {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) {
+                return; // this filesystem rejects invalid UTF-8 names
+            }
+            panic!("writing non-UTF-8 fixture failed: {error}");
+        }
+        let colliding = PathBuf::from("caf\u{FFFD}.txt");
+        std::fs::write(root.join(&colliding), "needle\n").unwrap();
+
+        let walked = walk_paths(root);
+        assert!(walked.iter().any(|path| path.rel == colliding));
+        assert!(
+            walked
+                .iter()
+                .any(|path| path.rel == std::path::Path::new(&name))
+        );
+
+        rebuild(root);
+        let hits = file_search(root, "caf", 10);
+        assert_eq!(
+            hits.len(),
+            2,
+            "ignored and colliding paths both searchable: {hits:?}"
+        );
+        assert!(hits.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
+        assert!(hits.iter().all(|hit| root.join(&hit.rel_path).is_file()));
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rel_path == std::path::Path::new(&name))
+        );
+        assert!(hits.iter().any(|hit| hit.rel_path == colliding));
+        assert_eq!(
+            hits.last().map(|hit| &hit.rel_path),
+            Some(&PathBuf::from(&name))
+        );
+
+        // Files search above proves the ignored pass retained the exact name.
+        // Remove the ignore rule so the content walker can return both labels.
+        std::fs::write(root.join(".gitignore"), b"").unwrap();
+        let grep = content_search(root, "needle", 10, false, &|| false);
+        assert_eq!(grep.len(), 2);
+        assert!(grep.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
+        assert!(
+            grep.iter()
+                .any(|hit| hit.rel_path == std::path::Path::new(&name))
+        );
+
+        let exact_identity = path_identity(&PathBuf::from(&name));
+        assert_ne!(exact_identity, path_identity(&colliding));
+        assert_eq!(
+            path_from_identity(&exact_identity),
+            Some(PathBuf::from(&name))
+        );
+    }
+
+    /// THE-3460: a full root cache evicts the least recently used root, so a
+    /// root that is still being searched survives the insert of a new one.
+    #[test]
+    fn root_cache_evicts_the_least_recently_used_root() {
+        let mut cache = RootCache::new();
+        let root = |i: usize| PathBuf::from(format!("/build-host-1/root-{i}"));
+        for i in 0..MAX_ROOTS {
+            cache.insert(&root(i), Arc::new(Vec::new()));
+        }
+        let arbitrary_first = cache.entries.keys().next().unwrap().clone();
+        let victim = if arbitrary_first == root(7) {
+            root(8)
+        } else {
+            root(7)
+        };
+        // Touch every root except the expected victim, newest-first, so a
+        // HashMap's arbitrary iteration order cannot pick it by luck.
+        for i in (0..MAX_ROOTS).rev() {
+            let candidate = root(i);
+            if candidate != victim {
+                assert!(cache.get(&candidate).is_some());
+            }
+        }
+        cache.insert(&root(MAX_ROOTS), Arc::new(Vec::new()));
+
+        assert_eq!(cache.entries.len(), MAX_ROOTS);
+        assert!(cache.get(&victim).is_none(), "least-recent root is evicted");
+        for i in 0..=MAX_ROOTS {
+            let candidate = root(i);
+            if candidate != victim {
+                assert!(
+                    cache.get(&candidate).is_some(),
+                    "{candidate:?} must survive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_cache_reinsert_of_a_cached_root_evicts_nothing() {
+        let mut cache = RootCache::new();
+        for i in 0..MAX_ROOTS {
+            cache.insert(&PathBuf::from(format!("/r{i}")), Arc::new(Vec::new()));
+        }
+        cache.insert(Path::new("/r0"), Arc::new(Vec::new()));
+        assert_eq!(cache.entries.len(), MAX_ROOTS);
     }
 
     #[test]
@@ -802,6 +1056,7 @@ mod tests {
     fn hit(path: &str, score: u32) -> PathHit {
         PathHit {
             path: path.to_string(),
+            rel_path: PathBuf::from(path),
             score,
         }
     }

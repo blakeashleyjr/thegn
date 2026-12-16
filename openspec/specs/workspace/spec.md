@@ -6,6 +6,21 @@ Adding, discovering, and removing workspaces (git repos and plain directories): 
 
 ## Requirements
 
+### Requirement: Concurrent creation splashes belong to one generation
+
+Each in-flight worktree creation SHALL own its own loading splash, provisional
+path, and terminal cleanup. If an authoritative name collides with another
+generation's optimistic placeholder, the authoritative creation SHALL receive
+the name and path while the displaced generation retains its splash under a
+unique provisional key until its own authoritative event or failure.
+
+#### Scenario: The authoritative name arrives for the other creation first
+
+- **WHEN** creation A owns optimistic `repo/x` and creation B reports
+  authoritative `repo/x` before A settles
+- **THEN** B's tab uses B's path and terminal event, while A's splash remains
+  owned by A and can reconcile to its later deduped name
+
 ### Requirement: Validate worktree creation identities at every entry
 
 The CLI, control API, and MCP SHALL use shared admission rules for externally
@@ -242,6 +257,21 @@ members is refused unless forced (which unassigns its members first).
 - **WHEN** a worktree's filesystem path resembles a zone name
 - **THEN** its zone is determined solely by recorded membership, not the path
 
+### Requirement: Clone provenance retains in-progress records
+
+The workspace clone provenance ledger SHALL retain every row in the `cloning`
+state during pruning, including the row just begun. A local process-ID probe
+MUST NOT decide whether an in-progress row is safe to delete because PID
+namespaces can make a live owner appear absent. In-progress records remain
+available until finalized or reconciled.
+
+#### Scenario: A new clone and other in-progress clones survive pruning under clock skew
+
+- **WHEN** a new clone begins while terminal provenance rows have future
+  `started_at` timestamps and other provenance rows remain in `cloning`
+- **THEN** the new row and all other `cloning` rows survive pruning until each
+  can be finalized or reconciled, even when the owner PID probe returns false
+
 ### Requirement: Workspace clone initializes submodules through the shared seam
 
 Workspace creation SHALL perform its ordinary superproject clone and then
@@ -249,7 +279,9 @@ invoke the shared strict, configuration-controlled, trust-gated recursive
 submodule initializer. It MUST NOT bypass that trust/failure contract by
 implicitly recursing repo-controlled submodule URLs during the clone itself.
 Remote/provider creation SHALL provide the same accepted/pending/degraded
-outcome semantics.
+outcome semantics. Initialization SHALL reject unsupported per-submodule
+options because the approval covers paths and URLs, while LOC boundary reads
+may ignore options that do not alter those paths.
 
 When a staged clone is promoted, its directory mode SHALL match a directory
 created normally in the same parent under the current umask, including setgid
@@ -501,7 +533,9 @@ identity, so distinct roots sharing one Git directory remain distinct.
 
 - **WHEN** a repository is resolved from a registry path containing the Unicode
   replacement character
-- **THEN** the overlay is refused before any trusted block is selected
+- **THEN** the overlay is refused before any trusted block is selected, and a
+  configured agent or tool launch is refused if a path-bound block for that
+  repository pins `accounts` or `env_bundle`
 
 ### Requirement: Legacy workspace keys cannot select root-scoped authority
 

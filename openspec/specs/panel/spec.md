@@ -30,6 +30,18 @@ count is already known to be zero MUST NOT show a loading placeholder.
 - **WHEN** the stash list is empty and the known stash count is zero
 - **THEN** the view says `no stashes` instead of `loading stashes`
 
+### Requirement: VELOCITY labels its count window
+
+The VELOCITY headline SHALL identify the number of calendar weeks included in
+its commit count. Its strip SHALL plot the newest 12 weeks from that fetched
+window.
+
+#### Scenario: Commits fall outside the plotted tail
+
+- **WHEN** the fetched window has commits only in weeks older than the newest 12
+- **THEN** the headline shows the wider window's count and labels that window,
+  while the strip shows the newest 12 weeks
+
 ### Requirement: Copy selected commit details to the system clipboard
 
 In the Git commits view, `y` SHALL copy the selected commit SHA values to the
@@ -92,6 +104,32 @@ The right panel SHALL present switchable tabs (e.g. Git / Work / System) each co
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Panel summaries and list windows preserve actionable state
+
+Change summaries SHALL identify binary-only changes as `bin` instead of
+reporting zero added and deleted lines. When panel height limits an overflowing
+list, the selected actionable row SHALL remain visible whenever a body row is
+available, and spare rows SHALL identify hidden rows above or below; an
+expandable accordion overflow indicator SHALL retain its expand hit target.
+
+#### Scenario: Binary-only change summary
+
+- **WHEN** a change contains binary content and has no text line counts
+- **THEN** its summary shows `bin` and does not show `+0` or `−0`
+
+#### Scenario: Selected row remains visible in a one-row window
+
+- **WHEN** an overflowing panel list has one body row and the cursor selects a
+  row outside the initially visible range
+- **THEN** that selected row remains visible within the panel height limit
+
+#### Scenario: Accordion overflow is above the selected final row
+
+- **WHEN** an overflowing accordion list has a spare body row and its final
+  item is selected
+- **THEN** the spare row identifies hidden rows above and carries the expand
+  action
+
 ### Requirement: Plain terminal contexts omit Git noise
 
 Hydration SHALL classify a local cwd outside a Git work tree as NotARepo on a
@@ -136,6 +174,35 @@ reuses entries within their TTL.
 - **WHEN** ref invalidation occurs after a branch-list fetch starts and before
   it completes
 - **THEN** the stale fetch result does not repopulate the shared branch cache
+
+### Requirement: Rollback discard is selection-aware and bound to its worktree
+
+The rollback modal SHALL list the active worktree's non-conflicted changes,
+discard marked rows on Enter, and use the cursor row when nothing is marked.
+It SHALL identify rows that will be deleted, including staged-new files whose
+display status is projected to `M`. Confirmation SHALL be rejected if the
+active worktree changed after the modal opened or if the terminal is below the
+minimum size at which the modal is rendered.
+
+#### Scenario: Confirm with no marks
+
+- **WHEN** the user opens rollback and presses Enter without marking a row
+- **THEN** the cursor row is discarded and the modal's selection and delete counts include it
+
+#### Scenario: Staged-new file has later edits
+
+- **WHEN** a staged-new file is edited again and appears with porcelain status `AM`
+- **THEN** rollback keeps the display glyph `M` and warns that discarding deletes the file
+
+#### Scenario: Worktree changes while rollback is open
+
+- **WHEN** a sidebar action activates another worktree before the user confirms
+- **THEN** rollback discards no files and asks the user to reopen it for the active worktree
+
+#### Scenario: Terminal shrinks below the modal minimum
+
+- **WHEN** the terminal is resized below its minimum dimensions while rollback is open
+- **THEN** pressing Enter does not enqueue a discard
 
 ### Requirement: Key references do not displace panel content
 
@@ -275,6 +342,11 @@ cannot present feedback that no longer matches the visible data.
 - **WHEN** the user opens the composer in the PR view, types a body, and submits
 - **THEN** the comment is posted via the forge seam off the loop, and after it lands the view re-fetches so the new comment appears
 
+#### Scenario: Composer preserves pasted lines and keeps the active line visible
+
+- **WHEN** the user pastes line breaks into the composer and continues typing in a draft taller than the composer viewport
+- **THEN** the line breaks survive submission, and the active line and caret remain visible
+
 #### Scenario: Inline line comment
 
 - **WHEN** the user expands a file in the Files tab, selects an added/context line, opens the composer, and submits a body
@@ -332,6 +404,39 @@ and MUST NOT offer or submit a partial line patch.
 
 - **WHEN** the user stages a submodule row
 - **THEN** the recorded gitlink is staged atomically
+
+### Requirement: Compact test failures retain typed source locations
+
+The compact Tests snapshot SHALL retain a failing test's optional typed source
+location separately from its display text. Enter SHALL open only a captured
+source location; failure messages SHALL remain display text.
+
+#### Scenario: A failure message resembles a file location
+
+- **WHEN** a location-less failure message ends in `:3` and the user presses Enter
+- **THEN** the editor is not opened from that message
+
+#### Scenario: A source path ends in whitespace
+
+- **WHEN** the selected failure has a captured source path ending in whitespace
+- **THEN** Enter opens that exact path at its captured line
+
+### Requirement: Staging rows preserve meaningful whitespace
+
+Staging and custom-patch rows SHALL make tabs and literal carriage returns
+visible so whitespace-only edits remain distinguishable. Ordinary CRLF
+carriage returns SHALL stay hidden in the display, and rendered indicators
+MUST NOT alter the raw patch text used for apply.
+
+#### Scenario: A recipe tab changes to spaces
+
+- **WHEN** a staged diff replaces a leading tab with spaces
+- **THEN** the tab is shown with a visible marker and the spaces remain spaces
+
+#### Scenario: An unterminated line contains a carriage return
+
+- **WHEN** a diff row ending in a literal carriage return is followed by a no-newline marker
+- **THEN** the row shows a visible carriage-return marker while ordinary CRLF rows omit it
 
 ### Requirement: Full-screen diffs separate local changes from PR-head feedback
 

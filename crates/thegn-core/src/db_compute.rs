@@ -79,12 +79,13 @@ pub enum ComputeVerdict {
     Allow,
     /// Kill-switch or cap breach with `on_exhaustion` ∈ {reject, error}.
     Refuse(String),
-    /// Cap breach with `on_exhaustion = queue`.
-    Queue,
+    /// Cap breach or unreadable ledger with `on_exhaustion = queue`.
+    Queue(String),
 }
 
 /// Walk `global` (+ the zone scope when any): kill-switch always refuses; a
-/// spent ≥ limit breach defers or refuses per `queue_on_breach`.
+/// spent ≥ limit breach defers or refuses per `queue_on_breach`. A ledger
+/// read error is treated like a breach (fail closed).
 pub fn check_compute_budget<S: ComputeLedgerStore>(
     db: &S,
     zone: Option<&str>,
@@ -108,11 +109,23 @@ fn check_compute_budget_at<S: ComputeLedgerStore>(
         scopes.push(format!("zone:{z}"));
     }
     for scope in scopes {
-        if db.recover_compute_budget_window(&scope, now_ms).is_err() {
-            return ComputeVerdict::Refuse(format!("compute budget unavailable ({scope})"));
-        }
-        let Some(b) = db.compute_budget(&scope).ok().flatten() else {
-            continue;
+        // Fail closed: an unreadable ledger (SQLITE_BUSY past the timeout, a
+        // missing/corrupt table) must stop new spend, never read as "no
+        // budget row" and wave a killed or cap-breached scope through.
+        let read = db
+            .recover_compute_budget_window(&scope, now_ms)
+            .and_then(|()| db.compute_budget(&scope));
+        let b = match read {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                let why = format!("compute ledger unreadable ({scope}): {e:#}");
+                return if queue_on_breach {
+                    ComputeVerdict::Queue(why)
+                } else {
+                    ComputeVerdict::Refuse(why)
+                };
+            }
         };
         if b.killed {
             return ComputeVerdict::Refuse(format!("compute kill-switch on ({scope})"));
@@ -126,7 +139,7 @@ fn check_compute_budget_at<S: ComputeLedgerStore>(
                 b.spent_cost, limit
             );
             return if queue_on_breach {
-                ComputeVerdict::Queue
+                ComputeVerdict::Queue(why)
             } else {
                 ComputeVerdict::Refuse(why)
             };
@@ -447,7 +460,7 @@ mod tests {
         let reset = db.compute_budget("global").unwrap().unwrap().reset_ms;
         assert_eq!(
             check_compute_budget_at(&db, None, true, reset - 1),
-            ComputeVerdict::Queue,
+            ComputeVerdict::Queue("compute cap reached (global: 12.00/10.00 USD)".to_string()),
             "still breached inside the window"
         );
         assert_eq!(
@@ -478,7 +491,7 @@ mod tests {
 
         assert_eq!(
             check_compute_budget_at(&db, None, true, 1_000),
-            ComputeVerdict::Queue,
+            ComputeVerdict::Queue("compute cap reached (global: 12.00/10.00 USD)".to_string()),
             "legacy spend remains breached until the recovered reset"
         );
         let recovered = db.compute_budget("global").unwrap().unwrap();
@@ -656,7 +669,9 @@ mod tests {
         );
         assert_eq!(
             check_compute_budget_at(&db, Some("clientA"), true, 2),
-            ComputeVerdict::Queue
+            ComputeVerdict::Queue(
+                "compute cap reached (zone:clientA: 10.00/10.00 USD)".to_string()
+            )
         );
         assert!(matches!(
             check_compute_budget_at(&db, Some("clientA"), false, 2),
@@ -668,6 +683,34 @@ mod tests {
             check_compute_budget_at(&db, None, true, 2),
             ComputeVerdict::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn ledger_read_error_fails_closed_not_open() {
+        // THE-3453: an unreadable compute_budgets ledger (SQLITE_BUSY past the
+        // timeout, a missing/corrupt table) must stop new spend, not read as
+        // "no budget row" and Allow past a kill-switch.
+        let db = db();
+        db.set_compute_kill_switch("global", true).unwrap();
+        db.conn().execute("DROP TABLE compute_budgets", []).unwrap();
+        assert!(db.compute_budget("global").is_err());
+        match check_compute_budget(&db, None, false) {
+            ComputeVerdict::Refuse(why) => {
+                assert!(why.contains("global"), "{why}");
+                assert!(why.contains("unreadable"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
+            }
+            other => panic!("ledger outage must refuse, got {other:?}"),
+        }
+        match check_compute_budget(&db, None, true) {
+            ComputeVerdict::Queue(why) => {
+                assert!(why.contains("global"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
+            }
+            other => panic!("ledger outage must queue with a diagnostic, got {other:?}"),
+        }
     }
 
     #[test]

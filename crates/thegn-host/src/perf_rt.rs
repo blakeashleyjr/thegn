@@ -207,10 +207,17 @@ pub(crate) fn report(interval_seconds: f64) {
 }
 
 fn census_sender(enabled: bool) -> Option<&'static mpsc::SyncSender<f64>> {
+    census_sender_in(enabled, &CENSUS_TX)
+}
+
+fn census_sender_in(
+    enabled: bool,
+    cell: &OnceLock<mpsc::SyncSender<f64>>,
+) -> Option<&mpsc::SyncSender<f64>> {
     if !enabled {
         return None;
     }
-    Some(CENSUS_TX.get_or_init(|| {
+    Some(cell.get_or_init(|| {
         let (sender, receiver) = mpsc::sync_channel::<f64>(1);
         let _worker = thegn_core::thread_name::spawn_named("thegn-perf-thr", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
@@ -399,13 +406,9 @@ mod tests {
 
     #[test]
     fn disabled_perf_does_not_start_the_census_worker() {
-        let _guard = TEST_GUARD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(CENSUS_TX.get().is_none());
-        crate::perf::set_enabled(false);
-        report(1.0);
-        assert!(CENSUS_TX.get().is_none());
+        let isolated_cell = OnceLock::new();
+        assert!(census_sender_in(false, &isolated_cell).is_none());
+        assert!(isolated_cell.get().is_none());
     }
 
     #[test]
@@ -433,16 +436,16 @@ mod tests {
     }
 
     #[test]
-    fn callbacks_do_not_change_counts_when_perf_is_off() {
+    fn disabled_perf_callback_accounting_does_not_change_counts() {
         let _guard = TEST_GUARD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_counts();
-        crate::perf::set_enabled(false);
-        on_thread_start();
-        on_thread_stop();
-        on_thread_park();
-        on_thread_unpark();
+        record_blocking_thread_start(false);
+        record_worker_thread_stop(false);
+        record_blocking_thread_stop(false);
+        record_worker_park(false);
+        record_worker_unpark(false);
 
         assert_eq!(take_counts(), Counts::default());
     }

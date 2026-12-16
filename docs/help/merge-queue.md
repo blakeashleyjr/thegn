@@ -90,7 +90,8 @@ and `thegn config validate` warns when queue agent settings are configured.
   and `cleanup_hold` for landed rows whose cleanup was refused or held.
 - The Merge queue panel shows the same claim: a held row is marked `claimed`,
   and Full view names the owner, claim phase and lease (or says an expired
-  claim is recoverable).
+  claim is recoverable). Landed rows with a configured grace period show the
+  time remaining before automatic worktree cleanup, including in Full detail.
 - `thegn integrate` does the same from any shell. It prints the branches
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to
@@ -356,16 +357,17 @@ deletion.
 ## Across hosts
 
 The queue is **anchored to the target repo** — the host where `main`
-lives — because the fold happens inside that repo's object store. You can
-still queue branches whose worktrees live on **other machines**: each
-row's host is shown as an `@host` chip in the _merge_ section, and at
-drain time the branch's tip is bundle-fetched into the target store
-before it folds. A branch whose host is unreachable is **deferred** (with
-the reason), never silently dropped, and retried on the next drain.
+lives — because the fold happens inside that repo's object store. Queue rows
+can contain registered metadata for worktrees on **other machines**, and each
+row's host is shown as an `@host` chip in the _merge_ section. Before any
+transport, the drain checks whether canonical-history admission supports the
+source. The current drain holds SSH and provider sources as `gate_error` before
+bundle ingestion contacts them.
 
-A tip from another host is streamed into private local storage in a bundle
-capped at 4 GiB and bounded by the drain's subprocess deadline. A size,
-timeout, producer, storage, or validation failure defers the row with the reason.
+For a source admitted by canonical-history checks, a tip from another host is
+streamed into private local storage in a bundle capped at 4 GiB and bounded by
+the drain's subprocess deadline. A size, timeout, producer, storage, or
+validation failure defers the row with the reason.
 On the dev channel, Ctrl-C or SIGTERM during a drain also cancels an in-progress
 bundle transfer: its producer is stopped, no ref is published, and the row is
 reported as cancelled with `gate_error` for retry on the next drain. Fetching
@@ -572,7 +574,11 @@ results available through sccache. When `gate_target_dir` is set, doctor reports
 Pressing Ctrl-C or sending SIGTERM during `thegn integrate`, `thegn land`, or
 `thegn merge drain` cancels the fold without blaming a branch. If cancellation
 stops a gate already running for a row, that row is recorded as `gate_error`;
-rows not yet started remain queued.
+rows not yet started remain queued. A row whose fold still reports a conflict or
+red gate as cancellation arrives is held `agent_blocked` without starting a
+fixing agent or spending an attempt when agent handoff is enabled and an attempt
+remains. Conflicts with the default notify handoff remain `deferred`, and red
+gates after one or more fixer attempts exhaust the budget remain `needs_human`.
 The gate also returns `gate_error` if its command moves checkout `HEAD` or changes
 the index from the pinned candidate.
 

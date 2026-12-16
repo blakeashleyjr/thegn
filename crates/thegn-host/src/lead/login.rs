@@ -231,12 +231,13 @@ fn mcp_login(
 /// only `*_tokens.json` and `*_client_info.json` regular files inside real
 /// `mcp-remote-*` directories. No lock, verifier or log is copied and no
 /// symlink is followed.
-fn install_mcp_auth(from: &Path, state_home: &Path) -> anyhow::Result<()> {
+fn install_mcp_auth(from: &Path, state_home: &Path) -> anyhow::Result<bool> {
     let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("reading {}", from.display())),
     };
+    let mut installed = false;
     for entry in entries {
         let entry = entry.with_context(|| format!("reading {}", from.display()))?;
         let name = entry.file_name();
@@ -267,10 +268,11 @@ fn install_mcp_auth(from: &Path, state_home: &Path) -> anyhow::Result<()> {
             if let Some(bytes) = read_regular(&sub, file_name)? {
                 dest.write_owner_only_atomic(file_name, &bytes)
                     .with_context(|| format!("installing the Lead's {name}/{file_name}"))?;
+                installed = true;
             }
         }
     }
-    Ok(())
+    Ok(installed)
 }
 
 /// Inherit stdin/stdout/stderr so an OAuth URL or a login prompt reaches the
@@ -279,6 +281,23 @@ fn inherit_stdio(cmd: &mut std::process::Command) {
     cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+}
+
+fn finish_mcp_login(
+    status: std::process::ExitStatus,
+    interrupted: bool,
+    from: &Path,
+    state_home: &Path,
+) -> anyhow::Result<()> {
+    if !status.success() && !interrupted {
+        anyhow::bail!("MCP login exited with {status}");
+    }
+    let installed = install_mcp_auth(from, state_home)?;
+    anyhow::ensure!(
+        status.success() || installed,
+        "MCP login was interrupted before credentials were written"
+    );
+    Ok(())
 }
 
 /// Run the login. Refused unless this is an operator's own terminal.
@@ -305,7 +324,7 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
             inherit_stdio(&mut cmd);
             tracing::info!(target: "thegn::lead", "lead login: running the Lead agent on the host");
             thegn_core::outln!("log in with /login, then exit");
-            wait_interactive(cmd)?;
+            let (_status, _interrupted) = wait_interactive(cmd)?;
             install_login_files(login.tmp.path(), &dest)
         }
         Some(server) => {
@@ -320,8 +339,14 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
                 "running MCP server {server:?} for its login; open the URL it prints, then press \
                  Ctrl-C"
             );
-            let result = wait_interactive(cmd)
-                .and_then(|()| install_mcp_auth(&tmp.path().join("mcp-auth"), &state_home));
+            let result = wait_interactive(cmd).and_then(|(status, interrupted)| {
+                finish_mcp_login(
+                    status,
+                    interrupted,
+                    &tmp.path().join("mcp-auth"),
+                    &state_home,
+                )
+            });
             drop(tmp);
             result
         }
@@ -331,16 +356,19 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
 /// Spawn `cmd` and wait for it. Ctrl-C is caught for the duration so it ends
 /// the child (it shares the terminal's foreground process group) and thegn
 /// still reaps it; the disposition is restored on drop.
-fn wait_interactive(mut cmd: std::process::Command) -> anyhow::Result<()> {
-    let _interrupt = crate::platform::InterruptGuard::install();
+fn wait_interactive(
+    mut cmd: std::process::Command,
+) -> anyhow::Result<(std::process::ExitStatus, bool)> {
+    let interrupt = crate::platform::InterruptGuard::install();
     let mut child = cmd.spawn().context("start the login")?;
     #[expect(
         clippy::disallowed_methods,
         reason = "an interactive operator-terminal login owns its child and blocks the CLI on it"
     )]
     let status = child.wait().context("wait for the login")?;
-    tracing::info!(target: "thegn::lead", code = ?status.code(), "lead login: ended");
-    Ok(())
+    let interrupted = interrupt.fired();
+    tracing::info!(target: "thegn::lead", code = ?status.code(), interrupted, "lead login: ended");
+    Ok((status, interrupted))
 }
 
 #[cfg(test)]
@@ -484,6 +512,46 @@ mod tests {
         if linked {
             assert!(std::fs::symlink_metadata(dest.join("y_tokens.json")).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
+    fn mcp_login_reports_nonzero_exit_and_accepts_ctrl_c_only_with_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("mcp-auth");
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mut failed_command = std::process::Command::new("sh");
+        failed_command.args(["-c", "exit 1"]);
+        let (failed, interrupted) = wait_interactive(failed_command).unwrap();
+        assert!(!interrupted);
+        let err = finish_mcp_login(failed, interrupted, &from, &state).unwrap_err();
+        assert!(err.to_string().contains("MCP login exited"), "{err}");
+
+        let interrupted = std::process::Command::new("sh")
+            .args(["-c", "exit 130"])
+            .status()
+            .unwrap();
+        let err = finish_mcp_login(interrupted, true, &from, &state).unwrap_err();
+        assert!(
+            err.to_string().contains("before credentials were written"),
+            "{err}"
+        );
+
+        let sub = from.join("mcp-remote-0.1");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("server_tokens.json"), "token").unwrap();
+        let interrupted = std::process::Command::new("sh")
+            .args(["-c", "exit 130"])
+            .status()
+            .unwrap();
+        finish_mcp_login(interrupted, true, &from, &state).unwrap();
+        assert!(
+            state
+                .join("thegn/lead-harness/mcp/mcp-auth/mcp-remote-0.1/server_tokens.json")
+                .exists()
+        );
     }
 
     #[test]

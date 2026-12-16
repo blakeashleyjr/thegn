@@ -51,6 +51,17 @@ preserves those results: `thegn env pull --worktree <path>` or
 - **WHEN** Doctor reports Vercel lifecycle verification status
 - **THEN** it SHALL state the verification limitation without calling Vercel experimental
 
+### Requirement: Doctor marks unavailable UDisks temperatures
+
+When Doctor reports Linux disk health from UDisks2, a drive with no valid
+temperature reading SHALL display `n/a` for temperature.
+
+#### Scenario: UDisks has no valid temperature reading
+
+- **WHEN** all UDisks temperature properties are unavailable or report an
+  unknown value
+- **THEN** Doctor SHALL display `n/a` for that drive's temperature
+
 ### Requirement: Doctor flags path settings with control characters
 
 Doctor SHALL flag configured filesystem path settings containing control
@@ -212,3 +223,25 @@ mount root and identify unavailable observations as unavailable.
   `thegn.slice`
 - **THEN** Doctor reports the leaf and parent slice with available CPU limits
   and throttling counters
+
+
+### Requirement: Captured stderr follows the admitted log configuration
+
+At startup, the compositor SHALL rotate `thegn-stderr.log` in the admitted
+`[log] dir` when it exceeds `[log] stderr_cap_mb`, then redirect stderr to that
+same destination. The stderr destination SHALL be opened without following a
+leaf link or waiting on a special file, and capture SHALL proceed only when the
+opened handle names a regular file.
+
+#### Scenario: TOML config sets the stderr directory and cap
+
+- **WHEN** the TOML `[log]` table sets `dir` and `stderr_cap_mb` without
+  environment overrides
+- **THEN** startup SHALL rotate an oversized stderr log in that configured
+  directory using that configured cap, then capture stderr there
+
+#### Scenario: The configured stderr destination is not a regular file
+
+- **WHEN** `thegn-stderr.log` is a symbolic link or a FIFO
+- **THEN** startup SHALL refuse stderr redirection without following the link
+  or blocking while opening the FIFO

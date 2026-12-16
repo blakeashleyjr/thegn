@@ -412,21 +412,17 @@ fn custom_program_launch(
     let prog_word = program.split_whitespace().next().unwrap_or(program);
     let prof = program_profile(prog_word);
     let target_path = target.path();
-    let path = target_path.to_string_lossy();
-    let path = if target_path.is_relative() && path.starts_with('-') {
-        Path::new(".")
-            .join(&target_path)
-            .to_string_lossy()
-            .into_owned()
+    let target_path = if target_path.is_relative() && target_path.to_string_lossy().starts_with('-') {
+        Path::new(".").join(&target_path)
     } else {
-        path.into_owned()
+        target_path
     };
-    let quoted = util::sh_quote(&path);
+    let quoted = shell_path(&target_path, "");
     let located = |sep: &str| match (target.line, target.col) {
         (Some(line), Some(col)) if prof.column => {
-            util::sh_quote(&format!("{path}{sep}{line}{sep}{col}"))
+            shell_path(&target_path, &format!("{sep}{line}{sep}{col}"))
         }
-        (Some(line), _) => util::sh_quote(&format!("{path}{sep}{line}")),
+        (Some(line), _) => shell_path(&target_path, &format!("{sep}{line}")),
         _ => quoted.clone(),
     };
     let command = match (prof.jump, target.line) {
@@ -442,6 +438,32 @@ fn custom_program_launch(
         Placement::Pane
     };
     EditorLaunch::shell(id, command, target, forced_placement(open_in, inferred))
+}
+
+/// Quote a path for the legacy shell editor ladder without losing Unix path
+/// bytes. `printf` octal escapes are POSIX and the format contains no input
+/// supplied by the user.
+fn shell_path(path: &Path, suffix: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = path.as_os_str().as_bytes().to_vec();
+        bytes.extend_from_slice(suffix.as_bytes());
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            return util::sh_quote(text);
+        }
+        let format = bytes
+            .iter()
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect::<String>();
+        format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")")
+    }
+    #[cfg(not(unix))]
+    {
+        let mut text = path.to_string_lossy().into_owned();
+        text.push_str(suffix);
+        util::sh_quote(&text)
+    }
 }
 
 fn forced_placement(open_in: EditorOpenIn, inferred: Placement) -> Placement {
@@ -489,7 +511,7 @@ impl Editor for TemplateEditor {
 impl TemplateEditor {
     fn plan(&self, target: &EditorTarget) -> EditorLaunch {
         let target_path = target.path();
-        let path = util::sh_quote(&target_path.to_string_lossy());
+        let path = shell_path(&target_path, "");
         let line = target.line.map(|line| line.to_string()).unwrap_or_default();
         let col = target.col.map(|col| col.to_string()).unwrap_or_default();
         let command = render_template(
@@ -738,6 +760,28 @@ mod tests {
         assert_eq!(
             launch_line("code", &req(None)).placement,
             Placement::External
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_editor_launch_preserves_non_utf8_target_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let target = EditorTarget::file(
+            "/work/tree",
+            PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.txt".to_vec())),
+            Some(7),
+            None,
+        )
+        .unwrap();
+        let launch = custom_program_launch("code", "code", &target, EditorOpenIn::Auto);
+        assert!(launch.command.contains("\\351"), "{}", launch.command);
+        // The `:7` line suffix is octal-encoded with the path bytes.
+        assert!(launch.command.contains("\\072\\067"), "{}", launch.command);
+        assert!(!launch.command.contains('�'), "{}", launch.command);
+        assert_eq!(
+            target.path().as_os_str().as_bytes(),
+            b"/work/tree/caf\xe9.txt"
         );
     }
 

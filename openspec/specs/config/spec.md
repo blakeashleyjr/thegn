@@ -18,6 +18,9 @@ numbers retain typed input for typed fields, while string fields (including
 unset optional strings) retain unquoted numeric- or boolean-looking text as a
 string. A rejected override SHALL leave the preceding configuration intact,
 so a later valid override can still apply in tolerant loading.
+
+A Unix `$XDG_CONFIG_HOME` override MUST be non-empty and begin with `/`; an
+empty or relative value is ignored in favor of `$HOME/.config`.
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
@@ -41,6 +44,11 @@ own policy.
 
 - **WHEN** `config.toml` sets `base_branch = "main"` and `THEGN_BASE_BRANCH=develop` is set
 - **THEN** the effective base branch is `develop`
+
+#### Scenario: Invalid Unix config home falls back
+
+- **WHEN** `XDG_CONFIG_HOME` is empty or relative on a Unix host
+- **THEN** config files are resolved beneath `$HOME/.config`
 
 #### Scenario: Profile overlay sits between file and env
 
@@ -337,6 +345,13 @@ the in-app writer; `thegn config` has no `unset` action.
   `sandbox = { vpn.provider = "tailscale", }`
 - **THEN** the setting is removed and the resulting file parses as valid TOML
 
+#### Scenario: Map keys containing separators keep their location
+
+- **WHEN** strict validation reports a key under a map table whose name contains
+  `.`, `[`, `]`, `:`, a quote or a backslash (for example `[env."a.b"]`)
+- **THEN** the diagnostic renders that name as a quoted TOML key
+  (`env."a.b".hots`) and still carries its `(line N, column M)` location
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
@@ -507,6 +522,13 @@ retain a deprecated compatibility option during the window.
 
 - **WHEN** both `projects_dir` and `workspaces_dir` are set
 - **THEN** `projects_dir` takes effect and validation reports both spellings
+
+#### Scenario: Per-project diagnostics name the canonical table
+
+- **WHEN** validation reports a semantic error inside a per-project table, such
+  as `[project.<slug>.autopilot]` or a `[project.<slug>.merge_queue]` template
+- **THEN** the diagnostic names `project.<slug>.…`, whether the user wrote the
+  canonical or the legacy `[workspace.<slug>]` spelling
 
 ### Requirement: Provider and machine config terms remain distinct
 

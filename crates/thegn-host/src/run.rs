@@ -127,6 +127,12 @@ fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
         .is_ok()
 }
 
+fn prepare_stderr_capture(log: &thegn_core::config::LogConfig) -> PathBuf {
+    let log_dir = log.dir_path();
+    thegn_core::log_trace::rotate_if_over(&log_dir.join("thegn-stderr.log"), log.stderr_cap_mb);
+    log_dir
+}
+
 struct ClipboardPasteAdmissionGuard;
 
 impl Drop for ClipboardPasteAdmissionGuard {
@@ -767,16 +773,11 @@ pub async fn main(
     // session; the guard restores it on exit so post-exit errors still print.
     // Bound the otherwise-uncapped stderr capture across restarts: rotate it
     // aside once at startup if it is over the cap, before fd 2 is redirected
-    // into it. Config is not loaded yet here, so the cap comes from the env
-    // overlay / default (`[log] stderr_cap_mb`, default 5 MiB).
-    {
-        let logcfg = thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv);
-        thegn_core::log_trace::rotate_if_over(
-            &logcfg.dir_path().join("thegn-stderr.log"),
-            logcfg.stderr_cap_mb,
-        );
-    }
-    let _stderr_guard = crate::platform::redirect_stderr_to_logfile();
+    // into it. Config admission already resolved the TOML and environment
+    // overlay, so rotation and redirection use the same configured log path
+    // and cap as doctor and the support bundle.
+    let log_dir = prepare_stderr_capture(&admitted.config().log);
+    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(&log_dir);
     // Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     // one-line crash notice reaches the user's terminal even though fd 2 now
     // points at the log file.
@@ -2833,9 +2834,7 @@ pub(crate) fn switch_workspace(
     SwitchStart::Switched
 }
 
-use crate::panel_util::{
-    file_entry_at, open_editor, parse_file_line, persist_panel_state, toggle_files_collapse,
-};
+use crate::panel_util::{file_entry_at, open_editor, persist_panel_state, toggle_files_collapse};
 
 /// The docs-fetch wiring a panel transition needs: generation + channel +
 /// the model the diff fetch targets. Bundled so `open_panel_section` /
@@ -3655,6 +3654,16 @@ fn enqueue_git_op(
             let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
+}
+
+/// A rollback confirmation is valid only for the worktree that supplied its
+/// rows and while the terminal is large enough to show the confirmation UI.
+fn rollback_confirm_allowed(
+    bound_worktree: Option<&std::path::Path>,
+    active_worktree: &std::path::Path,
+    too_small: bool,
+) -> bool {
+    !too_small && bound_worktree == Some(active_worktree)
 }
 
 /// A fetched git document for the line-cursor views.
@@ -4993,11 +5002,17 @@ fn handle_git_msg(
                     .get(panel_ui.git.blame_cursor)
                     .cloned();
                 if let Some(r) = row {
-                    if !matches!(&panel_ui.git.flow, GitFlow::Patch(p) if p.commit == r.sha) {
-                        panel_ui.git.patch_docs.clear();
-                        panel_ui.git.patch_failed.clear();
-                        panel_ui.git.patch_selected_path = None;
-                        panel_ui.git.patch_doc = None;
+                    if let Err(marked) = panel_ui.git.prepare_blame_commit(&r.sha) {
+                        let commit = match &panel_ui.git.flow {
+                            GitFlow::Patch(patch) => {
+                                patch.commit.chars().take(7).collect::<String>()
+                            }
+                            _ => String::new(),
+                        };
+                        model.status = format!(
+                            "custom patch on {commit} has {marked} marked line(s): C-p to apply or discard it first"
+                        );
+                        return GitAfter::None;
                     }
                     panel_ui.git.drilled_commit = Some(r.sha.clone());
                     panel_ui.git.commit_files.clear();
@@ -7135,7 +7150,7 @@ fn prewarm_sandbox_chain(cfg: &thegn_core::config::Config, dir: Option<std::path
         }
         let wt = dir.to_string_lossy().into_owned();
         // A down/halted env has nothing warmable; a local env's chain is cheap.
-        if crate::agent::env_halt_reason(&cfg, &wt).is_some() {
+        if crate::agent::env_halt_reason_off_loop(&cfg, &wt).is_some() {
             return;
         }
         // A warm is not a choice of agent: resolve via the daemon-routed center
@@ -7833,6 +7848,7 @@ async fn event_loop<T: Terminal>(
     // (Option, keys captured first, painted last). The modal itself is the
     // destructive op's confirm boundary; Enter enqueues a batch discard.
     let mut rollback: Option<crate::panel::rollback::RollbackModal> = None;
+    let mut rollback_worktree: Option<std::path::PathBuf> = None;
     let mut host_input: Option<(menu::InputOverlay, HostInputKind)> = None;
     // A live rebase_status read is out (dedupes the safety-net re-kicks).
     let mut rebase_sync_inflight = false;
@@ -8899,6 +8915,9 @@ async fn event_loop<T: Terminal>(
                     // must fit the new viewport without consuming new data.
                     m.reflow_geometry(Rect::full(cols, rows));
                 }
+                if let Some(b) = board.as_mut() {
+                    b.reflow(Rect::full(cols, rows), keymap.config());
+                }
                 // A Wide sidebar tracks the new window width, and the
                 // nudge/drag ceiling (~half the window) moves with it.
                 layout::set_window_cols(cols);
@@ -8959,11 +8978,12 @@ async fn event_loop<T: Terminal>(
     // instead of waiting for the periodic safety-net tick.
     let mut watched_worktree: Option<std::path::PathBuf> = None;
     let mut diff_watcher: Option<notify::RecommendedWatcher> = None;
+    let mut adopted_watcher_registration = None;
     // Finished watchers arrive here from the retarget threads (see
     // `retarget_diff_watcher`); the loop adopts the one matching the
     // currently-watched worktree and drops stale ones.
     let (watcher_tx, mut watcher_rx) =
-        tokio_mpsc::unbounded_channel::<(std::path::PathBuf, notify::RecommendedWatcher)>();
+        tokio_mpsc::unbounded_channel::<crate::diff_watch::WatcherDelivery>();
     retarget_diff_watcher(
         &session,
         &mut watched_worktree,
@@ -11225,7 +11245,9 @@ async fn event_loop<T: Terminal>(
                                 )
                                 .map(|spec| missing.iter().map(|id| (*id, spec.clone())).collect())
                                 .map_err(spec_err)
-                            } else if let Some(halt) = crate::agent::env_halt_reason(&cfg, &wt) {
+                            } else if let Some(halt) =
+                                crate::agent::env_halt_reason_off_loop(&cfg, &wt)
+                            {
                                 // Non-local env, failover off, known-down (token unset /
                                 // exec cooldown): halt rather than degrade to host.
                                 Err(SpecError::Halt(Box::new(halt)))
@@ -11541,17 +11563,25 @@ async fn event_loop<T: Terminal>(
             let missing = panes.missing_leaves(&session.worktrees[session.active].tabs[ti]);
             let target_leaves = session.worktrees[session.active].tabs[ti].center.pane_ids();
             let quiet = panes.tab_has_live_pane(&session.worktrees[session.active].tabs[ti]);
-            // Seed the splash for THIS worktree's effective backend, not the
-            // global default: `path`/`name` are the active group, so
-            // `model.active_sandbox_backend` (hydrated for it) is the saved
-            // per-worktree `sandbox_backend` — no DB read on the loop. A
-            // session "run on host" pin overrides both.
+            // Seed the splash from THIS worktree's saved launch pick, not the
+            // observed backend chip or global default. A fresh worktree has no
+            // observed backend yet, but its saved `none` pick must still seed a
+            // host shell under a sandboxed global default. A session "run on
+            // host" pin overrides the saved pick.
             let sandbox_override = if crate::agent::force_host_requested(&path) {
                 Some("none")
-            } else if !model.active_sandbox_backend.is_empty() {
-                Some(model.active_sandbox_backend.as_str())
+            } else if is_terminal {
+                model
+                    .sidebar_db_terminals
+                    .iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.sandbox_backend.as_str())
             } else {
-                None
+                model
+                    .sidebar_db_worktrees
+                    .iter()
+                    .find(|row| row.path == path)
+                    .and_then(|row| row.sandbox_backend.as_deref())
             };
             if let Some(request_id) = crate::handlers::materialize::maybe_materialize(
                 &mut crate::handlers::materialize::MaterializeCtx {
@@ -13872,6 +13902,14 @@ async fn event_loop<T: Terminal>(
             // Env healed → allow a fresh halt modal on the next failure.
             halt_dismissed.clear();
         }
+        if let Some(status) = crate::handlers::host::close_lapsed_consent(
+            &hout.finished,
+            &mut pending_host_consent,
+            &mut active_menu,
+        ) {
+            model.status = status;
+            dirty = true;
+        }
         if let Some((menu_ov, host)) = hout.consent {
             active_menu = Some(menu_ov);
             pending_host_consent = Some(host);
@@ -15803,9 +15841,14 @@ async fn event_loop<T: Terminal>(
 
         // Adopt freshly-registered diff watchers; drop stale ones (the user
         // switched worktrees again before the recursive registration finished).
-        while let Ok((path, nw)) = watcher_rx.try_recv() {
+        while let Ok((path, registration, nw)) = watcher_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Watcher);
-            if watched_worktree.as_deref() == Some(path.as_path()) {
+            if watched_worktree.as_deref() == Some(path.as_path())
+                && crate::diff_watch::accept_watcher_registration(
+                    &mut adopted_watcher_registration,
+                    registration,
+                )
+            {
                 if let Some(old) = diff_watcher.replace(nw) {
                     drop(thegn_core::thread_name::spawn_named(
                         "thegn-wdrop",
@@ -16226,9 +16269,10 @@ async fn event_loop<T: Terminal>(
                         monitor_prefs.reapply_config(&current_config.monitor, &new_cfg.monitor);
                     }
                     // Metrics hook: re-arm the supervisor on a fresh slot. The
-                    // old inbox drops here, so the old supervisor sees
-                    // `consumer_gone` and exits without publishing again (it
-                    // may sleep out its old interval first; nothing joins it).
+                    // old inbox drops here, so the old slot is detached from
+                    // the loop. Its supervisor wakes from an interval wait or
+                    // exits after an in-flight collection returns; an
+                    // already-started publish can still finish on that slot.
                     if let Some(metrics_cfg) = reload_outcome.metrics {
                         let (outbox, inbox) = crate::metrics::metrics_slot({
                             let waker = waker.clone();
@@ -19116,7 +19160,10 @@ async fn event_loop<T: Terminal>(
                 }
                 // A bar-item detail popup/modal sits above the rest of the chrome
                 // overlays but below which-key/toasts (which stay topmost).
-                if let Some(d) = &bar_detail {
+                if let Some(d) = &mut bar_detail {
+                    // Re-fit content-tracking popups (calendar) to this frame's
+                    // screen before painting, so a resize re-clamps the box.
+                    d.note_screen(screen);
                     d.render(&mut scratch, screen);
                 }
                 // The system monitor is a modal at the same layer — drawn after the
@@ -19619,7 +19666,7 @@ async fn event_loop<T: Terminal>(
         }
         if residue_expired {
             residue_deadline = None;
-            if residue.has_pending_introducer()
+            if residue.has_pending_deadline()
                 && let Ok(event) = &mut polled
             {
                 let ready = event.take();
@@ -21846,7 +21893,7 @@ async fn event_loop<T: Terminal>(
                 // keymap can turn their suffix into pane text; mouse residue
                 // continues to be discarded here as before.
                 let verdict = residue.feed(&k.key, k.modifiers);
-                if residue.has_pending_introducer() {
+                if residue.has_pending_deadline() {
                     residue_deadline.get_or_insert_with(|| {
                         std::time::Instant::now() + std::time::Duration::from_millis(40)
                     });
@@ -22278,7 +22325,7 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                     }
-                    match d.handle_key(&k.key, k.modifiers) {
+                    match d.handle_key_on_screen(&k.key, k.modifiers, Rect::full(cols, rows)) {
                         crate::detail::DetailOutcome::Close => bar_detail = None,
                         crate::detail::DetailOutcome::Pending => {}
                         crate::detail::DetailOutcome::Refused(refusal) => {
@@ -22814,8 +22861,8 @@ async fn event_loop<T: Terminal>(
                                         .map(|g| g.name.clone()),
                                 );
                                 names.extend(workspace_pool.resident_terminal_names());
-                                let taken = thegn_core::worktree::BranchSet::from_names(names);
-                                choice.name = thegn_core::worktree::dedupe(&choice.name, &taken);
+                                choice.name =
+                                    crate::handlers::terminal::unique_name(&choice.name, &names);
                             }
                             // The live spawn reads the in-process choice registry;
                             // persistence runs on the FIFO writer and reports failures asynchronously.
@@ -23464,11 +23511,34 @@ async fn event_loop<T: Terminal>(
                         }
                         crate::panel::rollback::RollbackOutcome::Cancel => {
                             rollback = None;
+                            rollback_worktree = None;
                             model.status = "rollback cancelled".into();
                         }
                         crate::panel::rollback::RollbackOutcome::Confirm => {
+                            let too_small = cols < crate::layout::MIN_TERMINAL_COLS
+                                || rows < crate::layout::MIN_TERMINAL_ROWS;
+                            let active_worktree = active_tab_path(&session);
+                            if !rollback_confirm_allowed(
+                                rollback_worktree.as_deref(),
+                                &active_worktree,
+                                too_small,
+                            ) {
+                                if too_small {
+                                    model.status =
+                                        "rollback: terminal too small to confirm discard".into();
+                                } else {
+                                    model.status =
+                                        "rollback: active worktree changed; reopen to discard"
+                                            .into();
+                                    rollback = None;
+                                    rollback_worktree = None;
+                                }
+                                dirty = true;
+                                continue;
+                            }
                             let paths = m.marked_paths();
                             rollback = None;
+                            rollback_worktree = None;
                             if paths.is_empty() {
                                 model.status = "rollback: nothing selected".into();
                             } else {
@@ -25090,7 +25160,52 @@ async fn event_loop<T: Terminal>(
                                     }
                                 });
                                 // --- new: file/git/symbol dispatch prefixes ---
-                                if let Some(payload) = key.strip_prefix("open-file:") {
+                                if let Some(line_str) = key.strip_prefix("open-file-selected:") {
+                                    let worktree_root = active_tab_path(&session);
+                                    if let (Some(rel_path), Ok(line_no)) = (
+                                        p.selected_file().map(|(path, _)| path.to_path_buf()),
+                                        line_str.parse::<u64>(),
+                                    ) {
+                                        if p.mode == crate::search_everywhere::PaletteMode::Files {
+                                            let (_, q) =
+                                                crate::search_everywhere::PaletteMode::parse(
+                                                    &p.raw_query,
+                                                );
+                                            let query = q.to_string();
+                                            let root_for_record = worktree_root.clone();
+                                            let path_for_record = rel_path.clone();
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                crate::fff_backend::record_open(
+                                                    &root_for_record,
+                                                    &query,
+                                                    std::path::Path::new(&path_for_record),
+                                                );
+                                            }));
+                                        }
+                                        match crate::ide_handoff::dispatch_active_path(
+                                            &session,
+                                            &rel_path,
+                                            Some(line_no as usize),
+                                            None,
+                                            "search palette",
+                                            crate::ide_handoff::PanePlacement::Split(focused),
+                                            &current_config,
+                                            &ide_handoff_tx,
+                                            &waker,
+                                        ) {
+                                            Ok(()) => {
+                                                model.status = format!(
+                                                    "Opening {}:{line_no} in IDE…",
+                                                    rel_path.display()
+                                                )
+                                            }
+                                            Err(error) => model.status = error,
+                                        }
+                                    }
+                                    palette = None;
+                                    dirty = true;
+                                    continue;
+                                } else if let Some(payload) = key.strip_prefix("open-file:") {
                                     // "open-file:{rel_path}:{line_no}"
                                     let worktree_root = active_tab_path(&session);
                                     if let Some((rel_path, line_str)) = payload.rsplit_once(':') {
@@ -25112,7 +25227,7 @@ async fn event_loop<T: Terminal>(
                                                 crate::fff_backend::record_open(
                                                     &root_for_record,
                                                     &query,
-                                                    &path_for_record,
+                                                    std::path::Path::new(&path_for_record),
                                                 );
                                             }));
                                         }
@@ -26691,8 +26806,16 @@ async fn event_loop<T: Terminal>(
                                                     .panel
                                                     .tests
                                                     .as_ref()
-                                                    .and_then(|t| t.failures.get(panel_ui.cursor))
-                                                    .and_then(|(_, at)| parse_file_line(at))
+                                                    .and_then(|tests| {
+                                                        crate::panel_util::compact_test_target(
+                                                            tests,
+                                                            panel_ui.cursor,
+                                                        )
+                                                    })
+                                                    .map(|(path, line)| {
+                                                        let worktree = active_tab_path(&session);
+                                                        (resolve_loc_path(&worktree, &path), line)
+                                                    })
                                             };
                                             if let Some((path, line)) = target {
                                                 let cwd = active_cwd(&session);
@@ -30695,8 +30818,10 @@ async fn event_loop<T: Terminal>(
                                 ) {
                                     Some((target, facts, title)) => {
                                         let screen = crate::compositor::Rect::full(cols, rows);
-                                        bar_detail =
-                                            Some(crate::detail::info::loading(&title, screen));
+                                        let ticket = crate::detail::info::next_ticket();
+                                        bar_detail = Some(crate::detail::info::loading(
+                                            &title, ticket, screen,
+                                        ));
                                         crate::detail::info::spawn(
                                             refresh_tx.clone(),
                                             waker.clone(),
@@ -30704,6 +30829,7 @@ async fn event_loop<T: Terminal>(
                                             target,
                                             facts,
                                             title,
+                                            ticket,
                                         );
                                     }
                                     None => {
@@ -32793,6 +32919,7 @@ async fn event_loop<T: Terminal>(
                                         );
                                     }
                                     rollback = Some(modal);
+                                    rollback_worktree = Some(active_tab_path(&session));
                                 }
                             }
                             Action::SummonPin(n) => {
@@ -34299,5 +34426,37 @@ mod bridge_tunnel_reconcile_tests {
             "tunnels reconcile before the connected-bridge return"
         );
         assert!(should_return, "the resident bridge stays connected");
+    }
+}
+
+#[cfg(test)]
+mod stderr_capture_startup_tests {
+    #[test]
+    fn startup_rotates_toml_configured_stderr_log_at_its_configured_cap() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let configured_dir = root.path().join("custom-logs");
+        std::fs::create_dir_all(&configured_dir).expect("create configured log directory");
+        let active_log = configured_dir.join("thegn-stderr.log");
+        std::fs::File::create(&active_log)
+            .and_then(|file| file.set_len(1024 * 1024 + 1))
+            .expect("create oversized stderr log");
+
+        let configured_dir_text = configured_dir.to_string_lossy();
+        let source = format!("dir = {configured_dir_text:?}\nstderr_cap_mb = 1\n");
+        let log = toml::from_str::<thegn_core::config::LogConfig>(&source)
+            .expect("TOML-only log configuration");
+        let actual_dir = super::prepare_stderr_capture(&log);
+
+        assert_eq!(actual_dir, configured_dir);
+        assert!(
+            !active_log.exists(),
+            "oversized configured log was not rotated"
+        );
+        assert_eq!(
+            std::fs::metadata(configured_dir.join("thegn-stderr.log.1"))
+                .expect("rotated log")
+                .len(),
+            1024 * 1024 + 1
+        );
     }
 }

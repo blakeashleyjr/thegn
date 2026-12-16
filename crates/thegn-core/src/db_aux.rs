@@ -722,8 +722,21 @@ fn enqueue_merge_row(
     identity: Option<&MergeEnqueueIdentity>,
 ) -> Result<()> {
     let now = util::now();
-    reap_expired_landed_claim(db.conn(), worktree)?;
-    let changed = db.conn().execute(
+    // The reap and the upsert are one enqueue: outside a caller's transaction,
+    // hold the write lock across both so a refused upsert also undoes the reap
+    // and no admission can slip in between them.
+    let base = db.conn();
+    let tx = if base.is_autocommit() {
+        Some(Transaction::new_unchecked(
+            base,
+            TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    let conn: &Connection = tx.as_deref().unwrap_or(base);
+    reap_expired_landed_claim(conn, worktree)?;
+    let changed = conn.execute(
         r#"INSERT INTO merge_queue
              (worktree,branch,target_branch,status,queued_at,updated_at,
               result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
@@ -756,6 +769,9 @@ fn enqueue_merge_row(
     )?;
     if changed != 1 {
         return Err(anyhow::Error::new(MergeClaimActive));
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(())
 }
@@ -810,6 +826,32 @@ impl WorktreeAuxStore for Db {
             }
         }
         Ok(out)
+    }
+
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(worktree,local_port) DO NOTHING",
+            params![
+                worktree,
+                local_port as i64,
+                provider,
+                public_url,
+                state,
+                util::now(),
+                encode_share_generation(generation)
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
@@ -893,6 +935,19 @@ impl WorktreeAuxStore for Db {
             params![worktree, local_port as i64, provider, util::now(), generation],
         )?;
         Ok(changed > 0)
+    }
+
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE shares SET state='failed' WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![worktree, local_port as i64, encode_share_generation(generation)],
+        )?;
+        Ok(changed == 1)
     }
 
     /// All persisted shares, newest first (restore + panel listing).
@@ -2541,7 +2596,9 @@ impl WorktreeAuxStore for Db {
         let changed = self.conn().execute(
             "UPDATE pr_queue SET agent_claim_lease_until_ms=?1
              WHERE key=?2 AND agent_claim_owner=?3 AND agent_claim_generation=?4
-               AND agent_claim_lease_until_ms>=?5",
+               AND agent_claim_lease_until_ms>=?5
+               AND agent_claim_lease_until_ms > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+               AND ?1 > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
             params![
                 lease_until_ms,
                 lease.key,
@@ -2554,6 +2611,16 @@ impl WorktreeAuxStore for Db {
         let mut renewed = lease.clone();
         renewed.lease_until_ms = lease_until_ms;
         Ok(renewed)
+    }
+
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
+    ) -> Result<crate::pr_queue::PrAgentLease> {
+        self.conn().busy_timeout(busy_timeout)?;
+        <Self as WorktreeAuxStore>::renew_pr_agent(self, lease, lease_until_ms)
     }
 
     fn release_pr_agent(
@@ -2888,7 +2955,7 @@ impl WorktreeAuxStore for Db {
             "SELECT issue_id FROM issue_links WHERE worktree_path=?1 ORDER BY linked_at DESC",
         )?;
         let rows = stmt.query_map(params![worktree_path], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Every issue/worktree association, newest links first.
@@ -3105,17 +3172,18 @@ impl WorktreeAuxStore for Db {
     // --- reflog-undo bookkeeping (which resets are OURS, per worktree) ------
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
-    /// entries anyway).
+    /// entries anyway). `ts` is whole seconds, so the insertion `rowid` breaks
+    /// ties: `REPLACE` gives a refreshed mark a fresh, maximal rowid, and the
+    /// mark just recorded always survives its own prune.
     fn add_undo_mark(&self, worktree: &str, sha: &str) -> Result<()> {
         self.conn().execute(
-            r#"INSERT INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)
-               ON CONFLICT(worktree,sha) DO UPDATE SET ts=?3"#,
+            "INSERT OR REPLACE INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)",
             params![worktree, sha, util::now()],
         )?;
         self.conn().execute(
             r#"DELETE FROM undo_marks WHERE worktree=?1 AND sha NOT IN (
                  SELECT sha FROM undo_marks WHERE worktree=?1
-                 ORDER BY ts DESC LIMIT 100)"#,
+                 ORDER BY ts DESC, rowid DESC LIMIT 100)"#,
             params![worktree],
         )?;
         Ok(())
@@ -3125,7 +3193,7 @@ impl WorktreeAuxStore for Db {
     fn undo_marks(&self, worktree: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn()
-            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC")?;
+            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC, rowid DESC")?;
         let rows = stmt.query_map(params![worktree], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

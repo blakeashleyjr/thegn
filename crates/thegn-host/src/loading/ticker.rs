@@ -255,6 +255,34 @@ mod tests {
         wait_for("thread exits again", || !t.running.load(Ordering::Relaxed));
     }
 
+    /// The lost-respawn race, replayed deterministically: the thread has
+    /// seen `active == false` (and still holds `running`) when the splash
+    /// becomes visible again. That `set_visible(true)` cannot spawn (its CAS
+    /// fails), so the exiting thread must take over instead of exiting with
+    /// nobody left to tick.
+    #[test]
+    fn exiting_thread_reclaims_when_visibility_returns_mid_exit() {
+        let t = SplashTicker::with_period(|| {}, Duration::from_secs(3600));
+        // The live thread's view: it holds `running` and just read
+        // `active == false`.
+        t.running.store(true, Ordering::SeqCst);
+        t.active.store(false, Ordering::SeqCst);
+        // The loop flips visible back on; with `running` held, no spawn.
+        t.set_visible(true);
+        assert!(t.running.load(Ordering::SeqCst));
+        // The thread finishes its exit path.
+        assert!(
+            release_or_reclaim(&t.active, &t.running),
+            "visible splash must keep its ticker"
+        );
+        assert!(t.running.load(Ordering::SeqCst), "slot reclaimed");
+
+        // Genuinely hidden: the thread releases and exits.
+        t.active.store(false, Ordering::SeqCst);
+        assert!(!release_or_reclaim(&t.active, &t.running));
+        assert!(!t.running.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn never_spawns_when_invisible() {
         let count = Arc::new(AtomicUsize::new(0));

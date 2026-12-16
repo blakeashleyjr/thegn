@@ -69,6 +69,27 @@ legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
 - **WHEN** a v2 candidate has missing, malformed, unreadable, or non-main ownership labels
 - **THEN** GC reports it as unverified and leaves it in place
 
+### Requirement: Sandboxed SSH preserves supported config includes
+
+When preparing SSH configuration for sandboxed Git, thegn SHALL inline
+well-formed top-level `Include` arguments, including double-quoted paths with
+spaces. It SHALL leave an `Include` inside a `Host` or `Match` section live so
+OpenSSH preserves the conditional scope and evaluates the included file. It
+SHALL preserve an include directive whose arguments it cannot safely parse.
+
+#### Scenario: Quoted top-level include is available to sandboxed SSH
+
+- **WHEN** the SSH config has `Include="config.d/team keys.conf"` and that
+  include can be read by the host
+- **THEN** the included settings remain in the prepared SSH config
+
+#### Scenario: Conditional include does not leak its host settings
+
+- **WHEN** `Include=extra` occurs under `Host a`, `extra` contains `Host *`,
+  and a `Port` directive follows the include
+- **THEN** the prepared config leaves the include within `Host a` scope so
+  unrelated hosts do not inherit that port
+
 ### Requirement: Escape hatches are owner-controlled and visible
 
 Sandbox weakening settings SHALL be controlled by trusted owner configuration
@@ -145,6 +166,16 @@ entered, never what was requested.
 - **THEN** the launch is refused under the default `shared-kernel` floor, with
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
+
+#### Scenario: Unreadable worktree environment selection halts its launch
+
+- **WHEN** a worktree launch that resolves its execution environment cannot
+  read the worktree pin or sandbox profile pin from the state database
+- **THEN** the launch halts with a typed message naming the read error and the
+  pin-clear recovery command, on every channel and for local worktrees too,
+  rather than resolving the default environment
+- **AND** explicit command splits that launch directly with `spawn_argv_env_in`
+  do not use this environment-resolution halt
 
 #### Scenario: Doctor gives a macOS-valid floor remedy
 
@@ -658,6 +689,14 @@ launch proceeds. Remote placements SHALL NOT create local placeholders.
 - **WHEN** a listed executable-config entry is a symlink
 - **THEN** thegn reports it and does not pin it
 
+#### Scenario: Failed placeholder write preserves a concurrently installed config
+
+- **WHEN** placeholder contents fail to write or sync while a user config is
+  installed at the destination
+- **THEN** the incomplete placeholder is never published, the installed config
+  remains untouched, and a later launch can retry creation if the destination
+  is absent
+
 ### Requirement: Sealed profiles hide the host HOME
 
 The `sealed` and `sealed-tunnel` profiles SHALL NOT expose the ambient host
@@ -802,6 +841,12 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **WHEN** a VPN is enabled for a worktree
 - **THEN** the sidecar holds NET_ADMIN/TUN, the worktree's only egress is the
   tunnel, and the host network is untouched
+
+#### Scenario: Sidecar planning refuses colon-delimited config paths
+
+- **WHEN** a WireGuard or OpenVPN sidecar config path contains `:`
+- **THEN** planning refuses the path before constructing a colon-delimited
+  bind mount argument
 
 #### Scenario: Sidecar torn down with the worktree
 
@@ -1114,7 +1159,10 @@ recycled in place — when stale or surplus. `thegn env image-bake` SHALL
 build the speed substitute: a throwaway instance runs the repo-independent
 provisioning prefix (Nix, direnv; docker via first-boot cloud-init), is
 snapshotted and destroyed, and the printed `template = "snapshot:<id>"` makes
-later provisions boot from the baked image.
+later provisions boot from the baked image. While a Hetzner image is creating,
+its response MAY omit `created_from`; a reported source that differs from the
+bake instance SHALL be refused at any status, and a successful bake SHALL
+require the available image to report a matching source.
 
 #### Scenario: Stale VPS pool spares destroy instead of recycling
 
@@ -1133,6 +1181,12 @@ later provisions boot from the baked image.
   still reports the source running
 - **THEN** the bake does not start snapshot creation until a poll explicitly
   reports the source stopped
+
+#### Scenario: image-bake stops polling when the snapshot budget expires during the delay
+
+- **WHEN** the remaining snapshot budget expires while the poll is sleeping
+- **THEN** image-bake returns the budget-expired error without sending another
+  provider poll request
 
 ### Requirement: DigitalOcean is a commodity-VPS provider kind
 
@@ -1442,6 +1496,19 @@ message instead of installing.
 - **THEN** a confirmation modal names the host and the runtime before any
   install runs, and declining fails provisioning with the decline recorded
 
+#### Scenario: A consent ask lapses with its provisioning attempt
+
+- **WHEN** the provisioning attempt that asked for install consent finishes
+  (the ask timed out or the attempt aborted) before the user answers
+- **THEN** a still-queued confirmation modal is never raised, an already-open
+  one closes with a "lapsed" status line, and no grant or decline is reported
+
+#### Scenario: A consent answer arrives after the parked flight expires
+
+- **WHEN** the user answers a consent modal after its parked provisioning
+  flight has expired
+- **THEN** the answer is rejected and the status reports that the ask lapsed
+
 #### Scenario: Background paths defer instead of installing
 
 - **WHEN** eager pre-provisioning or warm-pool reconcile encounters a host
@@ -1456,6 +1523,32 @@ message instead of installing.
 - **THEN** the panel reports that the config cannot be overridden, opens no
   confirmation for the direct key, resolves no pending consent ask, and writes
   no persisted grant
+
+### Requirement: Host heal backoff belongs only to currently configured hosts
+
+The host heal scheduler SHALL discard attempt and in-flight state for host IDs
+that disappear from the current host snapshot. A host removed and later
+re-added with the same ID SHALL start with a fresh backoff schedule.
+
+#### Scenario: Removed host is re-added
+
+- **WHEN** a failed host is removed from configuration and later re-added with
+  the same ID
+- **THEN** its old retry escalation and in-flight marker are forgotten
+
+### Requirement: Orphan session cleanup follows each daemon endpoint
+
+Quit-time orphan cleanup SHALL retain each batch's daemon configuration and
+give independent endpoints a chance to complete within one shared quit-time
+deadline. A stalled endpoint MUST NOT prevent later batches from being
+attempted.
+
+#### Scenario: Reload changes the daemon socket while kills are pending
+
+- **WHEN** orphan kills for an old daemon endpoint are pending as a config
+  reload queues kills for a new endpoint
+- **THEN** quit cleanup attempts both endpoint batches concurrently within its
+  overall bound and reports only kills that completed
 
 ### Requirement: Base images are delivered by the best available route and verified by digest before boot
 
@@ -1517,7 +1610,11 @@ or locally dirty checkout SHALL be retained in a scratch ref and reported
 without moving the lane branch. `thegn env down` SHALL use the same pull gates,
 retain the remote directory when the pull cannot safely advance the local
 branch, and otherwise remove the remote directory and clear its recorded
-location so a later `env up` can seed it again.
+location so a later `env up` can seed it again. SSH pull results, including
+staging failures, SHALL be appended to the Git audit JSONL file as `pull`
+events; eligible lane push attempts SHALL also be appended as `push-lane`
+events with their result, including failures, following the existing Git audit
+contract.
 
 #### Scenario: Pull commits from an SSH worktree
 
@@ -1824,6 +1921,23 @@ the clamped repo base.
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
 
+### Requirement: Zone egress ceilings preserve only fully covered member rules
+
+When a zone ceiling narrows a member's non-empty `network_allow`, thegn SHALL
+keep a member rule only when a parsed zone rule covers the member rule's full
+host and port range. If every member rule is removed, the resulting policy
+SHALL deny all egress with a universal block rather than treating the empty
+allow list as unrestricted. This applies on launch paths that apply the zone
+clamp and use a backend that supports its deny-all policy; provider provisioning
+through `thegn env provision` currently skips the zone clamp.
+
+#### Scenario: A zone filters out every member rule
+
+- **WHEN** the member allows `example.com` and the zone ceiling allows only
+  `=example.com`
+- **THEN** the member rule is removed because it also allows subdomains, and the
+  effective policy has a universal block instead of an unrestricted allow list
+
 ### Requirement: Additive repo requests are trust-on-first-use gated
 
 The system SHALL gate additive sandbox requests from a repo overlay (extra
@@ -2081,6 +2195,27 @@ diagnostics.
 - **THEN** both local and remote detection classify it as mise-managed and
   include that relative path in the identity
 
+#### Scenario: A comma-separated MISE_ENV selects several profiles
+
+- **WHEN** `MISE_ENV` is `ci,staging` and the worktree contains
+  `mise.ci.toml` and `mise.staging.toml`
+- **THEN** both local and remote detection include both files in the identity,
+  so editing either one invalidates an earlier approval
+
+#### Scenario: MISE_ENV selector order is part of the activation identity
+
+- **WHEN** `mise.ci.toml` and `mise.staging.toml` define conflicting values and
+  `MISE_ENV` changes from `ci,staging` to `staging,ci`
+- **THEN** the activation identity and cache key change to match mise's profile
+  precedence, so a cached environment from the earlier order is not reused
+
+#### Scenario: Invalid MISE_ENV selectors cannot be evaluated
+
+- **WHEN** a nonempty `MISE_ENV` selector contains whitespace or characters
+  outside the supported profile-name grammar
+- **THEN** local and remote trust checks refuse to resolve or install the mise
+  environment
+
 ### Requirement: Launch activation never waits for mise
 
 Mise detection/resolution and target probes SHALL run off the event loop and
@@ -2119,6 +2254,13 @@ produce diagnostics.
 
 - **WHEN** an unapproved mise config is selected in auto mode
 - **THEN** doctor reports shims/safe fallback and the pending trust reason
+
+#### Scenario: Old missing-tool diagnostics refresh off-loop
+
+- **WHEN** an approved local toolchain has a successful cache record from an
+  older missing-tool diagnostic format
+- **THEN** launch and status keep using the cached activation while refreshing
+  missing-tool diagnostics outside the event loop
 
 ### Requirement: machine0 is an MCP-native managed-sandbox provider
 
@@ -2294,6 +2436,10 @@ persisted `GitLoc::Provider` resolves into the VM rather than the host. The
 bridge SHALL resolve the VM address + ssh user via the provider (`vm_get`),
 waking a suspended VM only for an interactive attach (resume-on-open) and never
 for a control read (which serves cached state when the VM is parked).
+The bridge SHALL reject invalid VM names before reading or changing bridge
+state. A failed provider resolve SHALL invalidate an older cached endpoint and
+back off subsequent control reads for the negative-cache TTL; a later successful
+provider resolve SHALL take precedence over an older in-flight failure.
 
 #### Scenario: Opening a machine0 worktree attaches a shell on the VM
 
@@ -2307,6 +2453,14 @@ for a control read (which serves cached state when the VM is parked).
 - **THEN** thegn calls `Provider::suspend` (`vm_suspend`) — because machine0 does
   not self-suspend (`provider_self_suspends` is false) — before dropping the
   bridge, and reopening the worktree resumes it via the pane bridge
+
+#### Scenario: Invalid names and failed control resolves are contained
+
+- **WHEN** `machine0-ssh` receives a name that is invalid for the provider
+- **THEN** it refuses before touching cache files
+- **WHEN** a provider lookup fails after an earlier endpoint was cached
+- **THEN** the endpoint is retired and control reads report the backoff; a newer
+  successful lookup remains cached if an older lookup later fails
 
 ### Requirement: machine0 interactive panes default to mosh with ssh fallback
 
@@ -2812,6 +2966,12 @@ Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require
 the requested branch checkout and local parity transfer to succeed. A failed or
 nonzero checkout, or a failed parity transfer, SHALL quarantine the spare and
 leave the worktree unbound so the caller can provision a fresh sandbox.
+Persisted spare names SHALL be validated as DNS-safe provider names up to 63
+bytes before claim publication or use as a provider target. Existing names that
+meet that rule SHALL remain usable even when they exceed the 50-byte limit used
+for newly derived provider IDs. Invalid persisted names SHALL be quarantined or
+refused, and unreadable bindings SHALL fail closed without falling back to a
+derived name. Newly minted spare names SHALL fit the same 63-byte rule.
 
 #### Scenario: Branch checkout fails during claim
 

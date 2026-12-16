@@ -330,6 +330,18 @@ pub trait WorktreeAuxStore {
     /// Delete every persisted register (yank retention is opt-in).
     fn clear_registers(&self) -> Result<()>;
 
+    /// Insert a pending share only when `(worktree, local_port)` has no row.
+    /// Returns `false` when another start already owns that key.
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool>;
+
     /// Insert or update the share record for `(worktree, local_port)`.
     fn upsert_share(
         &self,
@@ -349,6 +361,16 @@ pub trait WorktreeAuxStore {
         local_port: u16,
         generation: u64,
         provider: &str,
+    ) -> Result<bool>;
+
+    /// Mark a share failed only while the specified generation still owns the key.
+    /// The stored provider, URL, and owner fields are preserved. Returns `false`
+    /// when the row was removed or replaced before recovery could be recorded.
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
     ) -> Result<bool>;
 
     /// All persisted shares, newest first (restore + panel listing).
@@ -708,6 +730,12 @@ pub trait WorktreeAuxStore {
         &self,
         lease: &crate::pr_queue::PrAgentLease,
         lease_until_ms: i64,
+    ) -> Result<crate::pr_queue::PrAgentLease>;
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
     ) -> Result<crate::pr_queue::PrAgentLease>;
     fn release_pr_agent(
         &self,

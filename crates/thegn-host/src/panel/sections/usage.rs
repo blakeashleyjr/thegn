@@ -122,6 +122,11 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 "Claude needs [usage] allow_network = true".to_string(),
             )])));
         }
+        // The proxy spend block is independent of the quota accounts: an
+        // empty (or still-gathering) account list must not hide it.
+        if ctx.deep() {
+            proxy_spend_rows(ctx, &mut rows);
+        }
         return rows;
     }
 
@@ -237,8 +242,8 @@ fn token_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
     ])));
     let note = match v.skipped {
         0 => format!("{} responses", r.records),
-        // A truncated scan presented as a total is worse than no scan.
-        n => format!("{} responses (+{n} files not read)", r.records),
+        // An incomplete scan presented as a total is worse than no scan.
+        n => format!("{} responses (+{n} incomplete files)", r.records),
     };
     rows.push(PanelRow::plain(Line::segs(vec![
         sp(2),
@@ -372,6 +377,51 @@ mod tests {
 
     fn bar_rows(rows: &[String]) -> Vec<&String> {
         rows.iter().filter(|r| bar_col(r).is_some()).collect()
+    }
+
+    /// The model-proxy spend block is documented as part of the section
+    /// whenever the proxy is enabled; an empty account list (still gathering,
+    /// or no tracked harness at all) must not swallow it.
+    #[test]
+    fn proxy_spend_shows_even_with_no_usage_accounts() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 3,
+                cost_usd: 1.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let m = FrameModel {
+            model_proxy_spend: Some(spend),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..FrameModel::default()
+        };
+        let u = PanelUi {
+            open: Section::Usage,
+            width: PanelWidth::Half,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            model: &m,
+            ui: &u,
+            cols: 75,
+            rows: 32,
+        };
+        let text: Vec<String> = content(&ctx)
+            .iter()
+            .map(|r| match &r.line {
+                Line::Segs(v) => v.iter().map(|s| s.text.clone()).collect(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            text.iter().any(|r| r.contains("$1.25")),
+            "spend block missing: {text:?}"
+        );
     }
 
     // ── the view's notes ───────────────────────────────────────────────────

@@ -198,6 +198,45 @@ fn inverse_relation_selection_matches_recorded_schema() {
 }
 
 #[test]
+fn attachment_selection_pages_and_matches_recorded_schema() {
+    for (name, fields) in [
+        ("ISSUE_FIELDS", ISSUE_FIELDS),
+        ("ISSUE_MUTATION_FIELDS", ISSUE_MUTATION_FIELDS),
+    ] {
+        let selection = selection_after(fields, "attachments");
+        let mut errors = Vec::new();
+        check_selection(
+            &selection,
+            "AttachmentConnection",
+            "Issue.attachments",
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "{name} attachment selection drifted:\n{}",
+            errors.join("\n")
+        );
+        assert!(
+            selection.contains("pageInfo"),
+            "{name} must read attachment pageInfo"
+        );
+    }
+}
+
+#[test]
+fn team_states_selection_matches_recorded_schema() {
+    let selection = selection_after(TEAM_STATES_QUERY, "team");
+    let mut errors = Vec::new();
+    check_selection(&selection, "Team", "Issue.team", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "team states selection drifted:\n{}",
+        errors.join("\n")
+    );
+    assert!(braces_balanced(TEAM_STATES_QUERY));
+}
+
+#[test]
 fn recorded_issue_type_has_no_assignees_field() {
     // THE-72: the backend selected `assignees { nodes { name } }` on every read
     // path. Linear's Issue has singular `assignee`, so the whole document was

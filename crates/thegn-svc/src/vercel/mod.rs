@@ -838,8 +838,12 @@ impl VercelProvider {
             let cap_ms = i64::try_from(policy::max_lifetime_secs(self.spec.max_lifetime_secs))
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1000);
+            // An unknown creation time (absent or <= 0, as every other caller
+            // reads it) cannot prove the sandbox is past the ceiling, so it is
+            // resumed like a sandbox with no createdAt at all.
             if view
                 .created_at_ms
+                .filter(|c| *c > 0)
                 .is_some_and(|c| now_ms().saturating_sub(c) >= cap_ms)
             {
                 bail!(
@@ -914,9 +918,14 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((_, est)) = self.expiry.lock().unwrap().get_mut(name) {
+                if let Some((current_session, stored)) = self.expiry.lock().unwrap().get_mut(name)
+                    && current_session == session
+                {
+                    // Extend from the same base the due check used: a stale
+                    // estimate in the past would stay too early, and concurrent
+                    // successful extends must each advance the current estimate.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *est = est.saturating_add(step);
+                    *stored = (*stored).max(est).saturating_add(step);
                 }
                 Ok(Some(ms))
             }
@@ -1470,38 +1479,7 @@ impl ProviderEgress for VercelProvider {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             checked_name(id)?;
-            let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
-            let domains: Vec<String> = rules
-                .iter()
-                .filter(|r| r.action == "allow")
-                .map(|r| r.domain.clone())
-                .collect();
-            // Vercel's custom policy is an allow list (an empty list is sent as deny-all; ["*"] as allow-all; anything unlisted is denied, so blocks are implied). A
-            // block-only policy cannot be expressed, and an allow list emptied
-            // by blocks would fail open: both are refused.
-            if domains.is_empty() && !rules.is_empty() {
-                bail!(
-                    "vercel: egress supports allow lists only; refusing a policy with no allowed \
-                     domain"
-                );
-            }
-            let covered = rules
-                .iter()
-                .filter(|r| r.action == "deny" && r.domain != "*")
-                .any(|d| {
-                    domains.iter().any(|a| {
-                        a == "*"
-                            || a.strip_prefix("*.").is_some_and(|s| {
-                                d.domain == s || d.domain.ends_with(&format!(".{s}"))
-                            })
-                    })
-                });
-            if covered {
-                bail!(
-                    "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
-                     allow list"
-                );
-            }
+            let (domains, rules) = vercel_policy_domains(allow, block)?;
             let body = api::network_policy_body(&domains);
             self.api().set_network_policy(id, &body).await?;
             self.policies.lock().unwrap().insert(id.to_string(), rules);
@@ -1524,6 +1502,46 @@ impl ProviderEgress for VercelProvider {
                 })
         })
     }
+}
+
+/// Lower the general policy rules to Vercel's allow-list form, refusing
+/// explicit denies that Vercel cannot represent beneath an allowed wildcard.
+fn vercel_policy_domains(
+    allow: &[String],
+    block: &[String],
+) -> Result<(Vec<String>, Vec<PolicyRule>)> {
+    let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
+    let domains: Vec<String> = rules
+        .iter()
+        .filter(|r| r.action == "allow")
+        .map(|r| r.domain.clone())
+        .collect();
+    // Vercel denies unlisted domains, so explicit blocks are implied unless
+    // they overlap a wildcard allow. A block-only policy cannot be expressed.
+    if domains.is_empty() && !rules.is_empty() {
+        bail!(
+            "vercel: egress supports allow lists only; refusing a policy with no allowed \
+             domain"
+        );
+    }
+    let covered = rules
+        .iter()
+        .filter(|r| r.action == "deny" && r.domain != "*")
+        .any(|d| {
+            domains.iter().any(|a| {
+                a == "*"
+                    || a.strip_prefix("*.").is_some_and(|s| {
+                        d.domain == s || d.domain.ends_with(&format!(".{s}"))
+                    })
+            })
+        });
+    if covered {
+        bail!(
+            "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
+             allow list"
+        );
+    }
+    Ok((domains, rules))
 }
 
 #[cfg(test)]

@@ -226,6 +226,11 @@ pub(super) fn open(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: ctx.screen.rows.saturating_sub(3).max(1),
     })
 }
 
@@ -391,6 +396,8 @@ pub(crate) fn hit(
         && (y as i64) < y0 + rows as i64
         && y >= inner.y
         && y < inner.y + inner.rows
+        && x >= inner.x
+        && x < inner.x + inner.cols
     {
         return Some(layout::CalHit::AgendaRow(
             window.start + (y as i64 - y0) as usize,
@@ -430,6 +437,9 @@ pub fn apply_calendar(slot: &mut Option<super::DetailOverlay>, payload: Calendar
     if !is_periodic {
         c.st.pending = None;
     }
+    // A landed month can change both the week count shown and the selected
+    // day's agenda, so the box height follows it.
+    ov.refit_calendar();
     true
 }
 
@@ -461,6 +471,8 @@ pub fn retick_open(
     c.st.now = now;
     c.st.today = today;
     c.st.weather = weather.cloned();
+    // A weather block appearing or ageing out changes the content height.
+    ov.refit_calendar();
     changed
 }
 
@@ -500,6 +512,11 @@ mod request_tests {
             live_ci: None,
             ci_autofix: None,
             notif: None,
+            info_ticket: None,
+
+            screen_cap: None,
+
+            max_rows: usize::MAX,
         }
     }
 
@@ -638,6 +655,114 @@ mod request_tests {
         let mut unknown_month_refresh = payload((2055, 7), 0);
         unknown_month_refresh.request = None;
         assert!(!apply_calendar(&mut slot, unknown_month_refresh));
+    }
+
+    fn cal_height(ov: &super::super::DetailOverlay) -> usize {
+        let super::super::DetailContent::Calendar(c) = &ov.content else {
+            panic!("calendar overlay expected");
+        };
+        content_height(&c.st)
+    }
+
+    fn screen(rows: usize) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows,
+        }
+    }
+
+    /// THE-3441: the popup height was fixed at open, so paging from a 4/5-week
+    /// month to a 6-week one pushed the bottom blocks past the box edge (and
+    /// the calendar never scrolls), while paging back left blank rows.
+    #[test]
+    fn box_height_follows_the_week_count_when_paging_months() {
+        use termwiz::input::{KeyCode, Modifiers};
+        let mut ov = overlay((2026, 2));
+        // Variable-height grid: 4, 5 or 6 week rows depending on the month.
+        if let super::super::DetailContent::Calendar(c) = &mut ov.content {
+            c.st.ui.six_weeks = false;
+        }
+        ov.note_screen(screen(60));
+        let mut heights = BTreeSet::new();
+        for _ in 0..13 {
+            ov.handle_key(&KeyCode::Char(']'), Modifiers::NONE);
+            assert_eq!(ov.rows, cal_height(&ov), "key paging must refit the box");
+            heights.insert(ov.rows);
+            ov.handle_wheel(1);
+            assert_eq!(ov.rows, cal_height(&ov), "wheel paging must refit the box");
+            heights.insert(ov.rows);
+        }
+        assert!(
+            heights.len() > 1,
+            "a year of months must include differing week counts: {heights:?}"
+        );
+    }
+
+    /// THE-3441: a delivered month that fills the selected day's agenda grows
+    /// the content; the box must grow with it (capped to the screen).
+    #[test]
+    fn box_height_follows_the_agenda_when_a_month_lands() {
+        use thegn_core::calendar::EventTime;
+        let key = (2056, 7);
+        let day = NaiveDate::from_ymd_opt(key.0, key.1, 1).unwrap();
+        let events: Vec<Arc<CalEvent>> = (0..4)
+            .map(|i| {
+                Arc::new(CalEvent::new(
+                    format!("e{i}"),
+                    format!("Event {i}"),
+                    EventTime::Date { date: day },
+                    EventTime::Date {
+                        date: day.succ_opt().unwrap(),
+                    },
+                ))
+            })
+            .collect();
+        let with_events = |request| CalendarPayload {
+            events: Some(vec![(day, events.clone())]),
+            ..payload(key, request)
+        };
+
+        let mut slot = Some(overlay(key));
+        {
+            let ov = slot.as_mut().unwrap();
+            let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+                panic!("calendar overlay expected");
+            };
+            c.st.ui.show_agenda = true;
+            c.st.ui.has_sources = true;
+            c.st.ui.agenda_rows = 4;
+            ov.note_screen(screen(60));
+        }
+        let empty = slot.as_ref().unwrap().rows;
+        let request = crate::hydrate_calendar::register_month_request(key);
+        assert!(apply_calendar(&mut slot, with_events(request)));
+        let ov = slot.as_ref().unwrap();
+        assert!(ov.rows > empty, "agenda rows must grow the box");
+        assert_eq!(ov.rows, cal_height(ov));
+
+        // On a short screen the refit never exceeds what the layer draws.
+        let mut short = Some(overlay(key));
+        {
+            let ov = short.as_mut().unwrap();
+            let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+                panic!("calendar overlay expected");
+            };
+            c.st.ui.show_agenda = true;
+            c.st.ui.has_sources = true;
+            c.st.ui.agenda_rows = 4;
+            ov.note_screen(screen(12));
+        }
+        let request = crate::hydrate_calendar::register_month_request(key);
+        assert!(apply_calendar(&mut short, with_events(request)));
+        let ov = short.as_ref().unwrap();
+        assert_eq!(ov.rows, 9);
+        assert_eq!(
+            ov.inner_rect(screen(12)).unwrap().rows,
+            ov.rows,
+            "the box draws exactly `rows` content rows"
+        );
     }
 }
 

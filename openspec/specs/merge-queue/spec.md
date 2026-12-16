@@ -142,6 +142,19 @@ removes a queue row, even though the worktree registry is also removed.
 - **THEN** the queue row is removed and its forget audit event remains in
   merge-queue history
 
+### Requirement: Re-enqueue atomically reaps expired landed claims
+
+When an enqueue reaps an expired claim from a landed row before inserting or
+updating that row, the reap and enqueue SHALL run in one write transaction when
+the caller does not already own a transaction. If enqueue fails, the claim
+release SHALL roll back with it.
+
+#### Scenario: Failed re-enqueue preserves the expired landed claim
+
+- **WHEN** enqueue reaps an expired landed claim and its upsert fails
+- **THEN** the row remains landed with its claim intact, and no transaction is
+  left open
+
 ### Requirement: The queue drains branches one at a time and auto-lands the clean ones
 
 thegn SHALL drain the queue serially, one branch at a time, oldest-queued
@@ -244,6 +257,17 @@ by default and run host gates only when the user explicitly sets
 - **WHEN** a merge gate runs in the sealed runner and reaches a user-facing result
 - **THEN** no untrusted label is shown
 
+#### Scenario: A retained mount that can expose a host socket holds the gate
+
+- **WHEN** a sealed gate has a retained configured directory mount containing a
+  host socket, or its bounded socket scan cannot inspect the full tree
+- **THEN** resolution refuses the gate as an infrastructure hold before any
+  command runs, never falls back to the host, and does not blame the branch
+- **AND** a socket inside the main checkout does not cause a refusal because
+  that mount is discarded before the gate starts
+- **AND** mounts reaching `/run`, `/var/run`, `/dev`, `/tmp/.X11-unix`,
+  `/tmp/.ICE-unix` or `/tmp/ssh-*` remain unconditionally refused
+
 ### Requirement: Gate output, deadlines, and cancellation preserve infrastructure holds
 
 The merge gate SHALL stream stdout and stderr into independent fixed-capacity
@@ -302,6 +326,20 @@ quarantined while ownership is unresolved.
 - **WHEN** cancellation stops a gate already running for a queued row
 - **THEN** the active row is recorded as `gate_error` with class `cancelled`,
   later rows remain queued, and no candidate is blamed
+
+#### Scenario: Cancellation after a failed fold does not start a fixing agent
+
+- **WHEN** cancellation arrives while a row's fold or gate is running and that
+  attempt still reports a conflict or a red gate, agent handoff is enabled, and
+  an agent attempt remains
+- **THEN** no fixing agent is started, the row is held `agent_blocked` without
+  spending an agent attempt, and later rows remain queued
+
+- **WHEN** cancellation arrives for a conflict with notify handoff, or for a
+  red gate after one or more fixer attempts exhaust the budget
+- **THEN** the existing outcome is recorded (`deferred` for a conflict with
+  notify handoff, `needs_human` for an exhausted red-gate handoff), without
+  entering the cancellation hold
 
 #### Scenario: A descendant retains a reused gate pipe
 
@@ -477,28 +515,42 @@ NOT be sent through text conflict drivers or automatic rerere resolution.
 - **THEN** the disposition reports `submodule pointer conflict` with both SHAs
   and requires an explicit resolution
 
-### Requirement: Cross-host branch tips are fetched into the target store before folding
+### Requirement: Admitted cross-host branch tips are fetched into the target store before folding
 
-The merge queue folds each branch into the target repo's object store. When a
-queued branch's worktree lives on a different host from the target repo, its tip
-commit exists only in that branch host's own object store and is therefore absent
-from the target. thegn SHALL make the tip present in the target store before
-folding, by creating a git bundle of the branch on its own host, transferring it
-to the target host, and fetching it under a synthetic ref
-(`refs/thegn/mq/<branch>`) that the fold then merges. A branch that already
-shares the target store (local, or the same host as the target) SHALL be folded
-directly from `refs/heads/<branch>` with no transfer. If the branch host is
-unreachable or the transfer fails, the branch SHALL be deferred with the reason
-recorded and MUST NOT be silently dropped, so a transient failure is retried on
-the next drain.
+The merge queue folds each admitted branch into the target repo's object store.
+Canonical-history admission SHALL happen before any transport is contacted. A
+remote or provider source that canonical-history admission does not support
+SHALL be held as `gate_error` before bundle ingestion. If an admitted queued
+branch's worktree lives on a different host from the target repo, its tip commit
+exists only in that branch host's own object store and is therefore absent from
+the target. thegn SHALL make the tip present in the target store before folding,
+by creating a git bundle of the branch on its own host, transferring it to the
+target host, and fetching it under a synthetic ref
+(`refs/thegn/mq/<row-key>/<generation>`, unique per source row, claim
+generation and nonce) that the fold then merges. The ref is fetched into a
+transient `<generation>-staging` ref and published create-only; the orphan
+sweep and the pre-ingest prune SHALL treat a staging ref like its ingest ref,
+so neither removes another drain's in-flight fetch for a live row or a newer
+claim generation. A branch that already shares the target store SHALL be folded
+directly from `refs/heads/<branch>` with no transfer. If the admitted branch
+host is unreachable or the transfer fails, the branch SHALL be deferred with
+the reason recorded and MUST NOT be silently dropped, so a transient failure is
+retried on the next drain.
 
-#### Scenario: An off-host branch lands via a fetched tip
+#### Scenario: An admitted off-host branch lands via a fetched tip
 
-- **WHEN** the driver drains a queued branch whose worktree is on another host and
-  the host is reachable
+- **WHEN** canonical-history admission accepts a queued branch whose worktree is
+  on another host and its host is reachable
 - **THEN** the branch's tip is bundle-fetched into the target store under
-  `refs/thegn/mq/<branch>`, folded onto the target, and landed like a same-host
+  `refs/thegn/mq/<row-key>/<generation>`, folded onto the target, and landed like a same-host
   branch
+
+#### Scenario: An unsupported remote source is held before transport
+
+- **WHEN** canonical-history admission does not support a queued SSH or provider
+  source
+- **THEN** the row is held as `gate_error` before bundle ingestion contacts its
+  transport
 
 #### Scenario: A same-host branch needs no transfer
 
@@ -1131,6 +1183,9 @@ and drain the queue. Every mutation MUST run off the event loop and report its
 outcome to the user (toast or status line). The section MUST be reachable via a
 default keybinding and the command palette, and its rows MUST be cursor-
 addressable so per-row actions target the selected entry.
+When a landed row has a nonzero merged-worktree grace period, the section MUST
+show its remaining expiry time (or `due`) in compact widths and in the selected
+row's Full detail.
 
 #### Scenario: Enqueueing from the section
 
@@ -1227,7 +1282,8 @@ configuration.
 - **WHEN** a drain marks a branch `needs_human`
 - **THEN** the statusbar chip turns red, the branch's sidebar row shows the ✋
   chip, and a `queue_needs_human` alert notification is recorded (toast/sound
-  per routing rules)
+  per routing rules) with a bounded, single-line diagnostic. A host-run gate
+  result in the notice retains the `untrusted: ran on host, not isolated` label.
 
 #### Scenario: A persistence notice can be raised again after it is read
 

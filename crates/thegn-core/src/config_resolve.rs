@@ -2105,6 +2105,34 @@ pub fn resolve_environment(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
+    resolve_environment_with_primary_probe(cfg, repo_root, loc, worktree, selected, approvals, true)
+}
+
+/// Resolve an environment without probing Git for the primary branch. This is
+/// for event-loop preflight checks: on a cold branch cache it treats a linked
+/// checkout as a feature branch rather than running a Git subprocess.
+pub fn resolve_environment_loop_safe(
+    cfg: &Config,
+    repo_root: &Path,
+    loc: &GitLoc,
+    worktree: &Path,
+    selected: &crate::sandbox_pin::EnvSelection,
+    approvals: &Approvals,
+) -> (Environment, ResolvedRepoSandbox) {
+    resolve_environment_with_primary_probe(
+        cfg, repo_root, loc, worktree, selected, approvals, false,
+    )
+}
+
+fn resolve_environment_with_primary_probe(
+    cfg: &Config,
+    repo_root: &Path,
+    loc: &GitLoc,
+    worktree: &Path,
+    selected: &crate::sandbox_pin::EnvSelection,
+    approvals: &Approvals,
+    allow_primary_probe: bool,
+) -> (Environment, ResolvedRepoSandbox) {
     let mut resolved = resolve_repo_sandbox(cfg, repo_root, approvals);
     let base = resolved.sandbox.clone();
     let pick = |s: &str| {
@@ -2121,7 +2149,8 @@ pub fn resolve_environment(
     // when `main_env` is empty, so non-opted-in repos keep the plain `default_env`
     // path.
     let is_root_checkout = matches!(loc, GitLoc::Local(_)) && worktree == repo_root;
-    let on_primary_branch = !is_root_checkout
+    let on_primary_branch = allow_primary_probe
+        && !is_root_checkout
         && !base.main_env.trim().is_empty()
         && worktree_on_primary_branch(repo_root, worktree, loc);
     let on_primary = worktree_uses_main_env(&base.main_env, is_root_checkout, on_primary_branch);
@@ -2831,6 +2860,29 @@ mod tests {
         // A linked feature worktree takes main_env only on the primary branch.
         assert!(worktree_uses_main_env("host", false, true));
         assert!(!worktree_uses_main_env("host", false, false));
+    }
+
+    #[test]
+    fn loop_safe_environment_resolution_skips_a_cold_primary_branch_probe() {
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nmain_env = \"main\"\ndefault_env = \"feature\"\n[env.main]\nplacement = \"provider\"\n[env.main.provider]\nprovider = \"sprites\"\n[env.feature]\nplacement = \"local\"\n",
+        )
+        .unwrap();
+        let root = PathBuf::from("/repo");
+        let worktree = PathBuf::from("/repo-feature");
+        let loc = GitLoc::Local(worktree.clone());
+
+        let (env, _) = resolve_environment_loop_safe(
+            &cfg,
+            &root,
+            &loc,
+            &worktree,
+            &crate::sandbox_pin::EnvSelection::default(),
+            &Approvals::deny_all(),
+        );
+
+        assert_eq!(env.name, "feature");
+        assert!(env.placement.is_local());
     }
 
     // ---- The security regression gate: hostile_repo_cannot_escape --------

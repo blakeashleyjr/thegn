@@ -482,6 +482,10 @@ pub struct SpritesAccountUsage {
     pub recent_gb_hours: f64,
     /// Length of that window in hours (`0` = not read; no burn estimate).
     pub recent_window_hours: f64,
+    /// The usage API reported at least one of these windows as incomplete
+    /// (`partial`): the readings are a lower bound.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Sprites spend priced from usage. The burn is an estimate: recent usage
@@ -495,6 +499,10 @@ pub struct SpritesSpend {
     /// Sprites listed on the account that this host never recorded; their
     /// usage is included above.
     pub unrecorded: usize,
+    /// Some account's usage window was incomplete: today, MTD and burn are
+    /// lower bounds, and display surfaces must say so.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// USD for `cpu_hours` and `gb_hours` at the published Sprites rates.
@@ -529,6 +537,7 @@ pub fn apply_sprites_usage(cost: &mut FleetCost, view: &FleetView, usage: &[Spri
         ..SpritesSpend::default()
     };
     for account in usage {
+        spend.partial |= account.partial;
         spend.today_usd += sprites_usd(account.today_cpu_hours, account.today_gb_hours);
         spend.mtd_usd += sprites_usd(account.mtd_cpu_hours, account.mtd_gb_hours);
         if account.recent_window_hours.is_finite() && account.recent_window_hours > 0.0 {
@@ -860,6 +869,7 @@ mod tests {
             recent_cpu_hours: 1.0,
             recent_gb_hours: 2.0,
             recent_window_hours: 2.0,
+            partial: false,
         };
         apply_sprites_usage(&mut cost, &view, &[usage]);
         let today = 2.0 * 0.0385 + 4.0 * 0.021875;
@@ -873,6 +883,34 @@ mod tests {
         let spend = cost.sprites.unwrap();
         assert_eq!(spend.unrecorded, 1);
         assert!(close(spend.today_usd, today));
+        assert!(!spend.partial);
+    }
+
+    /// THE-3460: an incomplete usage window from any account marks the
+    /// whole sprites spend partial (a lower bound), without changing the math.
+    #[test]
+    fn sprites_partial_usage_window_marks_spend_partial() {
+        let view = FleetView::default();
+        let mut cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 0);
+        let complete = SpritesAccountUsage {
+            today_cpu_hours: 1.0,
+            ..SpritesAccountUsage::default()
+        };
+        let partial = SpritesAccountUsage {
+            today_cpu_hours: 1.0,
+            partial: true,
+            ..SpritesAccountUsage::default()
+        };
+        apply_sprites_usage(&mut cost, &view, &[complete, partial]);
+        let spend = cost.sprites.unwrap();
+        assert!(spend.partial, "one partial account makes the spend partial");
+        assert!(close(spend.today_usd, 2.0 * SPRITES_CPU_USD_PER_HOUR));
+        // An older serialized spend without the field reads as complete.
+        let old: SpritesSpend = serde_json::from_str(
+            r#"{"today_usd":0.0,"mtd_usd":0.0,"burn_usd_per_hour":0.0,"unrecorded":0}"#,
+        )
+        .unwrap();
+        assert!(!old.partial);
     }
 
     #[test]

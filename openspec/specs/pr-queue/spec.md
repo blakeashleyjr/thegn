@@ -233,6 +233,18 @@ Rebinding a row's verified identity or checkout SHALL require the explicit
 - **WHEN** a user adds a queued PR whose bound checkout has changed
 - **THEN** the add is refused and directs the user to `pr queue rebind --pr <number>`
 
+#### Scenario: A verified duplicate legacy row is dropped during full migration
+
+- **WHEN** a full migration finds both a legacy `{root}#{number}` row and an
+  identity-keyed row verified to belong to the same repository and pull request
+  (an older build wrote the legacy row under the allow-old-build override)
+- **THEN** the legacy row is removed, the identity-keyed row is kept unchanged,
+  and the database opens instead of failing on the key collision
+
+If the identity-key collision belongs to a different repository or pull
+request, the legacy row SHALL remain under its legacy key with `needs_human`
+status and collision detail.
+
 ### Requirement: Queued pull requests are polled and classified off the event loop
 
 thegn SHALL refresh each queued pull request's remote state on a bounded
@@ -268,6 +280,9 @@ configured attempt budget and mark the entry as needing a human beyond it. The
 agent MUST NOT merge the pull request — thegn or the forge performs the merge —
 and thegn MUST NOT dispatch an agent for a pull request the user did not author
 while `own_prs_only` is set, nor for an entry with no worktree to work in.
+While an agent runs, thegn SHALL renew its durable lease before expiry. If
+database contention prevents renewal before expiry, the dispatcher SHALL stop
+the agent, and a delayed renewal SHALL NOT revive the expired lease.
 
 #### Scenario: The agent fixes a red build and the pull request goes green
 
@@ -293,6 +308,13 @@ while `own_prs_only` is set, nor for an entry with no worktree to work in.
   request's head and `pause_on_foreign_push` is disabled
 - **THEN** its agent attempt budget is reset so a long-lived pull request is not
   permanently stuck
+
+#### Scenario: Database contention cannot extend an expired agent lease
+
+- **WHEN** a database writer holds the write lock through a running agent's
+  lease expiry
+- **THEN** the dispatcher stops the agent by expiry and releasing the lock
+  cannot renew that expired lease
 
 #### Scenario: A held foreign push preserves the attempt budget
 
@@ -407,6 +429,12 @@ feature is disabled.
 - **WHEN** a user runs `pr queue drain`
 - **THEN** each pull request's outcome is reported and `--json` emits a
   machine-readable summary
+
+#### Scenario: An unreadable local queue is reported as a failure
+
+- **WHEN** a CLI queue operation or host refresh cannot read the local PR queue
+- **THEN** the CLI returns an error or the host reports a failed pass, rather
+  than treating the queue as empty
 
 #### Scenario: Disabled leaves no surfaces behind
 

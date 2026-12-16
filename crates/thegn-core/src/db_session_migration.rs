@@ -1253,6 +1253,49 @@ mod tests {
     }
 
     #[test]
+    fn identical_target_sidebar_key_and_pin_do_not_block_a_first_move() {
+        let source = Db::open_memory().unwrap();
+        let target = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
+                 VALUES('default','app','worktree','/w',0,0)",
+                [],
+            )
+            .unwrap();
+        for db in [&source, &target] {
+            db.conn()
+                .execute(
+                    "INSERT INTO ui_state(scope,key,value) VALUES('sidebar','collapse:app','1')",
+                    [],
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO session_state(session_name,pin_state,updated_at)
+                     VALUES('default','[\"app\"]',1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let bundle = source
+            .migration_snapshot("default", "target", "default", "/w")
+            .unwrap();
+        assert_eq!(bundle.ui_state.len(), 1);
+        assert!(bundle.pin_state.is_some());
+        let target_state = target.migration_target_snapshot("default", "/w").unwrap();
+        let plan = plan_migration(bundle.clone(), target_state, HistoryPolicy::Drop)
+            .expect("identical rows are not a conflicting prior import");
+        assert!(!plan.resumed);
+        let imported = target.import_migration(&plan).unwrap();
+        assert_eq!(imported.counts.tab_groups, 1);
+        assert!(target.confirm_migration(&plan).unwrap());
+        assert!(source.cleanup_migration(&bundle).unwrap().source_deleted);
+    }
+
+    #[test]
     fn cleanup_refuses_source_rows_changed_after_snapshot() {
         let source = Db::open_memory().unwrap();
         source

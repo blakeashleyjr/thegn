@@ -418,6 +418,19 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Refusal> {
 }
 
 fn git_input(root: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8>, Refusal> {
+    git_input_with_pathspec_mode(root, args, input, false)
+}
+
+fn git_pathspec(root: &Path, args: &[&str]) -> Result<Vec<u8>, Refusal> {
+    git_input_with_pathspec_mode(root, args, None, true)
+}
+
+fn git_input_with_pathspec_mode(
+    root: &Path,
+    args: &[&str],
+    input: Option<String>,
+    disable_literal_pathspecs: bool,
+) -> Result<Vec<u8>, Refusal> {
     let mut command = util::git_cmd(root);
     #[cfg(test)]
     TEST_GIT_CONFIG.with(|config| {
@@ -445,6 +458,9 @@ fn git_input(root: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8
             "maintenance.auto=false",
         ])
         .args(args);
+    if disable_literal_pathspecs {
+        command.env_remove("GIT_LITERAL_PATHSPECS");
+    }
     crate::bounded_git_probe::capture(command, input, args.first().copied().unwrap_or("probe"))
         .map_err(|error| unsafe_reason(error.to_string()))
 }
@@ -512,19 +528,27 @@ fn configured_filter_drivers(path: &Path) -> Result<BTreeSet<String>, Refusal> {
     let mut names = BTreeSet::new();
     for entry in config.split(|b| *b == 0) {
         let key = entry.split(|b| *b == b'\n').next().unwrap_or_default();
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-        let Some(rest) = key.strip_prefix("filter.") else {
-            continue;
-        };
-        let Some(name) = rest
-            .strip_suffix(".clean")
-            .or_else(|| rest.strip_suffix(".process"))
+        let key = String::from_utf8_lossy(key);
+        // Section and variable names are case-insensitive, but the subsection
+        // — the driver name a `filter=<name>` attribute selects — is
+        // case-sensitive. Lowercasing it made `filter.MyDriver.clean` look up
+        // `:(attr:filter=mydriver)`, find nothing, and let `status` run the
+        // real driver.
+        let Some(rest) = key
+            .get(.."filter.".len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case("filter."))
+            .map(|_| &key["filter.".len()..])
         else {
             continue;
         };
-        if !name.is_empty() {
-            names.insert(name.to_string());
-        }
+        let Some(name) = [".clean", ".process"].iter().find_map(|suffix| {
+            let split = rest.len().checked_sub(suffix.len())?;
+            let tail = rest.get(split..)?;
+            tail.eq_ignore_ascii_case(suffix).then(|| &rest[..split])
+        }) else {
+            continue;
+        };
+        names.insert(name.to_string());
     }
     Ok(names)
 }
@@ -542,7 +566,7 @@ pub(crate) struct StatusObservation {
 /// managed path, or unknown path below a managed root remains protected. The
 /// whole batch is classified before it is accepted; seeing one seeded record
 /// must never make a later user record disappear from consideration.
-/// Test-only convenience over [`observe_status_with_authority`] with no seeded
+/// Test-only convenience over `observe_status_with_authority` with no seeded
 /// authority. Only fixtures call it; production always passes the authority.
 #[cfg(test)]
 fn observe_status(bytes: Vec<u8>) -> Result<StatusObservation, Refusal> {
@@ -630,7 +654,7 @@ fn observe_status_with_authority(
     })
 }
 
-/// Test-only convenience over [`clean_with_authority`] with no seeded
+/// Test-only convenience over `clean_with_authority` with no seeded
 /// authority. Only fixtures call it; production always passes the authority.
 #[cfg(test)]
 pub(crate) fn clean(path: &Path) -> Result<StatusObservation, Refusal> {
@@ -666,7 +690,7 @@ fn clean_with_authority(
         }
         // Attribute lookup only — reads the index and .gitattributes, and
         // cannot itself invoke a driver the way `status`/`add` would.
-        let applied = git(
+        let applied = git_pathspec(
             path,
             &["ls-files", "-z", "--", &format!(":(attr:filter={driver})")],
         )?;
@@ -910,7 +934,7 @@ pub(crate) struct Verified {
 }
 
 impl Verified {
-    /// Test-only convenience over [`Self::probe_inner`] with no seeded
+    /// Test-only convenience over `Self::probe_inner` with no seeded
     /// authority. Only fixtures call it.
     #[cfg(test)]
     pub(crate) fn probe(
@@ -1257,6 +1281,14 @@ pub(crate) struct TestIsolation {
 #[cfg(test)]
 impl TestIsolation {
     pub(crate) fn new() -> Self {
+        Self::new_with_literal_pathspecs(false)
+    }
+
+    fn with_literal_pathspecs() -> Self {
+        Self::new_with_literal_pathspecs(true)
+    }
+
+    fn new_with_literal_pathspecs(literal_pathspecs: bool) -> Self {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().to_str().unwrap();
         let config = state.path().join("absent.gitconfig");
@@ -1277,6 +1309,7 @@ impl TestIsolation {
             ("GIT_CONFIG_COUNT", None),
             ("GIT_CONFIG_PARAMETERS", None),
             ("GIT_TEMPLATE_DIR", None),
+            ("GIT_LITERAL_PATHSPECS", literal_pathspecs.then_some("1")),
             ("GIT_DIR", None),
             ("GIT_COMMON_DIR", None),
             ("GIT_WORK_TREE", None),

@@ -155,7 +155,14 @@ fn short_time(timestamp: &str) -> String {
 }
 
 fn display_message(log: &ParsedLog) -> String {
-    match log.target.as_deref() {
+    // JSON already stores the target separately from `msg`; the Brand text
+    // parser leaves its target in `message` as part of the source line.
+    let brand_target = if log.original.trim_start().starts_with('{') {
+        None
+    } else {
+        log.target.as_deref()
+    };
+    match brand_target {
         Some(target) => log
             .message
             .strip_prefix(target)
@@ -574,6 +581,41 @@ mod tests {
         assert!(normal.contains("connected"));
         assert!(!normal.contains("thegn::db"));
         assert!(half.contains("thegn::db [global]"));
+    }
+
+    #[test]
+    fn normal_and_half_rows_preserve_json_message_text_and_strip_brand_target() {
+        use thegn_core::log::parser::parse_log;
+
+        let logs = vec![
+            parse_log(
+                r#"{"timestamp":"2026-06-05T12:00:00Z","level":"INFO","target":"thegn::db","msg":"thegn::db connection lost"}"#,
+            ),
+            parse_log("2026-06-05T12:00:00  INFO  thegn::db  thegn::db connection lost"),
+        ];
+        let model = model_with_logs(logs, 0);
+        let render_width = |width| {
+            let ui = PanelUi {
+                open: Section::Logs,
+                width,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 20,
+            };
+            rows_text(&content(&ctx))
+        };
+
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+        ] {
+            let rendered = render_width(width);
+            assert_eq!(rendered.matches("thegn::db connection lost").count(), 2);
+        }
     }
 
     #[test]

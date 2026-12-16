@@ -419,6 +419,14 @@ pub fn session_id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Whether an id is safe to pass as a native fork operand.
+///
+/// In addition to [`session_id_ok`], reject leading `-` because vendor option
+/// parsing may treat it as another flag after the fork/resume option.
+pub fn fork_session_id_ok(id: &str) -> bool {
+    session_id_ok(id) && !id.starts_with('-')
+}
+
 // --- Codex ------------------------------------------------------------------
 
 struct Codex;

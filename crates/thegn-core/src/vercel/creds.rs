@@ -89,6 +89,12 @@ pub fn model_egress_hosts(agent: &str) -> &'static [&'static str] {
 
 /// The narrowed sandbox egress allowlist applied before any upload: sorted,
 /// deduped, never empty, never `"*"`.
+///
+/// `user_domains` are `[sandbox] network_allow` entries in the host-pattern
+/// grammar, so each is expanded into Vercel's allow-list names the same way
+/// `egress_allow` is (`x.com` ⇒ `x.com` + `*.x.com`, `=x.com` ⇒ `x.com`,
+/// lowercased). A catch-all `*`, an entry with a port suffix (Vercel's policy
+/// has no ports) and a malformed entry are dropped, never widened.
 pub fn narrowed_egress(
     agents: &[String],
     user_domains: &[String],
@@ -100,10 +106,8 @@ pub fn narrowed_egress(
         .chain(
             user_domains
                 .iter()
-                .filter(|d| {
-                    !d.is_empty() && d.as_str() != "*" && !d.chars().any(char::is_whitespace)
-                })
-                .cloned(),
+                .filter_map(|d| crate::vercel::egress::expand_entry(d).ok())
+                .flatten(),
         )
         .collect();
     if install_agents || out.is_empty() {
@@ -234,6 +238,8 @@ mod tests {
         assert_eq!(
             out,
             v(&[
+                "*.api.openai.com",
+                "*.example.com",
                 "api.openai.com",
                 "auth.openai.com",
                 "chatgpt.com",
@@ -245,6 +251,35 @@ mod tests {
         let inst = narrowed_egress(&v(&["claude"]), &[], true);
         assert!(inst.contains(&"registry.npmjs.org".to_string()));
         assert!(!inst.contains(&"*".to_string()));
+    }
+
+    /// `network_allow` entries are host patterns: the raw `=`, port and
+    /// uppercase spellings are not domain names Vercel accepts, and a bare
+    /// `x.com` means the apex and every subdomain.
+    #[test]
+    fn narrowed_egress_expands_host_patterns() {
+        let out = narrowed_egress(
+            &[],
+            &v(&[
+                "=exact.example",
+                "Tree.Example",
+                "*.sub.example",
+                "port.example:443",
+                "*:443",
+                "1.2.3.4",
+            ]),
+            false,
+        );
+        assert_eq!(
+            out,
+            v(&[
+                "*.sub.example",
+                "*.tree.example",
+                "exact.example",
+                "tree.example"
+            ])
+        );
+        assert!(!out.iter().any(|d| d.contains([':', '=']) || d == "*"));
     }
 
     #[test]
