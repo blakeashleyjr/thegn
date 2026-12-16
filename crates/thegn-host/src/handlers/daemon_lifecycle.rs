@@ -230,6 +230,26 @@ fn unlatch_orphan_kills(sids: &[String]) {
     }
 }
 
+/// The runtime handle of the calling thread, if it runs inside one. Capture
+/// it on the loop before handing work to the DB writer (which has none) so an
+/// orphan kill dispatched there is not silently dropped.
+pub(crate) fn current_runtime() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current().ok()
+}
+
+/// Test probe: whether `sid` is latched as a pending orphan kill; drops it
+/// from the latch so tests sharing the process-wide static stay independent.
+#[cfg(test)]
+pub(crate) fn take_latched_orphan_kill(sid: &str) -> bool {
+    let latched = PENDING_ORPHAN_KILLS.lock().ok().is_some_and(|latch| {
+        latch
+            .as_ref()
+            .is_some_and(|(_, sids)| sids.iter().any(|s| s == sid))
+    });
+    unlatch_orphan_kills(&[sid.to_string()]);
+    latched
+}
+
 /// Best-effort kill of `sids` on an already-connected daemon client; returns
 /// how many kills landed. The core of both the fire-and-forget orphan kill
 /// and the quit-time flush, factored so tests can drive it against a client

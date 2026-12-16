@@ -509,7 +509,10 @@ mod tests {
             .collect();
 
         let error = run_structural_results(dir.path(), &command, 0, matches).unwrap_err();
-        assert!(error.to_string().contains("5000-match result cap"), "{error:#}");
+        assert!(
+            error.to_string().contains("5000-match result cap"),
+            "{error:#}"
+        );
         assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
     }
 }

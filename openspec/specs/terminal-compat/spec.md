@@ -126,6 +126,8 @@ explicit user-gesture path.
 
 - **WHEN** reattach, fallback or exit ends a pane generation
 - **THEN** partial and unadmitted pending clipboard state SHALL be cleared without joining queued old bytes to the new generation
+- **AND** when an unadmitted pending clipboard set is discarded, the status line SHALL show a fixed, payload-free notice at most once
+- **AND** fallback SHALL retain its fresh-session or relaunch status alongside the notice, while reattach or exit with no new status SHALL replace the old status with the notice
 
 #### Scenario: Writer ownership
 
@@ -173,6 +175,26 @@ snapshot; native snapshot consumers SHALL continue receiving the pane level.
 ### Requirement: Bounded linear corner APC framing
 
 The corner relay SHALL examine newly received bytes in amortized linear time, retain at most 4 MiB for one APC, and emit completed pieces incrementally.
+
+### Requirement: Corner kitty query and delete handling
+
+The corner relay SHALL answer a supported kitty graphics query locally with `OK` when `q` is absent or `q=0`, and SHALL remain silent for `q=1` or `q=2`.
+The corner relay SHALL treat deletion of an unmapped child image ID as a no-op that preserves any in-progress transfer.
+
+#### Scenario: Query reply mode
+
+- **WHEN** a corner child sends a supported `a=q` query with no `q` key or with `q=0`
+- **THEN** the relay SHALL return a local `OK` reply to the child
+
+#### Scenario: Quiet query modes
+
+- **WHEN** a corner child sends a supported `a=q` query with `q=1` or `q=2`
+- **THEN** the relay SHALL not send a reply
+
+#### Scenario: Delete of an unmapped image
+
+- **WHEN** a corner child deletes an image ID that has no relay mapping while a transfer is in progress
+- **THEN** the relay SHALL ignore the delete and preserve the transfer for its remaining chunks
 
 #### Scenario: Bytewise APC delivery
 

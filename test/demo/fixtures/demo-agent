@@ -1,0 +1,12 @@
+#!/bin/bash
+set -e
+say() { printf '%s\n' "$1"; sleep 0.4; }
+say "demo-agent: reading README.md"
+say "demo-agent: tightening the install section"
+printf '\nSee CHANGELOG.md for release notes.\n' >>README.md
+git add README.md
+git -c commit.gpgsign=false commit -q -m "docs: point to the changelog"
+say "demo-agent: committed 1 change, ready for review"
+if [[ -t 0 ]]; then
+  exec /bin/bash --noprofile --norc -i
+fi

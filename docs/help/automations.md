@@ -232,9 +232,11 @@ sealed gate has no network, so a gate that downloads dependencies or runs
 `nix develop` cannot run sealed.
 
 The stage executor's validations run inside the lane worktree's sealed
-sandbox, never on the host. A worktree without a sealed sandbox records an
-environment error ("unattended validation needs a sealed sandbox for this
-worktree") and runs nothing.
+sandbox, never on the host. They start with a cleared environment and receive
+only the sealed sandbox's allowlisted variables and the sandbox spec's
+configured environment, with sensitive keys filtered. A worktree without a
+sealed sandbox records an environment error ("unattended validation needs a
+sealed sandbox for this worktree") and runs nothing.
 
 Two safety rules apply now:
 

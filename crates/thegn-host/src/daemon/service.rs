@@ -6282,6 +6282,8 @@ mod tests {
             model: None,
             env: Default::default(),
             permissions: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         });
         let (svc, _events) = service_with_config(0, config);
         let path = worktree.path().to_string_lossy().into_owned();
@@ -14690,6 +14692,8 @@ mod tests {
         boot.sandbox.enabled = false;
         boot.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -14820,6 +14824,8 @@ mod tests {
             model: None,
             env: Default::default(),
             permissions: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         });
         let (svc, _events) = service_with_config(0, cfg);
         let open = || OpenSpec {

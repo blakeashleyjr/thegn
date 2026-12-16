@@ -2152,6 +2152,8 @@ fn cfg_with(agents: &[(&str, &str)], tools: &[(&str, &str)]) -> Config {
     let mut cfg = Config::default();
     let mk = |(n, c): &(&str, &str)| thegn_core::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: n.to_string(),
         command: c.to_string(),
         hints: Vec::new(),
@@ -2418,6 +2420,8 @@ fn resolve_command_maps_agent_tool_and_shell() {
     // quietly launching the raw command under an unrequested policy.
     cfg.agents.push(thegn_core::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         permissions: vec!["Read".into()],
         ..cfg_with(&[("coder", "pi")], &[]).agents.remove(0)
     });
@@ -2979,12 +2983,12 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     // is selected FROM INSIDE that env (the reproduced zsh lives in the devShell,
     // not the bare base PATH), so the entry runs the `$sel` selector.
     assert!(
-        oci.contains("[ -e .envrc ]") && oci.contains("direnv exec . sh -lc \"$sel\""),
+        oci.contains("[ -e .envrc ]") && oci.contains("direnv exec . sh -c \"$sel\""),
         "OCI shell must enter the devShell env when an .envrc is present: {oci}"
     );
     let devshell_at = oci.find("direnv exec").unwrap();
     let shell_at = oci
-        .find("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?")
+        .find("sh -c \"$sel\" thegn-shell \"$tg_marker\"; status=$?")
         .unwrap();
     assert!(
         devshell_at < shell_at,
@@ -2995,7 +2999,7 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     // falls through to the bare chain rather than killing the pane.
     assert!(
         oci.contains("[ -e devenv.nix ] && command -v devenv")
-            && oci.contains("devenv shell -- sh -lc \"$sel\"")
+            && oci.contains("devenv shell -- sh -c \"$sel\"")
             && oci.contains("thegn-shell \"$tg_marker\""),
         "OCI shell must fall back to `devenv shell` for a pure-devenv repo: {oci}"
     );
@@ -3007,6 +3011,50 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     );
     assert!(host.ends_with(" -l"), "host form must end with -l");
     assert_eq!(host, "${SHELL:-/bin/sh} -l"); // regression: ssh "exit 127"
+}
+
+/// Regression: a login profile that assigns PATH (Debian's `/etc/profile`,
+/// modelled by `~/.profile`) must not wipe the nix profile dirs before probing.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: runs the generated snippet in isolated state"
+)]
+fn selector_keeps_the_exported_nix_path_when_the_profile_resets_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = tempfile::tempdir().expect("empty workdir");
+    std::fs::write(
+        home.path().join(".profile"),
+        "PATH=/usr/bin:/bin; export PATH\n",
+    )
+    .unwrap();
+    let bin = home.path().join(".nix-profile/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Fake every shell the chain may prefer, so the host `$SHELL` is moot.
+    for name in ["zsh", "bash", "fish", "dash", "ksh", "mksh"] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho NIX_PROFILE_{name}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(crate::shell_snippet::oci_login_snippet())
+        .current_dir(cwd.path())
+        .env_clear()
+        .envs(thegn_core::testenv::state_env_all(home.path()))
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run snippet");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("NIX_PROFILE_"),
+        "the probe must find the nix-profile shell: stdout={stdout:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -3670,6 +3718,7 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
         command: "codex".into(),
         harness: "codex".into(),
         model: None,
+        params: Default::default(),
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,
@@ -3701,6 +3750,7 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
         command: "codex".into(),
         harness: "codex".into(),
         model: None,
+        params: Default::default(),
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,
@@ -3720,6 +3770,7 @@ fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,
+        params: Default::default(),
     };
     eff.env.insert("CODEX_HOME".into(), "~/.codex-work".into());
 
@@ -5160,6 +5211,11 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
             model: None,
             env: Default::default(),
             account: None,
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
         }],
         hints: Vec::new(),
         provider: Some("codex".into()),
@@ -5171,6 +5227,8 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
         permissions: Vec::new(),
         drawer_scope: None,
         drawer_cwd: None,
+        failover: Default::default(),
+        params: Default::default(),
     });
     let loc = GitLoc::from_db("/wt/x", None);
     let provider = outcome_for(Some(provider_spec_with_transport()), true, None);

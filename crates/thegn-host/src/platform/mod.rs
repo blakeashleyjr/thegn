@@ -219,6 +219,41 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::Pat
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn non_utf8_root_for_test(parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let root = parent.join(std::ffi::OsString::from_vec(b"repo-\xff".to_vec()));
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return None,
+        Err(error) => panic!("could not create non-UTF-8 fixture directory: {error}"),
+    }
+    let canonical = root
+        .canonicalize()
+        .expect("created non-UTF-8 fixture directory must canonicalize");
+    if canonical.file_name() != root.file_name() {
+        std::fs::remove_dir(&root).expect("unsupported fixture directory must be removable");
+        None
+    } else {
+        Some(canonical)
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+pub(crate) fn non_utf8_root_for_test(_parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn path_from_git_bytes_preserves_non_utf8_root_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = path_from_git_bytes(b"repo-\xff").expect("Unix paths accept arbitrary bytes");
+    assert_eq!(path.as_os_str().as_bytes(), b"repo-\xff");
+}
+
 /// The bytes of an OS string for stable hashing: the raw bytes on unix, the
 /// lossy UTF-8 form elsewhere.
 pub(crate) fn os_str_hash_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
@@ -491,6 +526,21 @@ pub(crate) fn pty_group(child: &dyn portable_pty::Child) -> Option<GroupHandle> 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn pty_group(_child: &dyn portable_pty::Child) -> Option<GroupHandle> {
     None
+}
+
+#[cfg(unix)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    unix::pty_child_exited(child)
+}
+
+#[cfg(windows)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
 }
 
 /// The account (passwd) home directory, independent of `$HOME` (which agent
@@ -1283,6 +1333,34 @@ pub(crate) fn gate_test_shell(script: &str) -> Option<std::process::Command> {
     #[cfg(not(unix))]
     {
         let _ = script;
+        None
+    }
+}
+
+/// An explicit POSIX shell for tests whose scripts use shell syntax. Keep OS
+/// selection here so ordinary host test modules stay platform-neutral.
+#[cfg(test)]
+pub(crate) fn known_test_shell() -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        Some("/bin/sh")
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Invalid UTF-8 path component for native-path regression tests.
+#[cfg(test)]
+pub(crate) fn non_utf8_path_component_for_test() -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(vec![b'h', 0xff, b'm', b'e']))
+    }
+    #[cfg(not(unix))]
+    {
         None
     }
 }

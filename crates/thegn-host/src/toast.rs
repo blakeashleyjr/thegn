@@ -120,7 +120,7 @@ impl Toasts {
         let cols = self
             .stack
             .iter()
-            .map(|t| t.message.chars().count())
+            .map(|t| crate::seg::cells(&t.message))
             .max()
             .unwrap_or(0)
             .clamp(12, 60);
@@ -268,6 +268,26 @@ mod tests {
         assert!(
             surface_text(&mut surface).contains("Text copied to clipboard"),
             "the toast message must be painted onto the surface"
+        );
+    }
+
+    #[test]
+    fn render_sizes_the_box_by_terminal_cells_not_chars() {
+        // Seven double-width glyphs need fourteen cells; sizing by chars gave
+        // a twelve-column box that clipped the last glyph.
+        let mut toasts = Toasts::default();
+        toasts.info("コピーしました", base());
+        let mut surface = Surface::new(80, 24);
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 24,
+        };
+        toasts.render(&mut surface, screen);
+        assert!(
+            surface_text(&mut surface).contains('た'),
+            "the final wide glyph must be painted"
         );
     }
 

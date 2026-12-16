@@ -2211,11 +2211,15 @@ mod tests {
         let recorded = MergeEnqueueIdentity {
             common_dir: "/private/repo/.git".into(),
             admin_dir: "/private/repo/.git/worktrees/feature".into(),
+            common_dir_identity: "repo-id".into(),
+            admin_dir_identity: "admin-id".into(),
+            worktree_root_identity: "root-id".into(),
         };
         let same = recorded.clone();
         let other_repo = MergeEnqueueIdentity {
             common_dir: "/private/other/.git".into(),
             admin_dir: "/private/other/.git/worktrees/feature".into(),
+            ..recorded.clone()
         };
         let new_registration = MergeEnqueueIdentity {
             admin_dir: "/private/repo/.git/worktrees/feature-2".into(),
@@ -4288,6 +4292,8 @@ mod tests {
             let full = Config {
                 agents: vec![thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "fixer".into(),
                     command: FIXER.into(),
                     hints: Vec::new(),

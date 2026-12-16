@@ -997,6 +997,19 @@ pub struct PrivateDir {
 const PRIVATE_TEMP_PREFIX: &str = ".secret.tmp-";
 
 impl PrivateDir {
+    /// Capture the identity of the directory held by this handle.
+    pub(crate) fn identity_handle(&self) -> std::io::Result<same_file::Handle> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            same_file::Handle::from_file(std::fs::File::from(self.fd.as_fd().try_clone_to_owned()?))
+        }
+        #[cfg(not(unix))]
+        {
+            same_file::Handle::from_path(&self.path)
+        }
+    }
+
     /// Return the path used to open this directory. The held handle remains
     /// authoritative if that path is later renamed or replaced.
     pub fn path(&self) -> &Path {
@@ -2837,6 +2850,23 @@ impl RootedDir {
                 return Ok(false);
             }
             Ok(std::fs::canonicalize(path)? == std::fs::canonicalize(&self.path)?)
+        }
+    }
+
+    /// Rename one child over another relative to the held directory handle.
+    /// The destination is replaced atomically and no path component is
+    /// resolved outside this directory.
+    pub fn rename_child(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from_path = single_component(from)?;
+        let to_path = single_component(to)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::renameat;
+            renameat(&self.fd, from_path, &self.fd, to_path).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            rename_replace(&self.path.join(from_path), &self.path.join(to_path))
         }
     }
 

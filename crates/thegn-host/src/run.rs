@@ -22,7 +22,9 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
-use crate::actions::{CiActionCtx, open_command_pane, open_command_tab, open_url_detached};
+use crate::actions::{
+    CiActionCtx, open_argv_pane, open_command_pane, open_command_tab, open_url_detached,
+};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
 use crate::detail::apply_ci_detail;
@@ -1795,7 +1797,8 @@ impl SidebarState {
                 .max(crate::layout::sidebar_default_cols()),
             _ => self
                 .width
-                .unwrap_or_else(crate::layout::sidebar_default_cols),
+                .unwrap_or_else(crate::layout::sidebar_default_cols)
+                .min((cols / 2).max(crate::layout::SIDEBAR_MIN_WIDTH)),
         }
     }
 
@@ -2350,19 +2353,39 @@ pub(crate) fn deletable_group_targets(
 ) -> (Vec<usize>, usize) {
     let mut kept = Vec::new();
     let mut skipped = 0;
+    let mut seen = std::collections::HashSet::new();
     for gi in targets {
-        if session
-            .worktrees
-            .get(gi)
-            .map(|g| g.kind == crate::session::GroupKind::Home)
-            .unwrap_or(false)
-        {
+        let Some(group) = session.worktrees.get(gi) else {
+            continue;
+        };
+        if !seen.insert(gi) {
+            continue;
+        }
+        if group.kind == crate::session::GroupKind::Home {
             skipped += 1;
         } else {
             kept.push(gi);
         }
     }
     (kept, skipped)
+}
+
+fn clamped_active_group_index(session: &crate::session::Session) -> Option<usize> {
+    if session.worktrees.is_empty() {
+        None
+    } else {
+        Some(session.active.min(session.worktrees.len() - 1))
+    }
+}
+
+fn close_worktree_targets(
+    session: &crate::session::Session,
+    cursor_group: Option<usize>,
+) -> Vec<usize> {
+    cursor_group
+        .or_else(|| clamped_active_group_index(session))
+        .into_iter()
+        .collect()
 }
 
 pub(crate) fn forget_worktree_group(
@@ -4321,11 +4344,11 @@ pub(crate) enum HostInputKind {
 
 enum LayoutFileResult {
     Export {
-        path: String,
+        path: PathBuf,
         result: std::result::Result<(), String>,
     },
     Import {
-        path: String,
+        path: PathBuf,
         spec: Option<crate::layout_spec::LayoutSpec>,
         group_epoch: Option<u64>,
         group_name: Option<String>,
@@ -4337,22 +4360,22 @@ enum LayoutFileResult {
 
 static NEXT_LAYOUT_EXPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LAYOUT_EXPORTS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 > = std::sync::OnceLock::new();
 
-fn register_layout_export(path: &str) -> u64 {
+fn register_layout_export(path: &Path) -> u64 {
     let sequence = NEXT_LAYOUT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let exports = LAYOUT_EXPORTS.get_or_init(Default::default);
     exports
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path.to_string(), sequence);
+        .insert(path.to_path_buf(), sequence);
     sequence
 }
 
-fn write_layout_export(path: &str, json: &[u8], sequence: u64) -> std::io::Result<()> {
+fn write_layout_export(path: &Path, json: &[u8], sequence: u64) -> std::io::Result<()> {
     use std::io::Write;
-    let destination = std::path::Path::new(path);
+    let destination = path;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -6616,7 +6639,7 @@ fn spawn_test_discovery(
 /// Load cached test state; `detect` runs the `detect_test_task` FS scan only when
 /// needed (D2: the per-switch caller passes `false` to keep that scan off the loop).
 struct TestCacheWiring<'a> {
-    tx: &'a tokio_mpsc::UnboundedSender<(String, u64, Option<crate::panel::TestCache>)>,
+    tx: &'a tokio_mpsc::UnboundedSender<run_test_cache::TestCacheLoadMessage>,
     waker: &'a TerminalWaker,
 }
 
@@ -6625,11 +6648,12 @@ fn sync_tests_for_worktree(
     worktree: &std::path::Path,
     cfg: &thegn_core::config::Config,
     detect: bool,
+    retry_dropped: bool,
     cache_load: &mut run_test_cache::TestCacheLoad,
     wiring: TestCacheWiring<'_>,
 ) {
     let key = worktree.to_string_lossy();
-    if cache_load.begin_sync(&key) {
+    if cache_load.begin_sync(&key, retry_dropped) {
         run_test_cache::spawn_test_cache_load(cache_load, &key, wiring.tx, wiring.waker);
     }
     if detect && ui.tests.task.is_none() {
@@ -6650,6 +6674,78 @@ fn persist_tests_for_worktree(ui: &crate::panel::PanelUi, worktree: &str) {
 
 fn test_shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Cut a detached helper off the host's controlling terminal. The TUI owns that
+/// tty in raw mode: an inherited stdout/stderr paints over the frame and an
+/// inherited stdin competes with the event loop for keystrokes.
+fn detach_helper_stdio(cmd: &mut std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+}
+
+fn profile_window_command(
+    argv: &[String],
+    active_profile: &thegn_core::profile::ProfilePaths,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command.env("THEGN_DIR", thegn_core::profile::base_for(active_profile));
+    command.env("XDG_STATE_HOME", thegn_core::profile::default_state_home());
+    let inherited_names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    let clear_names = thegn_core::profile::switch_env_vars_to_clear(inherited_names);
+    for name in clear_names {
+        command.env_remove(name);
+    }
+    detach_helper_stdio(&mut command);
+    command
+}
+
+/// The detached command for a `[[actions]] run = "…"` keybind, in `cwd`.
+fn custom_shell_action_command(
+    run: &str,
+    cwd: Option<std::path::PathBuf>,
+) -> std::process::Command {
+    custom_shell_action_command_with_shell(&thegn_core::util::shell(), run, cwd)
+}
+
+fn custom_shell_action_command_with_shell(
+    shell: &str,
+    run: &str,
+    cwd: Option<std::path::PathBuf>,
+) -> std::process::Command {
+    let argv = thegn_core::shellinv::run_argv(shell, run);
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    detach_helper_stdio(&mut cmd);
+    cmd
+}
+
+/// Arguments for the command pane that follows a sandbox container's logs.
+/// `[sandbox] oci_host` is free-form config and may contain shell metacharacters.
+fn container_logs_argv(
+    cfg: &thegn_core::config::SandboxConfig,
+    backend: thegn_core::sandbox::Backend,
+    name: &str,
+) -> Vec<String> {
+    thegn_core::sandbox::container_logs_argv(cfg, backend, name)
+}
+
+/// A layout export/import path typed at the prompt: trimmed, with a leading
+/// `~` expanded without converting the native home path to UTF-8.
+fn layout_file_path(text: &str, home: &Path) -> PathBuf {
+    let text = text.trim();
+    if text == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        home.join(rest.trim_start_matches('/'))
+    } else {
+        PathBuf::from(text)
+    }
 }
 
 /// Resolve a (possibly worktree-relative) failure path to an absolute path the
@@ -8103,7 +8199,7 @@ async fn event_loop<T: Terminal>(
     let (test_discovery_tx, mut test_discovery_rx) =
         tokio_mpsc::unbounded_channel::<crate::task::DiscoveryOutcome>();
     let (test_cache_tx, mut test_cache_rx) =
-        tokio_mpsc::unbounded_channel::<(String, u64, Option<crate::panel::TestCache>)>();
+        tokio_mpsc::unbounded_channel::<run_test_cache::TestCacheLoadMessage>();
     let (palette_db_tx, mut palette_db_rx) =
         tokio_mpsc::unbounded_channel::<run_palette_db::PaletteDbResult>();
     let mut palette_db_cache = run_palette_db::PaletteDbCache::default();
@@ -8798,6 +8894,9 @@ async fn event_loop<T: Terminal>(
     let mut drawer_focus_pending = false;
     // The workspace-wide Search & Replace surface (THE-5), a focusable layer.
     let mut search_replace: Option<crate::search_overlay::SearchReplaceOverlay> = None;
+    let (structural_probe_tx, mut structural_probe_rx) =
+        tokio_mpsc::unbounded_channel::<(u64, bool)>();
+    let mut structural_probe_gen = 0_u64;
     // The Alt+W new-workspace fuzzy picker (fuzzy repo list ⇄ manual entry).
     let mut workspace_picker: Option<crate::workspace_picker::WorkspacePicker> = None;
     // Per-worktree file index for the `>` search mode. Invalidated by the
@@ -9566,8 +9665,17 @@ async fn event_loop<T: Terminal>(
                     &mut session,
                     &mut panes,
                     &model.sidebar_db_terminals,
-                    &pending_db_tx,
-                    &waker,
+                    || {
+                        let host = crate::lead::setup::RealHost {
+                            cfg: keymap.config(),
+                        };
+                        crate::lead::setup::Host::facts(&host)
+                    },
+                    |session, panes| {
+                        let choice = crate::lead::group::lead_choice();
+                        crate::handlers::terminal::persist(&choice, &pending_db_tx, &waker);
+                        crate::handlers::terminal::push_terminal_group(session, panes, &choice);
+                    },
                 )
             };
             match outcome {
@@ -9832,7 +9940,7 @@ async fn event_loop<T: Terminal>(
                             },
                         );
                         let orphaned_sids =
-                            workspace_pool.retain_groups_for_removed_workspace(&slug);
+                            workspace_pool.retain_groups_for_removed_workspace(&slug, &mut panes);
                         crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                             current_config.daemon.clone(),
                             orphaned_sids,
@@ -11943,6 +12051,14 @@ async fn event_loop<T: Terminal>(
         // dropped — a fresh hydration is always in flight for the current one.
         // Discovery results: seed newly-found tests as Unknown (merge, not
         // replace). Stale generations / other worktrees are dropped.
+        while let Ok((generation, available)) = structural_probe_rx.try_recv() {
+            if generation == structural_probe_gen
+                && let Some(overlay) = search_replace.as_mut()
+            {
+                overlay.set_structural_available(available);
+                dirty = true;
+            }
+        }
         while let Ok(outcome) = ide_handoff_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
             if crate::ide_handoff::apply(
@@ -12123,7 +12239,11 @@ async fn event_loop<T: Terminal>(
                             active: session.active,
                         };
                         let previous_id = session.id.clone();
-                        session.apply_workspace_switch(&request.target, prepared.clone());
+                        session.apply_workspace_switch(
+                            &request.target,
+                            prepared.clone(),
+                            &current_config,
+                        );
                         if let Some(group) = request.group.as_deref() {
                             if let Some(reason) =
                                 crate::handlers::worktree_delete::pending_delete_refusal(
@@ -12272,7 +12392,9 @@ async fn event_loop<T: Terminal>(
                     if crate::workspace_switch_prep::adopted_snapshot_may_replace(
                         sb.optimistic_db_edit_at,
                     ) {
-                        model.sidebar_db_worktrees = registry.clone();
+                        let mut adopted_registry = registry.clone();
+                        sb.filter_recently_deleted(&mut adopted_registry);
+                        model.sidebar_db_worktrees = adopted_registry;
                     }
                     session.apply_registered_adoption(rows.clone());
                     crate::workspace_switch_prep::drop_removed_placeholders(
@@ -12558,33 +12680,35 @@ async fn event_loop<T: Terminal>(
                     dir,
                 } => {
                     if let Some(provider_info) = thegn_core::account::provider(&provider) {
-                        let login_line = format!(
-                            "{}={} {}\n",
+                        let login_line = run_pending_db::account_login_line(
                             provider_info.home_env,
-                            test_shell_quote(&dir),
-                            provider_info
-                                .login_argv
-                                .iter()
-                                .map(|arg| test_shell_quote(arg))
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            &dir,
+                            provider_info.login_argv,
                         );
-                        let queued = panes.table.get_mut(&pane).is_some_and(|target| {
-                            target.write_input(login_line.as_bytes()).is_ok()
-                        });
-                        model.status = match run_pending_db::account_add_drain_status(
-                            panes.table.contains_key(&pane),
-                            queued,
-                        ) {
-                            run_pending_db::AccountAddDrainStatus::LoginQueued => {
-                                format!("Logging into {provider}:{name} — finish in the terminal")
+                        model.status = if let Some(login_line) = login_line {
+                            let queued = panes.table.get_mut(&pane).is_some_and(|target| {
+                                target.write_input(login_line.as_bytes()).is_ok()
+                            });
+                            match run_pending_db::account_add_drain_status(
+                                panes.table.contains_key(&pane),
+                                queued,
+                            ) {
+                                run_pending_db::AccountAddDrainStatus::LoginQueued => {
+                                    format!(
+                                        "Logging into {provider}:{name} — finish in the terminal"
+                                    )
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneNotReading => {
+                                    "pane isn't reading input — command dropped".into()
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneClosed => {
+                                    run_pending_db::account_gone_pane_status(&provider, &name)
+                                }
                             }
-                            run_pending_db::AccountAddDrainStatus::PaneNotReading => {
-                                "pane isn't reading input — command dropped".into()
-                            }
-                            run_pending_db::AccountAddDrainStatus::PaneClosed => {
-                                run_pending_db::account_gone_pane_status(&provider, &name)
-                            }
+                        } else {
+                            format!(
+                                "Account {provider}:{name} added; auto-login skipped because its path contains terminal control bytes"
+                            )
                         };
                         dirty = true;
                     }
@@ -12759,9 +12883,13 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                 }
-                run_pending_db::PendingDbResult::Dropped { seq } => {
-                    if pending_db_fence.accepts_layout(seq) {
-                        model.status = run_pending_db::dropped_layout_status().into();
+                run_pending_db::PendingDbResult::Dropped { seq, status } => {
+                    if run_pending_db::apply_dropped_layout_status(
+                        &pending_db_fence,
+                        seq,
+                        status,
+                        &mut model.status,
+                    ) {
                         dirty = true;
                     }
                 }
@@ -12855,6 +12983,7 @@ async fn event_loop<T: Terminal>(
                         panel_ui.tests.merge_discovered(&d.nodes);
                         panel_ui.tests.summary.error = None;
                     }
+                    test_cache_load.mark_live_update(&d.worktree);
                     persist_tests_for_worktree(&panel_ui, &d.worktree);
                     dirty = true;
                 }
@@ -13055,7 +13184,7 @@ async fn event_loop<T: Terminal>(
             match result {
                 LayoutFileResult::Export { path, result } => {
                     model.status = match result {
-                        Ok(()) => format!("Exported layout to {path}"),
+                        Ok(()) => format!("Exported layout to {}", path.display()),
                         Err(error) => format!("Export failed: {error}"),
                     };
                 }
@@ -13094,12 +13223,15 @@ async fn event_loop<T: Terminal>(
                             {
                                 persist_session_layout(&mut session, &panes);
                                 need_relayout = true;
-                                model.status = format!("Imported layout from {path}");
+                                model.status = format!("Imported layout from {}", path.display());
                             } else {
                                 model.status = "Import layout: nothing spawned".into();
                             }
                         }
-                        None => model.status = format!("Could not read a layout from {path}"),
+                        None => {
+                            model.status =
+                                format!("Could not read a layout from {}", path.display())
+                        }
                     }
                 }
             }
@@ -13233,6 +13365,7 @@ async fn event_loop<T: Terminal>(
                 run_test_cache::OutcomeDisposition::Apply => {
                     panel_ui.tests.last_output =
                         Some((outcome.worktree.clone(), outcome.stdout_stderr.clone()));
+                    test_cache_load.mark_live_update(&outcome.worktree);
                     panel_ui.tests.running = false;
                     panel_ui.tests.summary.running = false;
                     panel_ui.tests.task = Some(outcome.task.clone());
@@ -14176,6 +14309,14 @@ async fn event_loop<T: Terminal>(
             if retain_model_for_hydration_failure(&mut model, &next_model) {
                 dirty = true;
                 continue;
+            }
+            if rollback
+                .as_ref()
+                .is_some_and(|modal| !modal.belongs_to_worktree(&active_tab_path(&session)))
+            {
+                rollback = None;
+            } else if let Some(modal) = rollback.as_mut() {
+                modal.refresh_changes(&next_model.panel.changes);
             }
             // THE-2003: tell row-field plugins which worktrees' glyphs changed.
             // Rides this Model wake; no timer, thread or deadline.
@@ -16527,6 +16668,7 @@ async fn event_loop<T: Terminal>(
         let applied = crate::worktree_lifecycle::apply_completions(
             &mut session,
             &mut panes,
+            &mut workspace_pool,
             &mut model,
             &mut sb,
             &mut crate::handlers::tab_keys::GroupIndexedState {
@@ -16534,6 +16676,10 @@ async fn event_loop<T: Terminal>(
                 shell_watchdog_fired: &mut shell_watchdog_fired,
                 shell_watchdog_extended: &mut shell_watchdog_extended,
             },
+        );
+        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
+            current_config.daemon.clone(),
+            applied.orphaned_daemon_sessions,
         );
         sb.stamp_deleted(hydration_gen);
         dirty |= applied.changed;
@@ -21229,6 +21375,7 @@ async fn event_loop<T: Terminal>(
                                         &wt,
                                         keymap.config(),
                                         true,
+                                        true,
                                         &mut test_cache_load,
                                         TestCacheWiring {
                                             tx: &test_cache_tx,
@@ -23281,19 +23428,22 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ExportLayout => {
-                                        let path = text.trim().to_string();
+                                        let path =
+                                            layout_file_path(&text, &thegn_core::util::home());
                                         match (
                                             active_tab_layout_spec(&session, &panes)
                                                 .and_then(|s| s.to_json().ok()),
-                                            path.is_empty(),
+                                            path.as_os_str().is_empty(),
                                         ) {
                                             (Some(json), false) => {
                                                 let tx = layout_file_tx.clone();
                                                 let wake = waker.clone();
                                                 let result_path = path.clone();
                                                 let export_sequence = register_layout_export(&path);
-                                                model.status =
-                                                    format!("Exporting layout to {path}…");
+                                                model.status = format!(
+                                                    "Exporting layout to {}…",
+                                                    path.display()
+                                                );
                                                 tokio::task::spawn_blocking(move || {
                                                     let result = write_layout_export(
                                                         &result_path,
@@ -23326,7 +23476,8 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ImportLayout => {
-                                        let path = text.trim().to_string();
+                                        let path =
+                                            layout_file_path(&text, &thegn_core::util::home());
                                         let tx = layout_file_tx.clone();
                                         let wake = waker.clone();
                                         let result_path = path.clone();
@@ -23345,7 +23496,8 @@ async fn event_loop<T: Terminal>(
                                             .map(|tab| tab.center.pane_ids())
                                             .unwrap_or_default();
                                         let generation = layout_request_generation;
-                                        model.status = format!("Reading layout from {path}…");
+                                        model.status =
+                                            format!("Reading layout from {}…", path.display());
                                         tokio::task::spawn_blocking(move || {
                                             let spec = std::fs::read_to_string(&result_path)
                                                 .ok()
@@ -23536,12 +23688,14 @@ async fn event_loop<T: Terminal>(
                                 dirty = true;
                                 continue;
                             }
-                            let paths = m.marked_paths();
+                            let paths = m.paths_for_worktree(&active_worktree);
                             rollback = None;
                             rollback_worktree = None;
-                            if paths.is_empty() {
+                            if paths.is_none() {
+                                model.status = "rollback cancelled: active worktree changed".into();
+                            } else if paths.as_ref().is_some_and(Vec::is_empty) {
                                 model.status = "rollback: nothing selected".into();
-                            } else {
+                            } else if let Some(paths) = paths {
                                 enqueue_git_op(
                                     GitOp::DiscardFiles { paths },
                                     &mut panel_ui.git,
@@ -24368,9 +24522,9 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
                                 );
-                                if !model.status.contains("failed to start") {
-                                    let orphaned_sids =
-                                        workspace_pool.retain_groups_for_removed_workspace(&slug);
+                                if keep_files && !model.status.contains("failed to start") {
+                                    let orphaned_sids = workspace_pool
+                                        .retain_groups_for_removed_workspace(&slug, &mut panes);
                                     crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                                         current_config.daemon.clone(),
                                         orphaned_sids,
@@ -25420,28 +25574,9 @@ async fn event_loop<T: Terminal>(
                                             None, &exe, name,
                                         ) {
                                             Some(argv) => {
-                                                let mut c = std::process::Command::new(&argv[0]);
-                                                c.args(&argv[1..]);
                                                 let active_profile = thegn_core::profile::active();
-                                                c.env(
-                                                    "THEGN_DIR",
-                                                    thegn_core::profile::base_for(&active_profile),
-                                                );
-                                                c.env(
-                                                    "XDG_STATE_HOME",
-                                                    thegn_core::profile::default_state_home(),
-                                                );
-                                                let inherited_names = std::env::vars_os()
-                                                    .filter_map(|(name, _)| {
-                                                        name.into_string().ok()
-                                                    });
-                                                let clear_names =
-                                                    thegn_core::profile::switch_env_vars_to_clear(
-                                                        inherited_names,
-                                                    );
-                                                for name in clear_names {
-                                                    c.env_remove(name);
-                                                }
+                                                let c =
+                                                    profile_window_command(&argv, &active_profile);
                                                 let spawned =
                                                     crate::actions::spawn_detached_reaped(c);
                                                 model.status = if spawned {
@@ -25483,6 +25618,29 @@ async fn event_loop<T: Terminal>(
                                     model.status = injected_command_status(
                                         queued,
                                         format!("Switched to branch {branch}"),
+                                    );
+                                    palette = None;
+                                    dirty = true;
+                                    continue;
+                                } else if let Some(branch) = key.strip_prefix("git-remote-branch:")
+                                {
+                                    let wt_path = active_tab_path(&session);
+                                    let queued =
+                                        if let Some(focused_pane) = panes.table.get_mut(&focused) {
+                                            let cmd = format!(
+                                                "git -C {} checkout --detach {}\n",
+                                                thegn_core::util::sh_quote(
+                                                    &wt_path.display().to_string()
+                                                ),
+                                                thegn_core::util::sh_quote(branch),
+                                            );
+                                            focused_pane.write_input(cmd.as_bytes()).is_ok()
+                                        } else {
+                                            false
+                                        };
+                                    model.status = injected_command_status(
+                                        queued,
+                                        format!("Checked out remote ref {branch}"),
                                     );
                                     palette = None;
                                     dirty = true;
@@ -26463,6 +26621,7 @@ async fn event_loop<T: Terminal>(
                                     &mut panel_ui,
                                     &wt,
                                     keymap.config(),
+                                    true,
                                     true,
                                     &mut test_cache_load,
                                     TestCacheWiring {
@@ -27731,6 +27890,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,
@@ -27769,6 +27929,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,
@@ -28822,18 +28983,17 @@ async fn event_loop<T: Terminal>(
                                     let backend =
                                         thegn_core::sandbox::Backend::parse(&cont.backend)
                                             .unwrap_or(thegn_core::sandbox::Backend::Podman);
-                                    let argv = thegn_core::sandbox::container_logs_argv(
+                                    let argv = container_logs_argv(
                                         &keymap.config().sandbox,
                                         backend,
                                         &cont.name,
                                     );
-                                    let cmd = argv.join(" ");
                                     let cwd_o = active_cwd(&session);
-                                    open_command_pane(
+                                    open_argv_pane(
                                         &mut session,
                                         &mut panes,
                                         focused,
-                                        &cmd,
+                                        &argv,
                                         cwd_o.as_deref(),
                                         chrome.center,
                                     );
@@ -29549,17 +29709,12 @@ async fn event_loop<T: Terminal>(
                                     Some(crate::keymap::HostCustomAction::Shell {
                                         run, ..
                                     }) => {
-                                        let argv = thegn_core::shellinv::run_argv(
-                                            &thegn_core::util::shell(),
-                                            &run,
+                                        crate::actions::spawn_detached_reaped(
+                                            custom_shell_action_command(
+                                                &run,
+                                                active_cwd(&session),
+                                            ),
                                         );
-                                        let mut cmd =
-                                            std::process::Command::new(&argv[0]);
-                                        cmd.args(&argv[1..]);
-                                        if let Some(dir) = active_cwd(&session) {
-                                            cmd.current_dir(dir);
-                                        }
-                                        crate::actions::spawn_detached_reaped(cmd);
                                     }
                                     Some(crate::keymap::HostCustomAction::Composite {
                                         action: composite,
@@ -32279,14 +32434,6 @@ async fn event_loop<T: Terminal>(
                                                     &mut shell_watchdog_extended,
                                             },
                                         );
-                                    if !model.status.contains("failed to start") {
-                                        let orphaned_sids = workspace_pool
-                                            .retain_groups_for_removed_workspace(&slug);
-                                        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
-                                            current_config.daemon.clone(),
-                                            orphaned_sids,
-                                        );
-                                    }
                                     sb.marked.clear();
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     sb.focus_active_row(&mut model);
@@ -32616,7 +32763,7 @@ async fn event_loop<T: Terminal>(
                                         })
                                     })
                                     .flatten();
-                                let req = vec![cursor_group.unwrap_or(session.active)];
+                                let req = close_worktree_targets(&session, cursor_group);
                                 crate::handlers::worktree_delete::request_group_delete(
                                     crate::handlers::worktree_delete::DeleteCtx {
                                         session: &mut session,
@@ -32780,13 +32927,22 @@ async fn event_loop<T: Terminal>(
                                 // search is spawned by the loop-top pump.
                                 let seed = search_replace_seed.take().unwrap_or_default();
                                 let cfg = keymap.config();
+                                structural_probe_gen = structural_probe_gen.wrapping_add(1);
+                                let generation = structural_probe_gen;
+                                let probe_tx = structural_probe_tx.clone();
+                                let probe_waker = waker.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let available = crate::structural::ast_grep_available();
+                                    let _ = probe_tx.send((generation, available));
+                                    let _ = probe_waker.wake();
+                                });
                                 search_replace =
                                     Some(crate::search_overlay::SearchReplaceOverlay::new(
                                         &seed,
                                         cfg.search.respect_gitignore,
                                         cfg.search.include_hidden,
                                         cfg.search.max_results,
-                                        crate::structural::ast_grep_available(),
+                                        false,
                                     ));
                             }
                             Action::Lazygit | Action::Editor => {
@@ -32900,6 +33056,7 @@ async fn event_loop<T: Terminal>(
                                 // are excluded by the modal builder.
                                 let modal = crate::panel::rollback::RollbackModal::from_changes(
                                     &model.panel.changes,
+                                    active_tab_path(&session),
                                 );
                                 if modal.is_empty() {
                                     model.status = "rollback: no changes to discard".into();
@@ -33896,12 +34053,11 @@ mod layout_file_tests {
     fn layout_exports_publish_the_latest_complete_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");
-        let path = path.to_string_lossy().into_owned();
         let older = register_layout_export(&path);
         let newer = register_layout_export(&path);
 
         write_layout_export(&path, b"older", older).unwrap();
-        assert!(!std::path::Path::new(&path).exists());
+        assert!(!path.exists());
         write_layout_export(&path, b"newer-complete", newer).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"newer-complete");

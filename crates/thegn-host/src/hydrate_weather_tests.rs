@@ -91,6 +91,15 @@ fn a_fresh_cache_suppresses_the_fetch() {
 }
 
 #[test]
+fn a_timestamp_far_ahead_of_the_corrected_clock_is_stale() {
+    let cfg = enabled();
+    let now = 1_800_000_000;
+    assert!(!should_fetch(&cfg, Some(now + 300), now, false));
+    assert!(should_fetch(&cfg, Some(now + 301), now, false));
+    assert!(!should_fetch(&cfg, Some(now + 301), now, true));
+}
+
+#[test]
 fn offline_suppresses_the_fetch_but_not_the_delivery() {
     let cfg = enabled();
     let now = 1_800_000_000;
@@ -225,12 +234,12 @@ fn reload_does_not_poll_when_unchanged() {
 }
 
 #[test]
-fn reload_does_not_poll_when_inactive() {
+fn reload_polls_when_weather_becomes_active() {
     let off = WeatherConfig {
         enabled: false,
         ..at("Reykjavik")
     };
-    assert!(!reload_needs_poll(&off, &at("Oceanside"), None));
+    assert!(reload_needs_poll(&off, &at("Oceanside"), None));
     assert!(!reload_needs_poll(&at("Oceanside"), &off, None));
 }
 

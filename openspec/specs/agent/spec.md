@@ -220,6 +220,30 @@ login shell exit, including a nonzero exit, SHALL close the pane.
 - **WHEN** the selected login shell exits nonzero under direnv, devenv or nix
 - **THEN** the pane does not try another toolchain or start a bare shell
 
+### Requirement: Lead setup preserves the selected agent name as a string
+
+Lead setup SHALL write `lead.agent` as a TOML string, including when the
+configured agent name could otherwise be parsed as a boolean, integer, or
+float.
+
+#### Scenario: A numeric-looking agent name survives Lead setup
+
+- **WHEN** Lead setup selects an agent named `2`, `1.5`, or `true`
+- **THEN** `lead.agent` is stored as a string and remains valid configuration
+
+### Requirement: Lead wakes select matching tabs without creating control state
+
+A Lead wake SHALL paste into the newest live tab whose cwd and optional
+worktree match the canonical notes path.
+Checking for a tab SHALL derive the process marker from the state-home path
+without creating the Lead control directory.
+
+#### Scenario: A wake checks for tabs before control state exists
+
+- **WHEN** a wake checks for an open Lead tab and the control directory is
+  absent
+- **THEN** the check does not create the state home or control directory
+
 ### Requirement: The worktree remembers its agent
 
 thegn SHALL record which agent a worktree runs (the DB `worktrees.agent`
@@ -262,6 +286,19 @@ discard the staging directory, even when the upload step budget has expired.
   config tree cannot finish within the budget
 - **THEN** the auth-critical allowlist has already been uploaded, so the agent
   is authenticated and usable; only non-critical extras may be missing
+
+### Requirement: Agent session attribution reads state without mutation
+
+The MCP `agent.sessions` capability SHALL read registered worktree paths from
+the current state database without creating, migrating, or changing the
+database. If no current database exists, discovery SHALL proceed with no known
+worktrees; database open and query errors SHALL be returned to the caller.
+
+#### Scenario: Read-scope session discovery uses a read-only state database
+
+- **WHEN** a read-scope MCP client calls `agent.sessions`
+- **THEN** the capability reads known worktrees without writing state, and
+  errors opening or querying existing state are surfaced
 
 ### Requirement: Agent output feeds the activity signal
 
@@ -1056,6 +1093,20 @@ the agent entry: `model` replaces, `env` overlays key by key, a non-empty
 
 - WHEN `coder` has `model = "a"` and stage `review` has `model = "b"`
 - THEN `session open --agent coder` runs with `a` and `session open --agent coder --stage review` runs with `b`
+
+### Requirement: Unattended stage validations use a sealed environment
+
+The stage executor SHALL clear the daemon's inherited environment before
+starting worker-written validation commands. It SHALL restore only the sealed
+sandbox environment allowlist and the sandbox spec's environment keys, while
+filtering sensitive keys and Git redirection variables.
+
+#### Scenario: A daemon token is present during validation
+
+- WHEN the daemon environment contains `FOO_API_TOKEN` and a stage validation
+  prints its environment
+- THEN the validation output SHALL NOT contain the token or other sensitive
+  daemon environment values
 
 ### Requirement: pi is a launchable harness
 

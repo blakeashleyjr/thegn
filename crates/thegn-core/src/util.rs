@@ -660,13 +660,13 @@ pub fn native_path_bytes_bounded(
 /// An opened Git administrative directory and its exact instance stamp.
 /// Keeping the handle alive across the inspection closes the path-swap window;
 /// the creation identity is read from that same handle before it is released.
-pub(crate) struct GitAdminInstanceStamp {
+pub struct GitAdminInstanceStamp {
     _handle: same_file::Handle,
     bytes: Vec<u8>,
 }
 
 impl GitAdminInstanceStamp {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 }
@@ -678,7 +678,7 @@ impl GitAdminInstanceStamp {
 /// plus inode/file-index alone identifies an object only while it is held and
 /// can be reused after delete/recreate. Platforms/filesystems without a
 /// creation identity fail closed.
-pub(crate) fn git_admin_instance_stamp(path: &Path) -> Option<GitAdminInstanceStamp> {
+pub fn git_admin_instance_stamp(path: &Path) -> Option<GitAdminInstanceStamp> {
     use std::hash::{Hash as _, Hasher as _};
 
     let handle = same_file::Handle::from_path(path).ok()?;
@@ -693,6 +693,13 @@ pub(crate) fn git_admin_instance_stamp(path: &Path) -> Option<GitAdminInstanceSt
         _handle: handle,
         bytes: hasher.bytes,
     })
+}
+
+/// Capture a persistent physical instance identifier for an opened directory.
+/// Requires a creation timestamp and fails closed on filesystems that cannot
+/// supply one; callers should keep the returned handle alive through probes.
+pub fn directory_instance_stamp(path: &Path) -> Option<GitAdminInstanceStamp> {
+    git_admin_instance_stamp(path)
 }
 
 #[derive(Default)]

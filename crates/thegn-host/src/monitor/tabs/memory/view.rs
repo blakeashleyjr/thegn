@@ -542,7 +542,9 @@ impl MemoryModel {
         self.psi_some_avg60 = psi.file.some.map(|line| f64::from(line.avg60) / 100.0);
         self.psi_full_avg10 = psi.file.full.map(|line| f64::from(line.avg10) / 100.0);
         self.psi_full_avg60 = psi.file.full.map(|line| f64::from(line.avg60) / 100.0);
-        if let (Some(some), Some(full)) = (self.psi_some_avg10, self.psi_full_avg10) {
+        if frame.sampled.contains(CollectorId::Psi)
+            && let (Some(some), Some(full)) = (self.psi_some_avg10, self.psi_full_avg10)
+        {
             self.psi_history.push((some + full) as f32);
         }
         let input = MemHealthInput {
@@ -573,10 +575,12 @@ impl MemoryModel {
         self.slice_max = slice.sample.mem_max;
         self.effective_limit = slice.effective_limit;
         self.own_current = slice.own_current;
-        if let (Some(current), Some(limit)) = (
-            slice.sample.mem_current,
-            min_numeric_limit(slice.sample.mem_max, slice.sample.mem_high),
-        ) && limit > 0
+        if frame.sampled.contains(CollectorId::CgroupSlice)
+            && let (Some(current), Some(limit)) = (
+                slice.sample.mem_current,
+                min_numeric_limit(slice.sample.mem_max, slice.sample.mem_high),
+            )
+            && limit > 0
         {
             self.limit_history
                 .push((current as f32 / limit as f32).clamp(0.0, 1.0));

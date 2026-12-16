@@ -61,7 +61,8 @@ pub fn run_with_context(
 }
 
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
-/// table shows a single chord per row, with `—` for palette-only actions.
+/// chord column shows every chord, separated by ` / `, or `—` for palette-only
+/// actions.
 struct Row {
     chord: String,
     id: String,
@@ -79,22 +80,43 @@ fn collect(cfg: &Config) -> Vec<Row> {
     collect_with_layers(cfg, &layers)
 }
 
-fn collect_with_layers(
-    cfg: &Config,
-    layers: &[thegn_core::config::KeybindConfig],
-) -> Vec<Row> {
+fn collect_with_layers(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Vec<Row> {
     crate::keymap_merge::collect_with_layers(cfg, layers)
         .into_iter()
         .map(|b| Row {
             // Palette-only actions have no chord but are still bindable — list
-            // them so users can see the id they'd put in `[keybinds]`.
-            chord: b.chords.first().cloned().unwrap_or_else(|| "—".to_string()),
+            // them so users can see the id they'd put in `[keybinds]`. Keep
+            // every default chord on multi-chord host specs visible as well.
+            chord: display_chords(&b.chords),
             id: b.id,
             label: b.label,
             zone: b.zone,
             source: b.source.as_str(),
         })
         .collect()
+}
+
+fn display_chords(chords: &[String]) -> String {
+    if chords.is_empty() {
+        "—".to_string()
+    } else {
+        chords
+            .iter()
+            .map(|chord| {
+                chord
+                    .chars()
+                    .map(|c| {
+                        if c.is_control() {
+                            c.escape_default().to_string()
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
 }
 
 fn list(
@@ -213,23 +235,17 @@ fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Resul
     anyhow::bail!("keybind validation failed");
 }
 
-fn hints(
-    cfg: &Config,
-    layers: &[thegn_core::config::KeybindConfig],
-    zone: &str,
-) -> Result<()> {
+fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str) -> Result<()> {
     let pairs = match zone {
         // `None` = unknown: this subcommand lists what is bound, it does not
         // own a raw tty to probe the terminal with, and unknown never hides a
         // row (THE-70).
         // A static listing, with no live sidebar to read a mode from.
-        "sidebar" => {
-            crate::sidebar_keytable::footer_hints_with_layers(
-                layers,
-                None,
-                crate::sidebar::SortMode::default(),
-            )
-        }
+        "sidebar" => crate::sidebar_keytable::footer_hints_with_layers(
+            layers,
+            None,
+            crate::sidebar::SortMode::default(),
+        ),
         "splash" => crate::logotype::splash_hints(cfg)
             .into_iter()
             .map(|h| (h.chord, h.label.to_string()))
@@ -312,11 +328,44 @@ mod tests {
     }
 
     #[test]
+    fn list_rows_display_every_chord() {
+        assert_eq!(
+            display_chords(&["Ctrl-Left".to_string(), "Ctrl-h".to_string()]),
+            "Ctrl-Left / Ctrl-h"
+        );
+    }
+
+    #[test]
+    fn list_rows_include_all_host_chords_and_rebind_to_one() {
+        let cfg = Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed");
+        assert_eq!(row.chord, "Shift-PageUp / PageUp");
+
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Alt u".into());
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed after rebind");
+        assert_eq!(row.chord, "Alt-u");
+    }
+
+    #[test]
+    fn list_display_escapes_terminal_control_characters() {
+        let rendered = display_chords(&["scroll\u{1b}[31m".to_string()]);
+        assert_eq!(rendered, "scroll\\u{1b}[31m");
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
     fn workspace_override_is_listed_and_workspace_conflict_fails_validation() {
-        let cfg: Config = toml::from_str(
-            "[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Space\"\n",
-        )
-        .unwrap();
+        let cfg: Config =
+            toml::from_str("[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Space\"\n").unwrap();
         let layers = cfg.effective_keybinds(None, Some("myrepo"));
         let rows = collect_with_layers(&cfg, &layers);
         let row = rows
@@ -328,16 +377,18 @@ mod tests {
             validate(&cfg, &layers).is_err(),
             "workspace-only collision with palette must fail validation"
         );
-        assert!(run_with_context(
-            &cfg,
-            &Action::List {
-                zone: None,
-                json: true,
-            },
-            None,
-            Some("myrepo"),
-        )
-        .is_ok());
+        assert!(
+            run_with_context(
+                &cfg,
+                &Action::List {
+                    zone: None,
+                    json: true,
+                },
+                None,
+                Some("myrepo"),
+            )
+            .is_ok()
+        );
         assert!(run_with_context(&cfg, &Action::Validate, None, Some("myrepo")).is_err());
     }
 

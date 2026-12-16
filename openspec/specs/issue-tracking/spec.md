@@ -6,6 +6,25 @@ Define shared provider behavior for issue listings, reads and writes.
 
 ## Requirements
 
+### Requirement: The issues panel reflects effective repo and plugin providers
+
+The issues panel SHALL report issues as configured when the active repository's
+effective issue configuration has at least one active account or a live plugin
+issue provider is registered. Repo overlays that restrict all accounts SHALL
+make the panel report issues as unconfigured unless a plugin provider is live.
+
+#### Scenario: A repo overlay disables every configured account
+
+- **WHEN** the active repository restricts its issue accounts to an empty set
+- **THEN** the panel reports issues as unconfigured unless a plugin provider is
+  registered
+
+#### Scenario: A plugin is the only issue provider
+
+- **WHEN** no configured issue account is active and a plugin issue provider is
+  registered
+- **THEN** the panel reports issues as configured
+
 ### Requirement: Linear issue lists apply active status and explicit filters
 
 Linear issue listings SHALL scope to the configured team and SHALL push the

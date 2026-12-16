@@ -116,6 +116,12 @@ non-fatal and SHALL be surfaced after the workspace creation request is queued.
 - **WHEN** a URL clone succeeds but submodule initialization fails
 - **THEN** workspace creation continues and the failure is shown in status
 
+URL clones always name the configured Git remote `origin`, including when
+`clone.defaultRemoteName` is set in Git configuration. URL identity removes at
+most one trailing `.git` suffix, so `repo.git.git` remains distinct from
+`repo.git` and `repo`. Existing clones from earlier versions are still reused
+when their recorded `origin` matches the requested URL.
+
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
 - **WHEN** the canonical destination for a URL already exists
@@ -160,6 +166,16 @@ When repositories exist under the configured root directories, the native create
   projects directory, add an existing path, or clone a git URL
 - **AND** selecting the row uses the existing manual input flow, including its
   create-project confirmation
+
+#### Scenario: Reload projects directory while the picker is open
+
+- **WHEN** the configured projects directory changes while the fuzzy workspace
+  picker is open
+- **THEN** a selected create offer remains selected while its destination is
+  recomputed
+- **AND** submitting during that refresh does not open a different repository
+- **AND** after the replacement offer arrives, selecting it uses the new
+  projects directory
 
 #### Scenario: Tab carries the active picker text
 
@@ -218,6 +234,27 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
   registrations are forgotten, and stale layout snapshots cannot restore it
 - **AND** a provider or unrecognised location is refused instead of being
   treated as a missing local checkout
+
+#### Scenario: Destructive workspace removal keeps failed worktrees visible
+
+- **WHEN** the user confirms destructive removal of a workspace whose worktree
+  removals have mixed outcomes
+- **THEN** the workspace and failed worktree rows remain visible
+- **AND** each successfully removed worktree row disappears as its completion
+  arrives
+
+### Requirement: Keep-files worktree deletion reports detach failures
+
+When the user chooses to keep a worktree's files, the host SHALL remove the
+worktree's `.git` marker and prune its Git registration. If either operation
+fails, the deletion MUST remain failed and the diagnostic MUST include the
+underlying OS or Git error in the status message and worker warning.
+
+#### Scenario: A non-removable marker reports its OS error
+
+- **WHEN** the `.git` marker cannot be removed during keep-files deletion
+- **THEN** the worktree remains registered and its files stay in place
+- **AND** the failure status and worker warning include the OS error text
 
 ### Requirement: Forgetting a registered workspace by path is deliberate
 

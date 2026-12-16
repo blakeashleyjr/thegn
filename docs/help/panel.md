@@ -92,8 +92,10 @@ when the Help tab is active, so they do not take space from section content.
 - Long lists show `↑N above` and `+N more` at every width; when height is
   limited, the selected row stays visible whenever a body row is available.
   Accordion overflow indicators keep the `e` expand action. At Full width,
-  the list sits beside a detail column pinned to the cursor row. Binary-only
-  changes show `bin` in their summary instead of zero line counts.
+  the list sits beside a detail column pinned to the cursor row. `j`/`k`
+  advance through the full list, and the rendered window follows the selected
+  item as it moves beyond the rows currently shown. Binary-only changes show
+  `bin` in their summary instead of zero line counts.
 
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
@@ -491,6 +493,7 @@ redacted; the same issue and error are reported once.
 The list is scoped to one team by default: the team of the issue linked to
 the active worktree, else the team with the most issues. The scope shows in
 the header (`[team THE]`) and `T` cycles each team, then all teams. A
+blocked issue is marked with a red `⊘` in the list at every width. A
 configured Linear `team_id` already limits what is fetched. `↵` opens a
 detail page for the issue: state, assignee, labels, priority, project,
 blockers and link, with the description and comments rendered as light
@@ -716,8 +719,10 @@ one row per device with used percent.
 {{keys:telemetry}}
 
 **keys** is a cheatsheet with the first chord per action plus panel keys;
-rows are grouped by section. `/` filters, and Enter reports where an action
-is bound. [[keybindings]] has the complete list.
+rows are grouped by section. Numbered section-jump keys reflect the active
+tab's available sections, with no jump row when the tab has none. `/` filters,
+and Enter reports where an action is bound. [[keybindings]] has the complete
+list.
 
 {{keys:keys}}
 

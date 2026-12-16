@@ -212,11 +212,36 @@ pub(crate) fn raise_lifetime(db: &Db, target: &Target, now_ms: i64) -> Result<bo
     let Some(message) = remote_health::lifetime_warning(noun(&target.provider), left) else {
         return Ok(false);
     };
-    let expiry_ms = now_ms.saturating_add(left.saturating_mul(1000));
-    // Millisecond-exact expiry drifts with the tick; the minute is stable.
+    // The expiry instant is fixed by creation time and lifetime. Deriving it
+    // from the tick (`now + whole seconds left`) drifts by the sub-second
+    // remainder, which can cross a minute boundary between ticks and raise
+    // the warning twice.
+    let max_ms = i64::try_from(target.max_lifetime_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let expiry_ms = target.created_ms.map_or_else(
+        || now_ms.saturating_add(left.saturating_mul(1000)),
+        |created| created.saturating_add(max_ms),
+    );
     let source = format!("remote:{}:lifetime:{}", target.key(), expiry_ms / 60_000);
     let kind = NotificationKind::ResourceAlert.as_str();
+    // The previous sampler derived this minute from the tick. Rounding the
+    // remaining lifetime up to whole seconds could put its source in the next
+    // minute when the true expiry was just before a boundary. Check that
+    // legacy source too so an upgrade does not notify twice for this lifetime.
+    let legacy_source = (expiry_ms.rem_euclid(60_000) >= 59_000).then(|| {
+        format!(
+            "remote:{}:lifetime:{}",
+            target.key(),
+            expiry_ms / 60_000 + 1
+        )
+    });
     if db.has_notification(kind, &source)? {
+        return Ok(false);
+    }
+    if let Some(legacy_source) = legacy_source
+        && db.has_notification(kind, &legacy_source)?
+    {
         return Ok(false);
     }
     db.put_notification(kind, &source, &message, &target.worktree)?;
@@ -341,8 +366,7 @@ pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(|envc| {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
-            EnvProviderKind::Custom
-                | EnvProviderKind::ClaudeManaged
+            EnvProviderKind::Custom | EnvProviderKind::ClaudeManaged
         ) && !envc.provider.provider.trim().is_empty()
     }) {
         return;
@@ -916,7 +940,11 @@ mod tests {
         // ...without storing the sample, journaling or notifying anywhere.
         let stored = db.remote_health("sx/s1").unwrap().unwrap().sample.unwrap();
         assert_eq!(stored.boot_id.as_deref(), Some("boot-a"));
-        assert!(db.remote_events("sx/s1", NOW + 600_000, 10).unwrap().is_empty());
+        assert!(
+            db.remote_events("sx/s1", NOW + 600_000, 10)
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.get_unread_notifications().unwrap().is_empty());
         // The sampler's next visit raises the restart for the owning worktree.
         let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
@@ -937,6 +965,55 @@ mod tests {
             None
         );
         assert_eq!(db.remote_health("sx/s1").unwrap(), None);
+    }
+
+    #[test]
+    fn lifetime_warning_is_raised_once_when_ticks_straddle_the_expiry_minute() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        // Expiry sits 500 ms before a minute boundary: a tick whose
+        // sub-second remainder is under 500 ms used to land in the earlier
+        // minute and one at 500 ms or more in the later one.
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        assert!(raise_lifetime(&db, &t, NOW - 100).unwrap());
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lifetime_warning_recognizes_legacy_source_without_suppressing_recreated_sandbox() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        let legacy_minute = boundary / 60_000;
+        db.put_notification(
+            NotificationKind::ResourceAlert.as_str(),
+            &format!("remote:{}:lifetime:{legacy_minute}", t.key()),
+            "sprite reaches its maximum lifetime in 10m",
+            &t.worktree,
+        )
+        .unwrap();
+        db.add_remote_event(&t.key(), NOW, "lifetime", "{\"left_secs\":300}")
+            .unwrap();
+
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            1
+        );
+
+        t.created_ms = Some(t.created_ms.unwrap() + 120_000);
+        assert!(raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            2
+        );
     }
 
     #[test]

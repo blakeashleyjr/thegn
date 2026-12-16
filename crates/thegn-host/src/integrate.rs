@@ -3385,7 +3385,7 @@ fn attempt_land_admitted(
 mod enqueue_guard_tests {
     use super::*;
 
-    fn cands(pairs: &[(&str, &str)]) -> Candidates {
+    pub(super) fn cands(pairs: &[(&str, &str)]) -> Candidates {
         Candidates {
             branches: pairs
                 .iter()

@@ -97,6 +97,18 @@ day-of-month when paging on to a month long enough for it.
 - **WHEN** the user clicks the popup's padding columns at the same height
 - **THEN** the agenda selection and focus remain unchanged
 
+### Requirement: Month request fences are bounded
+
+Calendar month request tracking SHALL retain only a bounded set of recent
+request fences. A request payload MAY update the calendar only while its
+request remains the latest one for that month; evicting an older fence MUST
+make its payload stale rather than allow it to overwrite newer data.
+
+#### Scenario: The user visits many months
+
+- **WHEN** the user navigates through more months than the request-fence limit
+- **THEN** tracking remains bounded and the latest request remains current
+
 ### Requirement: World clocks are configurable and timezone-accurate
 
 thegn SHALL show a configurable list of world clocks, always including the
@@ -317,6 +329,13 @@ numbers, with BYDAY selecting weekdays and BYMONTH and BYMONTHDAY limiting the
 result; when BYMONTHDAY is present without BYDAY, all weekdays are considered
 before applying the month-day limit.
 
+Provider events with zoned endpoints whose references resolve to the same zone
+MUST be treated as sharing one wall-time frame, even when the zone spellings
+differ in case. Unknown explicit endpoint zones MUST still be rejected during
+admission, and otherwise valid recurring spans whose endpoints resolve to
+genuinely different zones MUST still be rejected as an incompatible recurrence
+shape.
+
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
 
@@ -326,6 +345,13 @@ no more than one with an end.
   across the transition
 - **THEN** every occurrence keeps the same local time, and their absolute
   instants differ by the transition
+
+#### Scenario: A command provider uses case-variant zone endpoints
+
+- **WHEN** a recurring provider event starts in `America/New_York` and ends in
+  `america/new_york`
+- **THEN** the event is admitted and every occurrence keeps its local wall-time
+  duration across daylight-saving transitions
 
 #### Scenario: A monthly rule on a day some months lack
 

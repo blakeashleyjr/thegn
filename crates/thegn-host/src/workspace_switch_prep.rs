@@ -1106,6 +1106,7 @@ mod tests {
                 "/r/new",
             )],
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         let route = route_created(
             request.clone(),
@@ -1166,6 +1167,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(
@@ -1227,6 +1229,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(

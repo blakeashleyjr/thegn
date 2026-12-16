@@ -14,7 +14,7 @@ pub(crate) struct ThreadSample {
     pub(crate) comm_len: u8,
     pub(crate) voluntary: Option<u64>,
     pub(crate) nonvoluntary: Option<u64>,
-    pub(crate) utime_ticks: Option<u64>,
+    pub(crate) cpu_ticks: Option<u64>,
     pub(crate) syscall: Option<i64>,
     pub(crate) arg0: Option<u64>,
     pub(crate) wchan: [u8; WCHAN_CAP],
@@ -31,7 +31,7 @@ impl Default for ThreadSample {
             comm_len: 0,
             voluntary: None,
             nonvoluntary: None,
-            utime_ticks: None,
+            cpu_ticks: None,
             syscall: None,
             arg0: None,
             wchan: [0; WCHAN_CAP],
@@ -105,11 +105,15 @@ pub(crate) fn parse_syscall(raw: &str) -> (Option<i64>, Option<u64>) {
     (syscall, arg0)
 }
 
-/// Parse field 14 (`utime`) from `/proc/<tid>/stat`.
+/// Parse fields 14 (`utime`) and 15 (`stime`) from `/proc/<tid>/stat` and
+/// return their sum: the thread's total CPU ticks, user plus system.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_stat_utime(stat: &str) -> Option<u64> {
+pub(crate) fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(11)?.parse().ok()
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
 }
 
 /// Fill `out` with at most `cap` samples from this process.
@@ -147,9 +151,9 @@ pub(crate) fn sample_self(out: &mut Vec<ThreadSample>, cap: usize) {
             sample.nonvoluntary = Some(nonvoluntary);
         }
         if read_task_file(&mut path, "stat", &mut text).is_ok()
-            && let Some(utime) = parse_stat_utime(&text)
+            && let Some(ticks) = parse_stat_cpu_ticks(&text)
         {
-            sample.utime_ticks = Some(utime);
+            sample.cpu_ticks = Some(ticks);
         }
         if read_task_file(&mut path, "syscall", &mut text).is_ok() {
             (sample.syscall, sample.arg0) = parse_syscall(&text);
@@ -225,7 +229,7 @@ fn syscall_arg0_is_fd(_number: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stat_utime, parse_status, parse_syscall};
+    use super::{parse_stat_cpu_ticks, parse_status, parse_syscall};
 
     #[cfg(target_os = "linux")]
     use super::{ThreadSample, sample_self};
@@ -251,10 +255,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_stat_utime_after_a_parenthesized_comm() {
+    fn parses_stat_user_plus_system_ticks_after_a_parenthesized_comm() {
         let stat = "42 (comm with ) paren) S 1 2 3 4 5 6 7 8 9 10 123 13 14";
-        assert_eq!(parse_stat_utime(stat), Some(123));
-        assert_eq!(parse_stat_utime("malformed"), None);
+        assert_eq!(parse_stat_cpu_ticks(stat), Some(136));
+        assert_eq!(parse_stat_cpu_ticks("malformed"), None);
+    }
+
+    #[test]
+    fn syscall_only_thread_reports_its_system_ticks() {
+        // utime 0, stime 250: a thread spinning in syscalls is not idle.
+        let stat = "7 (spin) R 1 2 3 4 5 6 7 8 9 10 0 250 0";
+        assert_eq!(parse_stat_cpu_ticks(stat), Some(250));
     }
 
     #[cfg(target_os = "linux")]

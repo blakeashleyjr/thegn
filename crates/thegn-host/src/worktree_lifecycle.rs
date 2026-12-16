@@ -79,6 +79,7 @@ pub fn take_completions() -> Vec<LifecycleCompletion> {
 pub struct AppliedCompletions {
     pub changed: bool,
     pub land_on: Option<String>,
+    pub orphaned_daemon_sessions: Vec<String>,
 }
 
 /// Apply worker outcomes on the compositor loop. No hook, git, or filesystem
@@ -87,11 +88,20 @@ pub struct AppliedCompletions {
 pub fn apply_completions(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
     group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> AppliedCompletions {
-    apply_completion_batch(take_completions(), session, panes, model, sb, Some(group_indexed_state))
+    apply_completion_batch(
+        take_completions(),
+        session,
+        panes,
+        workspace_pool,
+        model,
+        sb,
+        Some(group_indexed_state),
+    )
 }
 
 /// Apply a supplied batch of worker outcomes on the compositor loop. Keeping
@@ -101,12 +111,14 @@ fn apply_completion_batch(
     completions: Vec<LifecycleCompletion>,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
     mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> AppliedCompletions {
     let mut changed = false;
     let mut emptied_active: Option<String> = None;
+    let mut orphaned_daemon_sessions = Vec::new();
     let mut workspace_failures: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();
     // One landing for the whole batch, planned while the rows still show every
@@ -205,6 +217,11 @@ fn apply_completion_batch(
             } => {
                 let key = (repo_path.clone(), slug.clone());
                 if success {
+                    orphaned_daemon_sessions.extend(workspace_pool.retain_removed_workspace_paths(
+                        &slug,
+                        std::slice::from_ref(&path),
+                        panes,
+                    ));
                     if let Some(gi) = session.worktrees.iter().position(|g| g.path == path) {
                         let gone = session.worktrees[gi].path.clone();
                         // Focus lands when the workspace finishes
@@ -219,6 +236,12 @@ fn apply_completion_batch(
                             crate::drawer_state::request_worktree_eviction(Path::new(&gone));
                         }
                     }
+                    // The worker already forgot this path's registry row. When
+                    // a sibling fails the workspace (and its in-model rows) is
+                    // kept, so drop this row here or the sidebar's registry
+                    // union shows a ghost for a removed checkout.
+                    model.sidebar_db_worktrees.retain(|w| w.path != path);
+                    sb.note_deleted(&path);
                 } else {
                     workspace_failures
                         .entry(key)
@@ -279,7 +302,11 @@ fn apply_completion_batch(
         crate::run::refresh_tab_model(model, session, sb);
         landing.place_cursor(model, sb);
     }
-    AppliedCompletions { changed, land_on }
+    AppliedCompletions {
+        changed,
+        land_on,
+        orphaned_daemon_sessions,
+    }
 }
 
 #[cfg(test)]
@@ -290,7 +317,17 @@ fn apply_completions_from(
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
 ) -> bool {
-    apply_completion_batch(completions, session, panes, model, sb, None).changed
+    let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+    apply_completion_batch(
+        completions,
+        session,
+        panes,
+        &mut workspace_pool,
+        model,
+        sb,
+        None,
+    )
+    .changed
 }
 
 fn complete(completion: LifecycleCompletion, waker: Option<termwiz::terminal::TerminalWaker>) {
@@ -1387,29 +1424,29 @@ fn destroy_one_checked_with_loss(
         }
     } else if keep_files {
         let marker = worktree.join(".git");
-        let marker_removed = match std::fs::remove_file(&marker) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                thegn_core::msg::warn(&format!("could not detach kept worktree: {error}"));
-                false
+                let reason = format!("could not detach kept worktree: {error}");
+                // Keep this warning even when the status widget is hidden or
+                // clips the path. The cause also leads the status message.
+                thegn_core::msg::warn(&format!(
+                    "{reason} at {} ({})",
+                    worktree.display(),
+                    marker.display()
+                ));
+                return (false, format!("{reason} at {}", worktree.display()));
             }
-        };
-        if marker_removed {
-            match thegn_core::worktree::prune_registrations(repo_root) {
-                Ok(()) => true,
-                Err(why) => {
-                    return (
-                        false,
-                        format!(
-                            "could not detach kept worktree at {}: git worktree prune failed: {why}",
-                            worktree.display()
-                        ),
-                    );
-                }
+        }
+        match thegn_core::worktree::prune_registrations(repo_root) {
+            Ok(()) => true,
+            Err(why) => {
+                let reason =
+                    format!("could not detach kept worktree: git worktree prune failed: {why}");
+                thegn_core::msg::warn(&format!("{reason} at {}", worktree.display()));
+                return (false, format!("{reason} at {}", worktree.display()));
             }
-        } else {
-            false
         }
     } else {
         match thegn_core::worktree::remove_detailed(
@@ -1507,9 +1544,7 @@ fn sandbox_pull_guard(
     let (sandbox, identified) = match crate::provider_git::bound_offline(cfg, worktree) {
         Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), None)),
         Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => (sandbox, true),
-        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
-            ("of this worktree".into(), false)
-        }
+        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => ("of this worktree".into(), false),
         Err(error) if !accept_loss => {
             return Err(format!(
                 "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
@@ -3516,8 +3551,7 @@ mod tests {
         };
         let db = Db::open_memory().unwrap();
         db.set_active_tab("s-empty-layout", "app/gone", 1).unwrap();
-        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1)
-            .unwrap();
+        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
         note_worktree_removed(&path);
 
@@ -3808,6 +3842,44 @@ mod tests {
         assert!(!worktree.exists(), "the worktree folder must be gone");
         assert!(thegn_core::worktree::branch_exists(&root, "feature"));
         assert!(take_pane_stops(&worktree).is_empty());
+    }
+
+    #[test]
+    fn keep_files_delete_reports_why_the_worktree_could_not_be_detached() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        let _ = sleep.kill(); // best-effort: the program is not part of this test
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // best-effort: reap the killed sleep
+        // A `.git` marker the detach cannot unlink (a non-empty directory).
+        let marker = worktree.join(".git");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("keep"), "x").unwrap();
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            true,
+            false,
+            HookExecutionMode::Force,
+            None,
+        );
+
+        assert!(!success, "a failed detach must not report success");
+        assert!(
+            message.contains("could not detach kept worktree")
+                && message.contains("Is a directory"),
+            "the status must name the detach failure and its cause: {message}"
+        );
+        assert!(worktree.exists() && marker.join("keep").exists());
     }
 
     #[test]
@@ -4161,6 +4233,77 @@ mod tests {
     }
 
     #[test]
+    fn workspace_completion_prunes_only_successful_parked_paths() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        panes.insert_test_pane(40);
+        panes.insert_test_pane(41);
+        let mut removed = crate::session::WorktreeGroup::new(
+            "lib/removed",
+            crate::session::GroupKind::Home,
+            "/repo/removed",
+        );
+        removed.tabs[0].center = crate::center::CenterTree::Leaf(40);
+        let mut refused = crate::session::WorktreeGroup::new(
+            "lib/refused",
+            crate::session::GroupKind::Branch,
+            "/repo/refused",
+        );
+        refused.tabs[0].center = crate::center::CenterTree::Leaf(41);
+        let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+        workspace_pool.stash(
+            "repo".into(),
+            crate::workspace_pool::ResidentWorkspace {
+                worktrees: vec![removed, refused],
+                active: 0,
+            },
+            &mut panes,
+        );
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+
+        apply_completion_batch(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/removed".into(),
+                    success: true,
+                    message: String::new(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/refused".into(),
+                    success: false,
+                    message: "locked".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    failed_paths: vec!["/repo/refused".into()],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut workspace_pool,
+            &mut model,
+            &mut sb,
+            None,
+        );
+
+        let parked: Vec<_> = workspace_pool
+            .resident_groups()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(parked, ["lib/refused"]);
+        assert!(!panes.table.contains_key(&40));
+        assert!(panes.table.contains_key(&41));
+        assert!(model.status.contains("kept"));
+    }
+
+    #[test]
     fn delete_completion_drops_the_registry_ghost_even_when_the_group_was_already_reaped() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut panes = crate::panes::Panes::new(tx);
@@ -4195,6 +4338,7 @@ mod tests {
                 }],
                 &mut session,
                 &mut panes,
+                &mut crate::workspace_pool::WorkspacePool::default(),
                 &mut model,
                 &mut sb,
                 None,
@@ -4203,6 +4347,101 @@ mod tests {
         );
         assert!(model.sidebar_db_worktrees.is_empty());
         assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+    }
+
+    #[test]
+    fn partial_workspace_delete_drops_the_removed_worktrees_registry_ghost() {
+        let row = |path: &str, branch: &str| crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: branch.into(),
+            repo_path: "/tmp/repo".into(),
+            tab_name: format!("repo/{branch}"),
+            path: path.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+            folder_gone: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel {
+            sidebar_db_worktrees: vec![
+                row("/tmp/repo-feature", "feature"),
+                row("/tmp/repo-stuck", "stuck"),
+            ],
+            ..Default::default()
+        };
+        let mut sb = crate::run::SidebarState::default();
+
+        assert!(apply_completions_from(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-feature".into(),
+                    success: true,
+                    message: "removed".into(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-stuck".into(),
+                    success: false,
+                    message: "worktree is locked; run `git worktree unlock` first".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    failed_paths: vec![
+                        "/tmp/repo-stuck: worktree is locked; run `git worktree unlock` first"
+                            .into(),
+                    ],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut model,
+            &mut sb,
+        ));
+
+        assert!(session.worktrees.is_empty());
+        let kept: Vec<&str> = model
+            .sidebar_db_worktrees
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            ["/tmp/repo-stuck"],
+            "only the worktree that failed to delete keeps its row"
+        );
+        assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+        assert!(!sb.recently_deleted.contains_key("/tmp/repo-stuck"));
+        assert!(
+            model.status.contains("Workspace 'repo' kept"),
+            "{}",
+            model.status
+        );
+
+        // A delayed adoption worker can still return the registry snapshot it
+        // read before the successful removal. The completion tombstone must
+        // keep that row out while preserving the failed sibling.
+        let mut stale_registry_snapshot = vec![
+            row("/tmp/repo-feature", "feature"),
+            row("/tmp/repo-stuck", "stuck"),
+        ];
+        sb.filter_recently_deleted(&mut stale_registry_snapshot);
+        assert_eq!(
+            stale_registry_snapshot
+                .iter()
+                .map(|worktree| worktree.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/repo-stuck"]
+        );
     }
 
     #[test]
@@ -4227,6 +4466,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,
@@ -4259,6 +4499,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,
@@ -4288,6 +4529,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,

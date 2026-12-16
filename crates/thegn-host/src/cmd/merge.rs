@@ -170,7 +170,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             why,
         } => {
             let admin_why = if admin { why.as_deref() } else { None };
-            add_with(cfg, worktrees, all, false, admin_why)
+            add_with(cfg, worktrees, all, false, admin_why, false)
         }
         Action::Rm { target } => rm(cfg, target.get()),
         Action::Clear => clear(cfg),
@@ -335,11 +335,7 @@ fn parse_decisions(
             file.hunks
                 .iter()
                 .map(|hunk| format!("{}:{}", file.path, hunk.line))
-                .chain(
-                    file.inspection_error
-                        .is_some()
-                        .then(|| file.path.clone()),
-                )
+                .chain(file.inspection_error.is_some().then(|| file.path.clone()))
         })
         .collect();
     let mut decisions = std::collections::BTreeMap::new();
@@ -918,8 +914,13 @@ fn effective_remote_mode(
 
 /// `add`, with its human output suppressible so `drain --all --json` can enqueue
 /// without printing prose ahead of the single JSON document.
+#[cfg(test)]
 fn add_quiet(cfg: &Config, worktrees: Vec<String>, all: bool, quiet: bool) -> Result<()> {
-    add_with(cfg, worktrees, all, quiet, None)
+    add_with(cfg, worktrees, all, quiet, None, false)
+}
+
+fn add_for_drain(cfg: &Config, quiet: bool) -> Result<()> {
+    add_with(cfg, Vec::new(), true, quiet, None, true)
 }
 
 fn add_with(
@@ -928,6 +929,7 @@ fn add_with(
     all: bool,
     quiet: bool,
     admin_why: Option<&str>,
+    skip_legacy: bool,
 ) -> Result<()> {
     // route_to_host: a provisioned sprite (host control endpoint + token in its
     // env) sends the enqueue to the host's daemon so the host's queue owns the
@@ -970,6 +972,12 @@ fn add_with(
         let mut refused = 0usize;
         let mut refusal_details = Vec::new();
         for (branch, wt) in &cands.worktrees {
+            if skip_legacy
+                && db.list_merge_queue()?.iter().any(|row| row.worktree == *wt)
+                && db.merge_enqueue_identity(wt)?.is_none()
+            {
+                continue;
+            }
             match crate::merge_ops::enqueue_bound_local_with(&db, wt, branch, &target, admin_why) {
                 Ok(()) => {
                     crate::merge_lifecycle::apply(
@@ -1270,12 +1278,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // stream of prose with one JSON object somewhere in the middle.
     let mut add_refusal_warning = None;
     if all {
-        add_refusal_warning = match crate::merge_ops::drain_add_result(add_quiet(
-            cfg,
-            Vec::new(),
-            true,
-            json,
-        )) {
+        add_refusal_warning = match crate::merge_ops::drain_add_result(add_for_drain(cfg, json)) {
             Ok(warning) => warning,
             Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
         };
@@ -1386,7 +1389,9 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             let observed = if active_error {
                 match db.observe_merge_claim(&it.worktree) {
                     Ok(observed) => Some(observed),
-                    Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+                    Err(error) => {
+                        return Err(drain_checked(json, || Err(error), super::emit_json)?);
+                    }
                 }
             } else {
                 None
@@ -2021,10 +2026,14 @@ mod queue_error_tests {
         error: anyhow::Error,
     ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
         let mut docs = Vec::new();
-        let result = super::drain_checked(true, || Err(error), |doc| {
-            docs.push(doc.clone());
-            Ok(())
-        });
+        let result = super::drain_checked(
+            true,
+            || Err(error),
+            |doc| {
+                docs.push(doc.clone());
+                Ok(())
+            },
+        );
         (result, docs)
     }
 
@@ -2048,8 +2057,7 @@ mod queue_error_tests {
 
     #[test]
     fn outside_repository_refusal_emits_one_error_document_and_fails() {
-        let (result, docs) =
-            injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
+        let (result, docs) = injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
         assert!(result.is_err());
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
@@ -2065,7 +2073,9 @@ mod queue_error_tests {
         assert!(body.contains(
             "Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),"
         ));
-        assert!(body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);"));
+        assert!(
+            body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);")
+        );
     }
 
     #[test]

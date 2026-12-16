@@ -43,6 +43,9 @@ use crate::hydrate::RefreshKind;
 /// The grid shows leading and trailing days from the neighbouring months, so an
 /// event on Jan 31 has to be in February's answer.
 const GRID_SLACK_DAYS: u64 = 7;
+/// Keep request fences for recent/in-flight months without retaining every
+/// month the popup has visited for the process lifetime.
+const MAX_TRACKED_MONTH_REQUESTS: usize = 32;
 
 #[derive(Default)]
 struct CalendarRequests {
@@ -101,6 +104,12 @@ pub(crate) fn register_month_request(month: (i32, u32)) -> u64 {
         .expect("calendar request id overflow");
     let request = requests.next;
     requests.latest.insert(month, request);
+    while requests.latest.len() > MAX_TRACKED_MONTH_REQUESTS {
+        let Some(oldest) = requests.latest.values().min().copied() else {
+            break;
+        };
+        requests.latest.retain(|_, candidate| *candidate != oldest);
+    }
     // The global navigation fence is only read by workers. Release here pairs
     // with navigation_superseded's Acquire load.
     LATEST_NAVIGATION.store(request, Ordering::Release);

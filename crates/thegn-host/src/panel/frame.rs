@@ -1049,6 +1049,7 @@ pub fn section_rows(
     cols: usize,
     rows: usize,
 ) -> usize {
+    let header_len = header_rows(model, false, cols).len();
     // At Full width, and at Half for the commit/branch/stash homes, git-family
     // sections are rendered by the lazygit frame
     // (`gitfull::build_git_full`, see `build_panel`), NOT by
@@ -1074,13 +1075,13 @@ pub fn section_rows(
     if (ui.width == crate::layout::PanelWidth::Full || section == crate::panel::Section::Files)
         && let Some(count) = sections::list_len(
             section,
-            &section_ctx(model, ui, cols, rows.saturating_sub(1), 4),
+            &section_ctx(model, ui, cols, rows.saturating_sub(1), header_len),
         )
     {
         return count;
     }
     // Subtract 1 for the tab bar row in the row estimate.
-    let ctx = section_ctx(model, ui, cols, rows.saturating_sub(1), 4);
+    let ctx = section_ctx(model, ui, cols, rows.saturating_sub(1), header_len);
     sections::content(section, &ctx)
         .iter()
         .filter(|r| matches!(r.hit, Some(PanelHit::Row(_, _))))
@@ -1112,7 +1113,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage,
-            staged_new: false,
+            added_in_index: false,
             dir,
             name,
             path: path.into(),
@@ -1120,6 +1121,7 @@ mod tests {
             deleted: 2,
             count: thegn_svc::git::DiffCount::Exact(12),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
@@ -1397,12 +1399,14 @@ mod tests {
         let first = ChangeRow {
             added: u32::MAX,
             count: thegn_svc::git::DiffCount::Exact(u32::MAX),
+            added_in_index: false,
             incoming: true,
             ..change("src/large.rs", Stage::Unstaged)
         };
         let second = ChangeRow {
             added: 1,
             count: thegn_svc::git::DiffCount::Exact(1),
+            added_in_index: false,
             incoming: true,
             ..change("src/extra.rs", Stage::Unstaged)
         };
@@ -1758,6 +1762,59 @@ mod tests {
         assert!(rendered.contains("+"), "{rendered}");
         assert!(rendered.contains("more"), "{rendered}");
         assert!(frame.rows.len() <= 15);
+    }
+
+    #[test]
+    fn full_environment_cursor_can_advance_beyond_the_rendered_window() {
+        let model = model_with(PanelData {
+            environments: (0..12)
+                .map(|i| crate::env_ui::EnvSnapshot {
+                    name: format!("environment-{i}"),
+                    kind: "ssh".into(),
+                    placement: "ssh".into(),
+                    region: String::new(),
+                    size: String::new(),
+                    bound: false,
+                    token: None,
+                    unpulled: false,
+                    detail: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            tab: crate::panel::PanelTab::System,
+            open: Section::Environments,
+            cursor: 2,
+            row_mode: true,
+            order: vec![Section::Environments, Section::Hosts],
+            ..Default::default()
+        };
+        assert_eq!(header_rows(&model, false, 150).len(), 2);
+        let navigation_rows = section_rows(Section::Environments, &model, &ui, 150, 15);
+        assert_eq!(
+            navigation_rows,
+            model.panel.environments.len(),
+            "navigation count must allow advancing to environment rows below the viewport"
+        );
+        let next_cursor = ui.cursor + 1;
+        assert!(
+            next_cursor < navigation_rows,
+            "j can advance to the next environment"
+        );
+        let selected_ui = PanelUi {
+            cursor: next_cursor,
+            ..ui
+        };
+
+        let frame = build_panel(&model, &selected_ui, 150, 15, true);
+        let selected = frame
+            .rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Environments, 3)))
+            .expect("the newly selected environment row is rendered");
+        assert_eq!(selected.bg, Some(Tok::SelAccent));
     }
 
     #[test]

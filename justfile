@@ -1463,11 +1463,20 @@ demo-script *args:
 demo-postprocess *args:
     python3 test/demo/postprocess.py {{args}}
 
+# Opt-in: capture the hero clip in a clean room (muse, git, network for the OSS clone; see test/demo/README.md).
+demo-hero *args:
+    env -i PATH="$PATH" HOME="$HOME" THEGN_BIN="${THEGN_BIN:-}" bash -p test/demo/hero-capture.sh {{args}}
+
+# Render a hero capture to captioned MP4 + WebM + GIF (ffmpeg/ffprobe; agg for .cast input).
+demo-hero-render *args:
+    python3 test/demo/hero.py {{args}}
+
 # Hermetic: validate the demo steps file and driver WITHOUT launching thegn or muse.
 demo-script-check:
     python3 -B test/demo/check_demo.py --selftest
     python3 -B test/demo/check_demo.py
     python3 -B test/demo/postprocess.py --selftest
+    python3 -B test/demo/hero.py --selftest
 
 # Hermetic: validate the checked-in launch stills and social preview.
 demo-media-check:
@@ -1642,6 +1651,7 @@ test-nix-metadata:
 # binary (THE-3115); without THEGN_BIN it fell back to a `thegn` on PATH.
 test-remote-parity-selftest: build
     bash test/remote-parity-startup-test.sh
+    python3 -B test/remote_parity_driver_test.py
     THEGN_BIN="{{bin}}" test/remote-parity.sh --self-test
 
 test-remote-parity-tui:

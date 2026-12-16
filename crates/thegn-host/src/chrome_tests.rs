@@ -9,8 +9,8 @@ fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
     use thegn_core::store::ZoneStore;
 
     let temp = tempfile::tempdir().unwrap();
-    let db = thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db"))
-        .unwrap();
+    let db =
+        thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db")).unwrap();
     for index in 0..100 {
         db.create_zone(&format!("zone-{index:03}"), index).unwrap();
     }
@@ -18,7 +18,10 @@ fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
     let catalog = ZoneCatalog::read(&db);
     assert_eq!(catalog.names.len(), 100);
     let menu = crate::zone_ui::pick_menu(&catalog, None);
-    assert_eq!(menu.items().last().unwrap().label, "+80 more: thegn zone assign");
+    assert_eq!(
+        menu.items().last().unwrap().label,
+        "+80 more: thegn zone assign"
+    );
 }
 
 #[test]
@@ -3039,7 +3042,9 @@ fn issue_badge_reserves_its_sanitized_width_before_tab_hits() {
     let mut surface = Surface::new(80, 1);
     draw_center_tabs(&mut surface, strip, &model);
     let row: Vec<char> = surface.screen_chars_to_string().chars().collect();
-    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12".chars().collect();
+    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12"
+        .chars()
+        .collect();
     let badge_start = row
         .windows(badge.len())
         .position(|cells| cells == badge.as_slice())
@@ -7296,10 +7301,8 @@ fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
         Some("owner/repo")
     );
     assert_eq!(
-        forge_repo_from_url(
-            "https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7"
-        )
-        .as_deref(),
+        forge_repo_from_url("https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7")
+            .as_deref(),
         Some("group/sub/pull/42/repo")
     );
     assert_eq!(

@@ -1012,11 +1012,19 @@ default_config_thegn() {
   env XDG_CONFIG_HOME="$DEFAULT_CONFIG" XDG_STATE_HOME="$DEFAULT_STATE" "$@"
 }
 git -C "$R" worktree add -qb smoke-default-merge "$DEFAULT_WT" main
+sqlite3 "$DEFAULT_STATE/thegn/thegn.db" \
+  "INSERT INTO worktrees(worktree,repo_path,branch,location) VALUES('$DEFAULT_WT','$R','smoke-default-merge','local')"
 echo default >"$DEFAULT_WT/default-merge.txt"
 git -C "$DEFAULT_WT" add default-merge.txt
 git -C "$DEFAULT_WT" commit -q -m "smoke default merge"
 check "default-config merge add queues without a config file" \
   "default_config_thegn \"\$SZ\" merge add '$DEFAULT_WT' | grep -q 'queued'"
+# A plain Git linked checkout is not enough to prove the registry's repository
+# and routing facts. An unregistered checkout is refused before a queue row is written.
+DEFAULT_UNREGISTERED_WT="$TMP/default-unregistered-merge-wt"
+git -C "$R" worktree add -qb smoke-default-unregistered-merge "$DEFAULT_UNREGISTERED_WT" main
+check "default-config merge add refuses an unregistered worktree" \
+  "! default_config_thegn \"\$SZ\" merge add '$DEFAULT_UNREGISTERED_WT' >/dev/null 2>&1 && [[ \$(sqlite3 \"$DEFAULT_STATE/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE worktree='$DEFAULT_UNREGISTERED_WT'\") -eq 0 ]]"
 # Queue admission succeeds, then integration must fail closed without a gate
 # command or a matching trusted attestation, leaving the target untouched.
 set +e

@@ -329,6 +329,29 @@ clipping cells. Sprites cost output SHALL label a configured, valid
 `[placement.price]` rate as priced even while recent usage is pending and the
 per-sprite USD value is unavailable.
 
+### Requirement: Metered provider usage gates capped creates
+
+Before reserving local capacity or sending a create request, Sprites and
+Vercel create admission SHALL include their available metered usage when
+checking a configured `[placement.fleet_budget.<provider>] max_hourly` ceiling.
+An unavailable, incomplete, or explicitly unreported usage result SHALL remain
+unknown and SHALL refuse a new create while that ceiling is enabled; it SHALL
+NOT be treated as zero spend. The refusal SHALL name the configured ceiling.
+
+#### Scenario: Reported usage over the ceiling blocks a new environment
+
+- **WHEN** provider usage is reported above its configured `max_hourly` and
+  local instance capacity remains
+- **THEN** create is refused before a ledger intent or provider request is
+  made, and the error names the ceiling
+
+#### Scenario: Unreported usage remains unknown
+
+- **WHEN** the provider returns an explicitly unreported usage fixture while
+  a usage ceiling is configured
+- **THEN** admission refuses because usage cannot be verified rather than
+  admitting the create as zero spend
+
 #### Scenario: Warm Sprites sandbox has a usage-based cost
 
 - **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
@@ -436,6 +459,17 @@ toward that admission limit, matching Vercel's billing policy.
 - **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
   configured `max_hourly`
 - **THEN** a new sandbox is refused by the fleet budget
+
+### Requirement: Partial fleet reads do not imply an idle fleet
+
+The fleet badge SHALL keep its active polling cadence after a read that reports
+unreadable environments. Only a complete read with no running rows MAY use the
+long idle cadence.
+
+#### Scenario: A provider read fails while the fleet may still be running
+
+- **WHEN** the fleet snapshot contains unreadable environments and no rows
+- **THEN** the next fleet poll remains on the active cadence
 
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
@@ -584,6 +618,11 @@ underflows to zero is rejected. The CLI SHALL reject simultaneous `--kill` and
 `--unkill` flags so one invocation cannot both enable and release the
 kill-switch.
 
+A zone's `budget.limit_compute_cost` is optional. When present, it MUST be a
+finite, non-negative amount in USD; zero means uncapped. Config validation and
+checked host config admission MUST reject negative or non-finite values and
+name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
@@ -610,6 +649,12 @@ kill-switch.
   `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
   or a configured provider
 - **THEN** the command fails without writing a cap, unless `--force` is given
+
+#### Scenario: Invalid zone compute caps are refused during config admission
+
+- **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
+- **THEN** config validation and checked host config admission reject it with
+  `zone.<name>.budget.limit_compute_cost` in the diagnostic
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 

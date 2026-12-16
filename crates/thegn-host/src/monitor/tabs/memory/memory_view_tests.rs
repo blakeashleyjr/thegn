@@ -358,6 +358,7 @@ fn board_snapshots_cover_size_and_capability_matrix() {
                         Some(1024 + u64::from(sample % 20) * 128);
                     frame.parts.cgroup_slice.sample.mem_max =
                         Some(thegn_metrics::collect::model::cgroup::Limit::Value(8192));
+                    frame.sampled.insert(CollectorId::CgroupSlice);
                     model.absorb_frame(&frame);
                 }
                 let mut telemetry = TelemetryHistory::default();
@@ -501,6 +502,7 @@ fn slice_limit_history_stays_bounded_after_warmup() {
         frame.parts.cgroup_slice.sample.mem_current = Some(1024 + u64::from(sample % 37) * 64);
         frame.parts.cgroup_slice.sample.mem_max =
             Some(thegn_metrics::collect::model::cgroup::Limit::Value(8192));
+        frame.sampled.insert(CollectorId::CgroupSlice);
         model.absorb_frame(&frame);
     }
     assert_eq!(model.limit_history.len, 120);
@@ -508,6 +510,28 @@ fn slice_limit_history_stays_bounded_after_warmup() {
     assert_eq!(model.scan_history.len, 120);
     assert_eq!(model.refault_history.len, 120);
     assert_eq!(model.psi_history.len, 120);
+}
+
+#[test]
+fn psi_and_slice_histories_advance_only_when_their_collectors_are_sampled() {
+    let mut model = MemoryModel::default();
+    for tick in 0_u32..10 {
+        let mut frame = fixture(true);
+        frame.sampled = Default::default();
+        if tick.is_multiple_of(2) {
+            frame.sampled.insert(CollectorId::Psi);
+        }
+        if tick.is_multiple_of(5) {
+            frame.sampled.insert(CollectorId::CgroupSlice);
+        }
+        frame.parts.cgroup_slice.sample.mem_current = Some(4096);
+        frame.parts.cgroup_slice.sample.mem_max =
+            Some(thegn_metrics::collect::model::cgroup::Limit::Value(8192));
+        model.absorb_frame(&frame);
+    }
+
+    assert_eq!(model.psi_history.len, 5);
+    assert_eq!(model.limit_history.len, 2);
 }
 
 #[test]

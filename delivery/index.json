@@ -2835,6 +2835,22 @@
       "summary": "THE-2486 owns direct Iroh control pairing; all proposal tasks remain unchecked, so delivery and protocol acceptance stay active."
     },
     {
+      "change": "pairing-device-columns",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3141",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3142",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "THE-3141 at d5508b40bc is the shared storage prerequisite, canonically integrated in trial schema v131; pair-list work remains separate and remote verification remains open."
+    },
+    {
       "change": "pane-memory-watch",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3150,6 +3166,18 @@
         }
       ],
       "summary": "Reconcile reverse-tunnel ports and limits across worktree switches and cancel stalled host writers; central regression and merge gates remain open."
+    },
+    {
+      "change": "record-clean-room-hero-demo-media",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2635",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Hardened capture inputs and scripted the synthetic core loop; recorded media, cue alignment, and supported-host review remain open."
     },
     {
       "change": "recover-sprites-across-instances",

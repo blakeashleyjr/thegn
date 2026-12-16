@@ -146,7 +146,13 @@ fn container_home(probe: Result<(bool, String, String), String>) -> Result<Strin
         return Err(format!("container HOME probe failed: {last_stderr}"));
     }
     let home = out.strip_suffix('\n').unwrap_or(&out).to_string();
-    let normalized = home == "/"
+    let is_root = home == "/";
+    let home = if !is_root {
+        home.strip_suffix('/').unwrap_or(&home).to_string()
+    } else {
+        home
+    };
+    let normalized = is_root
         || (home.starts_with('/')
             && !home.chars().any(char::is_control)
             && home
@@ -2505,7 +2511,9 @@ mod tests {
             ("/", "/"),
             ("/home/a b", "/home/a b"),
             ("/home/x;$(y)", "/home/x;$(y)"),
+            ("/home/x/", "/home/x"),
             ("/home/thegn\n", "/home/thegn"),
+            ("/home/thegn/", "/home/thegn"),
         ] {
             assert_eq!(
                 container_home(Ok((true, raw.to_string(), String::new()))).unwrap(),
@@ -2516,7 +2524,8 @@ mod tests {
             "",
             "relative",
             "/home//x",
-            "/home/x/",
+            "/home/x//",
+            "//",
             "/home/./x",
             "/home/../etc",
             "/home/x\ty",

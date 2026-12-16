@@ -61,10 +61,12 @@ byte-identical.
 
 ## Structural rewrites
 
-`Alt-s` switches to AST-pattern search via the `ast-grep` seam. ast-grep only
-**computes** matches and replacement text (argv-only, JSON) — every write still
-goes through thegn's guarded path. When the binary is absent the structural mode
-says so and literal/regex search is unaffected (`thegn doctor` shows the probe).
+`Alt-s` selects AST mode. The overlay currently hands structural searches off to
+the CLI; run `thegn search --structural` with the pattern and language options
+shown by `thegn search --help`. ast-grep only **computes** matches and
+replacement text (argv-only, JSON) — every write still goes through thegn's
+guarded path. When the binary is absent the structural mode says so and
+literal/regex search is unaffected (`thegn doctor` shows the probe).
 
 ## Headless (`thegn search`)
 

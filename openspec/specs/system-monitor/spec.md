@@ -788,6 +788,32 @@ source; disk maps Warming and Denied readings to its state marks.
 - **THEN** it renders its unavailable mark or gap
 - **AND** it does not display zero for that missing value
 
+### Requirement: Battery power estimates follow current readings
+
+The power monitor SHALL reset ETA smoothing when effective battery power
+changes between charging and discharging. It SHALL omit the ETA when the current
+frame has no battery power reading. A no-history charge footer SHALL only use a
+body row that is not occupied by battery draw or adapter details.
+
+#### Scenario: Battery power reverses direction
+
+- **WHEN** the battery changes from charging to discharging or from discharging
+  to charging
+- **THEN** the ETA uses a fresh smoothed power value in the new direction
+
+#### Scenario: Battery power reading disappears
+
+- **WHEN** the current frame has no battery power or current reading
+- **THEN** the ETA value renders as unavailable until a current power reading
+  is available
+
+#### Scenario: Battery panel has no free footer row
+
+- **WHEN** the no-history charge footer would overlap battery draw or an adapter
+  row
+- **THEN** the footer is omitted and the battery or adapter detail remains
+  visible
+
 ### Requirement: The deep monitor sampler exists only while the monitor is open
 
 The deep `MonitorSampler` MUST own no thread, file descriptor, or timer while
@@ -881,6 +907,19 @@ across restarts.
 - **WHEN** a sample is pushed into a series
 - **THEN** the push allocates no memory
 - **AND** a process restart begins with no persisted monitor history
+
+#### Scenario: Collector histories advance at their sampling cadence
+
+- **WHEN** a published frame retains parts from collectors that were not sampled
+- **THEN** memory PSI and cgroup-slice histories advance only when their
+  respective collectors appear in the frame's sampled set
+- **AND** retained values do not create duplicate history samples
+
+#### Scenario: Interface spark scale excludes vanished links
+
+- **WHEN** the Interfaces panel scales its sparklines
+- **THEN** its peak uses only histories for live interface slots
+- **AND** retained samples from vanished interfaces do not reduce live sparkline height
 
 ### Requirement: A Spark plot covers the interval it is labelled with
 

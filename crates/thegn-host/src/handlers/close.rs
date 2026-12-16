@@ -8,6 +8,21 @@
 
 use crate::run::{SidebarState, persist_session_layout_cached, refresh_tab_model};
 
+fn close_target(session: &crate::session::Session) -> Option<(String, String, usize, usize, bool)> {
+    let gi = session
+        .active
+        .min(session.worktrees.len().saturating_sub(1));
+    session.worktrees.get(gi).map(|group| {
+        (
+            group.name.clone(),
+            group.path.clone(),
+            gi,
+            group.active_tab.min(group.tabs.len().saturating_sub(1)),
+            group.kind == crate::session::GroupKind::Terminal,
+        )
+    })
+}
+
 /// The loop-scope state the close helpers touch, borrowed for the call.
 pub(crate) struct CloseCtx<'a> {
     pub session: &'a mut crate::session::Session,
@@ -91,19 +106,7 @@ pub(crate) fn close_tab(
     // `close_active_tab` resolves the group through `active_group_mut`, which
     // clamps a stale `active` to the last group — resolve the same index here so
     // the re-key names the group that actually loses a tab.
-    let gi = cx
-        .session
-        .active
-        .min(cx.session.worktrees.len().saturating_sub(1));
-    let target = cx.session.worktrees.get(gi).map(|g| {
-        (
-            g.name.clone(),
-            g.path.clone(),
-            gi,
-            g.active_tab,
-            g.kind == crate::session::GroupKind::Terminal,
-        )
-    });
+    let target = close_target(cx.session);
     let mut session_end_error = None;
     match cx.session.close_active_tab() {
         crate::session::CloseResult::Tab(tab) => {
@@ -164,5 +167,75 @@ pub(crate) fn close_smart(
         false
     } else {
         close_tab(cx, tab_state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_target_uses_the_removed_tab_index_for_state_cleanup() {
+        let mut group = crate::session::WorktreeGroup::new(
+            "app/home",
+            crate::session::GroupKind::Home,
+            "/tmp/app",
+        );
+        group.tabs.push(crate::session::Tab::new("2"));
+        group.tabs.push(crate::session::Tab::new("3"));
+        group.active_tab = 7;
+        let mut session = crate::session::Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![group],
+            active: 0,
+        };
+        let (_, _, gi, closed, _) = close_target(&session).unwrap();
+        assert_eq!(closed, 2);
+        assert!(matches!(
+            session.close_active_tab(),
+            crate::session::CloseResult::Tab(_)
+        ));
+
+        let mut loading_remote = std::collections::HashMap::from([
+            (("app/home".to_string(), 0), false),
+            (("app/home".to_string(), 1), true),
+            (("app/home".to_string(), 2), true),
+        ]);
+        let mut loading_retired = std::collections::HashSet::new();
+        let mut materialize_inflight = std::collections::HashSet::new();
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_inflight = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut creating_tabs = std::collections::HashSet::new();
+        let mut respawn_crash_count = std::collections::HashMap::new();
+        let mut shell_watchdog_fired = std::collections::HashSet::new();
+        let mut shell_watchdog_extended = std::collections::HashSet::new();
+        let mut loading_state = crate::loading::track::LoadingTracker::default();
+        crate::handlers::tab_keys::TabScopedState {
+            loading_state: &mut loading_state,
+            loading_remote: &mut loading_remote,
+            loading_retired: &mut loading_retired,
+            materialize_inflight: &mut materialize_inflight,
+            materialize_failed: &mut materialize_failed,
+            prewarm_inflight: &mut prewarm_inflight,
+            prewarm_failed: &mut prewarm_failed,
+            halt_dismissed: &mut halt_dismissed,
+            creating_tabs: &mut creating_tabs,
+            respawn_crash_count: &mut respawn_crash_count,
+            shell_watchdog_fired: &mut shell_watchdog_fired,
+            shell_watchdog_extended: &mut shell_watchdog_extended,
+        }
+        .on_tab_closed("app/home", gi, closed);
+
+        assert_eq!(
+            loading_remote.get(&("app/home".to_string(), 0)),
+            Some(&false)
+        );
+        assert_eq!(
+            loading_remote.get(&("app/home".to_string(), 1)),
+            Some(&true)
+        );
+        assert_eq!(loading_remote.len(), 2, "closed tab state is removed");
     }
 }

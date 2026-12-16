@@ -62,6 +62,20 @@ temperature reading SHALL display `n/a` for temperature.
   unknown value
 - **THEN** Doctor SHALL display `n/a` for that drive's temperature
 
+### Requirement: Vercel unpulled results count only marker files
+
+Doctor SHALL count only regular files with valid sandbox names in the Vercel
+unpulled marker directory. The Environments panel SHALL treat a sandbox as
+marked only when its entry is a regular file; directories and symlinks are not
+markers.
+
+#### Scenario: The marker directory contains stray entries
+
+- **WHEN** the marker directory contains a validly named directory, a symlink,
+  or an invalidly named file alongside a valid marker file
+- **THEN** Doctor SHALL count only the valid marker file and the Environments
+  panel SHALL show only that sandbox as unpulled
+
 ### Requirement: Doctor flags path settings with control characters
 
 Doctor SHALL flag configured filesystem path settings containing control

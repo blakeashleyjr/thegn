@@ -775,7 +775,6 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::AutomationsList
         | Verb::AutomationsTest
         | Verb::SkillsList
-        | Verb::PreviewFetch
         // Model-proxy status/stats are read-only introspection.
         | Verb::ModelProxyStatus
         | Verb::ModelProxyStats
@@ -857,7 +856,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         Verb::MergeAdd | Verb::MergeDrain => Scope::MergeAdd,
         // Executing configured commands is a strictly bigger power than focusing
         // a workspace — its own exec-level scope, never `open`'s / `write`'s.
-        Verb::LaunchPreset | Verb::ToolsRun => Scope::Exec,
+        // Fetching daemon-host loopback URLs can expose services outside the
+        // caller's read-only view, so it requires the explicit exec grant.
+        Verb::LaunchPreset | Verb::ToolsRun | Verb::PreviewFetch => Scope::Exec,
         Verb::IssuePairing
         | Verb::WorktreeSandboxProfileSet
         | Verb::ListPairings
@@ -1308,7 +1309,6 @@ mod tests {
             AutomationsList,
             AutomationsTest,
             SkillsList,
-            PreviewFetch,
             ModelProxyStatus,
             ModelProxyStats,
             AutopilotStatus,
@@ -1381,7 +1381,7 @@ mod tests {
             WorkersCollect,
         ];
         let merge_add = [MergeAdd, MergeDrain];
-        let exec = [LaunchPreset, ToolsRun];
+        let exec = [LaunchPreset, ToolsRun, PreviewFetch];
         let admin = [
             MigrateSession,
             IssuePairing,

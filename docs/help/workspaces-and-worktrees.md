@@ -108,7 +108,9 @@ removed when cloning ends.
 A clone keeps the destination's parent directory open while it runs and
 promotes the staged clone relative to that directory without replacing an
 existing destination. If the parent is replaced during the clone, promotion
-is refused and the staging directory is left for the startup sweep. A
+is refused and thegn attempts to remove the staging directory through the
+original parent directory it still holds open. A failed removal is logged
+and can leave the staging directory behind. A
 configured workspace directory that is itself a symlink still works; thegn
 resolves it first. The parent directory must be owned by you.
 
@@ -220,9 +222,15 @@ aliases; their chords do not change.
 ## Closing and deleting
 
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
-- `Alt-X` removes the worktree and its tab; **the branch is kept**.
-- Deleting from disk is always an explicit second step in the [[sidebar]]
-  delete menu — nothing destructive rides on a single keystroke.
+- `Alt-X` removes the targeted worktree and its tab; **the branch is kept**.
+  When the sidebar has focus and its cursor is on a live tab, that tab is the
+  target; otherwise Alt-X targets the active tab. For a clean worktree, the
+  `confirm_delete` setting controls whether Alt-X asks for confirmation. A
+  dirty worktree always gets a warning confirmation. The Lead terminal cannot
+  be closed when Alt-X targets it.
+- The sidebar `d` delete chooser offers separate close and delete choices.
+  Alt-X uses its own confirmation flow, which follows `confirm_delete` for a
+  clean worktree.
 
 Deleting from disk stops the worktree's programs first. After the
 `pre_destroy` hook passes, thegn stops every pane in the worktree, including
@@ -231,6 +239,10 @@ signal, then a kill after a short grace period. On Linux, thegn then waits up
 to 5 seconds for any other process using the folder to exit. Only then is the
 folder deleted. If another process is still there, the delete goes ahead and
 the status line names its pid.
+
+Choosing “keep files” removes the worktree's `.git` marker and prunes its Git
+registration. If detaching fails, the worktree stays registered and the status
+line and warning include the operating system's error.
 
 The repository's main checkout and a worktree locked with `git worktree lock`
 are refused before anything is stopped or closed. The status line gives the

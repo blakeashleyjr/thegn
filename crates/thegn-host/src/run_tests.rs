@@ -710,29 +710,139 @@ fn issue_branch_tail_prefers_hint_then_slugifies() {
 
 #[test]
 fn test_cache_load_fence_rejects_old_switches_and_preserves_pending_sync() {
+    use super::run_test_cache::TestCacheLoadResult::Loaded;
+
     let mut fence = super::run_test_cache::TestCacheLoad::default();
     let mut ui = crate::panel::PanelUi::default();
 
     let a_first = fence.begin_switch("/wt/a");
     let b = fence.begin_switch("/wt/b");
-    assert!(!fence.accept("/wt/a", a_first, "/wt/b", &mut ui, None));
-    assert!(fence.accept("/wt/b", b, "/wt/b", &mut ui, None));
+    assert!(!fence.accept("/wt/a", a_first, "/wt/b", &mut ui, Loaded(None)));
+    assert!(fence.accept("/wt/b", b, "/wt/b", &mut ui, Loaded(None)));
 
     let a_old = fence.begin_switch("/wt/a");
     let b_again = fence.begin_switch("/wt/b");
     let a_last = fence.begin_switch("/wt/a");
-    assert!(!fence.accept("/wt/a", a_old, "/wt/a", &mut ui, None));
-    assert!(!fence.accept("/wt/b", b_again, "/wt/a", &mut ui, None));
-    assert!(fence.accept("/wt/a", a_last, "/wt/a", &mut ui, None));
+    assert!(!fence.accept("/wt/a", a_old, "/wt/a", &mut ui, Loaded(None)));
+    assert!(!fence.accept("/wt/b", b_again, "/wt/a", &mut ui, Loaded(None)));
+    assert!(fence.accept("/wt/a", a_last, "/wt/a", &mut ui, Loaded(None)));
 
     let late = fence.begin_switch("/wt/a");
-    assert!(!fence.begin_sync("/wt/a"));
-    assert!(fence.accept("/wt/a", late, "/wt/a", &mut ui, None));
-    assert!(!fence.begin_sync("/wt/a"));
+    assert!(!fence.begin_sync("/wt/a", true));
+    assert!(fence.accept("/wt/a", late, "/wt/a", &mut ui, Loaded(None)));
+    assert!(!fence.begin_sync("/wt/a", true));
+}
+
+#[test]
+fn dropped_test_cache_load_is_retried_by_the_next_sync() {
+    use super::run_test_cache::TestCacheLoadResult;
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+
+    let dropped = fence.begin_switch("/wt/a");
+    assert!(fence.accept(
+        "/wt/a",
+        dropped,
+        "/wt/a",
+        &mut ui,
+        TestCacheLoadResult::Dropped
+    ));
+    assert!(!fence.is_pending("/wt/a"), "a dropped load stops deferring");
+    assert!(
+        fence.begin_sync("/wt/a", true),
+        "Tests entry retries the dropped load"
+    );
+
+    let retry = fence.begin_switch("/wt/a");
+    assert!(fence.accept(
+        "/wt/a",
+        retry,
+        "/wt/a",
+        &mut ui,
+        TestCacheLoadResult::Loaded(None)
+    ));
+    assert!(
+        !fence.begin_sync("/wt/a", true),
+        "a completed load is not re-read"
+    );
+}
+
+#[test]
+fn explicit_test_actions_do_not_retry_a_dropped_cache_read() {
+    use super::run_test_cache::TestCacheLoadResult::Dropped;
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    ui.tests.task = Some(crate::panel::TestTask::new(
+        "tests",
+        "cargo test",
+        "cargo-test",
+    ));
+
+    for _ in 0..2 {
+        let dropped = fence.begin_switch("/wt/a");
+        assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+        assert!(!fence.begin_sync("/wt/a", false));
+        assert!(!fence.is_pending("/wt/a"));
+        assert!(
+            ui.tests.task.is_some(),
+            "known task remains available to run"
+        );
+    }
+}
+
+#[test]
+fn cache_retry_preserves_discovery_applied_after_a_dropped_read() {
+    use super::run_test_cache::TestCacheLoadResult::{Dropped, Loaded};
+    use crate::testkit::model::{TestNode, TestNodeKind, TestState};
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    let dropped = fence.begin_switch("/wt/a");
+    assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+
+    let live = TestNode {
+        id: "live::case".into(),
+        label: "live case".into(),
+        depth: 0,
+        kind: TestNodeKind::Test,
+        state: TestState::Unknown,
+        location: None,
+        message: None,
+        placeholder: false,
+    };
+    ui.tests.merge_discovered(std::slice::from_ref(&live));
+    fence.mark_live_update("/wt/a");
+    assert!(fence.begin_sync("/wt/a", true));
+    let retry = fence.begin_switch("/wt/a");
+    let stale = crate::panel::TestCache {
+        nodes: vec![TestNode {
+            id: "stale::case".into(),
+            label: "stale case".into(),
+            depth: 0,
+            kind: TestNodeKind::Test,
+            state: TestState::Pass,
+            location: None,
+            message: None,
+            placeholder: false,
+        }],
+        ..Default::default()
+    };
+    assert!(fence.accept(
+        "/wt/a",
+        retry,
+        "/wt/a",
+        &mut ui,
+        Loaded(Some(Box::new(stale)))
+    ));
+    assert!(ui.tests.nodes.iter().any(|node| node.id == "live::case"));
+    assert!(!ui.tests.nodes.iter().any(|node| node.id == "stale::case"));
 }
 
 #[test]
 fn test_run_waits_for_pending_cache_then_overwrites_cached_status() {
+    use super::run_test_cache::TestCacheLoadResult::Loaded;
     use crate::testkit::model::{TestNode, TestNodeKind, TestRunRec, TestState};
 
     let mut fence = super::run_test_cache::TestCacheLoad::default();
@@ -775,7 +885,13 @@ fn test_run_waits_for_pending_cache_then_overwrites_cached_status() {
     assert!(ui.tests.nodes.is_empty());
     assert_eq!(deferred.len(), 1);
 
-    assert!(fence.accept("/wt/a", seq, "/wt/a", &mut ui, Some(cached)));
+    assert!(fence.accept(
+        "/wt/a",
+        seq,
+        "/wt/a",
+        &mut ui,
+        Loaded(Some(Box::new(cached)))
+    ));
     for result in deferred {
         ui.tests.merge_results(&[result]);
     }
@@ -2241,6 +2357,28 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
     let mut sb = focused_state(&mut model, &session);
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+    crate::layout::set_window_cols(160);
+    let first_narrow = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(first_narrow, SidebarOutcome::Relayout));
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped resting width"
+    );
+    sb.width = Some(150);
+    let first_narrow_after_resize = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(
+        first_narrow_after_resize,
+        SidebarOutcome::Relayout
+    ));
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped stored width after a resize"
+    );
+    crate::layout::set_sidebar_width_cfg(None, None);
+    crate::layout::set_window_cols(0);
     // Narrow past the minimum: clamps at SIDEBAR_MIN_WIDTH.
     for _ in 0..20 {
         let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
@@ -2345,7 +2483,19 @@ fn configured_sidebar_width_and_wide_ratio_drive_effective_cols() {
 }
 
 #[test]
+fn configured_resting_sidebar_width_is_capped_at_half_the_window() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+
+    let sb = SidebarState::default();
+    assert_eq!(sb.effective_cols(160), 80);
+
+    crate::layout::set_sidebar_width_cfg(None, None);
+}
+
+#[test]
 fn effective_cols_per_sidebar_mode() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::layout::{RAIL_COLS, SIDEBAR_COLS, SidebarMode};
     let mut sb = SidebarState::default();
     // Full (default): the layout default width.
@@ -2798,7 +2948,11 @@ fn palette_worktree_switch_persists_active_tab_for_target_workspace() {
         &thegn_core::config::Config::default(),
     )
     .unwrap();
-    session.apply_workspace_switch("/tmp/repo-b", prepared);
+    session.apply_workspace_switch(
+        "/tmp/repo-b",
+        prepared,
+        &thegn_core::config::Config::default(),
+    );
     assert!(session.land_on_group("repo-b/feature-x"));
 
     assert_eq!(session.id, "/tmp/repo-b");
@@ -5361,4 +5515,189 @@ fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
         body_ran = true;
     }
     assert!(body_ran && off.is_none());
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
+fn custom_shell_action_never_writes_to_the_host_terminal() {
+    // `output()` captures stdout/stderr only when they were left at their
+    // default; a detached action must have them pinned to /dev/null, otherwise
+    // it inherits (and paints over) the TUI's raw-mode controlling terminal.
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd = custom_shell_action_command_with_shell(shell, "echo out; echo err >&2", None);
+    let output = cmd.output().expect("run the custom action shell");
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "stdout leaked: {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr leaked: {:?}",
+        output.stderr
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
+fn custom_shell_action_runs_in_the_active_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd =
+        custom_shell_action_command_with_shell(shell, "touch ran", Some(dir.path().to_path_buf()));
+    assert!(cmd.status().expect("run the custom action shell").success());
+    assert!(marker.exists());
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached child stdin"
+)]
+fn custom_shell_action_detaches_stdin_from_the_parent() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_DETACH_MARKER") {
+        let path = PathBuf::from(marker);
+        let script = format!("cat > {}", test_shell_quote(&path.display().to_string()));
+        let mut cmd = custom_shell_action_command_with_shell(shell, &script, None);
+        assert!(cmd.status().expect("run detached action").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("custom_shell_action_detaches_stdin_from_the_parent")
+        .env("THEGN_TEST_DETACH_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    assert!(
+        child
+            .wait()
+            .expect("wait for nested test process")
+            .success()
+    );
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached profile stdin"
+)]
+fn profile_window_launch_detaches_stdio() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_PROFILE_MARKER") {
+        let script = format!(
+            "cat > {}; printf PROFILE_STDOUT_SENTINEL; printf PROFILE_STDERR_SENTINEL >&2",
+            test_shell_quote(&PathBuf::from(marker).display().to_string())
+        );
+        let argv = vec![shell.to_string(), "-c".into(), script];
+        let profile = thegn_core::profile::active();
+        let mut cmd = profile_window_command(&argv, &profile);
+        assert!(cmd.status().expect("run detached profile launch").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("profile_window_launch_detaches_stdio")
+        .env("THEGN_TEST_PROFILE_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    let output = child
+        .wait_with_output()
+        .expect("wait for nested test process");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("PROFILE_STDOUT_SENTINEL"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PROFILE_STDERR_SENTINEL"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+fn container_logs_argv_keeps_free_form_oci_host_as_one_argument() {
+    let cfg = thegn_core::config::SandboxConfig {
+        oci_host: "ssh://core@build-host-1/run/podman.sock?secure=true&x=1".into(),
+        ..Default::default()
+    };
+    let argv = container_logs_argv(&cfg, thegn_core::sandbox::Backend::Podman, "thegn-wt");
+    assert_eq!(argv[0], "podman");
+    assert_eq!(argv[1], "--url");
+    assert_eq!(
+        argv[2],
+        "ssh://core@build-host-1/run/podman.sock?secure=true&x=1"
+    );
+    let expected_tail = vec![
+        "logs".to_string(),
+        "--tail".to_string(),
+        "200".to_string(),
+        "-f".to_string(),
+        "thegn-wt".to_string(),
+    ];
+    assert_eq!(&argv[3..], expected_tail.as_slice());
+}
+
+#[test]
+fn layout_file_path_expands_a_leading_tilde() {
+    let home = thegn_core::util::home();
+    assert_eq!(
+        layout_file_path("  ~/layouts/dev.json \n", &home),
+        home.join("layouts/dev.json")
+    );
+    assert_eq!(
+        layout_file_path("~//layouts/dev.json", &home),
+        home.join("layouts/dev.json")
+    );
+    assert_eq!(
+        layout_file_path("/tmp/a.json", &home),
+        PathBuf::from("/tmp/a.json")
+    );
+    assert_eq!(
+        layout_file_path("rel/a.json", &home),
+        PathBuf::from("rel/a.json")
+    );
+
+    if let Some(component) = crate::platform::non_utf8_path_component_for_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_home = dir.path().join(component);
+        assert_eq!(
+            layout_file_path("~/layouts/dev.json", &native_home),
+            native_home.join("layouts/dev.json")
+        );
+    }
 }

@@ -59,6 +59,11 @@ an explicit `[forward] browser` remains final.
   upgrades and HMR pass unmodified
 - **AND** the forward uses no agent forwarding or shared control master, binds
   loopback only, and never enables public sharing
+- **AND** the loopback `-L` supplied by thegn remains active under OpenSSH
+  option processing with the options thegn supplies; SSH configuration files
+  continue to apply, including any forwards they define, and an explicit
+  `ClearAllForwardings yes` in user configuration may clear the generated
+  forward
 - **AND** a preview action is blocked while the selected worktree's placement
   is unresolved or does not match the selected preview
 
@@ -114,8 +119,16 @@ not yet proven.
 
 `preview.fetch` SHALL fetch an explicitly selected preview URL without ambient
 cookies or browser identity, off the UI loop, with configured timeout and
-response-size bounds. Completion SHALL return through the normal async result
-and waker path, and failure SHALL preserve UI responsiveness.
+response-size bounds. It SHALL require the `exec` scope because loopback
+targets can expose services on the daemon host. Lead-confined callers SHALL
+not be allowed to invoke it. Completion SHALL return through the normal async
+result and waker path, and failure SHALL preserve UI responsiveness.
+
+#### Scenario: Read-only callers cannot fetch daemon loopback services
+
+- **WHEN** a caller with only the `read` scope requests a loopback URL
+- **THEN** the control API rejects the request before dispatching it to the
+  daemon fetch implementation
 
 #### Scenario: Oversized response is bounded
 

@@ -956,6 +956,8 @@ impl Workspace {
                         &[
                             "-c",
                             "core.fsmonitor=false",
+                            "-c",
+                            "worktree.useRelativePaths=false",
                             "worktree",
                             "add",
                             "--detach",
@@ -1196,12 +1198,57 @@ struct NativeWorkspace {
     common: Option<PathBuf>,
 }
 
+fn quarantine_failed_native_prepare<T>(
+    worktree: &Path,
+    prepare: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = prepare();
+    if let Err(error) = &result {
+        record_external_quarantine(
+            worktree,
+            &format!("isolated gate preparation failed after worktree registration: {error}"),
+        );
+    }
+    result
+}
+
 impl NativeWorkspace {
+    fn prepare(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<Self> {
+        Self::prepare_with(repo, oid, |repo, parent, worktree| {
+            let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
+            if !config.gate_target_dir.is_empty() {
+                tracing::info!(
+                    target: "thegn::merge_gate",
+                    configured = %config.gate_target_dir,
+                    "isolated gate ignores gate_target_dir; it builds in a private target"
+                );
+            }
+            let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
+            let this = Self {
+                repo,
+                parent,
+                worktree: worktree.clone(),
+                oid: oid.to_owned(),
+                target,
+                tracked_snapshot,
+                exec: GateExec::Host,
+                common: None,
+            };
+            this.verify()?;
+            this.verify_no_workspace_inputs()?;
+            Ok(this)
+        })
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the isolated gate is an off-loop worker and captures bounded Git output"
     )]
-    fn prepare(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<Self> {
+    fn prepare_with(
+        repo: &Path,
+        oid: &str,
+        prepare: impl FnOnce(PathBuf, PathBuf, PathBuf) -> Result<Self>,
+    ) -> Result<Self> {
         let repo = std::fs::canonicalize(repo).context("gate repository unavailable")?;
         let temporary = tempfile::Builder::new()
             .prefix("thegn-gate-")
@@ -1212,6 +1259,8 @@ impl NativeWorkspace {
             .args([
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
                 "--detach",
@@ -1228,28 +1277,7 @@ impl NativeWorkspace {
             worktree.display(),
             output_tail(&output)
         );
-        let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
-        if !config.gate_target_dir.is_empty() {
-            tracing::info!(
-                target: "thegn::merge_gate",
-                configured = %config.gate_target_dir,
-                "isolated gate ignores gate_target_dir; it builds in a private target"
-            );
-        }
-        let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
-        let this = Self {
-            repo,
-            parent,
-            worktree,
-            oid: oid.to_owned(),
-            target,
-            tracked_snapshot,
-            exec: GateExec::Host,
-            common: None,
-        };
-        this.verify()?;
-        this.verify_no_workspace_inputs()?;
-        Ok(this)
+        quarantine_failed_native_prepare(&worktree.clone(), || prepare(repo, parent, worktree))
     }
 
     #[expect(

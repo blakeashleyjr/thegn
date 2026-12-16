@@ -1038,6 +1038,48 @@ fn container_slot_two_publishes_without_take_keep_one_value_and_one_wake() {
 }
 
 #[test]
+fn oversized_refresh_does_not_replace_the_carried_footprint() {
+    let slot = crate::snapshot_slot::SnapshotSlot::with_waker(CONTAINER_SLOT_MAX_BYTES, || {});
+    let mut delivery = ContainerDelivery::default();
+    let first = prepare_container_refresh(
+        &mut delivery,
+        container_refresh(&["a"], Some(footprint(1))),
+        false,
+        true,
+    )
+    .expect("small initial refresh fits the slot")
+    .expect("initial listing is delivered");
+    let first_bytes = container_refresh_bytes(&first);
+    assert_eq!(
+        slot.publish(1, first, first_bytes),
+        crate::snapshot_slot::PublishOutcome::Stored
+    );
+
+    let oversized_rows = vec![sample_container("oversized"); 8192];
+    let oversized = ContainerRefresh {
+        containers: oversized_rows,
+        footprint: Some(footprint(2)),
+    };
+    assert!(container_refresh_bytes(&oversized) > CONTAINER_SLOT_MAX_BYTES);
+    assert!(prepare_container_refresh(&mut delivery, oversized, false, false).is_err());
+
+    let final_refresh =
+        prepare_container_refresh(&mut delivery, container_refresh(&["c"], None), false, false)
+            .expect("small final refresh fits the slot")
+            .expect("changed listing is delivered");
+    let final_bytes = container_refresh_bytes(&final_refresh);
+    assert_eq!(
+        slot.publish(2, final_refresh, final_bytes),
+        crate::snapshot_slot::PublishOutcome::Replaced
+    );
+
+    let (generation, published) = slot.take().expect("final container refresh");
+    assert_eq!(generation, 2);
+    assert_eq!(container_names(&published), vec!["c".to_owned()]);
+    assert_eq!(published.footprint, Some(footprint(1)));
+}
+
+#[test]
 fn container_refresh_bytes_scales_with_listing() {
     let small = container_refresh(&["a"], None);
     let large = container_refresh(&["a", "b", "c"], None);

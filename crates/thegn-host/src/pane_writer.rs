@@ -160,8 +160,8 @@ pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterL
 }
 
 /// Strip bracketed-paste markers embedded in pasted content. Without this, a
-/// clipboard payload containing `ESC[201~` closes the paste bracket early and
-/// its tail is interpreted as keystrokes (bracketed-paste command injection); a
+/// clipboard payload containing a 7-bit or 8-bit end marker closes the paste
+/// bracket early and its tail is interpreted as keystrokes (bracketed-paste command injection); a
 /// stray start marker is dropped too so the payload can't re-open a nested
 /// bracket.
 ///
@@ -169,18 +169,22 @@ pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterL
 /// neighbours into a new marker (`ESC[201` + `ESC[200~` + `~` collapses to
 /// `ESC[201~`), which is caught at the output buffer's end.
 pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains("\x1b[201~") && !text.contains("\x1b[200~") {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    const MARKER_LEN: usize = 6;
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        out.push(ch);
-        if out.ends_with("\x1b[201~") || out.ends_with("\x1b[200~") {
-            out.truncate(out.len() - MARKER_LEN);
+    if ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"]
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        let markers = ["\x1b[201~", "\x1b[200~", "\u{9b}201~", "\u{9b}200~"];
+        let mut safe = String::with_capacity(text.len());
+        for ch in text.chars() {
+            safe.push(ch);
+            while let Some(marker) = markers.iter().find(|marker| safe.ends_with(**marker)) {
+                safe.truncate(safe.len() - marker.len());
+            }
         }
+        std::borrow::Cow::Owned(safe)
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Build the byte chunk for one paste: `ESC[200~` + payload + `ESC[201~` when
@@ -468,6 +472,18 @@ mod tests {
         // A stray start marker is dropped too.
         let with_start = "a\x1b[200~b";
         assert_eq!(neutralize_paste_markers(with_start), "ab");
+
+        // 8-bit CSI is also recognized by terminals that honor C1 controls.
+        let with_c1 = "before\u{9b}201~middle\u{9b}200~after";
+        assert_eq!(neutralize_paste_markers(with_c1), "beforemiddleafter");
+        let marker_revealed_by_removal = "\x1b[20\x1b[200~1~";
+        assert_eq!(neutralize_paste_markers(marker_revealed_by_removal), "");
+        let deeply_nested = format!(
+            "{}\x1b[200~{}",
+            "\x1b[20".repeat(10_000),
+            "1~".repeat(10_000)
+        );
+        assert_eq!(neutralize_paste_markers(&deeply_nested), "");
 
         // Clean text is passed through by reference (no allocation, no change).
         let clean = "plain text\nline two";

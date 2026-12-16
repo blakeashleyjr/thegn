@@ -328,6 +328,18 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Layout file paths preserve native paths
+
+Layout export and import prompts SHALL trim surrounding whitespace and expand
+a leading `~/` against the user's home directory without converting the path
+through UTF-8. An extra slash after `~` SHALL NOT discard the home directory.
+
+#### Scenario: Import or export a home-relative layout
+
+- **WHEN** the user enters `~/layouts/dev.json` or `~//layouts/dev.json`
+- **THEN** the path resolves beneath the user's home directory and retains its
+  native path representation
+
 ### Requirement: Host-side drag selection freezes the visible pane grid
 
 A pane press SHALL NOT move its viewport. A press and release within one cell
@@ -454,6 +466,27 @@ cannot receive stale progress.
 - **THEN** the completed sample is discarded and cannot recreate the retired
   slot or overwrite progress for the replacement process
 
+### Requirement: Natural PTY exits are reported without termination grace
+
+When a PTY child has already exited, the host SHALL report its exit without
+waiting for the configured termination grace, while still terminating any
+surviving members of the owned process group. If the child exits during the
+grace, the host SHALL detect that exit promptly. Unix teardown SHALL keep the
+leader waitable until after the final process-group signal.
+
+#### Scenario: PTY child exits naturally
+
+- **WHEN** a PTY child exits and its output stream reaches EOF
+- **THEN** the host reports the child's exit without the termination grace delay
+- **AND** any surviving process group members are still killed
+
+#### Scenario: Child exits while teardown grace is pending
+
+- **WHEN** a PTY reaches EOF while its child is still running and the child
+  exits during the termination grace
+- **THEN** the host detects the exit during that grace and reports it without
+  waiting for the full grace interval
+
 ### Requirement: Tabs reorder and panes move between tabs
 
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default
@@ -528,6 +561,8 @@ above the pinned Lead footer, listing split, swap, resize, zoom, lock and the
 tab / pane move chords as read from the live keymap. The block MUST drop its
 lowest-priority rows and truncate text when space is short, MUST never cover
 panel content, and MUST NOT take rows from the Lead footer.
+Truncation SHALL follow grapheme display widths, and label width SHALL account
+for the chord capsule padding and gap painted by the renderer.
 
 #### Scenario: A rebind shows
 

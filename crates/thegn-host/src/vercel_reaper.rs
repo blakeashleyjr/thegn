@@ -34,6 +34,8 @@ const TICK_INTERVAL: Duration = Duration::from_secs(300);
 const CREATING_STALE_SECS: u64 = 10 * 60;
 /// The ledger state a record gets once its sandbox is stopped at the ceiling.
 const STATE_EXPIRED: &str = "expired";
+/// A tag-proven sandbox whose remote delete/snapshot cleanup must be retried.
+const STATE_DELETING: &str = "deleting";
 
 fn is_vercel_env(pc: &EnvProviderConfig) -> bool {
     pc.provider.trim() == KIND
@@ -356,6 +358,7 @@ trait VercelRemote {
 trait VercelLedger {
     fn unchanged(&self, rec: &registry::VpsRecord) -> bool;
     fn mark_expired(&mut self, rec: &registry::VpsRecord) -> Result<()>;
+    fn mark_deleting(&mut self, rec: &registry::VpsRecord) -> Result<()>;
     fn revoke_route_token(&mut self, name: &str) -> Result<()>;
     fn retire(&mut self, name: &str) -> Result<()>;
 }
@@ -392,6 +395,17 @@ impl VercelLedger for LiveLedger<'_> {
         let mut expired = rec.clone();
         expired.state = STATE_EXPIRED.to_string();
         registry::write(&expired)
+    }
+    fn mark_deleting(&mut self, rec: &registry::VpsRecord) -> Result<()> {
+        let mut deleting = rec.clone();
+        deleting.state = STATE_DELETING.to_string();
+        registry::update_locked_at(&registry::dir(), &rec.name, |existing| {
+            anyhow::ensure!(
+                existing.as_ref() == Some(rec),
+                "the ledger record changed before delete progress was recorded"
+            );
+            Ok(Some(deleting))
+        })
     }
     fn revoke_route_token(&mut self, name: &str) -> Result<()> {
         crate::remote_enqueue_auth::revoke_for_sandbox(self.pc, name, None).map(|_| ())
@@ -447,6 +461,20 @@ fn reconcile_record(
     let kept = |why: String| Outcome::Kept(format!("vercel reaper: kept {name}: {why}"));
     if rec.state == "creating" {
         return reconcile_creating(rec, now_secs, remote, ledger, controller_tag);
+    }
+    if rec.state == STATE_DELETING {
+        if !ledger.unchanged(rec) {
+            return kept(
+                "the deleting ledger record changed during this pass; next pass will retry; no cleanup attempted"
+                    .into(),
+            );
+        }
+        return match delete_then_retire(rec, remote, ledger) {
+            Ok(()) => Outcome::Deleted,
+            Err(error) => kept(format!(
+                "delete retry failed: {error:#}; ownership records remain for the next pass"
+            )),
+        };
     }
     let view = match remote.view(name) {
         Ok(Some(view)) => view,
@@ -512,7 +540,7 @@ fn reconcile_record(
                         .into(),
                 );
             }
-            match delete_then_retire(name, remote, ledger) {
+            match delete_then_retire(rec, remote, ledger) {
                 Ok(()) => Outcome::Deleted,
                 Err(error) => kept(format!(
                     "delete failed: {error:#}; ownership records remain for the next pass"
@@ -565,7 +593,7 @@ fn reconcile_creating(
         }
     };
     let result = if present {
-        delete_then_retire(name, remote, ledger)
+        delete_then_retire(rec, remote, ledger)
     } else {
         ledger
             .revoke_route_token(name)
@@ -598,13 +626,19 @@ const NOT_OURS: &str = "the Vercel sandbox does not carry this controller's owne
 /// snapshots), then local retirement. Only a successful remote delete may
 /// retire the record.
 fn delete_then_retire(
-    name: &str,
+    rec: &registry::VpsRecord,
     remote: &impl VercelRemote,
     ledger: &mut impl VercelLedger,
 ) -> Result<()> {
+    let name = rec.name.as_str();
     ledger
         .revoke_route_token(name)
         .context("route-to-host credential revocation failed")?;
+    if rec.state != STATE_DELETING {
+        ledger
+            .mark_deleting(rec)
+            .context("could not persist tag-proven delete progress")?;
+    }
     remote.delete(name).context("remote delete failed")?;
     ledger
         .retire(name)
@@ -696,6 +730,9 @@ mod tests {
         }
         fn mark_expired(&mut self, _rec: &registry::VpsRecord) -> Result<()> {
             self.step("mark_expired")
+        }
+        fn mark_deleting(&mut self, _rec: &registry::VpsRecord) -> Result<()> {
+            self.step("mark_deleting")
         }
         fn revoke_route_token(&mut self, _name: &str) -> Result<()> {
             self.step("revoke")
@@ -822,7 +859,10 @@ mod tests {
             Some((NOW - CREATING_STALE_SECS as i64 - 1) * 1000),
         ))));
         assert_eq!(run(&rec, &fake, true), Outcome::Dropped);
-        assert_eq!(fake.calls(), ["view", "revoke", "delete", "retire"]);
+        assert_eq!(
+            fake.calls(),
+            ["view", "revoke", "mark_deleting", "delete", "retire"]
+        );
 
         // A create that never landed: nothing to delete, just drop.
         let fake = Fake::new(Ok(None));
@@ -834,21 +874,22 @@ mod tests {
     fn retire_only_after_remote_delete_succeeds() {
         let ok = Fake::new(Ok(None));
         let mut ledger = &ok;
-        delete_then_retire("tg-vx", &ok, &mut ledger).unwrap();
-        assert_eq!(ok.calls(), ["revoke", "delete", "retire"]);
+        delete_then_retire(&record("ready", ""), &ok, &mut ledger).unwrap();
+        assert_eq!(ok.calls(), ["revoke", "mark_deleting", "delete", "retire"]);
     }
 
     #[test]
     fn every_failure_keeps_the_record() {
         for (failure, expected) in [
             ("revoke", vec!["revoke"]),
-            ("delete", vec!["revoke", "delete"]),
-            ("retire", vec!["revoke", "delete", "retire"]),
+            ("mark_deleting", vec!["revoke", "mark_deleting"]),
+            ("delete", vec!["revoke", "mark_deleting", "delete"]),
+            ("retire", vec!["revoke", "mark_deleting", "delete", "retire"]),
         ] {
             let mut fake = Fake::new(Ok(None));
             fake.fail = Some(failure);
             let mut ledger = &fake;
-            let result = delete_then_retire("tg-vx", &fake, &mut ledger);
+            let result = delete_then_retire(&record("ready", ""), &fake, &mut ledger);
             assert!(result.is_err(), "{failure} must surface");
             assert_eq!(
                 fake.calls(),
@@ -870,6 +911,26 @@ mod tests {
         fake.unchanged = false;
         assert!(matches!(run(&rec, &fake, true), Outcome::Kept(m) if m.contains("changed")));
         assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn a_tag_proven_deleting_record_retries_snapshot_cleanup_when_sandbox_is_absent() {
+        let rec = record(STATE_DELETING, "");
+        let mut failed = Fake::new(Ok(None));
+        failed.fail = Some("delete");
+        assert!(matches!(run(&rec, &failed, true), Outcome::Kept(_)));
+        assert_eq!(failed.calls(), ["revoke", "delete"]);
+
+        let retry = Fake::new(Ok(None));
+        assert_eq!(run(&rec, &retry, true), Outcome::Deleted);
+        assert_eq!(retry.calls(), ["revoke", "delete", "retire"]);
+
+        let arbitrary_absent = Fake::new(Ok(None));
+        assert!(matches!(
+            run(&record("ready", ""), &arbitrary_absent, true),
+            Outcome::Kept(_)
+        ));
+        assert_eq!(arbitrary_absent.calls(), ["view"]);
     }
 
     #[test]
@@ -1098,13 +1159,19 @@ mod tests {
             ms(600 + DELETE_GRACE_SECS as i64),
         ))));
         assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Deleted);
-        assert_eq!(fake.calls(), ["view", "revoke", "delete", "retire"]);
+        assert_eq!(
+            fake.calls(),
+            ["view", "revoke", "mark_deleting", "delete", "retire"]
+        );
     }
 
     #[test]
     fn a_sandbox_whose_owner_is_gone_is_deleted() {
         let fake = Fake::new(Ok(Some(sandbox(SessionStatus::Running, ms(10)))));
         assert_eq!(run(&record("ready", ""), &fake, false), Outcome::Deleted);
-        assert_eq!(fake.calls(), ["view", "revoke", "delete", "retire"]);
+        assert_eq!(
+            fake.calls(),
+            ["view", "revoke", "mark_deleting", "delete", "retire"]
+        );
     }
 }

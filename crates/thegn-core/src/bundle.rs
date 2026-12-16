@@ -1774,6 +1774,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1825,6 +1827,8 @@ mod tests {
             permissions: Vec::new(),
             drawer_scope: None,
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         });
         cfg.accounts.push(Account {
             name: "empty".into(),
@@ -1859,6 +1863,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -2103,6 +2109,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -2136,6 +2144,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],

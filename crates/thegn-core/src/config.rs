@@ -2036,6 +2036,13 @@ pub struct NamedCommand {
     /// An empty list preserves the historical single-backend launch shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<AgentBackend>,
+    /// Role-level backend failover policy (`[agents.failover]`).
+    #[serde(default)]
+    pub failover: AgentFailoverConfig,
+    /// Internal launch parameters carried after selecting a named backend.
+    /// This is not a config key; effort is configured only on `AgentBackend`.
+    #[serde(skip)]
+    pub params: AgentBackendParams,
     /// Optional list of hint overrides for the statusbar when this tool is focused.
     #[serde(default)]
     pub hints: Vec<CommandHint>,
@@ -2118,6 +2125,119 @@ pub struct AgentBackend {
     /// Optional account usage key or credential-home path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Typed launch parameters applied only when this backend is selected.
+    #[serde(default)]
+    pub params: AgentBackendParams,
+    /// Policy for providers whose remaining quota cannot be tracked.
+    #[serde(default)]
+    pub headroom: BackendHeadroomPolicy,
+    /// Per-attempt launch timeout override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Whether this backend consumes metered billing.
+    #[serde(default)]
+    pub cost_class: BackendCostClass,
+    /// A metered backend is not eligible without this explicit opt-in.
+    #[serde(default)]
+    pub allow_metered: bool,
+}
+
+/// Typed native launch parameters for an agent backend.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentBackendParams {
+    /// Reasoning effort requested from a harness that supports it.
+    pub effort: Option<AgentEffort>,
+}
+
+config_enum! {
+    /// Common effort levels mapped to each harness's native CLI.
+    pub enum AgentEffort: "agent effort" {
+        Low = "low",
+        Medium = "medium",
+        High = "high",
+        Xhigh = "xhigh",
+    } default = Medium;
+}
+
+config_enum! {
+    /// Handling for backends whose usage headroom is not tracked.
+    pub enum BackendHeadroomPolicy: "backend headroom policy" {
+        Require = "require",
+        UnknownOk = "unknown_ok",
+        Ignore = "ignore",
+    } default = UnknownOk;
+}
+
+config_enum! {
+    /// Billing class of a configured backend.
+    pub enum BackendCostClass: "backend cost class" {
+        Subscription = "subscription",
+        Metered = "metered",
+    } default = Subscription;
+}
+
+config_enum! {
+    /// Failure classes that can trigger a backend switch.
+    pub enum AgentFailoverTrigger: "agent failover trigger" {
+        Quota = "quota",
+        RateLimit = "rate_limit",
+        AuthExpired = "auth_expired",
+        ModelUnavailable = "model_unavailable",
+        Timeout = "timeout",
+    } default = Quota;
+}
+
+config_enum! {
+    /// Cooldown behavior after a backend failure.
+    pub enum AgentFailoverCooldown: "agent failover cooldown" {
+        ProviderReset = "provider_reset",
+        Fixed = "fixed",
+        None = "none",
+    } default = ProviderReset;
+}
+
+config_enum! {
+    /// Recovery behavior after a cooldown expires.
+    pub enum AgentFailoverRecover: "agent failover recover" {
+        AfterCooldown = "after_cooldown",
+        Manual = "manual",
+    } default = AfterCooldown;
+}
+
+/// Role-level failover controls. Defaults keep the historical single retry
+/// behavior bounded and do not opt into timeout-based switching.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentFailoverConfig {
+    pub enabled: bool,
+    pub triggers: Vec<AgentFailoverTrigger>,
+    pub max_switches: u32,
+    pub cooldown: AgentFailoverCooldown,
+    pub cooldown_secs: u64,
+    pub recover: AgentFailoverRecover,
+    pub carry_context: bool,
+    pub signatures: bool,
+}
+
+impl Default for AgentFailoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            triggers: vec![
+                AgentFailoverTrigger::Quota,
+                AgentFailoverTrigger::RateLimit,
+                AgentFailoverTrigger::AuthExpired,
+                AgentFailoverTrigger::ModelUnavailable,
+            ],
+            max_switches: 1,
+            cooldown: AgentFailoverCooldown::ProviderReset,
+            cooldown_secs: 300,
+            recover: AgentFailoverRecover::AfterCooldown,
+            carry_context: false,
+            signatures: true,
+        }
+    }
 }
 
 /// A statusbar hint override for a specific tool.
@@ -7247,6 +7367,8 @@ impl Config {
             self.agents = vec![
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "claude".into(),
                     command: "claude".into(),
                     hints: vec![],
@@ -7262,6 +7384,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "shell".into(),
                     command: "__shell__".into(),
                     hints: vec![],
@@ -7281,6 +7405,8 @@ impl Config {
             self.tools = vec![
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "lazygit".into(),
                     command: "lazygit".into(),
                     hints: vec![],
@@ -7296,6 +7422,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "yazi".into(),
                     command: "yazi".into(),
                     hints: vec![],
@@ -7311,6 +7439,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "editor".into(),
                     command: "${EDITOR:-vi} .".into(),
                     hints: vec![],
@@ -7326,6 +7456,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "diff".into(),
                     command: "git diff".into(),
                     hints: vec![],

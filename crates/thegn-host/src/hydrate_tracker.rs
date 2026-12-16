@@ -4,8 +4,8 @@
 //!
 //! Threading contract: `spawn_issue_cache_refresh` runs its network + DB work
 //! on `sched::spawn_bg` and pulses the waker once at the end;
-//! `populate_tracker` runs on the hydration thread and reads only the DB
-//! cache (no network).
+//! `populate_tracker` runs on the hydration thread, reads the DB cache and
+//! repo issue overlay, and checks the live plugin registry (no network).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1110,8 +1110,9 @@ pub(crate) fn move_on_merge_failure_message(id: &str, error: &str) -> String {
     )
 }
 
-/// Load the tracker caches into the panel model (hydration-thread side, DB
-/// only — the background refresh keeps the cache warm). Loads every cached
+/// Load tracker caches and configuration into the panel model on the hydration
+/// thread. Cache rows come from the DB; the repo overlay and live plugin
+/// registry determine whether the panel is configured. Loads every cached
 /// provider for this repo and concatenates, so multiple trackers (e.g.
 /// Linear + Jira) aggregate into one list.
 pub(crate) fn populate_tracker(
@@ -1200,11 +1201,22 @@ pub(crate) fn populate_tracker(
     if let Ok(links) = db.issue_links_for_repo(repo_key, &cwd.to_string_lossy()) {
         panel.tracker_link_metadata = links;
     }
-    // Pure config check (no secrets, no network): is any issue account active
-    // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
-    // panel say "off" (unconfigured) vs "clear" (empty) honestly.
-    panel.issues_configured =
-        !issues_cfg.active_accounts().is_empty() || !issues_cfg.account_scope_names.is_empty();
+    // Config check (no secrets or network): honor this repo's overlay, account
+    // scope and provider contributions so the panel distinguishes "off" from
+    // "clear".
+    panel.issues_configured = issues_configured(
+        &issues_cfg,
+        !crate::plugin_providers::issue_backends().is_empty(),
+    );
+}
+
+fn issues_configured(
+    issues_cfg: &thegn_core::config::IssuesConfig,
+    has_plugin_provider: bool,
+) -> bool {
+    has_plugin_provider
+        || !issues_cfg.active_accounts().is_empty()
+        || !issues_cfg.account_scope_names.is_empty()
 }
 
 fn provider_scope_names(provider: &str) -> Vec<String> {
@@ -1228,6 +1240,48 @@ mod tests {
         tracker_failures, tracker_load,
     };
     use super::{RefreshSite, RefreshSummary, should_fetch};
+
+    #[test]
+    fn repo_overlay_restricting_all_accounts_marks_issues_unconfigured() {
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n").unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &crate::repo_issues::test_support::two_account_config(),
+            &mut panel,
+        );
+        assert!(!panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
+    }
+
+    #[test]
+    fn plugin_only_issue_provider_marks_issues_configured() {
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
+        crate::plugin_providers::test_support::register_provider();
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &thegn_core::config::Config::default(),
+            &mut panel,
+        );
+        assert!(panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
+    }
 
     #[test]
     #[expect(

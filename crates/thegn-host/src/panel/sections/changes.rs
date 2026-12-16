@@ -888,7 +888,7 @@ mod tests {
         let c = ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
-            staged_new: false,
+            added_in_index: false,
             dir: "crates/thegn-host/src/".into(),
             name: "changes.rs".into(),
             path: "crates/thegn-host/src/changes.rs".into(),
@@ -896,6 +896,7 @@ mod tests {
             deleted: 1,
             count: thegn_svc::git::DiffCount::Exact(4),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         };
         for on in [false, true] {
@@ -929,7 +930,7 @@ mod tests {
             changes: vec![ChangeRow {
                 status: "M".into(),
                 stage: Stage::Unstaged,
-                staged_new: false,
+                added_in_index: false,
                 dir: "src/".into(),
                 name: "a.rs".into(),
                 path: "src/a.rs".into(),
@@ -937,6 +938,7 @@ mod tests {
                 deleted: 10,
                 count: thegn_svc::git::DiffCount::Exact(40),
                 submodule: None,
+                added_in_index: false,
                 incoming: false,
             }],
             entities: Some(EntitySummary::new(vec![(
@@ -1014,7 +1016,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Staged,
-            staged_new: false,
+            added_in_index: false,
             dir,
             name,
             path: path.into(),
@@ -1540,7 +1542,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
-            staged_new: false,
+            added_in_index: false,
             dir: path[..path.len() - name.len()].into(),
             name,
             path: path.into(),

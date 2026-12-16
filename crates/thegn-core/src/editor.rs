@@ -882,6 +882,8 @@ mod tests {
 
         cfg.tools.push(crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "editor".into(),
             command: "hx .".into(),
             hints: Vec::new(),

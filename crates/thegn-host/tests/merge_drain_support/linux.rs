@@ -873,6 +873,20 @@ fn one_row_fixture_with_red_gate(options: FixtureOpts, red_gate: bool) -> Fixtur
     } else {
         fixture.git(&feature, &["commit", "-qm", "feature"]);
     }
+    // Local enqueue refuses a worktree with no registry row (THE-230-S1); the
+    // TUI registers worktrees it creates, so register this raw git worktree.
+    {
+        use thegn_core::store::WorkspaceStore as _;
+        let db = Db::open_at(&fixture.db_path()).unwrap();
+        let repo_s = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        let feature_s = feature
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        db.put_worktree("feature", &repo_s, &feature_s, "feature", None, None)
+            .unwrap();
+    }
     fixture.cli(&["merge", "add", feature.to_str().unwrap()]);
     fixture
 }
@@ -1054,6 +1068,19 @@ fn exercise(case: Case) {
         !f.db_path().exists(),
         "only real CLI bootstrap initializes private database"
     );
+    // The real CLI bootstraps the database; then register both raw git
+    // worktrees, because local enqueue refuses unregistered ones (THE-230-S1).
+    f.cli(&["merge", "list", "--json"]);
+    {
+        use thegn_core::store::WorkspaceStore as _;
+        let db = Db::open_at(&f.db_path()).unwrap();
+        let repo_s = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        for (tab, path) in [("held", &held), ("clean", &clean)] {
+            let path_s = path.canonicalize().unwrap().to_string_lossy().into_owned();
+            db.put_worktree(tab, &repo_s, &path_s, tab, None, None)
+                .unwrap();
+        }
+    }
     f.cli(&[
         "merge",
         "add",

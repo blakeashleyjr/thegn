@@ -299,9 +299,13 @@ from any zone, and dragging the sidebar's separator with the mouse.
 `[ui] sidebar_width` SHALL set the resting width a fresh install starts at,
 and `[ui] sidebar_wide_ratio` the fraction of the window the wide expand
 (`e`) claims; a stored runtime width MUST take precedence over the config
-key. Every route MUST clamp to a floor of 12 columns and a ceiling of ~half
-the window, and MUST report the width it settled on so a nudge that reaches
-the clamp is distinguishable from a dead key.
+key. A resting or stored runtime width MUST clamp to a floor of 12 columns
+and a ceiling of ~half the window. The wide expand uses its configured ratio,
+with the configured resting width as a floor. For example,
+`sidebar_width = 150` and the default ratio on a 160-column window requests
+150 columns in Wide mode before the layout fits the other panes.
+Every width adjustment route MUST report the width it settled on so a nudge
+that reaches the clamp is distinguishable from a dead key.
 
 The drag's grab target SHALL be a two-column band — the separator column plus
 the adjacent pane frame cell, the second vertical rule at that boundary —
@@ -786,6 +790,17 @@ the delete and leaves the sandbox in place. If provider results are marked as
 not pulled back, the dialog MUST warn about those commits; the force choice
 MUST say that it skips the pull-back.
 
+When Alt-X targets the active group, it SHALL use the group that the session
+resolves for display, including when its stored active index is stale. If the
+sidebar has focus and its cursor points to a live tab, Alt-X SHALL target that
+tab instead of the active group. The Lead terminal SHALL remain open when
+Alt-X targets it, matching the sidebar row guard.
+
+For a clean worktree, Alt-X confirmation SHALL follow `confirm_delete`; a dirty
+worktree SHALL always receive a warning confirmation. The sidebar delete
+chooser SHALL remain separate and SHALL always offer its close-or-delete
+choice.
+
 #### Scenario: d on a clean worktree defaults to the safe close
 
 - **WHEN** the user presses `d` on a clean worktree row and hits Enter
@@ -809,6 +824,18 @@ MUST say that it skips the pull-back.
   empty hint
 - **THEN** removing a project is consumed with a status message and does not
   target the active project
+
+#### Scenario: Alt-X preserves the Lead terminal when it targets the Lead
+
+- **WHEN** Alt-X targets the Lead terminal and the user presses the key
+- **THEN** the terminal stays open and the status says it can't be closed from
+  the sidebar
+
+#### Scenario: Alt-X follows a live sidebar cursor target
+
+- **WHEN** the sidebar has focus, the cursor is over a live branch tab, and the
+  Lead terminal is active
+- **THEN** Alt-X targets the branch tab and does not post the Lead refusal
 
 ### Requirement: The context menu is the canonical action catalog
 

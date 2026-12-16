@@ -86,9 +86,17 @@ The docked Help section SHALL show a right-aligned search field in its header.
 Keyboard focus with `/` SHALL search all registered help pages using the same
 search engine and ranker as the F1 overlay. The user SHALL be able to move
 through matches and open a result in the docked panel at its matched section.
+The F1 overlay SHALL also open each body result at its matched section, even
+when multiple headings on the page have the same text.
 
 #### Scenario: Search from the docked panel
 
 - **WHEN** the Help section has focus and the user presses `/`
 - **THEN** the header field accepts a query, displays matching pages, and Enter
   opens the selected match in the docked Help panel
+
+#### Scenario: F1 overlay search result under a repeated heading
+
+- **WHEN** a body result is under the second of two headings with identical
+  text and the user opens it from the F1 overlay
+- **THEN** the overlay scrolls to the second heading

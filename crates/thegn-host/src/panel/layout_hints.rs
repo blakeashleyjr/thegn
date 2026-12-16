@@ -6,6 +6,7 @@
 //! panel content, so it needs no hit-table entry.
 
 use crate::chrome::FrameModel;
+use unicode_width::UnicodeWidthStr;
 
 /// `(action id, short label)` in priority order: when the panel is short the
 /// tail rows are dropped first. Every id here must be in
@@ -27,15 +28,27 @@ pub(crate) const ROWS: &[(&str, &str)] = &[
 pub(crate) const TITLE: &str = " LAYOUT KEYS ";
 
 pub(crate) fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if UnicodeWidthStr::width(s) <= max {
         return s.to_string();
     }
-    let keep = max.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    if max > 0 {
-        out.push('…');
+    if max == 0 {
+        return String::new();
     }
+    let keep = max.saturating_sub(1);
+    let mut out = crate::seg::take_cols(s, keep).to_string();
+    out.push('…');
     out
+}
+
+/// Text columns available beside the renderer's padded chord capsule.
+pub(crate) fn label_budget(cols: usize, chord_width: usize) -> usize {
+    let inner = cols.saturating_sub(1);
+    let cap_width = capsule_width(cols, chord_width);
+    inner.saturating_sub(cap_width + 1)
+}
+
+pub(crate) fn capsule_width(cols: usize, chord_width: usize) -> usize {
+    chord_width.saturating_add(2).min(cols.saturating_sub(1))
 }
 
 /// The `(chord, label)` rows that fit `cols` columns and `max_rows` rows
@@ -55,16 +68,14 @@ pub(crate) fn rows(model: &FrameModel, cols: usize, max_rows: usize) -> Vec<(Str
     let inner = cols.saturating_sub(1);
     let chord_w = chords
         .iter()
-        .map(|(c, _)| c.chars().count())
+        .map(|(c, _)| UnicodeWidthStr::width(c.as_str()))
         .max()
         .unwrap_or(0)
         .min(inner / 2);
     chords
         .into_iter()
         .map(|(c, l)| {
-            // `draw_panel_hints` reserves two spaces around the chord and one
-            // additional cell between its keycap and the action label.
-            let label_w = inner.saturating_sub(chord_w + 3);
+            let label_w = label_budget(cols, chord_w);
             (clip(&c, chord_w), clip(l, label_w))
         })
         .collect()
@@ -118,7 +129,10 @@ mod tests {
         let m = model_with_chords();
         for (c, l) in rows(&m, 24, 20) {
             assert!(
-                1 + c.chars().count() + 1 + l.chars().count() <= 24,
+                1 + UnicodeWidthStr::width(c.as_str())
+                    + 1
+                    + UnicodeWidthStr::width(l.as_str())
+                    <= 24,
                 "{c} {l}"
             );
         }
@@ -126,5 +140,29 @@ mod tests {
         let mut off = model_with_chords();
         off.layout_hints_off = true;
         assert!(rows(&off, 60, 20).is_empty());
+    }
+
+    #[test]
+    fn clip_keeps_wide_glyphs_and_ellipsis_within_display_columns() {
+        assert_eq!(clip("界界x", 4), "界…");
+        assert_eq!(UnicodeWidthStr::width(clip("界界x", 4).as_str()), 3);
+        assert_eq!(clip("界x", 1), "…");
+        assert_eq!(clip("界x", 0), "");
+    }
+
+    #[test]
+    fn clip_keeps_emoji_presentation_grapheme_within_display_columns() {
+        let clipped = clip("#\u{fe0f}ab", 2);
+        assert_eq!(clipped, "…");
+        assert!(UnicodeWidthStr::width(clipped.as_str()) <= 2);
+    }
+
+    #[test]
+    fn layout_label_budget_matches_padded_wide_chord_renderer() {
+        assert_eq!(label_budget(16, 6), 6);
+        let mut m = model_with_chords();
+        m.chord_hints.insert("split-right".into(), "界界界".into());
+        let row = rows(&m, 16, 2).remove(0);
+        assert!(UnicodeWidthStr::width(row.1.as_str()) <= label_budget(16, 6));
     }
 }

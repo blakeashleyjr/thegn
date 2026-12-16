@@ -37,6 +37,18 @@ fn resolves_windows_aliases_and_vendor_paths_but_not_unknown_names() {
 }
 
 #[test]
+fn same_zone_compares_resolved_zones_and_falls_back_to_exact_strings() {
+    use super::TzRef;
+
+    let canonical = TzRef::new("America/New_York");
+    assert!(canonical.same_zone(&TzRef::new("america/new_york")));
+    assert!(!canonical.same_zone(&TzRef::new("America/Chicago")));
+    assert!(TzRef::new("Vendor/Opaque").same_zone(&TzRef::new("Vendor/Opaque")));
+    assert!(!TzRef::new("Vendor/Opaque").same_zone(&TzRef::new("vendor/opaque")));
+    assert!(TzRef::new("").same_zone(&TzRef::new("")));
+}
+
+#[test]
 fn vtimezone_offset_and_yearly_rule_parsers_are_strict_and_bounded() {
     assert_eq!(parse_vtz_offset("+0530"), Some(19_800));
     assert_eq!(parse_vtz_offset("-0330"), Some(-12_600));

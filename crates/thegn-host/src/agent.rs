@@ -5284,10 +5284,7 @@ fn provision_provider_env_inner_run(
                     crate::parity::apply_local_parity_mode(&provider, &id, wt, wd, &exec_env, mode);
                 crate::parity::record_outcome(wt, &result);
                 if let Err(e) = &result {
-                    thegn_core::msg::warn(&format!(
-                        "local parity: {e}; {}; autonomous agents are held on this worktree until parity succeeds.",
-                        crate::parity::failure_note(e)
-                    ));
+                    thegn_core::msg::warn(&crate::parity::provisioning_warning(e));
                 }
                 Ok(())
             }
@@ -8842,7 +8839,10 @@ fn launch_spec_full_with_db_impl(
             .iter()
             .map(|(_, dest)| PathBuf::from(dest.as_str()))
             .collect();
-        let common = crate::stage_worker_hold::stage_git_common_dir(&sandbox_spec.worktree);
+        let common = crate::stage_worker_hold::stage_git_common_dir(
+            &sandbox_spec.worktree,
+            &sandbox_spec.mounts,
+        );
         let callback_ok =
             thegn_core::util::self_exe_path().is_some() && !thegn_core::util::self_exe_is_stale();
         if let Some(hold) = crate::stage_worker_hold::stage_worker_hold(

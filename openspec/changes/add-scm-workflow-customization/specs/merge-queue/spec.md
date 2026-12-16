@@ -97,7 +97,9 @@ resulting tree back into the gated fold. When `[merge_queue] rerere = true`,
 the reused gate worktree and the driver-merge worktree SHALL run with rerere
 enabled against the repo's shared `rr-cache`, so a previously recorded
 resolution auto-resolves on later drains — and an auto-resolved merge MUST
-still pass the gate before landing. Clean folds MUST NOT pay any worktree or
+still pass the gate before landing. Queue-private rerere cache maintenance
+SHALL prune only cache directories, and a malformed or unremovable entry MUST
+NOT prevent pruning other entries. Clean folds MUST NOT pay any worktree or
 attribute-check cost.
 
 #### Scenario: Driver-governed conflict routes through a real merge
@@ -113,3 +115,16 @@ attribute-check cost.
   resolved in an earlier drain
 - **THEN** the recorded resolution applies, and the branch still runs the
   gate before landing
+
+#### Scenario: A stray rerere cache file does not stop cache pruning
+
+- **WHEN** queue-private rerere maintenance prunes a cache containing more than
+  1024 directories and a stray file
+- **THEN** it leaves the file alone and prunes eligible cache directories
+
+#### Scenario: A failed oldest rerere removal does not consume the pruning budget
+
+- **WHEN** queue-private rerere maintenance must remove an old directory but
+  that entry cannot be removed
+- **THEN** it continues through later candidates until it has removed the
+  required number of directories or has exhausted the candidates

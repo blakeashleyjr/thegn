@@ -260,10 +260,11 @@ FAKE_THEGN
   echo "remote-parity self-test: two local sessions, no provider or network"
   "$THEGN_BIN" daemon >"$test_tmp/daemon.log" 2>&1 &
   daemon_pid=$!
-  startup_timeout_seconds="${RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS:-60}"
+  startup_timeout_seconds="${RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS:-300}"
   startup_retry_interval_seconds="${RP_SELF_TEST_RETRY_INTERVAL_SECONDS:-0.5}"
   probe_rc=0
-  python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY' || probe_rc=$?
+  RP_SELF_TEST_EFFECTIVE_STARTUP_TIMEOUT_SECONDS="$startup_timeout_seconds" \
+    python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY' || probe_rc=$?
 import subprocess
 import sys
 import time

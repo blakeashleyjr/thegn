@@ -870,6 +870,7 @@ fn interface_peak(model: &NetworkModel) -> f32 {
     model
         .interfaces
         .iter()
+        .filter(|entry| entry.live)
         .flat_map(|entry| entry.rx.values.iter().chain(&entry.tx.values))
         .copied()
         .filter(|value| value.is_finite())
@@ -941,6 +942,8 @@ pub(super) fn paint_interface_spark(
 #[cfg(test)]
 mod tests {
     use super::band_ghz;
+    use super::interface_peak;
+    use super::super::{InterfaceHistory, NetworkModel};
 
     #[test]
     fn wifi_band_boundaries_follow_the_regulatory_bands() {
@@ -953,5 +956,22 @@ mod tests {
         assert_eq!(band_ghz(5_995), "6");
         assert_eq!(band_ghz(6_115), "6");
         assert_eq!(band_ghz(60_480), "60");
+    }
+
+    #[test]
+    fn interface_spark_peak_ignores_non_live_slots() {
+        let mut live = InterfaceHistory {
+            live: true,
+            ..InterfaceHistory::default()
+        };
+        live.rx.push(12.0);
+        let mut vanished = InterfaceHistory::default();
+        vanished.rx.push(900.0);
+        let model = NetworkModel {
+            interfaces: vec![live, vanished],
+            ..NetworkModel::default()
+        };
+
+        assert_eq!(interface_peak(&model), 12.0);
     }
 }

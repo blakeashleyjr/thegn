@@ -70,6 +70,12 @@ pub struct PairingRow {
     /// `NULL` until an in-app / `thegn pair approve` decision.
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// `None` for an ordinary token; `Some("phone")` for a device token (v136).
+    pub device_kind: Option<String>,
+    /// Device policy JSON, stored verbatim. `None` for ordinary tokens (v136).
+    pub device_policy: Option<String>,
+    /// The iroh endpoint id this token is bound to, when present (v136).
+    pub bound_peer: Option<String>,
 }
 
 /// Durable, secret-free progress for publishing a route-to-host token.
@@ -212,4 +218,8 @@ pub trait ControlStore {
     fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()>;
     fn route_credential_rotations(&self) -> Result<Vec<RouteCredentialRotation>>;
     fn delete_route_credential_rotation(&self, operation_id: &str) -> Result<()>;
+    /// Bind an unrevoked `kind = "token"` row to `peer`, only while its
+    /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
+    /// non-token or already-bound row; it never overwrites a bound peer.
+    fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
 }

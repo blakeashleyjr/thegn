@@ -205,9 +205,12 @@ symlinked parents and for both a protected symlink's target and its directory
 entry. On Linux bwrap presents the
 host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
-control-socket dirs hidden; only the plugin's own directory and program
-(read-only), its private state directory (read-write) and the paths named by
-its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
+control-socket dirs hidden; host sockets that grant host command authority
+hidden behind `/dev/null`, with `fs:` grants and plugin-owned paths refused
+when they equal, contain or lie beneath one of those masked sockets; only the
+plugin's own directory and program (read-only), its private state directory
+(read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
+capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
 session, dying with its launcher. For bwrap, a relative configured `cwd`
 SHALL resolve against the host working directory; the sandbox SHALL start the
@@ -229,6 +232,13 @@ manifest SHALL NOT grant trust.
   plugin in the resolved directory
 - **AND** the resolved plugin start directory is bound read-only
 
+For sandboxed plugins, manifest environment variables SHALL be applied only
+inside the operating-system sandbox. The outer launcher SHALL receive only the
+fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
+a helper inside containment that applies manifest values before executing the
+plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
+because they configure dynamic loaders.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -236,6 +246,14 @@ manifest SHALL NOT grant trust.
 - **THEN** admission accepts it and it launches under bwrap or sandbox-exec
 - **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
   a host binary the sandbox hides
+
+#### Scenario: Plugin environment does not affect the outer launcher
+
+- **WHEN** a sandboxed plugin declares environment variables in its manifest
+- **THEN** the bwrap or `sandbox-exec` launcher does not receive those values
+- **AND** the plugin receives them only after the sandbox boundary is active
+- **AND** a sandboxed manifest with an `LD_*` or `DYLD_*` key is refused by
+  specification validation
 
 #### Scenario: A missing backend refuses with the escape hatch
 

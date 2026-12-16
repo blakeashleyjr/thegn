@@ -1346,6 +1346,8 @@ mod tests {
         };
         app_cfg.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "test-agent".into(),
             command: "unused".into(),
             hints: vec![],
@@ -1598,6 +1600,8 @@ mod tests {
                 route_via_proxy: true,
                 drawer_scope: None,
                 drawer_cwd: None,
+                failover: Default::default(),
+                params: Default::default(),
             }],
             ..Default::default()
         };

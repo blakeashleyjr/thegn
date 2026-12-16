@@ -175,6 +175,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "worker".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -249,6 +251,11 @@ mod tests {
         backend_changed.agents[0]
             .backends
             .push(crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "codex-fallback".into(),
                 harness: "codex".into(),
                 model: Some("gpt-6-luna".into()),

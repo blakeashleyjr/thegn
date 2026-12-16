@@ -1209,6 +1209,8 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         cfg.agents.push(crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "__shell__".into(),
             command: "__shell__".into(),
             hints: Vec::new(),
@@ -1224,6 +1226,8 @@ mod tests {
         });
         cfg.agents.push(crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "codex".into(),
             command: "codex".into(),
             hints: Vec::new(),

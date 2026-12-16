@@ -21,6 +21,7 @@
 //! [`TICK_INTERVAL`]) and does all network work on its own spawned thread. A
 //! pass is single-flight across processes per provider kind.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use thegn_core::config::Config;
@@ -489,12 +490,28 @@ fn cleanup_ledger(
             name = %rec.name, state = %rec.state,
             "vps reap: dropping ledger record with no live instance"
         );
-        registry::remove(&rec.name);
-        if let Ok(db) = thegn_core::db::Db::open() {
-            // best-effort: phantom pool rows must not linger either.
-            let _ = db.delete_pool_spare(&rec.name);
+        match retire_record_at(&registry::dir(), rec) {
+            Ok(true) => {
+                if let Ok(db) = thegn_core::db::Db::open() {
+                    // best-effort: phantom pool rows must not linger either.
+                    let _ = db.delete_pool_spare(&rec.name);
+                }
+            }
+            Ok(false) => tracing::debug!(
+                target: "thegn::lifecycle",
+                name = %rec.name,
+                "vps reap: ledger record changed before locked retirement; retaining new record"
+            ),
+            Err(error) => kept.keep(
+                &rec.name,
+                format!("vps reaper: could not retire ledger {}: {error:#}", rec.name),
+            ),
         }
     }
+}
+
+fn retire_record_at(directory: &Path, expected: &registry::VpsRecord) -> anyhow::Result<bool> {
+    registry::remove_locked_at(directory, &expected.name, |current| Ok(current == expected))
 }
 
 #[cfg(test)]
@@ -768,6 +785,23 @@ mod tests {
             unreadable: vec![],
         };
         assert!(fenced_cleanup(vec![rec("x", "ready", 1)], &gone).is_empty());
+    }
+
+    #[test]
+    fn locked_retirement_keeps_a_replacement_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = rec("replace-during-cleanup", "ready", 1);
+        let mut replacement = stale.clone();
+        replacement.instance_id = "replacement-id".into();
+        registry::write_at(dir.path(), &replacement).unwrap();
+
+        assert!(!retire_record_at(dir.path(), &stale).unwrap());
+        assert_eq!(
+            registry::read_checked_at(dir.path(), &stale.name)
+                .unwrap()
+                .as_ref(),
+            Some(&replacement)
+        );
     }
 
     #[test]

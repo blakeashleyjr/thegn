@@ -251,10 +251,8 @@ pub(crate) fn register_project(
     backend: Backend,
     oci_host: Option<&str>,
 ) -> anyhow::Result<()> {
-    let directory = crate::fsperm::ensure_private_dir_beneath(
-        state_home,
-        Path::new("thegn/compose-projects"),
-    )?;
+    let directory =
+        crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-projects"))?;
     let record = serde_json::json!({
         "worktree": worktree.to_string_lossy(),
         "backend": backend.label(),
@@ -271,10 +269,9 @@ pub(crate) fn registered_project_records(
     state_home: &Path,
     worktree: &Path,
 ) -> Vec<RegisteredProject> {
-    let Ok(directory) = crate::fsperm::ensure_private_dir_beneath(
-        state_home,
-        Path::new("thegn/compose-projects"),
-    ) else {
+    let Ok(directory) =
+        crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-projects"))
+    else {
         return Vec::new();
     };
     let prefix = project_record_prefix(worktree);
@@ -307,7 +304,10 @@ pub(crate) fn registered_project_records(
                 return None;
             }
             let backend = Backend::parse(record.get("backend")?.as_str()?)?;
-            if !matches!(backend, Backend::Docker | Backend::Podman | Backend::PodmanRootful) {
+            if !matches!(
+                backend,
+                Backend::Docker | Backend::Podman | Backend::PodmanRootful
+            ) {
                 return None;
             }
             let oci_host = record
@@ -338,10 +338,9 @@ fn registered_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
 }
 
 pub(crate) fn forget_registered_project_in(state_home: &Path, record: &RegisteredProject) {
-    let Ok(directory) = crate::fsperm::ensure_private_dir_beneath(
-        state_home,
-        Path::new("thegn/compose-projects"),
-    ) else {
+    let Ok(directory) =
+        crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-projects"))
+    else {
         return;
     };
     if let Err(error) = directory.remove_file(&record.file_name) {
@@ -2091,52 +2090,55 @@ fn up_attested(
         Some((true, _)) => {
             let failure = inspection_failure(&inspection);
             match inspection.try_into_stdout() {
-            Ok((true, output)) => {
-                match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
-                    Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
-                    Ok(None) => {}
-                    Err(error) => {
+                Ok((true, output)) => {
+                    match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
+                        Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Err(anyhow::anyhow!(
+                                "effective Compose config could not be verified: {error}"
+                            ));
+                        }
+                    }
+                    match blocked_environment_refusal(&output, blocked_env) {
+                        Ok(Some((service, key))) => {
+                            return Err(anyhow::anyhow!(
+                                "Compose service '{service}' sets environment key '{key}' that the sandbox policy blocks; remove it from the Compose environment"
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Err(anyhow::anyhow!(
+                                "effective Compose environment could not be verified: {error}"
+                            ));
+                        }
+                    }
+                    if require_verified
+                        && let Some(reason) =
+                            unresolved_launch_inputs(&output).map_err(|error| {
+                                anyhow::anyhow!(
+                                    "effective Compose config could not be verified: {error}"
+                                )
+                            })?
+                    {
                         return Err(anyhow::anyhow!(
-                            "effective Compose config could not be verified: {error}"
+                            "effective Compose launch inputs could not be pinned: {reason}"
                         ));
                     }
+                    inspected_config = Some(output);
+                    None
                 }
-                match blocked_environment_refusal(&output, blocked_env) {
-                    Ok(Some((service, key))) => {
-                        return Err(anyhow::anyhow!(
-                            "Compose service '{service}' sets environment key '{key}' that the sandbox policy blocks; remove it from the Compose environment"
-                        ));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        return Err(anyhow::anyhow!(
-                            "effective Compose environment could not be verified: {error}"
-                        ));
-                    }
-                }
-                if require_verified
-                    && let Some(reason) = unresolved_launch_inputs(&output).map_err(|error| {
-                        anyhow::anyhow!("effective Compose config could not be verified: {error}")
-                    })?
-                {
+                Ok((false, _)) => {
                     return Err(anyhow::anyhow!(
-                        "effective Compose launch inputs could not be pinned: {reason}"
+                        "effective Compose config inspection did not succeed: {}",
+                        failure
                     ));
                 }
-                inspected_config = Some(output);
-                None
-            }
-            Ok((false, _)) => {
-                return Err(anyhow::anyhow!(
-                    "effective Compose config inspection did not succeed: {}",
-                    failure
-                ));
-            }
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "effective Compose config could not be verified: {error}"
-                ));
-            }
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "effective Compose config could not be verified: {error}"
+                    ));
+                }
             }
         }
         Some((false, code)) => Some(format!(
@@ -2671,9 +2673,8 @@ mod tests {
         .expect("valid service label override");
         let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
         let labels = &parsed["services"]["web"]["labels"];
-        let worktree_label = crate::sandbox_manage::worktree_label_value(
-            path.as_os_str().as_encoded_bytes(),
-        );
+        let worktree_label =
+            crate::sandbox_manage::worktree_label_value(path.as_os_str().as_encoded_bytes());
         assert_eq!(
             labels[crate::sandbox_manage::WORKTREE_LABEL_KEY].as_str(),
             Some(worktree_label.as_str())
@@ -3730,7 +3731,11 @@ mod tests {
             |_| Err(anyhow::anyhow!("pin must not run after inspection failure")),
         )
         .expect_err("hardened env policy must refuse if config is unavailable");
-        assert!(uninspectable_explicit.to_string().contains("could not be verified"));
+        assert!(
+            uninspectable_explicit
+                .to_string()
+                .contains("could not be verified")
+        );
         assert!(uninspectable_explicit.to_string().contains("GIT_DIR"));
         assert!(
             uninspectable_explicit
@@ -4258,10 +4263,8 @@ mod tests {
         let state_home = tempfile::tempdir().unwrap();
         let worktree = Path::new("/w/my.repo");
         let default_name = crate::sandbox::container_name(&worktree.to_string_lossy());
-        let profile_name = crate::sandbox::container_name_with_profile(
-            &worktree.to_string_lossy(),
-            Some("work"),
-        );
+        let profile_name =
+            crate::sandbox::container_name_with_profile(&worktree.to_string_lossy(), Some("work"));
         let project = hashed_project_name(&profile_name, worktree);
         register_project(
             state_home.path(),
@@ -4278,7 +4281,10 @@ mod tests {
         let records = registered_project_records(state_home.path(), worktree);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].backend, Backend::Docker);
-        assert_eq!(records[0].oci_host.as_deref(), Some("tcp://example-host:2376"));
+        assert_eq!(
+            records[0].oci_host.as_deref(),
+            Some("tcp://example-host:2376")
+        );
     }
 
     #[test]
@@ -4307,14 +4313,7 @@ mod tests {
             Some("tcp://example-host:2376"),
         )
         .unwrap();
-        register_project(
-            state_home.path(),
-            &project,
-            worktree,
-            Backend::Podman,
-            None,
-        )
-        .unwrap();
+        register_project(state_home.path(), &project, worktree, Backend::Podman, None).unwrap();
 
         let records = registered_project_records(state_home.path(), worktree);
         assert_eq!(records.len(), 2);
@@ -4322,9 +4321,11 @@ mod tests {
             record.backend == Backend::Docker
                 && record.oci_host.as_deref() == Some("tcp://example-host:2376")
         }));
-        assert!(records.iter().any(|record| {
-            record.backend == Backend::Podman && record.oci_host.is_none()
-        }));
+        assert!(
+            records
+                .iter()
+                .any(|record| { record.backend == Backend::Podman && record.oci_host.is_none() })
+        );
     }
 
     #[cfg(unix)]
@@ -4333,10 +4334,8 @@ mod tests {
         let state_home = tempfile::tempdir().unwrap();
         let redirected = tempfile::tempdir().unwrap();
         let worktree = Path::new("/w/my.repo");
-        let profile_name = crate::sandbox::container_name_with_profile(
-            &worktree.to_string_lossy(),
-            Some("work"),
-        );
+        let profile_name =
+            crate::sandbox::container_name_with_profile(&worktree.to_string_lossy(), Some("work"));
         let project = hashed_project_name(&profile_name, worktree);
         let filename = project_record_name(
             worktree,

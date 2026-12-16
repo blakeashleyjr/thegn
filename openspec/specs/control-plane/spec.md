@@ -178,6 +178,13 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 - **WHEN** the user closes a daemon-backed pane or its tab in the compositor
 - **THEN** the daemon session and its child process are killed, and no relay lease is opened
 
+#### Scenario: Cold restore cleans up pruned daemon sessions only after acceptance
+
+- **WHEN** a cold workspace restore prunes a daemon-backed group and the host accepts the prepared result
+- **THEN** the pruned group's daemon sessions are stopped after the workspace layout is installed
+- **WHEN** the host discards the prepared result because another workspace was selected or the target is already open
+- **THEN** the pruned group's daemon sessions remain running
+
 #### Scenario: Quit detaches center-tree panes
 
 - **WHEN** the user quits the compositor while daemon-backed center-tree panes are running
@@ -338,10 +345,28 @@ remain discoverable through the catalog or generated schemas.
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.
 
-#### Scenario: Thin client pairs and attaches
+#### Scenario: Ordinary pairing code redeems and attaches
 
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
 - **THEN** it receives a scoped token and attaches to the session over the control API
+
+Phone pairing codes SHALL be redeemed only when the caller has an authenticated
+Iroh endpoint identity. A successful phone redemption SHALL copy the code's
+device kind and policy to its token, bind that token to the redeeming endpoint,
+and leave the token pending approval regardless of `[serve] require_approval`.
+Until the listener supplies that identity to redemption, phone codes fail
+closed without being consumed. Ordinary pairing codes retain their configured
+approval behavior and do not require an Iroh identity.
+
+#### Scenario: Phone code without an authenticated peer remains usable
+
+- **WHEN** a phone pairing code is redeemed without an authenticated Iroh endpoint identity
+- **THEN** redemption is refused and the code remains usable
+
+#### Scenario: Phone code redeemed by an authenticated peer waits for approval
+
+- **WHEN** a phone pairing code is redeemed by an authenticated Iroh endpoint
+- **THEN** the resulting token carries the stored device policy, is bound to that endpoint, and remains pending approval
 
 #### Scenario: Revoked pairing is refused
 

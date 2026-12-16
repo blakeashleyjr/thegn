@@ -72,7 +72,7 @@ pub(crate) fn dispatch(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Utility);
         let outcome = plan_and_launch(target, &workspace_slug, source, placement, &cfg);
         if tx.send(outcome).is_ok() {
             // Best-effort: the loop may already be shutting down.

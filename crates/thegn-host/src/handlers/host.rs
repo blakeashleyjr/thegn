@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use thegn_core::host::HostFailure;
+use thegn_core::host_config::InstallConsent;
 use thegn_core::store::HostStore;
 
 use crate::agent::ProvisionStepView;
@@ -841,6 +842,54 @@ mod tests {
             persisted.is_empty(),
             "refusal must leave persisted consent untouched"
         );
+    }
+
+    #[test]
+    fn menu_interception_refuses_grant_for_never_configured_host() {
+        use thegn_core::store::HostStore as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().unwrap();
+        let id = thegn_core::host::HostId::named("a");
+        db.host_checkpoint(
+            &id,
+            "a",
+            "ssh",
+            &thegn_core::host_machine::HostState::Unknown,
+            None,
+            1,
+        )
+        .unwrap();
+        db.host_set_consent(&id, false, 2).unwrap();
+        drop(db);
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.host.insert(
+            "a".into(),
+            thegn_core::host_config::HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut pending = None;
+        let status = intercept_menu_choice(
+            &MenuChoice::Confirm {
+                tag: "host-grant",
+                arg: "host:a".into(),
+            },
+            &mut pending,
+            &cfg,
+            None,
+            None,
+        )
+        .expect("grant choice is consumed");
+
+        assert!(status.contains("refused"));
+        assert!(status.contains("never"));
+        assert!(pending.is_none());
+
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(db.host_get(&id).unwrap().unwrap().install_consent, Some(false));
     }
 
     #[test]

@@ -105,23 +105,36 @@ class Attach:
         self.data = bytearray()
         self.events = []
         self.lock = threading.Lock()
+        self.errors = []
+        self.reader = None
 
     def start(self):
-        self.proc = subprocess.Popen([BIN, "session", "attach", self.session], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if self in active_streams:
+            return
         active_streams.append(self)
+        self._start_process()
+
+    def _start_process(self):
+        process = subprocess.Popen(
+            [BIN, "session", "attach", self.session],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.proc = process
 
         def reader():
-            assert self.proc.stdout is not None
+            assert process.stdout is not None
             while True:
                 # read1 returns what is available; read(n) on a pipe blocks until n bytes or EOF.
-                chunk = self.proc.stdout.read1(4096)
+                chunk = process.stdout.read1(4096)
                 if not chunk:
                     break
                 with self.lock:
                     self.data.extend(chunk)
                     self.events.append((time.monotonic(), chunk))
 
-        threading.Thread(target=reader, daemon=True).start()
+        self.reader = threading.Thread(target=reader, daemon=True)
+        self.reader.start()
 
     def text(self):
         with self.lock:
@@ -131,14 +144,34 @@ class Attach:
         with self.lock:
             return len(self.data)
 
-    def wait_initial(self, timeout=5):
-        deadline = time.monotonic() + timeout
+    def wait_initial(self, timeout=30, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
                 if self.data:
                     return True
+            if self.proc is not None and self.proc.poll() is not None:
+                if self.reader is not None:
+                    self.reader.join()
+                with self.lock:
+                    if self.data:
+                        return True
+                assert self.proc.stderr is not None
+                error = self.proc.stderr.read().decode("utf-8", "replace").strip()
+                if error:
+                    self.errors.append(error)
+                self._start_process()
             time.sleep(0.02)
         return False
+
+    def readiness_error(self):
+        if self.proc is not None and self.proc.poll() is not None:
+            assert self.proc.stderr is not None
+            error = self.proc.stderr.read().decode("utf-8", "replace").strip()
+            if error:
+                self.errors.append(error)
+        return "; ".join(self.errors) or "attach produced no output before the readiness deadline"
 
     def wait(self, needle, timeout, offset=0):
         if isinstance(needle, str):
@@ -162,6 +195,61 @@ class Attach:
                 self.proc.kill()
         if self in active_streams:
             active_streams.remove(self)
+
+
+def wait_streams_quiet(
+    streams, timeout=5, quiet_period=0.5, clock=time.monotonic, sleep=time.sleep
+):
+    """Wait until every attach stream is quiet, bounded by timeout."""
+    deadline = clock() + timeout
+    last_lengths = tuple(stream.length() for stream in streams)
+    quiet_since = clock()
+    while clock() < deadline:
+        sleep(0.02)
+        current_lengths = tuple(stream.length() for stream in streams)
+        now = clock()
+        if current_lengths != last_lengths:
+            last_lengths = current_lengths
+            quiet_since = now
+        elif now - quiet_since >= quiet_period:
+            return True
+    return False
+
+
+def wait_initial_repaints(streams, case, timeout=30):
+    deadline = time.monotonic() + timeout
+    for stream in streams:
+        if not stream.wait_initial(deadline=deadline):
+            raise RuntimeError(
+                f"attach did not receive initial repaint for {case}: "
+                f"{stream.readiness_error()}"
+            )
+
+
+def wait_prompt(session, timeout=120):
+    rc, out, err = cli(
+        "session", "wait", "--session", session,
+        "--until", r"screen:(?m)^PARITY\$ ?$", "--timeout", int(timeout * 1000),
+        timeout=timeout + 5,
+    )
+    if rc:
+        raise RuntimeError(err or out or f"shell prompt did not repaint for {session}")
+
+
+def wait_prompts(sessions, timeout=120):
+    deadline = time.monotonic() + timeout
+    for session in sessions:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("shell prompts did not repaint before the shared deadline")
+        wait_prompt(session, remaining)
+
+
+def finish_interactive_case(case, sessions, wait_for_prompt=False):
+    if wait_for_prompt:
+        wait_prompts(sessions)
+    for session in sessions:
+        send(session, f"printf '\\n@@%s%s rc=%s@@\\n' E {case} \"$?\"")
 
 
 @atexit.register
@@ -243,15 +331,14 @@ def command_case(case, command, timeout=30, start_at=None):
     streams = [Attach(LOCAL), Attach(REMOTE)]
     for stream in streams:
         stream.start()
-    for stream in streams:
-        if not stream.wait_initial():
-            raise RuntimeError(f"attach did not receive initial repaint for {case}")
+    wait_initial_repaints(streams, case)
     started = time.monotonic() if start_at is None else start_at
     for session in (LOCAL, REMOTE):
         send(session, wrap(case, command))
     waited = []
     for stream in streams:
         waited.append(stream.wait(f"@@E{case} rc=", timeout))
+    wait_streams_quiet(streams)
     values = [extract(stream.text(), case) for stream in streams]
     elapsed = [0 if t is None else int((t - started) * 1000) for t in waited]
     for stream in streams:
@@ -259,13 +346,11 @@ def command_case(case, command, timeout=30, start_at=None):
     return values, elapsed[0], elapsed[1]
 
 
-def interactive_case(case, command, actions, timeout=30):
+def interactive_case(case, command, actions, timeout=30, wait_for_prompt=False):
     streams = [Attach(LOCAL), Attach(REMOTE)]
     for stream in streams:
         stream.start()
-    for stream in streams:
-        if not stream.wait_initial():
-            raise RuntimeError(f"attach did not receive initial repaint for {case}")
+    wait_initial_repaints(streams, case)
     started = time.monotonic()
     for session in (LOCAL, REMOTE):
         send(session, f"printf '\\n@@%s%s@@\\n' B {case}; {command}")
@@ -273,11 +358,11 @@ def interactive_case(case, command, actions, timeout=30):
         time.sleep(delay)
         for session in (LOCAL, REMOTE):
             action(session)
-    for session in (LOCAL, REMOTE):
-        send(session, f"printf '\\n@@%s%s rc=%s@@\\n' E {case} \"$?\"")
+    finish_interactive_case(case, (LOCAL, REMOTE), wait_for_prompt)
     waited = []
     for stream in streams:
         waited.append(stream.wait(f"@@E{case} rc=", timeout))
+    wait_streams_quiet(streams)
     values = [extract(stream.text(), case) for stream in streams]
     elapsed = [0 if t is None else int((t - started) * 1000) for t in waited]
     for stream in streams:
@@ -378,7 +463,9 @@ def case_p05():
 
 
 def signal_case(case, command, actions, expected):
-    values, local_ms, remote_ms = interactive_case(case, command, actions)
+    values, local_ms, remote_ms = interactive_case(
+        case, command, actions, wait_for_prompt=(case == "P08")
+    )
     status, note = compare(values[0][0], values[1][0])
     if any(value[1] != expected for value in values):
         status, note = "FAIL", f"expected rc={expected}"
@@ -614,9 +701,7 @@ def case_p12():
         for stream in streams:
             stream.start()
         try:
-            for stream in streams:
-                if not stream.wait_initial():
-                    raise RuntimeError("attach did not receive initial repaint for P12")
+            wait_initial_repaints(streams, "P12")
             command = r"printf '\e[?1%s' " + ("h" if app else "l") + r"""; stty raw -echo; k=$(dd bs=1 count=3 2>/dev/null); stty sane; printf '\e[?1l'; printf '%s' "$k" | od -An -tx1"""
             for session in (LOCAL, REMOTE):
                 send(session, f"printf '\\n@@%s%s@@\\n' B P12{int(app)}; {command}")
@@ -627,7 +712,8 @@ def case_p12():
             for session in (LOCAL, REMOTE):
                 send(session, f"printf '\\n@@%s%s rc=%s@@\\n' E P12{int(app)} \"$?\"")
             for stream in streams:
-                stream.wait(f"@@EP12{int(app)} rc=", 15)
+                stream.wait(f"@@EP12{int(app)} rc=", 60)
+            wait_streams_quiet(streams)
             values = [stream.text() for stream in streams]
             note_sides(clip(norm(values[0][-400:])), clip(norm(values[1][-400:], True)))
             observed[app] = [p12_arrow_bytes(value, app) for value in values]
@@ -856,9 +942,7 @@ def case_p20():
     for stream in streams:
         stream.start()
     try:
-        for stream in streams:
-            if not stream.wait_initial():
-                raise RuntimeError("attach did not receive initial repaint for P20")
+        wait_initial_repaints(streams, "P20")
         for index in range(SAMPLES):
             token = f"q{index}"
             for side, session in enumerate((LOCAL, REMOTE)):

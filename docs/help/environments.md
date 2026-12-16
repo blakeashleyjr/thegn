@@ -933,6 +933,15 @@ the same cases with a local pane on both sides, using no provider and no
 network. `just remote-parity` runs it. Each case prints PASS, WARN or FAIL;
 THE-2450 is reported as a WARN.
 
+The local self-test allows up to five minutes for the daemon to answer its
+first session-list request. Both attached sessions share a 30-second initial
+repaint budget; an attach process that exits before repainting is retried, and
+its last error is shown if the budget expires. After command completion markers,
+the driver gives output a short quiet period to collect delayed frames. For the
+Ctrl-\\ signal check, it waits for both shell prompts to repaint before sending
+those markers, so the compared output includes the foreground command's return
+to each prompt.
+
 Use `THEGN_CHANNEL=stable` for an SSH or mosh environment. Provider parity
 still follows the channel's provider support, so the dev channel remains the
 default for experimental providers.
@@ -1219,8 +1228,16 @@ bytes, untracked paths, bytes and archive-relevant file modes, and Git status
 before publishing; a changing worktree is retried once, then reported as a
 failure. Captured artifacts are uploaded into a fresh operation-scoped sandbox
 directory through the provider's private-write request, then read back for size
-and digest verification before replay. Host-parity
-closure pushes use a per-installation signing key and are
+and digest verification before replay.
+When provisioning has a repository transport (an origin clone or a
+bundle seed), a worktree with no commits yet carries its staged and untracked
+files into that checkout. An originless worktree has no repository checkout to
+receive parity and does not schedule a parity replay. Each parity artifact
+(commit bundle, tracked patch, untracked-file tar) is capped at 256 MiB to fit
+the provider file-write limit; a larger one is refused before upload and the
+warning names it, so commit, push, ignore or remove the large files and re-open
+the worktree.
+Host-parity closure pushes use a per-installation signing key and are
 skipped with a warning rather than sent unsigned when signing is unavailable.
 The iroh call-home reach is available only in builds with the `iroh` feature;
 `thegn doctor` reports whether it is built in.

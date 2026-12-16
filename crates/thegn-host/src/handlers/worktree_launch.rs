@@ -537,6 +537,8 @@ mod tests {
         for (name, resume) in agents {
             c.agents.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: (*name).into(),
                 command: (*name).into(),
                 hints: Vec::new(),
@@ -647,6 +649,8 @@ mod tests {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),
@@ -681,6 +685,8 @@ mod tests {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),

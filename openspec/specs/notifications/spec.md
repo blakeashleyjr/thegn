@@ -45,6 +45,18 @@ Info, in which case the Info age rule wins even for interactive attention.
 - **THEN** `is_stale(now, priority)` returns true, while an equally old interactive
   agent attention returns false
 
+### Requirement: Self-log error counts follow the current log file
+
+The host SHALL reset its incremental self-log ERROR count whenever the log file
+is replaced, including when the replacement is already larger than the
+previously scanned file, so notifications reflect errors in the current file.
+
+#### Scenario: A larger rotated log replaces the scanned log
+
+- **WHEN** the log file is replaced by a larger file before the next hydration
+- **THEN** the old file's ERROR count is discarded and the replacement is
+  scanned from its beginning
+
 ### Requirement: Lane attention carries its group
 
 A pipeline lane escalation SHALL carry its dispatch row in its source ref, and

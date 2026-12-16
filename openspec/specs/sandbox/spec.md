@@ -322,6 +322,31 @@ another request holds the cache.
 - **WHEN** another thread holds the user namespace status cache lock
 - **THEN** the request waits and returns the cached or newly probed status
 
+### Requirement: Remote parity self-test tolerates host load
+
+The local remote-parity self-test SHALL allow up to five minutes for daemon
+startup and up to 30 seconds, shared across both sessions, for initial attach
+repaints. If an attach subprocess exits before repainting, the driver SHALL
+retry it within that shared readiness budget and report its last error if the
+budget expires. The driver SHALL wait for a bounded quiet period after command
+completion markers before comparing captured output. For P08, after sending
+Ctrl-\\ the driver SHALL wait until both shell prompts repaint before sending
+the completion markers, so each compared region includes the completed
+foreground command's prompt repaint.
+
+#### Scenario: Daemon becomes ready after a slow start
+
+- **WHEN** the local daemon answers its first session-list request within five
+  minutes
+- **THEN** the self-test continues without failing on the previous 60-second
+  startup deadline
+
+#### Scenario: A signal returns both shells to their prompts
+
+- **WHEN** P08 sends Ctrl-\\ to the foreground sleep command
+- **THEN** the parity driver waits until both shells repaint their prompts
+  before delimiting and comparing the captured output
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell
@@ -1066,7 +1091,10 @@ and immutable object id match the listed resource.
 Missing or unreadable records, and legacy instances carrying only `tg-host`,
 SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
-env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
+env's `max_lifetime_secs` ceiling. Ledger cleanup SHALL remove an absent
+instance's record only under the registry lock and only if the record still
+matches the cleanup snapshot; pool cache cleanup SHALL follow successful
+record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
@@ -1107,6 +1135,13 @@ the shared registry lock so they cannot observe an in-progress migration.
 
 - **WHEN** two thegn hosts share one vendor account
 - **THEN** the reaper only considers instances whose host label matches its own
+
+#### Scenario: A replacement ledger record survives stale cleanup
+
+- **WHEN** a create publishes a replacement ledger record after cleanup takes
+  its snapshot of an absent instance
+- **THEN** cleanup preserves the replacement record and its host-key pin
+- **AND** it does not remove the replacement's pool row
 
 #### Scenario: The instance cap refuses runaway creates
 
@@ -1471,7 +1506,11 @@ with a fresh probe MUST perform zero transfers and zero installs.
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)
 request a host that is mid-provision, later callers MUST await the same
 in-flight run — each still receiving live step progress — rather than starting
-a duplicate install or transfer.
+a duplicate install or transfer. The active host heartbeat MUST be refreshed
+while interactive consent is pending and whenever runtime-install progress is
+reported, and while a runtime-install command remains in flight, so other
+processes continue to recognize the active driver. A non-terminal driver exit
+MUST clear its heartbeat.
 
 #### Scenario: Two tabs await one provision
 
@@ -1479,6 +1518,13 @@ a duplicate install or transfer.
   concurrently
 - **THEN** exactly one provisioning run executes and both tabs' splashes show
   its progress until both sandboxes spawn
+
+#### Scenario: Consent and installation keep the host drive alive
+
+- **WHEN** interactive consent is pending or a runtime install reports
+  progress while its package-manager command is still running
+- **THEN** the host heartbeat remains fresh until the drive reaches a terminal
+  state or exits
 
 ### Requirement: Installing a container runtime on a host requires explicit consent
 
@@ -2132,6 +2178,11 @@ be configurable for users who want one answer every time.
   start choice arrives without argv
 - **THEN** no start command runs and the status tells the user to start the runtime themselves and
   retry
+
+#### Scenario: Concurrent runtime starts are bounded
+
+- **WHEN** two runtime start commands are already in flight
+- **THEN** another start request is refused without spawning an additional command
 
 #### Scenario: Continuing on the host
 

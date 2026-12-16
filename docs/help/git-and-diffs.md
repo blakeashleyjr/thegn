@@ -321,11 +321,14 @@ bindable like the sync actions. `space` marks a file, `a` marks all, `c`
 clears the marks, and `enter` discards the marked files (or the file under
 the cursor when nothing is marked); `esc` cancels. Discarding is permanent:
 tracked files go back to their HEAD version (index and working tree), and
-untracked or newly added files are **deleted**. Rows marked `(delete)` and
-the delete count in the header show which. Conflicted files are left out.
-The window is bound to the worktree whose rows it opened; if the active
-worktree changes, reopen it. Enter does not confirm while the terminal is too
-small to show the window.
+untracked or newly added files are **deleted**, including staged additions
+edited afterward. Rows marked `(delete)` and the delete count in the header
+show which. Conflicted files are left out. Rows whose stage or delete behavior
+changes while the window is open are removed before confirmation; if no marked
+row survives a refresh, confirmation has no payload. The window is bound to
+the worktree whose rows it opened; switching worktrees cancels it, and
+confirmation checks the worktree before enqueueing a discard. Enter does not
+confirm while the terminal is too small to show the window.
 If snapshot creation fails, thegn restores the index; if that restoration also
 fails, the error says the changes are staged. If moving a patch to the index
 stops on a conflict, the patch is kept and staged once you resolve and continue

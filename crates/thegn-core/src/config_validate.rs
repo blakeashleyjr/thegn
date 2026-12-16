@@ -1004,6 +1004,21 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }
     }
+    for (name, zone) in &cfg.zone {
+        let Some(limit) = zone
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.limit_compute_cost)
+        else {
+            continue;
+        };
+        if !limit.is_finite() || limit < 0.0 {
+            errs.push(format!(
+                "zone.{name}.budget.limit_compute_cost: must be a finite non-negative amount"
+            ));
+            stop!();
+        }
+    }
     check_templates(cfg, &mut errs);
     stop!();
     for (key, scope) in [
@@ -2730,9 +2745,11 @@ mod tests {
         // placement of detected harness-owned worktrees in the sidebar.
         // 119 -> 120 (fint-2 merge of trial-f1): both slices pinned 119; the
         // union carries HarnessWorktrees and NativePaneCredentialCategory.
+        // 120 -> 126 (THE-2834-S1): agent backend effort, headroom, cost,
+        // failover trigger, cooldown, and recovery enums.
         assert_eq!(
             defs.len(),
-            120,
+            126,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3301,6 +3318,40 @@ template = "image:registry.example/dev:1"
                 .any(|error| error.contains("sandbox.limits.max_load")),
             "{nan:?}"
         );
+    }
+
+    #[test]
+    fn zone_compute_caps_must_be_finite_and_non_negative() {
+        for (value, description) in [
+            ("-1.0", "negative"),
+            ("nan", "NaN"),
+            ("inf", "positive infinity"),
+            ("-inf", "negative infinity"),
+        ] {
+            let body = format!("[zone.clientA.budget]\nlimit_compute_cost = {value}\n");
+            let errors = validate_str(&body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("zone.clientA.budget.limit_compute_cost")),
+                "{description} cap was not rejected: {errors:?}"
+            );
+        }
+
+        for (body, description) in [
+            ("[zone.clientA]\n", "omitted"),
+            ("[zone.clientA.budget]\nlimit_compute_cost = 0.0\n", "zero"),
+            (
+                "[zone.clientA.budget]\nlimit_compute_cost = 12.5\n",
+                "positive",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors.is_empty(),
+                "valid {description} cap config was rejected: {errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -42,16 +42,53 @@ pub fn set_enabled(on: bool) {
 /// `thegn::perf` target. Called from `run::main` right after `log::init` so the
 /// state is set before the loop spins up. Cheap and idempotent.
 pub fn init() {
-    let on = match std::env::var("THEGN_PERF") {
-        Ok(v) => {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
+    set_enabled(perf_requested());
+}
+
+/// Whether the environment requests perf accounting, shared by normal startup
+/// and phases recorded before the tracing subscriber is installed.
+pub(crate) fn perf_requested() -> bool {
+    let perf = std::env::var("THEGN_PERF").ok();
+    let log = std::env::var("THEGN_LOG").ok();
+    perf_requested_from_values(perf.as_deref(), log.as_deref())
+}
+
+fn perf_requested_from_values(perf: Option<&str>, log: Option<&str>) -> bool {
+    perf.is_some_and(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+        || log.is_some_and(log_spec_selects_perf)
+}
+
+/// True when the effective targeted directives leave any `thegn::perf`
+/// target enabled. Repeated selectors replace earlier selectors, and `0` is
+/// `tracing`'s numeric spelling of `OFF`.
+fn log_spec_selects_perf(spec: &str) -> bool {
+    let mut directives: Vec<(String, bool)> = Vec::new();
+    for raw in spec.split(',') {
+        let directive = raw.trim();
+        if directive.is_empty() {
+            continue;
         }
-        Err(_) => false,
-    } || std::env::var("THEGN_LOG")
-        .map(|s| s.contains("thegn::perf"))
-        .unwrap_or(false);
-    set_enabled(on);
+        // The last '=' is the target/level separator even when span-field
+        // filters contain values such as `[span{field=value}]`.
+        let (selector, level) = match directive.rsplit_once('=') {
+            Some((selector, level)) => (selector.trim(), Some(level.trim())),
+            None => (directive, None),
+        };
+        let target = selector.split('[').next().unwrap_or(selector).trim();
+        if target != "thegn::perf" && !target.starts_with("thegn::perf::") {
+            continue;
+        }
+        let enabled = !level.is_some_and(|level| level.eq_ignore_ascii_case("off") || level == "0");
+        if let Some((_, previous)) = directives
+            .iter_mut()
+            .find(|(seen, _)| seen == selector)
+        {
+            *previous = enabled;
+        } else {
+            directives.push((selector.to_string(), enabled));
+        }
+    }
+    directives.into_iter().any(|(_, enabled)| enabled)
 }
 
 /// The rollup cadence (`THEGN_PERF_INTERVAL_MS`, default 10s). The loop emits
@@ -1416,6 +1453,28 @@ mod tests {
     // Fixed limits matching the production defaults so the cases read clearly.
     const WAKE: f64 = 20.0;
     const PTY: f64 = 200.0;
+
+    #[test]
+    fn thegn_log_enables_perf_only_for_a_live_perf_directive() {
+        assert!(log_spec_selects_perf("info,thegn::perf=info"));
+        assert!(log_spec_selects_perf("thegn::perf"));
+        assert!(log_spec_selects_perf("warn, thegn::perf::rt = debug"));
+        assert!(!log_spec_selects_perf("info,thegn::perf=off"));
+        assert!(!log_spec_selects_perf("info,thegn::perf=0"));
+        assert!(!log_spec_selects_perf("thegn::perf=info,thegn::perf=off"));
+        assert!(!log_spec_selects_perf("thegn::perf[span{field=value}]=off"));
+        assert!(log_spec_selects_perf(
+            "thegn::perf[span{field=one}]=off,thegn::perf[span{field=two}]=info"
+        ));
+        assert!(log_spec_selects_perf("thegn::perf=off,thegn::perf::rt=info"));
+        assert!(!log_spec_selects_perf("info,thegn::perf=OFF"));
+        assert!(!log_spec_selects_perf("info"));
+        assert!(!log_spec_selects_perf("thegn::perfetto=info"));
+        assert!(!log_spec_selects_perf(""));
+        assert!(perf_requested_from_values(None, Some("info,thegn::perf=info")));
+        assert!(!perf_requested_from_values(None, Some("info,thegn::perf=off")));
+        assert!(perf_requested_from_values(Some("true"), Some("thegn::perf=off")));
+    }
 
     #[test]
     fn db_open_top_sites_text_returns_an_owned_string() {

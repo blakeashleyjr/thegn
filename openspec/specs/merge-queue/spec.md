@@ -797,7 +797,9 @@ SHALL remain until fenced removal confirms that generation is gone or provider
 teardown confirms the resource is gone. Lifecycle entry points SHALL return
 secret-free, generation-scoped status and typed refresh and cleanup outcomes
 that distinguish reuse, rotation, recovery, deferral, completed cleanup, and
-cleanup requiring retry.
+cleanup requiring retry. SSH credential installation SHALL complete or
+fail within 60 seconds. A failed or timed out installation SHALL preserve any
+previous grant and revoke the newly minted grant.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -839,6 +841,13 @@ cleanup requiring retry.
   generation
 - **THEN** the cleanup removes only the retiring generation and retains the
   successor credential and its active status
+
+#### Scenario: SSH credential installation stalls
+
+- **WHEN** the SSH connection or remote filesystem stalls while installing a
+  replacement credential
+- **THEN** installation fails within 60 seconds, the previous grant remains
+  live, and the newly minted grant is revoked
 
 ### Requirement: Host enqueue resolves registered remote metadata
 
@@ -1102,6 +1111,19 @@ editing the user's replacement refs or configuration.
 - **WHEN** physical identity or a retained Git association cannot be verified
 - **THEN** the request holds and preserves unknown content for explicit inspection.
 
+#### Scenario: Gate-owned worktree adds retain absolute registration paths
+
+- **WHEN** Git is configured with `worktree.useRelativePaths = true` and the
+  merge gate creates a private worktree
+- **THEN** the gate-owned add writes absolute `.git` and admin `gitdir`
+  registrations so strict checkout admission can verify the association.
+
+#### Scenario: Failed native preparation remains discoverable
+
+- **WHEN** native gate preparation fails after Git has registered its worktree
+- **THEN** the registered path is quarantined and appears in `thegn doctor` so
+  the operator can inspect and repair the leftover worktree.
+
 #### Scenario: Setup or gate changes the commit
 
 - **WHEN** a configured command exits successfully but HEAD no longer matches
@@ -1350,9 +1372,13 @@ labelled in user-visible output and retained in the audit record.
 
 ### Requirement: Queued local branch identity is fenced through drain and lifecycle
 
-When a local branch is enqueued, the queue SHALL atomically retain the canonical
-repository common directory, linked-worktree administrative directory, full
-branch ref, and candidate commit OID alongside the row. Under the row's active
+When a local branch is enqueued, the queue SHALL atomically retain the
+worktree-root, repository common-directory, and linked-worktree administrative
+directory physical identities, their canonical paths, the full branch ref, and
+candidate commit OID alongside the row. Enqueue SHALL refuse an unregistered,
+aliased, detached, or internally inconsistent checkout, and SHALL recheck the
+ref and physical identities across capture so concurrent changes write no row.
+Under the row's active
 claim generation, the drain SHALL re-read and compare this identity before each
 fold and immediately before each fixer dispatch. A local path MUST be the
 registered linked worktree captured at enqueue, currently on the queued full

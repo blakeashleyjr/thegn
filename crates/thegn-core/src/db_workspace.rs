@@ -956,6 +956,12 @@ impl WorkspaceStore for Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn worktree_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare("SELECT worktree FROM worktrees ORDER BY worktree")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>> {
         self.conn()
             .query_row(
@@ -2277,6 +2283,23 @@ mod tests {
             db.workspaces().is_err(),
             "a malformed workspace row must not produce a partial live-root set"
         );
+    }
+
+    #[test]
+
+    fn worktree_paths_propagates_row_iteration_errors() {
+        let db = Db::open_memory().unwrap();
+        let store: &dyn WorkspaceStore = &db;
+        db.conn()
+            .execute("INSERT INTO worktrees(worktree) VALUES(?1)", ["/repo/known"])
+            .unwrap();
+        // SQLite permits NULL in a TEXT PRIMARY KEY on this legacy table. It
+        // fails during row decoding, after query_map has successfully started.
+        db.conn()
+            .execute("INSERT INTO worktrees(worktree) VALUES(NULL)", [])
+            .unwrap();
+
+        assert!(store.worktree_paths().is_err());
     }
 
     #[test]

@@ -1200,14 +1200,7 @@ async fn fetch_state(
         // A pure filesystem read of the harness session stores — answered
         // locally, no daemon required (like the worktrees.list DB fallback).
         "agent.sessions" => {
-            let known: std::collections::HashSet<String> = thegn_core::db::Db::open()
-                .ok()
-                .and_then(|db| {
-                    use thegn_core::store::WorkspaceStore;
-                    db.worktrees().ok()
-                })
-                .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
-                .unwrap_or_default();
+            let known = known_agent_worktrees()?;
             let filter = thegn_svc::sessions::SessionFilter {
                 worktree: Some(serving_worktree),
                 harness: str_arg(args, "harness"),
@@ -1886,6 +1879,23 @@ fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
         .collect())
 }
 
+fn known_agent_worktrees() -> Result<std::collections::HashSet<String>, String> {
+    known_agent_worktrees_with(thegn_core::db::Db::open_read_only_current)
+}
+
+fn known_agent_worktrees_with(
+    open: impl FnOnce() -> anyhow::Result<Option<thegn_core::db::Db>>,
+) -> Result<std::collections::HashSet<String>, String> {
+    use thegn_core::store::WorkspaceStore;
+
+    let Some(db) = open().map_err(|error| error.to_string())? else {
+        return Ok(std::collections::HashSet::new());
+    };
+    db.worktree_paths()
+        .map(|paths| paths.into_iter().collect())
+        .map_err(|error| error.to_string())
+}
+
 fn list(cfg: &Config) -> Result<()> {
     if cfg.mcp_servers.is_empty() {
         outln!("no MCP servers declared ([mcp_servers.<name>])");
@@ -2009,6 +2019,8 @@ mod tests {
     use super::issue_write_call;
 
     use super::open_spec_from_args;
+
+    use super::known_agent_worktrees_with;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
@@ -2016,6 +2028,31 @@ mod tests {
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
+
+    #[test]
+    fn agent_sessions_known_worktrees_use_read_only_db_and_surface_errors() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().expect("temporary DB directory");
+        let path = dir.path().join("state.db");
+        let writer = thegn_core::db::Db::open_at(&path).expect("create state DB");
+        writer
+            .put_worktree("tab", "/repo", "/repo/feature", "feature", None, None)
+            .expect("register worktree");
+        drop(writer);
+
+        let known =
+            known_agent_worktrees_with(|| thegn_core::db::Db::open_read_only_current_at(&path))
+                .expect("read registered worktrees");
+        assert!(known.contains("/repo/feature"));
+
+        let missing = known_agent_worktrees_with(|| Ok(None)).expect("missing DB is empty");
+        assert!(missing.is_empty());
+
+        let error = known_agent_worktrees_with(|| Err(anyhow::anyhow!("state DB unavailable")))
+            .expect_err("DB errors must reach the MCP caller");
+        assert!(error.contains("state DB unavailable"));
+    }
 
     #[test]
     fn mcp_install_selects_declared_binary_and_recognizes_current_copy() {
@@ -2105,7 +2142,6 @@ mod tests {
         "sessions.search",
         "worktrees.list",
         "worktrees.sandbox_profile",
-        "preview.fetch",
         "git.status",
         "merge.list",
         "leases.list",
@@ -2269,7 +2305,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 34);
+        assert_eq!(READ_CAPS.len(), 33);
     }
 
     #[test]

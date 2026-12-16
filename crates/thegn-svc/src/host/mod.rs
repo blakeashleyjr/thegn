@@ -476,6 +476,9 @@ impl ExecFail {
 /// How long a pipe reader may keep running once its child is gone (exited, or
 /// killed): a descendant that inherited the pipe can hold it open forever.
 const READER_GRACE: Duration = Duration::from_secs(2);
+/// Runtime package installation is a long blocking command; keep its caller's
+/// liveness record comfortably inside the host driver's 60-second window.
+const INSTALL_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A child's output pipe drained on its own thread into a shared buffer, so a
 /// caller can stop waiting at a deadline and still keep everything read so far
@@ -566,6 +569,36 @@ fn exec_argv_with(
         &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>>,
 ) -> Result<ExecOut, ExecFail> {
+    exec_argv_with_progress(argv, timeout, || {}, &mut try_wait)
+}
+
+/// `exec_argv_with` with a bounded callback while the child is still running.
+fn exec_argv_with_progress(
+    argv: &[String],
+    timeout: Duration,
+    progress: impl FnMut(),
+    mut try_wait: impl FnMut(
+        &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<ExecOut, ExecFail> {
+    exec_argv_with_progress_interval(
+        argv,
+        timeout,
+        INSTALL_PROGRESS_INTERVAL,
+        progress,
+        &mut try_wait,
+    )
+}
+
+fn exec_argv_with_progress_interval(
+    argv: &[String],
+    timeout: Duration,
+    progress_interval: Duration,
+    mut progress: impl FnMut(),
+    mut try_wait: impl FnMut(
+        &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<ExecOut, ExecFail> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(&argv[0]);
     command
@@ -587,6 +620,7 @@ fn exec_argv_with(
     let out_h = PipeDrain::spawn("thegn-host-out", child.stdout.take());
     let err_h = PipeDrain::spawn("thegn-host-err", child.stderr.take());
     let deadline = Instant::now() + timeout;
+    let mut last_progress = Instant::now();
     loop {
         match try_wait(&mut child) {
             Ok(Some(status)) => {
@@ -611,7 +645,13 @@ fn exec_argv_with(
                     secs: timeout.as_secs(),
                 });
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                if last_progress.elapsed() >= progress_interval {
+                    progress();
+                    last_progress = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
             Err(e) => {
                 // Unobservable child: stop it rather than leak it and the
                 // reader threads.
@@ -1187,6 +1227,26 @@ impl OciRunner {
         r
     }
 
+    fn exec_with_progress(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+        progress: &mut dyn FnMut(),
+    ) -> Result<ExecOut, ExecFail> {
+        let r = exec_argv_with_progress(
+            &self.control_shell_argv(cmd),
+            timeout,
+            progress,
+            std::process::Child::try_wait,
+        );
+        match &r {
+            Ok(o) if o.code == Some(255) => retry::master_hygiene(&self.placement),
+            Err(ExecFail::Timeout { .. }) => retry::master_hygiene(&self.placement),
+            _ => {}
+        }
+        r
+    }
+
     /// The full local argv that runs `cmd` in a shell ON the host (identity
     /// for local, control-plane ssh wrap for remote) — the seam the streaming
     /// delivery uses to pipe stdin through.
@@ -1602,7 +1662,11 @@ impl HostRunner for OciRunner {
         }
         note("installing podman via the detected package manager".into());
         let out = self
-            .exec(INSTALL_PODMAN_SCRIPT, Duration::from_secs(900))
+            .exec_with_progress(
+                INSTALL_PODMAN_SCRIPT,
+                Duration::from_secs(900),
+                &mut || note("package-manager install still running".into()),
+            )
             .map_err(|f| f.cerr("install"))?;
         if !out.ok {
             return Err(out.cerr("install"));
@@ -1825,6 +1889,23 @@ mod tests {
         let out = exec_argv(&argv, Duration::from_secs(20)).expect("must complete, not time out");
         assert!(out.ok, "exit status: {:?}", out.code);
         assert_eq!(out.stdout.len(), n, "all output must be captured");
+    }
+
+    #[test]
+    fn exec_argv_reports_progress_while_child_is_running() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 0.15".to_string()];
+        let reports = std::cell::Cell::new(0);
+        let out = exec_argv_with_progress_interval(
+            &argv,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || reports.set(reports.get() + 1),
+            std::process::Child::try_wait,
+        )
+        .expect("sleep must complete");
+
+        assert!(out.ok);
+        assert!(reports.get() > 0, "progress fires before the child exits");
     }
 
     #[cfg(unix)]

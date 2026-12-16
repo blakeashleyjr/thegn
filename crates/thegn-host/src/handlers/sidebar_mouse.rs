@@ -1225,6 +1225,19 @@ mod tests {
     }
 
     #[test]
+    fn spot_for_hover_rejects_home_below_a_pinned_worktree() {
+        let (mut model, _) = fixture();
+        model.sidebar_rows.insert(1, wt_row("app", "pinned-above-home", 4));
+        let src = DragSrc::Worktree {
+            pin_key: "app/feat".into(),
+            slug: "app".into(),
+            path: "/wt/feat".into(),
+        };
+
+        assert_eq!(spot_for_hover(&model.sidebar_rows, 2, &src), Spot::Invalid);
+    }
+
+    #[test]
     fn spot_worktree_files_into_folder_and_unfiles_on_workspace_header() {
         let (model, rect) = fixture();
         match spot_on(&model, rect, &src_feat(), "app/folder:1") {

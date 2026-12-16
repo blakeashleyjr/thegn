@@ -31,6 +31,12 @@ with a fresh probe MUST perform zero transfers and zero installs.
 - **THEN** provisioning resumes from the last durable checkpoint (a partial
   image transfer continues from its recorded byte offset)
 
+#### Scenario: A container HOME trailing slash does not invalidate provisioning state
+
+- **WHEN** a container reports an absolute HOME path with one trailing slash
+- **THEN** thegn normalizes the path before validating and reuses the provision
+  marker on later opens
+
 ### Requirement: Concurrent provisioning of one host is single-flight
 
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)
@@ -67,6 +73,12 @@ message instead of installing.
   needing runtime installation
 - **THEN** no prompt appears and nothing installs; the work is deferred to a
   focused materialize
+
+#### Scenario: Never-configured hosts refuse explicit install grants
+
+- **WHEN** a user chooses the Hosts panel or host action-menu grant for a host
+  with `install_runtime = "never"`
+- **THEN** thegn reports that the grant is refused and does not persist consent
 
 ### Requirement: Base images are delivered by the best available route and verified by digest before boot
 
@@ -167,6 +179,17 @@ of the same name.
   DB-added host
 - **THEN** the config definition wins and `thegn host add`/`rm` refuse to
   override it
+
+### Requirement: The Hosts panel renders configured SSH targets unambiguously
+
+The Hosts panel SHALL render a configured IPv6 SSH address with a custom port
+using brackets around the address.
+
+#### Scenario: IPv6 SSH targets with custom ports are unambiguous
+
+- **WHEN** a configured SSH host uses an IPv6 literal and a custom port
+- **THEN** the Hosts panel displays the address in brackets before the port,
+  such as `[::1]:2222`
 
 ### Requirement: Repo toolchains materialize automatically on hosts
 

@@ -264,7 +264,13 @@ fn sandbox_exec_profile_escapes_profile_string_literals() {
 fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
     let fx = fixture();
     let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
-    let plugin = loaded(spec("p", &["/bin/sh", "-c", "true"], &[]));
+    let program = fx.state.join("plugin=worker");
+    std::fs::write(&program, "fixture").unwrap();
+    let plugin = loaded(spec(
+        "p",
+        &[program.to_str().unwrap(), "argument=kept"],
+        &[],
+    ));
     let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
     assert_eq!(launch.containment, CONTAINMENT_SANDBOX_EXEC);
     assert_eq!(launch.argv[0], "/usr/bin/sandbox-exec");
@@ -274,7 +280,15 @@ fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
         "{}",
         launch.argv[2]
     );
-    assert_eq!(&launch.argv[3..], ["/bin/sh", "-c", "true"]);
+    assert_eq!(launch.argv[3], "/bin/sh");
+    assert!(
+        launch
+            .argv
+            .iter()
+            .any(|arg| arg == program.to_str().unwrap())
+    );
+    assert!(launch.argv.iter().any(|arg| arg == "argument=kept"));
+    assert!(launch.env.is_empty());
     // The plugin starts in its state directory, which the profile grants.
     let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
     assert!(cwd.ends_with("plugins/p"), "{}", cwd.display());
@@ -640,6 +654,49 @@ fn plan_refuses_grants_over_symlinked_protected_entries_and_targets() {
 }
 
 #[test]
+fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
+    let fx = fixture();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let executable = fx.state.join("plugin");
+    std::fs::write(&executable, "fixture").unwrap();
+    let mut plugin = loaded(spec("loader-env", &[executable.to_str().unwrap()], &[]));
+    plugin
+        .spec
+        .env
+        .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+    plugin
+        .spec
+        .env
+        .insert("GIT_DIR".into(), "/tmp/redirected-git".into());
+    plugin
+        .spec
+        .env
+        .insert("SSH_AUTH_SOCK".into(), "/tmp/redirected-agent".into());
+
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+
+    assert!(launch.env.is_empty());
+    let delimiter = launch
+        .argv
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("bwrap separates its arguments from the plugin command");
+    assert!(
+        !launch.argv[..delimiter].iter().any(|arg| arg == "--setenv"),
+        "manifest environment must not be applied by bwrap before containment"
+    );
+    assert_eq!(launch.argv[delimiter + 1], "/bin/sh");
+    assert!(launch.argv[delimiter + 1..]
+        .iter()
+        .any(|arg| arg == "LD_PRELOAD=/tmp/hook.so"));
+    assert!(!launch.argv.iter().any(|arg| arg.starts_with("GIT_DIR=")));
+    assert!(!launch
+        .argv
+        .iter()
+        .any(|arg| arg.starts_with("SSH_AUTH_SOCK=")));
+}
+
+#[test]
 fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     let fx = fixture();
     let private = fx.home.join(".local/state/thegn");
@@ -664,6 +721,63 @@ fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     )
     .unwrap_err();
     assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
+fn plan_refuses_fs_grants_and_plugin_paths_that_overlap_masked_files() {
+    let mut fx = fixture();
+    let sockets = fx._root.path().join("run/dbus");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let socket = sockets.join("system_bus_socket");
+    std::fs::write(&socket, "masked socket placeholder").unwrap();
+    fx.host.masked_files = vec![socket.clone()];
+
+    for path in [&socket, &sockets] {
+        for writable in [false, true] {
+            let needs = SandboxNeeds {
+                fs: vec![FsGrant {
+                    path: path.to_path_buf(),
+                    writable,
+                }],
+                network: false,
+            };
+            let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+            assert!(why.contains("always hides"), "{}: {why}", path.display());
+        }
+    }
+
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&sockets),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_refuses_writable_parent_grant_for_missing_masked_file_through_alias() {
+    let mut fx = fixture();
+    let sockets = fx._root.path().join("run/dbus");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let alias = fx._root.path().join("run/dbus-alias");
+    std::os::unix::fs::symlink(&sockets, &alias).unwrap();
+    let socket = alias.join("system_bus_socket");
+    assert!(!socket.exists());
+    fx.host.masked_files = vec![socket];
+
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: sockets.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{}: {why}", sockets.display());
 }
 
 #[test]

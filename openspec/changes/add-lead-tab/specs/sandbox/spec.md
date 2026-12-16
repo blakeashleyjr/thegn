@@ -101,6 +101,11 @@ the legacy shared-host network setting.
 - **WHEN** either proxy receives a header larger than its limit
 - **THEN** it returns 431 Request Header Fields Too Large
 
+#### Scenario: Absolute-form proxy target puts a query before its path
+
+- **WHEN** an HTTP request target has a query before its first path slash
+- **THEN** the proxy refuses the request with 400 before resolving DNS
+
 #### Scenario: Control relay target is scoped
 
 - **WHEN** the sandbox connects to its control loopback port

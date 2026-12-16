@@ -758,6 +758,7 @@ mod cross_surface_tests {
             crate::kitty_relay::Piece::GfxOther(other) => bytes.extend(other),
             crate::kitty_relay::Piece::Emulator(_)
             | crate::kitty_relay::Piece::GfxAnswer(_)
+            | crate::kitty_relay::Piece::GfxNoop
             | crate::kitty_relay::Piece::Rejected => {}
         });
         bytes

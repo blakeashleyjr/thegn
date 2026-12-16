@@ -437,10 +437,11 @@ impl SshPlacement {
     /// upgrades and HMR pass through unmodified.
     pub fn preview_forward_argv(&self, local_port: u16, remote_port: u16) -> Vec<String> {
         let mux = crate::remote::ControlMux::Off(crate::remote::MuxOffReason::NoHost);
-        // Preview children must remain foreground-owned and may carry only the
-        // one private forward below. Keep placement connection selectors, but
-        // do not inherit the advanced raw-argv escape hatch: it can add public
-        // forwards, background the child, or override ownership settings.
+        // Preview children must remain foreground-owned and carry the private
+        // forward below. SSH configuration may add other forwards. Keep placement
+        // connection selectors, but do not inherit the advanced raw-argv escape
+        // hatch: it can add public forwards, background the child, or override
+        // ownership settings.
         let mut v = ssh_base_with(self.port, false, true, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.push("-F".into());
@@ -458,8 +459,6 @@ impl SshPlacement {
             "-N".into(),
             "-o".into(),
             "ExitOnForwardFailure=yes".into(),
-            "-o".into(),
-            "ClearAllForwardings=yes".into(),
             "-o".into(),
             "ForkAfterAuthentication=no".into(),
             "-o".into(),
@@ -2121,7 +2120,7 @@ mod tests {
         );
         assert!(joined.contains("ExitOnForwardFailure=yes"));
         assert!(joined.contains("BatchMode=yes"));
-        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(!joined.contains("ClearAllForwardings=yes"));
         assert!(joined.contains("ForkAfterAuthentication=no"));
         assert!(joined.contains("ControlPath=none"));
         assert!(joined.contains("ForwardAgent=no"));
@@ -2162,11 +2161,46 @@ mod tests {
         ];
         let argv = ssh.preview_forward_argv(5173, 5173);
         let joined = argv.join(" ");
-        assert!(joined.contains("ClearAllForwardings=yes"));
+        assert!(!joined.contains("ClearAllForwardings=yes"));
         assert!(joined.contains("ForkAfterAuthentication=no"));
         assert!(!joined.contains("0.0.0.0"));
         assert!(!argv.contains(&"-f".to_string()));
         assert!(!joined.contains("1080"));
+    }
+
+    #[test]
+    fn ssh_preview_forward_is_present_in_effective_openssh_config() {
+        let ssh = SshPlacement::plain("build-host-1".into(), 2222, false, TransportKind::Ssh);
+        let argv = ssh.preview_forward_argv(5173, 5174);
+        let host = argv.last().unwrap();
+        let output = match std::process::Command::new(&argv[0])
+            .args(&argv[1..argv.len() - 1])
+            .args(["-G", "-F", "none"])
+            .arg(host)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // OpenSSH is a test prerequisite; skip the ssh -G regression without it.
+                return;
+            }
+            Err(error) => panic!("failed to run ssh -G: {error}"),
+        };
+
+        assert!(
+            output.status.success(),
+            "ssh -G failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effective_config = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            effective_config.lines().any(|line| {
+                line.starts_with("localforward ")
+                    && line.contains("[127.0.0.1]:5173")
+                    && line.contains("[127.0.0.1]:5174")
+            }),
+            "expected the point-to-point preview forward in effective SSH config:\n{effective_config}"
+        );
     }
 
     #[test]

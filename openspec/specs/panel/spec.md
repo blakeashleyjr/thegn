@@ -98,6 +98,11 @@ before repository mutation.
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
 
+For cursor-windowed section lists, row navigation SHALL advance through the
+complete actionable list, and rendering SHALL keep the selected item in view.
+The selected item may move beyond the currently visible rows as the user
+navigates.
+
 #### Scenario: Switch panel tab
 
 - **WHEN** the user switches the panel tab
@@ -129,6 +134,25 @@ expandable accordion overflow indicator SHALL retain its expand hit target.
   item is selected
 - **THEN** the spare row identifies hidden rows above and carries the expand
   action
+
+### Requirement: Sandbox state stays visible at every panel width
+
+The Sandbox section SHALL show the active worktree's pinned isolation profile
+and any startup orphan-container cleanup notice at Normal, Half, and Full
+widths.
+
+#### Scenario: Widen the Sandbox section
+
+- **WHEN** the Sandbox section has a pinned profile and a startup orphan cleanup
+  notice, and the panel is Full width
+- **THEN** it shows both pieces of state alongside the container and timeline
+  view
+
+#### Scenario: Navigate beyond the visible rows of a long list
+
+- **WHEN** the selected item in a long section list is below the currently
+  visible rows
+- **THEN** `j` and `k` can advance to that item and the panel renders it in view
 
 ### Requirement: Plain terminal contexts omit Git noise
 
@@ -214,6 +238,17 @@ has no substantive content or the Help tab is active.
 - **WHEN** the panel shows a real section and the terminal has spare rows
 - **THEN** key-reference blocks do not occupy those rows
 
+### Requirement: Panel section jump keys match available sections
+
+The panel keys reference SHALL list only section-jump chords that are valid for
+the active tab. It SHALL omit the jump row when the active tab has no sections
+and show `1` when it has exactly one section.
+
+#### Scenario: Active tab has no or one section
+
+- **WHEN** the user opens the panel keys reference on a tab with zero or one section
+- **THEN** no jump row appears for zero sections and the row shows `1` for one section
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.
@@ -238,19 +273,39 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 - **WHEN** the user presses `↵` on an issue row
 - **THEN** the panel shows the issue's cached fields at once, fetches the full issue off-loop, and shows its comments when the fetch lands, or says the fetch failed and keeps the cached fields
 
+#### Scenario: Blocked issues are marked in every list width
+
+- **WHEN** an issue has one or more blockers
+- **THEN** Normal, Half, and Full list rows show `⊘` in red
+
 ### Requirement: Cross-repo "My Work" surface
 
-The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications); selecting a row MUST jump to its linked worktree, or offer to create one from the issue when none is linked.
+The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications). Enter MUST jump to a linked worktree; when none is linked, it MUST open the in-app PR view for a same-repo PR, otherwise open the browser when the row has a URL. Pressing `b` on an issue row MUST branch from that issue when a local checkout is available.
+When branch names provide issue evidence, the complete issue key SHALL be
+bounded by the start or `/` or `-` on the left and by the end or `/` or `-` on
+the right.
 
 #### Scenario: Row links to an existing worktree
 
 - **WHEN** the user selects a My Work row whose issue is linked to a worktree
 - **THEN** the session switches to that worktree
 
-#### Scenario: Row has no worktree yet
+#### Scenario: Enter opens an unlinked row
 
-- **WHEN** the selected row's issue has no linked worktree
-- **THEN** the panel offers to create a worktree from the issue
+- **WHEN** the selected row has no linked worktree
+- **THEN** Enter opens the in-app PR view for a same-repo PR, otherwise opens
+  the browser when the row has a URL
+
+#### Scenario: `b` branches an issue row
+
+- **WHEN** the selected row is an issue and a local checkout is available
+- **THEN** pressing `b` branches from that issue
+
+#### Scenario: Branch issue evidence respects key boundaries
+
+- **WHEN** a branch contains a longer key before a later complete issue key,
+  or contains the key only inside another segment's text
+- **THEN** the complete key matches while the embedded key does not
 
 ### Requirement: Panel data hydrates off the event loop
 
@@ -265,6 +320,28 @@ generation, operation, or path ownership is no longer current.
 
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
+
+### Requirement: Rollback confirms current change state
+
+The rollback window SHALL mark untracked files and index-added files with
+subsequent worktree edits as deletions. When an accepted panel hydration changes
+a listed file's stage or deletion behavior, the rollback window SHALL remove
+that stale row and its selection before confirm. A selection with no surviving
+rows SHALL produce no confirmation payload. The window SHALL remain bound to
+the worktree where it opened and SHALL not confirm after the active worktree
+changes. Refresh reconciliation SHALL preserve row identity by path and stage.
+
+#### Scenario: Added then modified file is marked for deletion
+
+- **WHEN** a file is staged as new and then edited before opening rollback
+- **THEN** the rollback window marks it `(delete)` even though its displayed
+  status is `M`
+
+#### Scenario: File changes stage while rollback is open
+
+- **WHEN** a listed file's stage changes while the rollback window is open
+- **THEN** the stale row is removed from the window and cannot be discarded by
+  confirming that old selection
 
 ### Requirement: Content tabs with in-panel preview and auto-expand
 
@@ -487,7 +564,7 @@ confirmation and dispatch the same selected or all-unresolved feedback through
 the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
-and embedded bracketed-paste terminators neutralized.
+and embedded 7-bit or 8-bit bracketed-paste terminators neutralized.
 Review metadata such as paths SHALL use the shared single-line terminal text
 policy; ordinary line breaks in framed comment and diff bodies SHALL remain
 readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both

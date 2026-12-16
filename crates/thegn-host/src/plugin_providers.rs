@@ -270,6 +270,56 @@ pub(crate) fn daemon_issue_router(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{IssueCaps, ProviderBridge, set_issue_providers};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    pub(crate) fn lock_registry() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn clear_registry() {
+        set_issue_providers(Vec::new());
+    }
+
+    pub(crate) fn register_provider() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = thegn_svc::plugin::ResidentSupervisor::new(runtime.handle().clone());
+        let session = thegn_svc::plugin::ResidentSession::spawn(
+            &supervisor,
+            "fixture",
+            &["sh".into(), "-c".into(), "cat >/dev/null".into()],
+            &Default::default(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let bridge = ProviderBridge::new(session.writer(), std::time::Duration::from_millis(50));
+        session.kill();
+        assert!(
+            runtime
+                .block_on(supervisor.shutdown_until(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3)
+                ))
+                .is_settled()
+        );
+        set_issue_providers(vec![(
+            "fixture".into(),
+            "Fixture tracker".into(),
+            bridge,
+            IssueCaps::default(),
+        )]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     // The registry is process-global, and the suite runs tests in parallel —
     // exercise set/get in ONE test so nothing races the shared slot.
@@ -356,6 +406,7 @@ mod tests {
 
     #[test]
     fn registry_round_trips_and_replaces() {
+        let _registry_guard = test_support::lock_registry();
         set_issue_providers(Vec::new());
         assert!(issue_backends().is_empty());
         // A bridge over a closed writer still registers; calls just error.

@@ -1512,13 +1512,16 @@ mod tests {
                 });
             {
                 let _worktree = enter_wt("original-wt");
-                tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-                    tracing::error!(
-                        target: "thegn::inject",
-                        detail = %format!("y\r\n{forged}"),
-                        "x\n{forged}"
-                    );
-                });
+                tracing::subscriber::with_default(
+                    tracing_subscriber::registry().with(layer),
+                    || {
+                        tracing::error!(
+                            target: "thegn::inject",
+                            detail = %format!("y\r\n{forged}"),
+                            "x\n{forged}"
+                        );
+                    },
+                );
             }
             let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert_eq!(out.matches('\n').count(), 1, "{out:?}");

@@ -263,11 +263,23 @@ pub struct MergeCandidate {
     pub candidate_oid: String,
 }
 
-/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230). Canonical absolute paths.
+/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeEnqueueIdentity {
     pub common_dir: String,
+    pub common_dir_identity: String,
     pub admin_dir: String,
+    pub admin_dir_identity: String,
+    pub worktree_root_identity: String,
+}
+
+/// Registry facts captured with a local enqueue snapshot and rechecked under
+/// the queue write lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeEnqueueRegistry {
+    pub branch: Option<String>,
+    pub repo_path: Option<String>,
+    pub location: Option<String>,
 }
 
 /// Registry facts relevant to outcome routing. NULL is retained, not fabricated
@@ -450,6 +462,16 @@ pub trait WorktreeAuxStore {
         identity: &MergeEnqueueIdentity,
     ) -> Result<()>;
 
+    fn enqueue_merge_candidate_with_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+    ) -> Result<()>;
+
     /// Enqueue a local candidate while validating its issue's Lead proof in
     /// the same database transaction as the queue write.
     #[allow(clippy::too_many_arguments)] // mirrors enqueue_merge_candidate_with_identity plus the Lead proof pair; a struct would only wrap one call site
@@ -464,7 +486,20 @@ pub trait WorktreeAuxStore {
         proof: crate::db::LeadProof<'_>,
     ) -> Result<()>;
 
-    /// Read the recorded identity. `None` means either identity column is NULL.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_merge_candidate_with_identity_and_lead_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()>;
+
+    /// Read the recorded identity. `None` means any of the five proof columns is NULL.
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>>;
 
     /// Adopt a verified fast-forward repair for an already held merge candidate.

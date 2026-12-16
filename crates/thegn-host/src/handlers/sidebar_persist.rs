@@ -167,6 +167,16 @@ impl SidebarState {
         rows.retain(|row| !self.recently_deleted.contains_key(&row.path));
     }
 
+    /// Remove deletion tombstones from an adoption snapshot without aging
+    /// them. Adoption work can finish after a delete and may have read the
+    /// registry before that delete reached the database.
+    pub(crate) fn filter_recently_deleted(
+        &self,
+        rows: &mut Vec<crate::sidebar::DbWorktree>,
+    ) {
+        rows.retain(|row| !self.recently_deleted.contains_key(&row.path));
+    }
+
     /// Load persisted collapse/sort/pins/width from `ui_state` for this session.
     /// Legacy tombstone rows (`"0"` for `collapse:`/`pin:` keys, written
     /// before deletes replaced tombstones) and malformed pin values are swept
@@ -518,6 +528,20 @@ mod tests {
 
         assert_eq!(rows.len(), 1);
         assert!(sb.recently_deleted.is_empty());
+    }
+
+    #[test]
+    fn adoption_snapshot_does_not_restore_a_recently_deleted_worktree() {
+        let mut sb = SidebarState::default();
+        sb.note_deleted("/gone");
+        sb.stamp_deleted(7);
+        let mut rows = vec![db_worktree("/gone"), db_worktree("/kept")];
+
+        sb.filter_recently_deleted(&mut rows);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/kept");
+        assert_eq!(sb.recently_deleted.get("/gone"), Some(&Some(7)));
     }
 
     #[test]

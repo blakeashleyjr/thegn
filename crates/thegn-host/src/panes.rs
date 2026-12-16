@@ -1088,7 +1088,7 @@ pub(crate) struct Panes {
     /// Wall-clock time each pane was spawned. Used by the crash debounce: if a
     /// pane exits within the threshold it's counted as a crash even if it wrote
     /// output (bwrap prints an error message before dying).
-    spawn_times: std::collections::HashMap<u32, std::time::Instant>,
+    pub(crate) spawn_times: std::collections::HashMap<u32, std::time::Instant>,
     /// Start stamps retained until each pane's first output, which is an
     /// explicit shell-readiness proxy rather than a prompt detector.
     launch_started_at: std::collections::HashMap<u32, std::time::Instant>,

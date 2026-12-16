@@ -631,6 +631,8 @@ mod tests {
         let mut cfg = config(&stages);
         cfg.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "worker".into(),
             command: "claude".into(),
             hints: Vec::new(),

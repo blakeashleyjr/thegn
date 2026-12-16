@@ -251,12 +251,20 @@ only a complete, bounded sequence of unique, nonempty NUL-terminated paths.
 Deduplication handles multiple index stages for one conflicted pathname. It
 SHALL reject malformed records and paths that the UTF-8 panel surface cannot
 carry losslessly; it MUST NOT replace invalid bytes or treat malformed output
-as a partial file list.
+as a partial file list. The host SHALL stream this output through the byte cap
+and terminate and reap the command if it exceeds that cap; it MUST NOT buffer an
+unbounded subprocess response before checking the limit.
 
 #### Scenario: Tracked paths contain line delimiters
 
 - **WHEN** `git ls-files -z` reports a tracked path containing a newline
 - **THEN** hydration retains it as one path record
+
+#### Scenario: Tracked path output exceeds the byte limit
+
+- **WHEN** `git ls-files` emits more than the configured output cap
+- **THEN** hydration stops reading, terminates and reaps the command, and
+  reports the file list unavailable
 
 #### Scenario: The panel cannot represent a native path
 

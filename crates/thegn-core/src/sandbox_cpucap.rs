@@ -246,20 +246,24 @@ fn scope_probe_cache() -> &'static ScopeProbeCache {
 }
 
 #[cfg(test)]
-fn cached_scope_probe(cache: &ScopeProbeCache, bus_env: &ScopeBusEnv, now: Instant) -> Option<bool> {
+fn cached_scope_probe(
+    cache: &ScopeProbeCache,
+    bus_env: &ScopeBusEnv,
+    now: Instant,
+) -> Option<bool> {
     let mut state = cache.state.lock().ok()?;
-    state.results.retain(|_, result| {
-        now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL
-    });
+    state
+        .results
+        .retain(|_, result| now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL);
     state.results.get(bus_env).map(|result| result.usable)
 }
 
 #[cfg(test)]
 fn remember_scope_probe(cache: &ScopeProbeCache, bus_env: ScopeBusEnv, usable: bool, now: Instant) {
     if let Ok(mut state) = cache.state.lock() {
-        state.results.retain(|_, result| {
-            now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL
-        });
+        state
+            .results
+            .retain(|_, result| now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL);
         state.results.insert(
             bus_env,
             ScopeProbeResult {
@@ -795,11 +799,7 @@ fn parse_systemd_timespan_usec(v: &str) -> Option<u64> {
 /// memory. Sizes are normalized to uppercase units; percentages are preserved.
 pub fn resolve_memory_total(value: &str) -> Option<String> {
     let v = value.trim();
-    if v.is_empty()
-        || v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("none")
-    {
+    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
         return None;
     }
     if let Some(percent) = v.strip_suffix('%') {
@@ -1484,13 +1484,8 @@ pub fn wrap_control_argv_reporting_for_env(
     env: &[(String, String)],
 ) -> (Vec<String>, BackgroundWrap, Option<ScopeProbeKey>) {
     let bus_env = scope_bus_env_with_overlay(env);
-    let (wrapped, outcome) = wrap_reporting_inner(
-        argv,
-        already_capped,
-        None,
-        false,
-        Some(bus_env.clone()),
-    );
+    let (wrapped, outcome) =
+        wrap_reporting_inner(argv, already_capped, None, false, Some(bus_env.clone()));
     let wrapped = match (has_systemd_scope(&wrapped), bus_env.as_ref()) {
         (true, Some(bus_env)) => keep_bus_for_scope_only(wrapped, bus_env),
         _ => wrapped,
@@ -1640,10 +1635,16 @@ fn wrap_reporting_inner(
     bus_env_override: Option<Option<ScopeBusEnv>>,
 ) -> (Vec<String>, BackgroundWrap) {
     if already_capped {
-        return (argv, background_wrap_outcome(true, false, false, false, false));
+        return (
+            argv,
+            background_wrap_outcome(true, false, false, false, false),
+        );
     }
     let Some(limits) = BACKGROUND_LIMITS.get() else {
-        return (argv, background_wrap_outcome(false, false, false, false, false));
+        return (
+            argv,
+            background_wrap_outcome(false, false, false, false, false),
+        );
     };
     let host_os = crate::sandbox_backend::host_os();
     if host_os == HostOs::MacOs {
@@ -1653,7 +1654,10 @@ fn wrap_reporting_inner(
         let has_policy =
             slice_enabled(limits) || limits.memory.as_deref().and_then(systemd_mem_arg).is_some();
         if !has_policy {
-            return (argv, background_wrap_outcome(false, true, false, false, false));
+            return (
+                argv,
+                background_wrap_outcome(false, true, false, false, false),
+            );
         }
         if taskpolicy_usable() {
             return (
@@ -1662,7 +1666,10 @@ fn wrap_reporting_inner(
             );
         }
         if !detect_cap_facts().nice {
-            return (argv, background_wrap_outcome(false, true, false, false, false));
+            return (
+                argv,
+                background_wrap_outcome(false, true, false, false, false),
+            );
         }
         let nice_wrapped = cap_prefix_named(
             Backend::None,
@@ -2055,7 +2062,10 @@ mod tests {
         assert_eq!(resolve_memory_total("off"), None);
         assert_eq!(resolve_memory_total("NONE"), None);
         assert_eq!(resolve_memory_total("0"), None);
-        assert_eq!(resolve_memory_total("1073741824").as_deref(), Some("1073741824"));
+        assert_eq!(
+            resolve_memory_total("1073741824").as_deref(),
+            Some("1073741824")
+        );
         assert_eq!(resolve_memory_total("50%").as_deref(), Some("50%"));
         assert_eq!(resolve_memory_total("100%").as_deref(), Some("100%"));
         assert_eq!(resolve_memory_total("0%"), None);
@@ -2623,7 +2633,10 @@ mod tests {
         remember_scope_probe(&cache, first.clone(), true, now);
         assert_eq!(cached_scope_probe(&cache, &first, now), Some(true));
         assert_eq!(cached_scope_probe(&cache, &moved, now), None);
-        assert_eq!(cached_scope_probe(&cache, &first, now + SCOPE_PROBE_TTL), None);
+        assert_eq!(
+            cached_scope_probe(&cache, &first, now + SCOPE_PROBE_TTL),
+            None
+        );
         forget_scope_probe(&cache, &first);
     }
 
@@ -2689,7 +2702,10 @@ mod tests {
         };
         remember_scope_probe(&cache, stopped.clone(), false, now);
         assert_eq!(cached_scope_probe(&cache, &stopped, now), Some(false));
-        assert_eq!(cached_scope_probe(&cache, &stopped, now + SCOPE_PROBE_TTL), None);
+        assert_eq!(
+            cached_scope_probe(&cache, &stopped, now + SCOPE_PROBE_TTL),
+            None
+        );
         forget_scope_probe(&cache, &stopped);
     }
 
@@ -2703,11 +2719,8 @@ mod tests {
         };
         remember_scope_probe(&cache, rejected.clone(), true, now);
         assert_eq!(cached_scope_probe(&cache, &rejected, now), Some(true));
-        let launch: Result<(), &str> = scope_launch_attempt_with(
-            &cache,
-            Some(&rejected),
-            || Err("scope rejected"),
-        );
+        let launch: Result<(), &str> =
+            scope_launch_attempt_with(&cache, Some(&rejected), || Err("scope rejected"));
         assert_eq!(launch, Err("scope rejected"));
         assert_eq!(cached_scope_probe(&cache, &rejected, now), None);
         let calls = std::cell::Cell::new(0);
@@ -2772,7 +2785,10 @@ mod tests {
         finish.wait();
         assert!(!worker.join().expect("probe worker"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(cached_scope_probe(&cache, &key, Instant::now()), Some(false));
+        assert_eq!(
+            cached_scope_probe(&cache, &key, Instant::now()),
+            Some(false)
+        );
     }
 
     #[cfg(unix)]
@@ -2781,12 +2797,15 @@ mod tests {
         let shell = crate::util::which_path("sh").expect("test shell");
         let argv = vec![shell, "-c".into(), "sleep 30".into()];
         let started = Instant::now();
-        let usable = crate::sandbox::status_with_timeout(&argv, Duration::from_millis(50))
-            .unwrap_or(false);
+        let usable =
+            crate::sandbox::status_with_timeout(&argv, Duration::from_millis(50)).unwrap_or(false);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!usable);
         let plain = vec!["sh".into(), "-i".into()];
-        assert_eq!(pane_wrap_or_plain(vec!["systemd-run".into()], plain.clone(), !usable), plain);
+        assert_eq!(
+            pane_wrap_or_plain(vec!["systemd-run".into()], plain.clone(), !usable),
+            plain
+        );
     }
 
     #[test]
@@ -3338,9 +3357,11 @@ mod tests {
         );
         assert!(has_systemd_scope(&outside_slice));
         assert!(outside_slice.iter().any(|arg| arg == "MemoryMax=24G"));
-        assert!(!outside_slice
-            .iter()
-            .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE)));
+        assert!(
+            !outside_slice
+                .iter()
+                .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE))
+        );
         assert_eq!(
             background_wrap_outcome_for_argv(false, true, &outside_slice, true),
             BackgroundWrap::NotInSlice

@@ -69,30 +69,36 @@ fn oci_login_snippet_for(host_shell: &str) -> String {
     // the project env loaded, so the login shell is chosen from inside it, and
     // The positional marker closes the pane after any selected-shell exit. A toolchain
     // load failure leaves it absent and falls through to the next entry:
-    //  - `.envrc` ⇒ `direnv exec . sh -lc "$sel"` (covers `use flake`, `use
+    //  - `.envrc` ⇒ `direnv exec . sh -c "$sel"` (covers `use flake`, `use
     //    devenv`, …): direnv applies the env itself — flavor-proof, no eval.
     //    Build progress (stderr) still shows in the pane.
-    //  - else `devenv.nix` with the `devenv` CLI ⇒ `devenv shell -- sh -lc "$sel"`.
-    //  - else a flake ⇒ `nix develop .#$THEGN_DEVSHELL --command sh -lc "$sel"`
+    //  - else `devenv.nix` with the `devenv` CLI ⇒ `devenv shell -- sh -c "$sel"`.
+    //  - else a flake ⇒ `nix develop .#$THEGN_DEVSHELL --command sh -c "$sel"`
     //    (`sandbox` in-sandbox, else `default`), guarded on `IN_NIX_SHELL` so an
     //    already-active devShell isn't re-entered.
     // `$sel` carries a `"` (`exec "$tgsh" -l`), so it is single-quoted for the
-    // `-lc` argument; the selector itself uses no single quotes.
+    // `-c` argument; the selector itself uses no single quotes. The selector's
+    // `sh` is deliberately NOT a login shell: a login `sh` re-sources
+    // `/etc/profile` + `~/.profile`, and Debian's `/etc/profile` assigns PATH
+    // outright — wiping the nix profile dirs exported above and the toolchain
+    // entry's applied env before `command -v` probes them. The outer
+    // `/bin/sh -lc` already ran the profile once, and the selected shell is
+    // itself exec'd with `-l`.
     let devshell = "tg_marker=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-shell.XXXXXX\" 2>/dev/null) || tg_marker=; \
          if [ -n \"$tg_marker\" ] && command -v direnv >/dev/null 2>&1 && [ -e .envrc ]; then \
-             direnv exec . sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
+             direnv exec . sh -c \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
          if [ -n \"$tg_marker\" ] && [ -e devenv.nix ] && command -v devenv >/dev/null 2>&1; then \
-             devenv shell -- sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
+             devenv shell -- sh -c \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; \
          if [ -n \"$tg_marker\" ] && [ -z \"$IN_NIX_SHELL\" ] && [ -e flake.nix ] && command -v nix >/dev/null 2>&1; then \
-             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\" thegn-shell \"$tg_marker\"; \
+             nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -c \"$sel\" thegn-shell \"$tg_marker\"; \
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; ";
     format!(
-        "# thegn-oci-login-snippet\n{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""
+        "# thegn-oci-login-snippet\n{path_export}sel='{sel}'; {devshell}sh -c \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""
     )
 }
 
@@ -133,7 +139,7 @@ mod tests {
         );
         // Ends by running the selector in the base env when no toolchain loaded.
         assert!(
-            s.ends_with("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""),
+            s.ends_with("sh -c \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""),
             "base-env fallback runs the selector: {s}"
         );
         // Each toolchain entry runs the SELECTOR as its `--command`, so the shell
@@ -145,7 +151,7 @@ mod tests {
         // pane crash-loop).
         assert!(
             s.contains("[ -e .envrc ]")
-                && s.contains("direnv exec . sh -lc \"$sel\" thegn-shell \"$tg_marker\";")
+                && s.contains("direnv exec . sh -c \"$sel\" thegn-shell \"$tg_marker\";")
                 && s.contains("if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi"),
             "direnv entry runs the selector: {s}"
         );
@@ -160,8 +166,8 @@ mod tests {
         // Pure-devenv fallback, guarded so any failure falls through.
         assert!(
             s.contains("[ -n \"$tg_marker\" ] && [ -e devenv.nix ] && command -v devenv")
-                && s.contains("devenv shell -- sh -lc \"$sel\" thegn-shell \"$tg_marker\";")
-                && s.contains("sh -lc \"$sel\" thegn-shell \"$tg_marker\""),
+                && s.contains("devenv shell -- sh -c \"$sel\" thegn-shell \"$tg_marker\";")
+                && s.contains("sh -c \"$sel\" thegn-shell \"$tg_marker\""),
             "devenv fallback runs the selector: {s}"
         );
         // Direct flake-devShell fallback when there's no .envrc: `nix develop
@@ -169,7 +175,7 @@ mod tests {
         assert!(
             s.contains("[ -n \"$tg_marker\" ] && [ -z \"$IN_NIX_SHELL\" ]")
                 && s.contains(
-                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -lc \"$sel\" thegn-shell \"$tg_marker\";"
+                    "nix develop \".#${THEGN_DEVSHELL:-default}\" --command sh -c \"$sel\" thegn-shell \"$tg_marker\";"
                 ),
             "flake nix-develop fallback runs the selector: {s}"
         );
@@ -184,7 +190,12 @@ mod tests {
         let pos = |needle: &str| s.find(needle).unwrap();
         assert!(pos(".envrc") < pos("devenv.nix"));
         assert!(pos("devenv.nix") < pos("flake.nix"));
-        assert!(pos("flake.nix") < pos("sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?"));
+        assert!(pos("flake.nix") < pos("sh -c \"$sel\" thegn-shell \"$tg_marker\"; status=$?"));
+        // The selector never runs as a login `sh` (it would re-source the profile).
+        assert!(
+            !s.contains("sh -lc"),
+            "selector must not be a login sh: {s}"
+        );
     }
 
     #[cfg(unix)]

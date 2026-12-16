@@ -47,7 +47,8 @@ pub(crate) fn read_head_image(
         .canonicalize()
         .map_err(|_| "authorized worktree is unavailable")?;
     let discovered_root = git_capture(worktree, &["rev-parse", "--show-toplevel"], 4096, cancel)?;
-    let discovered_root = Path::new(trim_line(&discovered_root)?)
+    let discovered_root = crate::platform::path_from_git_bytes(trim_line_bytes(&discovered_root)?)
+        .map_err(|_| "Git returned invalid metadata")?
         .canonicalize()
         .map_err(|_| "Git returned an invalid worktree root")?;
     if discovered_root != authorized_root {
@@ -115,6 +116,10 @@ fn supports_no_lazy_fetch(worktree: &Path, cancel: &AtomicBool) -> Result<bool, 
 fn validate_relative_path(path: &str) -> Result<(), String> {
     let parsed = Path::new(path);
     if path.is_empty()
+        || path
+            .chars()
+            .next_back()
+            .is_some_and(std::path::is_separator)
         || parsed.is_absolute()
         || parsed
             .components()
@@ -163,6 +168,12 @@ fn capture_error_message(subcommand: &str, error: crate::preview_jobs::CaptureEr
             format!("committed image lookup failed: git {subcommand} failed")
         }
     }
+}
+
+fn trim_line_bytes(bytes: &[u8]) -> Result<&[u8], String> {
+    bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(|| "Git returned invalid metadata".into())
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
@@ -214,9 +225,12 @@ mod tests {
     impl Repo {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
-            git(&root, &["init", "-q"]);
-            git(&root, &["config", "user.email", "test@example.invalid"]);
-            git(&root, &["config", "user.name", "Test"]);
+            git(root.path(), &["init", "-q"]);
+            git(
+                root.path(),
+                &["config", "user.email", "test@example.invalid"],
+            );
+            git(root.path(), &["config", "user.name", "Test"]);
             Self(root)
         }
 
@@ -227,8 +241,8 @@ mod tests {
         }
 
         fn commit(&self) {
-            git(&self.0, &["add", "."]);
-            git(&self.0, &["commit", "-qm", "image"]);
+            git(self.0.path(), &["add", "."]);
+            git(self.0.path(), &["commit", "-qm", "image"]);
         }
 
         fn root(&self) -> &Path {
@@ -240,11 +254,8 @@ mod tests {
         clippy::disallowed_methods,
         reason = "test fixture runs git in a private temp repository"
     )]
-    fn git(repo: &tempfile::TempDir, args: &[&str]) {
-        let status = thegn_core::util::git_cmd(repo.path())
-            .args(args)
-            .status()
-            .unwrap();
+    fn git(repo: &Path, args: &[&str]) {
+        let status = thegn_core::util::git_cmd(repo).args(args).status().unwrap();
         assert!(status.success(), "git {args:?} failed");
     }
 
@@ -346,8 +357,8 @@ mod tests {
             repo.root().join("after.png"),
         )
         .unwrap();
-        git(&repo.0, &["add", "-A"]);
-        git(&repo.0, &["commit", "-qm", "rename"]);
+        git(repo.0.path(), &["add", "-A"]);
+        git(repo.0.path(), &["commit", "-qm", "rename"]);
 
         assert_eq!(
             read_head_image(repo.root(), "before.png", &AtomicBool::new(false)).unwrap(),
@@ -407,7 +418,7 @@ mod tests {
         repo.commit();
         let linked = tempfile::tempdir().unwrap();
         git(
-            &repo.0,
+            repo.0.path(),
             &[
                 "worktree",
                 "add",
@@ -421,8 +432,8 @@ mod tests {
             .unwrap()
             .unwrap();
         std::fs::write(linked.path().join("img.png"), b"linked image").unwrap();
-        git(&linked, &["add", "img.png"]);
-        git(&linked, &["commit", "-qm", "linked image"]);
+        git(linked.path(), &["add", "img.png"]);
+        git(linked.path(), &["commit", "-qm", "linked image"]);
         let linked_head = read_head_image(linked.path(), "img.png", &AtomicBool::new(false))
             .unwrap()
             .unwrap();
@@ -436,6 +447,10 @@ mod tests {
     fn path_and_tree_parser_reject_unsafe_or_non_regular_entries() {
         assert!(validate_relative_path("../outside.png").is_err());
         assert!(validate_relative_path("/outside.png").is_err());
+        assert!(validate_relative_path("image.png/").is_err());
+        if cfg!(windows) {
+            assert!(validate_relative_path("image.png\\").is_err());
+        }
         assert!(read_head_image(Path::new("."), "notes.txt", &AtomicBool::new(false)).is_err());
         assert_eq!(
             exact_regular_blob(
@@ -598,6 +613,25 @@ mod tests {
     }
 
     #[test]
+    fn repository_root_may_contain_non_utf8_bytes() {
+        let parent = tempfile::tempdir().unwrap();
+        let Some(root) = crate::platform::non_utf8_root_for_test(parent.path()) else {
+            return;
+        };
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "test@example.invalid"]);
+        git(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("image.png"), b"image").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "image"]);
+
+        let baseline = read_head_image(&root, "image.png", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(baseline.bytes, b"image");
+    }
+
+    #[test]
     fn baseline_bytes_are_capped() {
         let repo = Repo::new();
         repo.put("boundary.png", &vec![1; MAX_BASELINE_BYTES]);
@@ -611,8 +645,8 @@ mod tests {
             MAX_BASELINE_BYTES
         );
         repo.put("large.png", &vec![1; MAX_BASELINE_BYTES + 1]);
-        git(&repo.0, &["add", "large.png"]);
-        git(&repo.0, &["commit", "-qm", "oversized image"]);
+        git(repo.0.path(), &["add", "large.png"]);
+        git(repo.0.path(), &["commit", "-qm", "oversized image"]);
         assert!(
             read_head_image(repo.root(), "large.png", &AtomicBool::new(false))
                 .unwrap_err()

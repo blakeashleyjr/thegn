@@ -84,30 +84,17 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String]) -> Result<()> {
     if std::io::stdin().is_terminal() {
         // TTY only: resolve the env this sandbox belongs to (ledger owner ->
         // its bound env, else the only vercel env) for its provider and mode.
-        let (resolved, warning) = resolve_env(cfg, id);
-        if let Some(line) = warning {
-            note(&line);
-        }
-        let (provider, upload) = match resolved {
-            Some(name) => {
-                let envc = cfg.env.get(&name).ok_or_else(|| refusal(id, cfg))?;
-                let provider = crate::provider_factory::vercel_provider_for(&envc.provider, id)
-                    .ok_or_else(|| unavailable_env(&name))?;
-                (provider, upload_plan(cfg, envc))
-            }
-            None => {
-                let provider = first_vercel_provider(cfg, id)?;
-                let envc = only_vercel_env(cfg).ok_or_else(|| refusal(id, cfg))?;
-                (provider, upload_plan(cfg, envc))
-            }
-        };
+        let name = tty_env_name(cfg, id)?;
+        let envc = cfg.env.get(&name).ok_or_else(|| refusal(id, cfg))?;
+        let provider = crate::provider_factory::vercel_provider_for(&envc.provider, id)
+            .ok_or_else(|| unavailable_env(&name))?;
+        let upload = upload_plan(cfg, envc);
         let code = run_tty(Arc::new(provider), id, argv, env, upload)?;
         std::process::exit(host_exit_code(code));
     }
     // Capture follows the same ledger-aware resolution as TTY mode. The
     // fallback is safe only when there is exactly one configured Vercel env.
-    let (resolved, _) = resolve_env(cfg, id);
-    let provider = match resolved {
+    let provider = match resolve_env(cfg, id) {
         Some(name) => {
             let envc = cfg.env.get(&name).ok_or_else(|| refusal(id, cfg))?;
             crate::provider_factory::vercel_provider_for(&envc.provider, id)
@@ -151,6 +138,14 @@ fn refusal(id: &str, cfg: &Config) -> anyhow::Error {
     )
 }
 
+/// Resolve the TTY provider environment before any upload attempt can emit a
+/// continuation diagnostic. Ambiguous ownership is a hard refusal.
+fn tty_env_name(cfg: &Config, id: &str) -> Result<String> {
+    resolve_env(cfg, id)
+        .or_else(|| only_vercel_env(cfg).and_then(|_| vercel_env_names(cfg).into_iter().next()))
+        .ok_or_else(|| refusal(id, cfg))
+}
+
 fn unavailable_env(name: &str) -> anyhow::Error {
     anyhow!("vercel-exec: selected env '{name}' has no resolvable Vercel provider")
 }
@@ -177,35 +172,18 @@ pub(crate) fn vercel_wake_line(id: &str) -> String {
     )
 }
 
-/// The env for sandbox `id`, plus a warning line when none can be picked.
-fn resolve_env(cfg: &Config, id: &str) -> (Option<String>, Option<String>) {
-    let vercel: Vec<String> = cfg
-        .env
-        .iter()
-        .filter(|(_, envc)| is_vercel(envc))
-        .map(|(name, _)| name.clone())
-        .collect();
+/// The env for sandbox `id`: the ledger owner's bound env, else the only
+/// vercel env. `None` is ambiguous, and every caller then refuses with
+/// `refusal` (no session opens), so there is no "continuing without the
+/// login" case to warn about here.
+fn resolve_env(cfg: &Config, id: &str) -> Option<String> {
+    let vercel = vercel_env_names(cfg);
     let owner_env = if vercel.len() > 1 {
         ledger_owner_env(id)
     } else {
         None
     };
-    let any_upload = cfg
-        .env
-        .values()
-        .any(|envc| is_vercel(envc) && envc.provider.model_credentials == ModelCredentials::Upload);
-    match pick_env(owner_env.as_deref(), &vercel) {
-        Some(name) => (Some(name), None),
-        None if !any_upload => (None, None),
-        None => (
-            None,
-            Some(
-                "model login not uploaded: cannot tell which vercel env owns this sandbox; \
-                 continuing without it"
-                    .to_string(),
-            ),
-        ),
-    }
+    pick_env(owner_env.as_deref(), &vercel)
 }
 
 /// The bound env of the worktree that owns sandbox `id` in the ledger. Any
@@ -347,7 +325,7 @@ pub(crate) fn exec_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, Str
 }
 
 /// The env to use: the ledger owner's bound env when it is a vercel env,
-/// else the only vercel env, else `None` (ambiguous: upload is skipped).
+/// else the only vercel env, else `None` (ambiguous: the bridge refuses).
 pub(crate) fn pick_env(owner_env: Option<&str>, vercel_envs: &[String]) -> Option<String> {
     if let Some(owner) = owner_env
         && vercel_envs.iter().any(|name| name == owner)
@@ -1217,10 +1195,45 @@ mod tests {
         let mut env = EnvConfig::default();
         env.provider.provider = "vercel".into();
         cfg.env.insert("vx-only".into(), env);
-        let (resolved, warning) = resolve_env(&cfg, "sb-1");
-        assert_eq!(resolved.as_deref(), Some("vx-only"));
-        assert!(warning.is_none());
+        assert_eq!(resolve_env(&cfg, "sb-1").as_deref(), Some("vx-only"));
         assert!(only_vercel_env(&cfg).is_some());
+    }
+
+    #[test]
+    fn ambiguous_upload_envs_refuse_without_promising_to_continue() {
+        // Two upload-mode vercel envs and no ledger owner: the bridge cannot
+        // open a session at all, so no line may claim it continues.
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = Config::default();
+        for name in ["vx-a", "vx-b"] {
+            let mut env = EnvConfig::default();
+            env.provider.provider = "vercel".into();
+            env.provider.model_credentials = ModelCredentials::Upload;
+            cfg.env.insert(name.into(), env);
+        }
+        assert_eq!(resolve_env(&cfg, "sb-1"), None);
+        assert!(first_vercel_provider(&cfg, "sb-1").is_err());
+        let help = include_str!("../../../docs/help/vercel-sandbox.md");
+        assert!(!help.contains("upload is skipped with one warning"));
+        assert!(help.contains("`vercel-exec` refuses to open the session"));
+    }
+
+    #[test]
+    fn ambiguous_tty_refusal_reports_binding_guidance_without_continuation_warning() {
+        let mut cfg = Config::default();
+        for name in ["vx-a", "vx-b"] {
+            let mut env = EnvConfig::default();
+            env.provider.provider = "vercel".into();
+            env.provider.model_credentials = ModelCredentials::Upload;
+            cfg.env.insert(name.into(), env);
+        }
+        let error = tty_env_name(&cfg, "sb-1").unwrap_err().to_string();
+        assert!(
+            error.contains("thegn env set <name> --worktree <path>"),
+            "{error}"
+        );
+        assert!(!error.contains("continuing without it"), "{error}");
+        assert!(!error.contains("model login not uploaded"), "{error}");
     }
 
     #[test]

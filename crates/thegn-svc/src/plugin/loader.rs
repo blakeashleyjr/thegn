@@ -781,6 +781,11 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
                 "env key {key:?} must be 1..={MAX_PLUGIN_ROUTING_ID_BYTES} bytes of [A-Za-z0-9_], not starting with a digit"
             ));
         }
+        if !p.spec.trusted_native && (key.starts_with("LD_") || key.starts_with("DYLD_")) {
+            push(format!(
+                "env key {key:?} is not allowed for a sandboxed plugin because it can affect the dynamic loader"
+            ));
+        }
         if value.contains('\0') {
             push(format!("env {key} value contains a NUL byte"));
         }
@@ -2267,6 +2272,39 @@ cadence = { kind = "interval", millis = 250 }
                 "key {key:?} should pass the env key grammar"
             );
         }
+    }
+
+    #[test]
+    fn sandboxed_plugins_cannot_set_dynamic_loader_environment() {
+        for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"] {
+            let mut plugin = spec("loader-env", vec!["true".into()]);
+            plugin.env.insert(key.into(), "/tmp/hook.dylib".into());
+            let loaded = LoadedPlugin {
+                spec: plugin,
+                dir: None,
+                trusted_native_ignored: false,
+            };
+            assert!(
+                check_spec(&loaded)
+                    .iter()
+                    .any(|problem| problem.problem.contains("dynamic loader")),
+                "key {key} should be refused for a sandboxed plugin"
+            );
+        }
+
+        let mut trusted = spec("trusted-loader-env", vec!["true".into()]);
+        trusted.trusted_native = true;
+        trusted.env.insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+        let loaded = LoadedPlugin {
+            spec: trusted,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+        assert!(
+            !check_spec(&loaded)
+                .iter()
+                .any(|problem| problem.problem.contains("dynamic loader"))
+        );
     }
 
     #[test]

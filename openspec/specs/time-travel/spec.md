@@ -127,7 +127,7 @@ thegn SHALL export the focused pane's retained time-travel recording as an
 asciicast v2 file (header with the pane's geometry at the earliest retained
 event, output events with times rebased to zero), triggered from the replay
 overlay and a palette action, written under the per-profile recordings
-directory with owner-only permissions. The export MUST be bounded by the
+directory with owner-only permissions on Unix. The export MUST be bounded by the
 existing replay budget and MUST be honest about it: the destination path and
 the covered timespan are reported to the user. When replay is disabled or the
 ring is empty the action MUST fail with a clear message rather than writing
@@ -191,7 +191,8 @@ handled on a writer thread; the host event loop only queues frames on a bounded
 queue without blocking, and a writer that falls a full queue behind SHALL stop
 the recording and say so. Recordings go under `$XDG_STATE_HOME/thegn/recordings`,
 where an empty or relative `XDG_STATE_HOME` is ignored in favour of
-`~/.local/state`.
+`~/.local/state`. On Unix, the whole-session cast file SHALL be created with
+owner-only permissions.
 
 #### Scenario: Start and stop produce a playable recording
 

@@ -99,7 +99,9 @@ fn online_cpu_ids(raw: &[u8]) -> Option<Vec<u32>> {
     text.split(',').try_fold(Vec::new(), |mut cpus, item| {
         let mut bounds = item.split('-');
         let first = bounds.next()?.parse::<u32>().ok()?;
-        let last = bounds.next().map_or(Some(first), |last| last.parse::<u32>().ok())?;
+        let last = bounds
+            .next()
+            .map_or(Some(first), |last| last.parse::<u32>().ok())?;
         if bounds.next().is_some() || last < first || last - first > 65_536 {
             return None;
         }

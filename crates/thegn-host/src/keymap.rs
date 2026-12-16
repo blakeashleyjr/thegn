@@ -551,6 +551,45 @@ pub(crate) fn chord_hint_for_mode_with_layers(
     mode: Mode,
     layers: &[thegn_core::config::KeybindConfig],
 ) -> Option<String> {
+    resolved_chord_for_mode_with_layers(id, mode, layers).0
+}
+
+/// All default chords for an action unless a config layer replaces them, in
+/// which case the single effective chord is returned.
+pub(crate) fn chord_hints_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<String> {
+    let (effective, overridden) = resolved_chord_for_mode_with_layers(id, mode, layers);
+    if overridden {
+        return effective.into_iter().collect();
+    }
+
+    let canonical_summon = id
+        .strip_prefix("summon-workspace-")
+        .map(|slot| format!("summon-project-{slot}"));
+    let canonical = canonical_summon
+        .as_deref()
+        .unwrap_or_else(|| canonical_action_id(id));
+    if let Some(spec) = action_spec(canonical) {
+        return spec
+            .default_chords
+            .iter()
+            .map(|chord| chord.replace(' ', "-"))
+            .collect();
+    }
+    summon_default_chord(canonical)
+        .map(|chord| chord.replace(' ', "-"))
+        .into_iter()
+        .collect()
+}
+
+fn resolved_chord_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> (Option<String>, bool) {
     let canonical_summon = id
         .strip_prefix("summon-workspace-")
         .map(|slot| format!("summon-project-{slot}"));
@@ -581,12 +620,16 @@ pub(crate) fn chord_hint_for_mode_with_layers(
         table
             .iter()
             .rev()
-            .find(|(id, chord)| rebinds(id) && parse_chord(chord).is_ok())
+            .find(|(id, chord)| {
+                rebinds(id) && !chord.chars().any(char::is_control) && parse_chord(chord).is_ok()
+            })
             .map(|(_, c)| c.clone())
     };
+    let mut overridden = false;
     for layer in layers {
         if let Some(override_chord) = last_override(&layer.normal) {
             chord = Some(override_chord);
+            overridden = true;
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -596,9 +639,10 @@ pub(crate) fn chord_hint_for_mode_with_layers(
         };
         if let Some(override_chord) = mode_table.and_then(last_override) {
             chord = Some(override_chord);
+            overridden = true;
         }
     }
-    chord.map(|c| c.replace(' ', "-"))
+    (chord.map(|c| c.replace(' ', "-")), overridden)
 }
 
 impl Action {
@@ -1916,6 +1960,17 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
     default_keymap_for(cfg, None, None)
 }
 
+/// The canonical spelling of an IDE keymap preset: `"vscode"` or
+/// `"jetbrains"` for any case or alias `apply_keymap_preset` honours
+/// (`code`, `vs-code`, `intellij`, `idea`), else `"default"` (no overlay).
+pub fn canonical_keymap_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => "default",
+    }
+}
+
 /// Overlay an IDE keymap preset (item 621) onto `map`: a small set of familiar
 /// chords mapped to existing host actions, applied after the built-in defaults
 /// `Esc` (`Ctrl [`), which gets translated to VimNormal in Vim mode; it binds `Alt`
@@ -1933,10 +1988,10 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
             ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
         "jetbrains" => &[
-            ("Ctrl Shift a", Action::OpenPalette),    // Find Action
-            ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
-            ("Ctrl Shift f", Action::SearchReplace),  // Find and Replace
-            ("Alt 1", Action::ToggleSidebar),         // Project tool window
+            ("Ctrl Shift a", Action::OpenPalette),   // Find Action
+            ("Ctrl e", Action::OpenPalette),         // Recent Files: All mode lists them first
+            ("Ctrl Shift f", Action::SearchReplace), // Find and Replace
+            ("Alt 1", Action::ToggleSidebar),        // Project tool window
         ],
         _ => return,
     };
@@ -1946,16 +2001,6 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
                 "keymap_preset {preset}: chord {chord:?}: {e}; skipped"
             ));
         }
-    }
-}
-
-/// Return the canonical name for a built-in keymap preset alias.
-pub(crate) fn canonical_keymap_preset(preset: &str) -> &str {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "default" => "default",
-        "vscode" | "vs-code" | "code" => "vscode",
-        "jetbrains" | "intellij" | "idea" => "jetbrains",
-        _ => preset,
     }
 }
 
@@ -3039,6 +3084,58 @@ mod tests {
         assert_eq!(
             chord_hint_for(&cfg, "summon-project-1").as_deref(),
             Some("Alt-z")
+        );
+    }
+
+    #[test]
+    fn multi_chord_defaults_remain_visible_unless_rebound() {
+        let cfg = thegn_core::config::Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Ctrl-Left", "Ctrl-h"]
+        );
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-left".into(), "Alt Left".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Alt-Left"]
+        );
+    }
+
+    #[test]
+    fn invalid_host_only_overrides_keep_the_last_valid_chord_or_defaults() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Ctrl bogus".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Shift-PageUp", "PageUp"]
+        );
+
+        let mut profile = thegn_core::config::KeybindConfig::default();
+        profile.insert("scroll-up".into(), "Alt p".into());
+        cfg.profiles.insert(
+            "mine".into(),
+            thegn_core::config::ProfileConfig {
+                keybinds: profile,
+                ..Default::default()
+            },
+        );
+        cfg.profile = "mine".into();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
+        );
+
+        cfg.keybinds.insert("scroll-up".into(), "\u{1b}[31m".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
         );
     }
 

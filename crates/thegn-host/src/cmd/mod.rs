@@ -15,6 +15,7 @@ pub mod api;
 pub mod attach;
 pub mod automations;
 pub mod autopilot;
+pub mod browser;
 pub mod batteries_doctor;
 pub mod builder;
 pub mod bundle;

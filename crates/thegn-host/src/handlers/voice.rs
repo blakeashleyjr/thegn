@@ -261,6 +261,13 @@ fn apply_event(
     mut panes: Option<&mut Panes>,
     focused_pane: u32,
 ) {
+    // Every cancel path (Esc, Alt v on another pane, config replacement)
+    // signals the workers first: a native session must see `Cancel`, not the
+    // `Stop` the reducer's StopCapture effect sends, or it would finish the
+    // discarded utterance's final pass with the microphone still draining.
+    if matches!(event, VoiceEvent::Cancel) {
+        voice.cancel_transcription();
+    }
     let transition = reduce(&voice.state, &mut voice.next_request_id, event);
     if !matches!(voice.state, VoiceState::Idle)
         && matches!(transition.state, VoiceState::Idle)
@@ -639,6 +646,33 @@ mod tests {
             voice.state,
             VoiceState::Transcribing { request_id: 4, .. }
         ));
+    }
+
+    /// Regression: Alt v on another pane reduced to `Cancel` without
+    /// cancelling the native worker, so the reducer's StopCapture sent `Stop`
+    /// and the worker transcribed the discarded utterance anyway.
+    #[test]
+    fn cancel_from_another_pane_cancels_the_native_session() {
+        if !UNIX {
+            return;
+        }
+        let (waker, _fixture) = test_waker();
+        let mut voice = voice();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_rx = voice.set_native_session_for_test(cancel.clone());
+        voice.state = VoiceState::Recording {
+            pane_id: 7,
+            started_at: 0,
+            request_id: 1,
+        };
+        apply_event(&mut voice, VoiceEvent::Cancel, &waker, None, None, 9);
+        assert!(matches!(voice.state, VoiceState::Idle));
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            stop_rx.try_recv(),
+            Ok(crate::voice::CaptureCommand::Cancel),
+            "the native worker is cancelled, not asked to finish"
+        );
     }
 
     #[test]
