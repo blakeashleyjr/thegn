@@ -42,7 +42,7 @@ pub mod route_docs;
 pub mod route_types;
 pub mod routes;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// One worktree registered with thegn (the `worktrees.list` capability). A
 /// wire type, not the DB row: clients see what they can act on, not sort

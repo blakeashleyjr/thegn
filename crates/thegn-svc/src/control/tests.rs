@@ -1020,13 +1020,13 @@ async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope(
     assert!(r.api.calls().is_empty());
 }
 
-struct Rig {
+pub(super) struct Rig {
     api: Arc<FakeApi>,
-    state: ControlState,
-    db: Arc<Mutex<Db>>,
+    pub(super) state: ControlState,
+    pub(super) db: Arc<Mutex<Db>>,
 }
 
-fn rig(local_admin: bool) -> Rig {
+pub(super) fn rig(local_admin: bool) -> Rig {
     let api = Arc::new(FakeApi::default());
     let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
     let state = ControlState {
@@ -3748,95 +3748,6 @@ async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn phone_code_over_unix_is_401_and_ordinary_code_still_redeems() {
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let phone_code = auth::mint(
-        TokenKind::PairingCode,
-        ScopeSet::parse("read"),
-        "",
-        None,
-        None,
-        1_000,
-    );
-    let mut phone_row = phone_code.row.clone();
-    phone_row.device_kind = Some("phone".into());
-    phone_row.device_policy =
-        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
-    let ordinary_code = auth::mint(
-        TokenKind::PairingCode,
-        ScopeSet::parse("read"),
-        "",
-        None,
-        None,
-        1_000,
-    );
-    {
-        let db = r.db.lock().unwrap();
-        db.put_pairing(&phone_row).unwrap();
-        db.put_pairing(&ordinary_code.row).unwrap();
-    }
-
-    // Use the same listener-authenticated connect metadata that axum's
-    // into_make_service_with_connect_info receives in the daemon.
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("control.sock");
-    let unix_listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let mut listener = crate::ipc::IpcListener::Unix(unix_listener);
-    let client_stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-    let (accepted_stream, connect_info) = listener.accept_stream_with_info().await.unwrap();
-    drop(client_stream);
-    drop(accepted_stream);
-    assert!(matches!(
-        &connect_info.peer,
-        crate::ipc::PeerIdentity::UnixEuid(_)
-    ));
-
-    let pair_request = |code: &str, label: &str| {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/v1/pair")
-            .header("content-type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"code":"{code}","label":"{label}"}}"#
-            )))
-            .unwrap();
-        request
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(connect_info.clone()));
-        request
-    };
-
-    let phone_response = router(r.state.clone())
-        .oneshot(pair_request(&phone_code.token, "phone"))
-        .await
-        .unwrap();
-    assert_eq!(phone_response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        r.db.lock()
-            .unwrap()
-            .pairing_by_id(&phone_code.row.pairing_id)
-            .unwrap()
-            .unwrap()
-            .redeemed_at,
-        None
-    );
-
-    let ordinary_response = router(r.state.clone())
-        .oneshot(pair_request(&ordinary_code.token, "desktop"))
-        .await
-        .unwrap();
-    assert_eq!(ordinary_response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(ordinary_response.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["approved"], true);
-}
-
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
@@ -3952,7 +3863,10 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     let tcp_server = tokio::spawn(async move {
         let _ = axum::serve(tcp_listener, router(tcp_state)).await;
     });
-    let http_client = crate::reqwest_client();
+    let http_client = crate::reqwest_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let tcp_response = http_client
         .post(format!("http://{tcp_addr}/v1/pair"))
         .json(&serde_json::json!({ "code": &code.token, "label": "phone" }))
