@@ -1,0 +1,5 @@
+fixup(bridge): restore batch deadlines and request teardown
+
+Restore the absolute exec.batch deadline contract, repair stale legacy calls,
+and keep cancellable request ownership through its terminal response and bounded EOF teardown.
+Refs: THE-390-S1-S2

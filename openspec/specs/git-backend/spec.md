@@ -9,6 +9,33 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Cancellable bridge reads acknowledge remote cleanup
+
+The bridge SHALL provide an opt-in cancellable read request scoped to its RPC
+request ID. The remote agent SHALL report a completed cleanup outcome only
+when it can account for the command's descendants and output relays, and SHALL
+send the final typed outcome only after bounded cleanup has settled. An
+authority that cannot confirm process-tree cleanup SHALL report the operation
+unavailable. A client whose transport closes before that response MUST report
+an error, never successful cleanup. Older agents SHALL report this operation
+unavailable while continuing to serve existing bridge methods.
+
+#### Scenario: Cancel a queued or running read
+
+- **WHEN** a caller cancels one cancellable read
+- **THEN** only that request is canceled and its final response follows
+  confirmed descendant and relay settlement
+
+#### Scenario: Read ends by timeout or output exhaustion
+
+- **WHEN** a cancellable read reaches its deadline or capture limit
+- **THEN** it returns a typed timeout or truncation outcome after remote cleanup
+
+#### Scenario: The transport is lost during cleanup
+
+- **WHEN** the connection closes before cleanup acknowledgement arrives
+- **THEN** the caller receives a transport error and no successful outcome
+
 ### Requirement: Bounded Git reads use shared capture budgets
 
 Git identity probes SHALL cap stdout at 16 KiB and finish within 2 seconds.
