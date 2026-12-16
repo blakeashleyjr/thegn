@@ -240,3 +240,36 @@ no GitHub-release asset.
 - **WHEN** a `Cargo`-sourced tool needs installation
 - **THEN** the host runs `cargo install <crate> --version <version> --root
 <managed_dir>` off the event loop and records the version marker on success
+
+### Requirement: agent-browser is an opt-in pinned native release tool
+
+The host SHALL describe the native `agent-browser` CLI as a GitHub-release
+managed tool pinned to `v0.45.0`, with a reviewed SHA-256 digest for each
+supported platform asset. Resolving or installing this CLI SHALL NOT run its
+`install` command or download Chrome for Testing; browser acquisition remains a
+separate explicit action performed by the user. The host SHALL expose an
+explicit setup action that installs the pinned CLI through the shared
+managed-tool installer. The pinned CLI's domain policy MUST be treated as
+browser-level filtering rather than the sandbox's network boundary. Its source
+refuses `--allowed-domains` with `--cdp` before navigation because WebRTC
+containment cannot be installed before existing page scripts run.
+
+#### Scenario: Native tool assets resolve only for pinned platforms
+
+- **WHEN** the host resolves agent-browser for a supported `(os, arch)` pair
+- **THEN** it selects that release's native binary and verifies its shipped
+  SHA-256 before installing it
+
+#### Scenario: Installing agent-browser does not install Chrome
+
+- **WHEN** the host installs the pinned native CLI
+- **THEN** it downloads only the selected agent-browser release asset and does
+  not invoke Chrome for Testing acquisition
+
+#### Scenario: CDP attachment refuses the domain allowlist
+
+- **WHEN** agent-browser attaches to an existing CDP browser with
+  `--allowed-domains`
+- **THEN** it refuses the launch before navigation with the unsupported
+  combination diagnostic, and sandbox network policy remains the egress
+  boundary

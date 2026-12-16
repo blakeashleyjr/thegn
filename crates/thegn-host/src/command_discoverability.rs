@@ -38,6 +38,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("job", "THE-2525"),
     ("sandbox", "THE-2507"),
     ("debug", "THE-2525"),
+    ("browser", "THE-2764-S1"),
     ("mcp", "THE-2525"),
     ("plugin", "THE-2520 / THE-2525"),
     ("notify", "THE-2511"),

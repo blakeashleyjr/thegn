@@ -162,6 +162,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Job { .. }
         | Command::Usage(..)
         | Command::Debug { .. }
+        | Command::Browser { .. }
         | Command::Mcp { .. }
         | Command::Agent { .. }
         | Command::Skills { .. }

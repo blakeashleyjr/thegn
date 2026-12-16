@@ -736,6 +736,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::mcp::Action,
     },
+    /// Install the pinned native agent-browser CLI; Chrome remains explicit.
+    Browser {
+        #[command(subcommand)]
+        action: cmd::browser::Action,
+    },
     /// Coding-agent introspection: `sessions` lists the sessions each configured
     /// harness recorded locally (the `agent.sessions` capability).
     Agent {
@@ -2295,6 +2300,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Sandbox { action } => cmd::sandbox::run(&cfg, action),
         Command::Debug { action } => cmd::debug::run(&cfg, action),
         Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),
+        Command::Browser { action } => cmd::browser::run(&cfg, action),
         Command::Plugin { action } => cmd::plugin::run(&cfg, action, &config_path),
         Command::Agent { action } => cmd::agent::run(&cfg, action),
         Command::Skills { action } => cmd::skills::run(&cfg, action),
