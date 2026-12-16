@@ -783,13 +783,13 @@ mod tests {
         db.put_pairing(&code.row).unwrap();
         for label in ["lead", "lead:g/0", "route-to-host:{\"worktree\":\"w\"}"] {
             assert!(
-                redeem(&db, &code.token, label, false, 2_000)
+                redeem(&db, &code.token, label, false, None, 2_000)
                     .unwrap()
                     .is_none(),
                 "reserved label {label:?} must not redeem"
             );
         }
-        let minted = redeem(&db, &code.token, "phone", false, 2_100)
+        let minted = redeem(&db, &code.token, "phone", false, None, 2_100)
             .unwrap()
             .expect("code survives refused attempts");
         let ctx = verify(&db, &minted.token, 3_000).unwrap();
@@ -1063,7 +1063,7 @@ mod tests {
             1_000,
         );
         db.put_pairing(&code.row).unwrap();
-        let ordinary_paired = redeem(&db, &code.token, "phone", false, 2_000)
+        let ordinary_paired = redeem(&db, &code.token, "phone", false, None, 2_000)
             .unwrap()
             .expect("ordinary paired credential is minted");
         assert!(verify(&db, &ordinary_paired.token, 3_000).is_some());

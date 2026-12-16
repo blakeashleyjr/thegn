@@ -73,7 +73,10 @@ fn queue_snapshot_keeps_held_row_with_identity_when_same_key_is_replaced() {
     let db = Db::open_memory().unwrap();
     let repo_b = MergeEnqueueIdentity {
         common_dir: "/private/repo-b/.git".into(),
+        common_dir_identity: "repo-b-inode".into(),
         admin_dir: "/private/repo-b/.git/worktrees/feature".into(),
+        admin_dir_identity: "repo-b-admin-inode".into(),
+        worktree_root_identity: "repo-b-root-inode".into(),
     };
     db.enqueue_merge_candidate_with_identity(
         WORKTREE,
@@ -102,7 +105,10 @@ fn queue_snapshot_keeps_held_row_with_identity_when_same_key_is_replaced() {
         .remove(0);
     let repo_a = MergeEnqueueIdentity {
         common_dir: "/private/repo-a/.git".into(),
+        common_dir_identity: "repo-a-inode".into(),
         admin_dir: "/private/repo-a/.git/worktrees/feature".into(),
+        admin_dir_identity: "repo-a-admin-inode".into(),
+        worktree_root_identity: "repo-a-root-inode".into(),
     };
     db.enqueue_merge_candidate_with_identity(
         WORKTREE,

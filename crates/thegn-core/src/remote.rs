@@ -2357,11 +2357,8 @@ mod tests {
         assert!(command.contains("base64 -d"));
         assert!(command.contains("base64 -D"));
         assert!(command.contains("requires base64 (-d or -D) on PATH"));
-        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
-        assert_eq!(
-            command.matches(encoded.as_str()).count(),
-            1
-        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&script);
+        assert_eq!(command.matches(encoded.as_str()).count(), 1);
         assert!(!command.contains(value));
         assert_eq!(decoded_remote_script(&command), script);
 
@@ -2804,8 +2801,9 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(decoded_remote_script(gh_argv.last().unwrap())
-            .contains("cd /workspace && gh pr list"));
+        assert!(
+            decoded_remote_script(gh_argv.last().unwrap()).contains("cd /workspace && gh pr list")
+        );
     }
 
     #[test]

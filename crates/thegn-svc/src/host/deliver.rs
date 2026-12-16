@@ -97,10 +97,9 @@ fn stage_local_archive_with(
     local_storage: &mut dyn FnMut() -> Option<String>,
     exec: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(PathBuf, Digest, u64), String> {
-    thegn_core::fsperm::ensure_private_dir(dir)
-        .map_err(|e| format!("archive cache: {e}"))?;
-    let private_dir = thegn_core::fsperm::open_private_dir(dir)
-        .map_err(|e| format!("archive cache: {e}"))?;
+    thegn_core::fsperm::ensure_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
+    let private_dir =
+        thegn_core::fsperm::open_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
@@ -831,10 +830,10 @@ mod tests {
                     &digest.as_str()["sha256:".len()..]
                 ))
                 .unwrap();
-            assert_eq!(
-                competing_lock.try_lock().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+            assert!(matches!(
+                competing_lock.try_lock().unwrap_err(),
+                std::fs::TryLockError::WouldBlock
+            ));
             drop(competing_lock);
             release_producer_tx.send(()).unwrap();
             (first.join().unwrap(), second.join().unwrap())
@@ -904,11 +903,19 @@ mod tests {
             false
         });
         assert!(failed.is_err());
-        assert!(std::fs::read_dir(&cache)
-            .unwrap()
-            .filter_map(Result::ok)
-            .all(|entry| !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.tmp-"))
-                && !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.sha256.tmp-"))));
+        assert!(
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{hex}.tar.tmp-"))
+                    && !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{hex}.tar.sha256.tmp-")))
+        );
         assert_eq!(std::fs::read(&unrelated_tmp).unwrap(), b"keep");
         std::fs::write(cache.join(format!("{hex}.tar")), b"incomplete-archive").unwrap();
         std::fs::write(

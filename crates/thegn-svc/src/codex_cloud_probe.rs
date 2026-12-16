@@ -159,7 +159,7 @@ fn run_bounded(binary: &std::path::Path, args: &[&str]) -> Result<std::process::
         ..Limits::silent(PROBE_TIMEOUT)
     };
     let run = thegn_proc::run(&mut process, &limits, &AtomicBool::new(false));
-    let status = match run.end {
+    match run.end {
         End::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err("codex executable disappeared during the probe".to_string());
         }

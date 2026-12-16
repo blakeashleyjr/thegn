@@ -1827,6 +1827,8 @@ mod tests {
             permissions: Vec::new(),
             drawer_scope: None,
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         });
         cfg.accounts.push(Account {
             name: "empty".into(),
