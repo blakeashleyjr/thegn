@@ -11029,6 +11029,7 @@ mod tests {
             let state = thegn_svc::control::http::ControlState {
                 api: svc.clone(),
                 store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: svc.shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 require_approval: false,
@@ -13142,6 +13143,7 @@ mod tests {
         thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
@@ -14225,6 +14227,7 @@ mod tests {
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
@@ -14363,6 +14366,7 @@ mod tests {
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,

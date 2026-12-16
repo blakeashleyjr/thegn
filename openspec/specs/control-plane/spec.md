@@ -650,6 +650,15 @@ TCP callers MUST present an admin-scoped token.
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
 
+#### Scenario: A signal stops the daemon while event streams are open
+
+- **WHEN** the daemon receives SIGTERM or SIGINT while SSE or gRPC Events
+  streams are open
+- **THEN** those streams terminate so graceful serving can finish and daemon
+  teardown stops all owned sessions
+- **AND** the daemon proceeds to session teardown after a bounded connection
+  drain even if a peer stops reading before the stream can observe cancellation
+
 #### Scenario: An operator stops a daemon while an upgrade is waiting on its schema lease
 
 - **WHEN** `thegn daemon stop` runs while an older daemon holds the state database on an older schema

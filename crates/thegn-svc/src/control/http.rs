@@ -58,6 +58,8 @@ pub(super) static AUDIT_CAPTURE_SETUP: Mutex<()> = Mutex::new(());
 pub struct ControlState {
     pub api: Arc<dyn ControlApi>,
     pub store: Arc<Mutex<dyn ControlStore + Send>>,
+    /// Stops long-lived event streams when the owning daemon shuts down.
+    pub shutdown: tokio_util::sync::CancellationToken,
     /// This listener's peers get implicit admin (unix socket, same uid).
     pub local_admin: bool,
     /// Daemon EUID captured when this listener is built. Unix implicit admin
@@ -2894,11 +2896,13 @@ pub(super) async fn events_sse(
     let rx = state.api.subscribe();
     let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
     expiry_check.tick().await;
+    let shutdown = state.shutdown.clone();
     let events = futures_util::stream::unfold(
-        (rx, filter, state, ctx, expiry_check),
-        |(mut rx, filter, state, ctx, mut expiry_check)| async move {
+        (rx, filter, state, ctx, expiry_check, shutdown),
+        |(mut rx, filter, state, ctx, mut expiry_check, shutdown)| async move {
             loop {
                 tokio::select! {
+                    _ = shutdown.cancelled() => return None,
                     _ = expiry_check.tick() => {
                         if !pairing_is_live(&state, &ctx).await {
                             return None;
@@ -2917,7 +2921,7 @@ pub(super) async fn events_sse(
                                 .data(frame_json(&frame).to_string());
                             return Some((
                                 Ok::<_, std::convert::Infallible>(ev),
-                                (rx, filter, state, ctx, expiry_check),
+                                (rx, filter, state, ctx, expiry_check, shutdown),
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -2928,7 +2932,7 @@ pub(super) async fn events_sse(
                                     .data(frame_json(&frame).to_string());
                                 return Some((
                                     Ok::<_, std::convert::Infallible>(ev),
-                                    (rx, filter, state, ctx, expiry_check),
+                                    (rx, filter, state, ctx, expiry_check, shutdown),
                                 ));
                             }
                         }

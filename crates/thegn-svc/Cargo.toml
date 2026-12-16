@@ -69,6 +69,7 @@ gix.workspace = true
 reqwest = { workspace = true, features = ["blocking", "stream", "multipart"] }
 url.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 chrono.workspace = true
 # Plugin directory manifests (`plugins/*/plugin.toml`) — see plugin::loader.
 toml.workspace = true

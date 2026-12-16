@@ -40,6 +40,8 @@ pub use proto::control_server::ControlServer;
 pub struct GrpcControl {
     pub api: Arc<dyn ControlApi>,
     pub store: Arc<Mutex<dyn ControlStore + Send>>,
+    /// Stops long-lived event streams when the owning daemon shuts down.
+    pub shutdown: tokio_util::sync::CancellationToken,
     /// This listener's peers get implicit admin (unix socket, same uid).
     pub local_admin: bool,
     /// Daemon EUID captured with the listener; compared to accepted-stream
@@ -1029,6 +1031,7 @@ impl Control for GrpcControl {
             .collect(),
         }));
         let mut rx = self.api.subscribe();
+        let shutdown = self.shutdown.clone();
         let stream = async_stream(move |tx| async move {
             if tx.send(Ok(hello)).await.is_err() {
                 return; // client already gone
@@ -1040,6 +1043,7 @@ impl Control for GrpcControl {
                     // Release the broadcast receiver as soon as the client
                     // hangs up, not on the next published event.
                     () = tx.closed() => return,
+                    _ = shutdown.cancelled() => return,
                     _ = expiry_check.tick() => {
                         if !pairing_is_live(store.clone(), &ctx).await {
                             let _ = tx

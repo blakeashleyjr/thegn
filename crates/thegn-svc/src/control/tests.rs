@@ -1032,6 +1032,7 @@ fn rig(local_admin: bool) -> Rig {
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin,
         daemon_euid: Some(1000),
         require_approval: false,
@@ -2385,6 +2386,7 @@ async fn grpc_folder_assignment_requires_git_scope() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -2433,6 +2435,7 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -2620,6 +2623,7 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -2693,6 +2697,7 @@ async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -2742,6 +2747,7 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -2803,6 +2809,7 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -3115,6 +3122,7 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -3164,6 +3172,7 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -3210,6 +3219,33 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
             .expect("gRPC stream should return a terminal status");
         assert_eq!(item.unwrap_err().code(), tonic::Code::PermissionDenied);
     }
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_events_stream_ends_when_shutdown_is_cancelled() {
+    use super::grpc::proto::{self, control_server::Control as _};
+    use futures_util::StreamExt as _;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let request = grpc_request(
+        &r,
+        "read",
+        proto::EventsRequest {
+            kinds: Vec::new(),
+            session: String::new(),
+            signal_lag: false,
+        },
+    );
+    let mut events = grpc.events(request).await.unwrap().into_inner();
+    events.next().await.expect("gRPC events hello").unwrap();
+
+    r.state.shutdown.cancel();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+        .await
+        .expect("gRPC event stream shutdown deadline");
+    assert!(ended.is_none(), "shutdown should close the gRPC event stream");
 }
 
 #[tokio::test]
@@ -3283,6 +3319,35 @@ async fn sse_observer_terminates_when_pairing_expires() {
         ended.is_ok(),
         "expired SSE stream should terminate promptly"
     );
+}
+
+#[tokio::test]
+async fn sse_observer_terminates_when_shutdown_is_cancelled() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/events/sse")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .body_mut()
+        .frame()
+        .await
+        .expect("SSE hello frame")
+        .expect("valid SSE hello");
+
+    r.state.shutdown.cancel();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        response.body_mut().frame(),
+    )
+    .await
+    .expect("SSE shutdown deadline");
+    assert!(ended.is_none(), "shutdown should close the SSE body");
 }
 
 #[tokio::test]
@@ -3768,6 +3833,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin: true,
         daemon_euid: Some(1000),
         require_approval: true, // redeemed tokens park ⇒ Requested
@@ -6616,6 +6682,7 @@ async fn grpc_bearer_scheme_is_case_insensitive() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -6652,6 +6719,7 @@ async fn grpc_record_and_dispatch_status_audits_name_their_target() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
@@ -7058,6 +7126,7 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin: false,
         daemon_euid: None,
         require_approval: false,
@@ -7264,6 +7333,7 @@ fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
     super::grpc::GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
         lead_listener: false,
