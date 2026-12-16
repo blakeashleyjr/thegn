@@ -17,6 +17,26 @@ use super::{IssueBackend, IssueError, IssuePage};
 use futures_util::future::BoxFuture;
 
 const LINEAR_API: &str = "https://api.linear.app";
+const MAX_GRAPHQL_ERROR_MESSAGES: usize = 3;
+const MAX_GRAPHQL_ERROR_MESSAGE_CHARS: usize = 256;
+
+fn graphql_error_message(messages: impl IntoIterator<Item = String>) -> String {
+    let details = messages
+        .into_iter()
+        .take(MAX_GRAPHQL_ERROR_MESSAGES)
+        .map(|message| {
+            message
+                .chars()
+                .take(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        "Linear GraphQL operation failed".into()
+    } else {
+        format!("Linear GraphQL operation failed: {}", details.join("; "))
+    }
+}
 
 pub struct LinearBackend {
     http: Option<TrackerHttpClient>,
@@ -89,7 +109,6 @@ impl LinearBackend {
         }
         #[derive(Deserialize)]
         struct GqlError {
-            #[allow(dead_code)]
             message: String,
         }
 
@@ -103,7 +122,9 @@ impl LinearBackend {
         if let Some(errs) = gql.errors
             && !errs.is_empty()
         {
-            return Err(IssueError::Api("Linear GraphQL operation failed".into()));
+            return Err(IssueError::Api(graphql_error_message(
+                errs.into_iter().map(|error| error.message),
+            )));
         }
         gql.data
             .ok_or_else(|| IssueError::Parse("no data in response".into()))
@@ -1667,6 +1688,28 @@ mod tests {
     use axum::routing::any;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn graphql_errors_preserve_bounded_tracker_diagnostics() {
+        assert_eq!(
+            graphql_error_message(["You do not have permission to update this issue".into()]),
+            "Linear GraphQL operation failed: You do not have permission to update this issue"
+        );
+        assert_eq!(
+            graphql_error_message(std::iter::repeat("x".to_string()).take(5)),
+            format!(
+                "Linear GraphQL operation failed: {}",
+                vec!["x"; MAX_GRAPHQL_ERROR_MESSAGES].join("; ")
+            )
+        );
+        assert_eq!(
+            graphql_error_message(["x".repeat(MAX_GRAPHQL_ERROR_MESSAGE_CHARS + 1)]),
+            format!(
+                "Linear GraphQL operation failed: {}",
+                "x".repeat(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
+            )
+        );
+    }
 
     fn state(ty: &str) -> Option<LinearState> {
         serde_json::from_value(json!({ "type": ty })).unwrap()

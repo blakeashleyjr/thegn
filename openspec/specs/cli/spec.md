@@ -372,6 +372,16 @@ Generic `issues.comment` and `issues.update` API calls SHALL accept `account`
 and `repo` in `--params`; both values SHALL be routed as query parameters on
 the write request and applied by the issue handler.
 
+When a Linear GraphQL write fails, the control API error SHALL include the
+tracker's returned error message, bounded to three messages of 256 characters
+each, so callers can tell why the update failed.
+
+#### Scenario: Linear update rejection explains the tracker refusal
+
+- **WHEN** Linear rejects an `issues.update` mutation with a GraphQL error
+- **THEN** the control API error includes the returned diagnostic message
+- **AND** excess messages and message text are bounded
+
 #### Scenario: Account-qualified worktree creation
 
 - **WHEN** `thegn wt new --from-issue linear:THE-1 --account a` runs
