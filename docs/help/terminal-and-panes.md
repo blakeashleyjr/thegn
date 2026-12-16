@@ -302,7 +302,8 @@ automatically.
 ## Layouts
 
 Named layouts snapshot a tab's pane tree: save, apply, export, and import
-them from the [[command-palette]].
+them from the [[command-palette]]. Export and import paths accept `~/...` for
+files under your home directory.
 
 ## Leaving
 

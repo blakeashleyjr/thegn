@@ -1265,6 +1265,34 @@ pub(crate) fn gate_test_shell(script: &str) -> Option<std::process::Command> {
     }
 }
 
+/// An explicit POSIX shell for tests whose scripts use shell syntax. Keep OS
+/// selection here so ordinary host test modules stay platform-neutral.
+#[cfg(test)]
+pub(crate) fn known_test_shell() -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        Some("/bin/sh")
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Invalid UTF-8 path component for native-path regression tests.
+#[cfg(test)]
+pub(crate) fn non_utf8_path_component_for_test() -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(vec![b'h', 0xff, b'm', b'e']))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Placeholder for targets without a process-group/job implementation. The
 /// desktop dispatcher still drains its bounded channel there, but has no
 /// platform notifier to launch.
