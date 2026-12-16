@@ -5,6 +5,9 @@
 
 use std::collections::BTreeMap;
 
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
 use crate::theme::{Hue, Palette, blend_over, contrast_ratio, extend_palette};
 use crate::theme_resolve::normalize_hex;
 use crate::theme_user::UserTheme;
@@ -254,25 +257,113 @@ pub fn convert_gogh(scheme: &GoghScheme) -> Result<UserTheme, ThemeImportError> 
 }
 
 fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| ThemeImportError::InvalidJson(error.to_string()))?;
-    let object = value.as_object().ok_or(ThemeImportError::NotAnObject)?;
-    let mut fields = BTreeMap::new();
-    for (key, value) in object {
+    let JsonFields(entries) = serde_json::from_str(text).map_err(|error| {
+        let message = error.to_string();
+        if message.starts_with("THEGN_NOT_AN_OBJECT") {
+            ThemeImportError::NotAnObject
+        } else {
+            ThemeImportError::InvalidJson(message)
+        }
+    })?;
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, _) in &entries {
         if !FIELDS.contains(&key.as_str()) {
             return Err(ThemeImportError::UnknownField(key.clone()));
         }
-        if fields
-            .insert(key.clone(), value.as_str().map(str::to_owned))
-            .is_some()
-        {
+        if !seen.insert(key) {
             return Err(ThemeImportError::DuplicateField(key.clone()));
         }
-        if !value.is_string() {
-            return Err(ThemeImportError::NonStringField(key.clone()));
-        }
+    }
+    let mut fields = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(value) = value.as_str() else {
+            return Err(ThemeImportError::NonStringField(key));
+        };
+        fields.insert(key, Some(value.to_owned()));
     }
     from_fields(fields)
+}
+
+struct JsonFields(Vec<(String, serde_json::Value)>);
+
+impl<'de> Deserialize<'de> for JsonFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = JsonFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a flat Gogh JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    fields.push((key, value));
+                }
+                Ok(JsonFields(fields))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                Err(serde::de::Error::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+        }
+
+        deserializer.deserialize_any(FieldsVisitor)
+    }
 }
 
 fn parse_yaml(text: &str) -> Result<GoghScheme, ThemeImportError> {
@@ -536,6 +627,30 @@ mod tests {
         assert_eq!(theme.meta.variant.as_deref(), Some("light"));
         let palette = crate::theme_resolve::palette_from_user_theme(&theme).unwrap();
         assert!(luma(&palette.bg0) > luma(&palette.text));
+    }
+
+    #[test]
+    fn json_duplicate_fields_are_rejected() {
+        assert_eq!(
+            parse_gogh(br##"{"background":"#000000","background":"#ffffff"}"##),
+            Err(ThemeImportError::DuplicateField("background".into()))
+        );
+    }
+
+    #[test]
+    fn json_field_errors_keep_full_keys_and_validate_complete_syntax() {
+        assert_eq!(
+            parse_gogh(br#"{"bad at line label": "x"}"#),
+            Err(ThemeImportError::UnknownField("bad at line label".into()))
+        );
+        assert!(matches!(
+            parse_gogh(br#"{"unknown"}"#),
+            Err(ThemeImportError::InvalidJson(_))
+        ));
+        assert_eq!(
+            parse_gogh(br##"{"background":0,"background":"#ffffff"}"##),
+            Err(ThemeImportError::DuplicateField("background".into()))
+        );
     }
 
     #[test]

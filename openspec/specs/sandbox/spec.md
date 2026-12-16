@@ -2253,6 +2253,13 @@ diagnostics.
 - **THEN** both local and remote detection include both files in the identity,
   so editing either one invalidates an earlier approval
 
+#### Scenario: Environment-specific config variants are trust-bound
+
+- **WHEN** a selected `MISE_ENV` profile has a `.local.toml`, dotfile, or
+  nested config variant supported by mise
+- **THEN** local and remote detection include each readable variant in the
+  identity, so editing any loaded file invalidates an earlier approval
+
 #### Scenario: MISE_ENV selector order is part of the activation identity
 
 - **WHEN** `mise.ci.toml` and `mise.staging.toml` define conflicting values and

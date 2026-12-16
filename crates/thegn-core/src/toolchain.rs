@@ -417,14 +417,83 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: cache path changed'; \
          lk=\"$HOME/.thegn/synth/.{digest}.lease\"; \
          acquired=0; tries=0; \
+         thegn_owner_identity() {{ \
+           boot=; \
+           if [ -r /proc/sys/kernel/random/boot_id ]; then IFS= read -r boot < /proc/sys/kernel/random/boot_id; \
+           elif command -v sysctl >/dev/null 2>&1; then boot=$(sysctl -n kern.boottime 2>/dev/null) || return 1; \
+           else return 1; fi; \
+           if [ -d /proc/self ]; then \
+             [ -r /proc/self/ns/pid ] || return 1; \
+             ns=$(readlink /proc/self/ns/pid 2>/dev/null) || return 1; \
+           else ns=host; fi; \
+           [ -n \"$boot\" ] || return 1; printf '%s|%s' \"$boot\" \"$ns\"; \
+         }}; \
+         thegn_owner_is_dead() {{ \
+           owner_pid=${{1%%|*}}; owner_identity=${{1#*|}}; \
+           case \"$owner_pid\" in ''|*[!0123456789]*) return 1 ;; esac; \
+           [ \"$owner_identity\" != \"$1\" ] || return 1; \
+           current_identity=$(thegn_owner_identity) || return 1; \
+           [ \"$owner_identity\" = \"$current_identity\" ] || return 1; \
+           ! kill -0 \"$owner_pid\" 2>/dev/null; \
+         }}; \
+         thegn_owner_is_live() {{ \
+           owner_pid=${{1%%|*}}; owner_identity=${{1#*|}}; \
+           case \"$owner_pid\" in ''|*[!0123456789]*) return 1 ;; esac; \
+           [ \"$owner_identity\" != \"$1\" ] || return 1; \
+           current_identity=$(thegn_owner_identity) || return 1; \
+           [ \"$owner_identity\" = \"$current_identity\" ] || return 1; \
+           kill -0 \"$owner_pid\" 2>/dev/null; \
+         }}; \
+         thegn_release_lease() {{ \
+           guard=\"$lk.reclaim\"; \
+           [ ! -L \"$guard\" ] || return 0; \
+           mkdir \"$guard\" 2>/dev/null || return 0; \
+           printf '%s\\n' \"$lease_owner\" > \"$guard/owner\" || return 0; \
+           [ ! -L \"$lk\" ] && [ -d \"$lk\" ] || return 0; \
+           owner=; [ -f \"$lk/owner\" ] && [ ! -L \"$lk/owner\" ] && IFS= read -r owner < \"$lk/owner\"; \
+           if [ \"$owner\" = \"$lease_owner\" ]; then rm -f \"$lk/owner\" && rmdir \"$lk\" 2>/dev/null || true; fi; \
+           [ \"$(cat \"$guard/owner\" 2>/dev/null)\" = \"$lease_owner\" ] && rm -f \"$guard/owner\" && rmdir \"$guard\" 2>/dev/null || true; \
+         }}; \
+         thegn_reclaim_lease() {{ \
+           [ -d \"$lk\" ] || return 0; \
+           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
+           owner=; [ -f \"$lk/owner\" ] && [ ! -L \"$lk/owner\" ] && IFS= read -r owner < \"$lk/owner\"; \
+           old=$(find \"$lk\" -type d -mtime +1 -print -quit 2>/dev/null); \
+           if thegn_owner_is_live \"$owner\"; then return 0; fi; \
+           if [ -z \"$old\" ] && ! thegn_owner_is_dead \"$owner\"; then return 0; fi; \
+           guard=\"$lk.reclaim\"; \
+           if ! mkdir \"$guard\" 2>/dev/null; then \
+             [ ! -L \"$guard\" ] || fail 'thegn-synth: symlinked reclaim guard'; \
+             [ -d \"$guard\" ] || return 0; \
+             guard_old=$(find \"$guard\" -type d -mtime +1 -print -quit 2>/dev/null); \
+             if [ -n \"$guard_old\" ]; then rm -f \"$guard/owner\"; rmdir \"$guard\" 2>/dev/null || true; fi; \
+             return 0; \
+           fi; \
+           guard_owner=\"$$|$(thegn_owner_identity 2>/dev/null || true)\"; \
+           printf '%s\\n' \"$guard_owner\" > \"$guard/owner\" || return 0; \
+           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
+           if [ -d \"$lk\" ]; then \
+             owner=; [ -f \"$lk/owner\" ] && [ ! -L \"$lk/owner\" ] && IFS= read -r owner < \"$lk/owner\"; \
+             old=$(find \"$lk\" -type d -mtime +1 -print -quit 2>/dev/null); \
+             if ! thegn_owner_is_live \"$owner\" \
+               && {{ [ -n \"$old\" ] || thegn_owner_is_dead \"$owner\"; }}; then \
+               rm -f \"$lk/owner\"; rmdir \"$lk\" 2>/dev/null || true; \
+             fi; \
+           fi; \
+           [ \"$(cat \"$guard/owner\" 2>/dev/null)\" = \"$guard_owner\" ] && rm -f \"$guard/owner\" && rmdir \"$guard\" 2>/dev/null || true; \
+         }}; \
          while [ \"$tries\" -lt 900 ]; do \
            if mkdir \"$lk\" 2>/dev/null; then acquired=1; break; fi; \
            [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
-           [ -d \"$lk\" ] || fail 'thegn-synth: invalid lease'; \
+           [ -d \"$lk\" ] || {{ tries=$((tries + 1)); sleep 1; continue; }}; \
+           thegn_reclaim_lease; \
            tries=$((tries + 1)); sleep 1; \
          done; \
          [ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; \
-         trap 'rmdir \"$lk\" 2>/dev/null || true' 0; \
+         lease_identity=$(thegn_owner_identity 2>/dev/null || true); \
+         lease_owner="$$|$lease_identity"; \
+         printf '%s\\n' "$lease_owner" > "$lk/owner" || fail 'thegn-synth: lease owner write failed'; \
+         trap 'thegn_release_lease' 0; \
          trap 'exit 1' HUP INT TERM; \
          ready=\"$d/.thegn-ready\"; \
          manifest=\"$d/thegn-synth.digest\"; \
@@ -882,14 +951,135 @@ mod tests {
             .expect("ready publish");
         assert!(s.contains(".lease\"") && s.contains("tries=0"), "{s}");
         assert!(
-            s.contains("lease busy") && s.contains("invalid lease"),
+            s.contains("lease busy") && s.contains("symlinked lease"),
             "{s}"
         );
-        assert!(s.contains("trap 'rmdir \"$lk\""), "{s}");
+        assert!(
+            s.contains("lease owner write failed")
+                && s.contains("lease_owner=\"$$|$lease_identity\""),
+            "{s}"
+        );
+        assert!(
+            s.contains("thegn_owner_identity")
+                && s.contains("thegn_owner_is_dead")
+                && s.contains("thegn_owner_is_live")
+                && s.contains("-mtime +1"),
+            "{s}"
+        );
+        assert!(
+            s.contains("mkdir \"$guard\"") && s.contains("guard_old="),
+            "{s}"
+        );
+        assert!(s.contains("trap 'thegn_release_lease' 0"), "{s}");
         assert!(!s.contains("flock unavailable"), "{s}");
         assert!(mkdir < lease && lease < flake_stage, "{s}");
         assert!(ready_reset < flake_publish, "{s}");
         assert!(warm < ready_publish, "{s}");
+    }
+
+    #[test]
+    fn synth_lease_shell_recovers_dead_holders_and_interrupted_reclaimers() {
+        let packages = v(&["nodejs_22"]);
+        let generated = synth_dir_script(&packages);
+        let lease_body = generated
+            .split_once("ready=\"$d/.thegn-ready\";")
+            .expect("lease setup before materialization")
+            .0;
+        let lease_body = format!("{lease_body}exit 0\n")
+            .replace("tries\" -lt 900", "tries\" -lt 3")
+            .replace("sleep 1", "sleep 0.05");
+        let home = tempfile::Builder::new()
+            .prefix("thegn-synth-lease-")
+            .tempdir()
+            .unwrap();
+        let lease = home
+            .path()
+            .join(".thegn/synth")
+            .join(format!(".{}.lease", synth_hash(&packages)));
+        let holder_body = lease_body.replacen("exit 0\n", "sleep 1; exit 0\n", 1);
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(holder_body)
+            .env("HOME", home.path())
+            .spawn()
+            .expect("start live lease holder");
+        for _ in 0..100 {
+            if lease.join("owner").is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            lease.join("owner").is_file(),
+            "holder did not publish owner stamp"
+        );
+        let live_owner = std::fs::read_to_string(lease.join("owner")).unwrap();
+        let contender = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&lease_body)
+            .env("HOME", home.path())
+            .output()
+            .expect("run live-holder lease contender");
+        assert!(!contender.status.success());
+        assert_eq!(
+            std::fs::read_to_string(lease.join("owner")).unwrap(),
+            live_owner
+        );
+        holder.wait().unwrap();
+        assert!(!lease.exists());
+
+        let identity = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("boot=; if [ -r /proc/sys/kernel/random/boot_id ]; then IFS= read -r boot < /proc/sys/kernel/random/boot_id; else boot=$(sysctl -n kern.boottime 2>/dev/null) || exit 2; fi; if [ -d /proc/self ]; then [ -r /proc/self/ns/pid ] || exit 2; ns=$(readlink /proc/self/ns/pid 2>/dev/null) || exit 2; else ns=host; fi; printf '%s|%s' \"$boot\" \"$ns\"")
+            .output()
+            .expect("query shell owner identity");
+        if identity.status.success() {
+            let identity = String::from_utf8_lossy(&identity.stdout);
+            std::fs::create_dir_all(&lease).unwrap();
+            std::fs::write(lease.join("owner"), format!("99999999|{identity}\n")).unwrap();
+            let recovered = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&lease_body)
+                .env("HOME", home.path())
+                .output()
+                .expect("run dead-holder lease recovery");
+            assert!(
+                recovered.status.success(),
+                "{}",
+                String::from_utf8_lossy(&recovered.stderr)
+            );
+            assert!(!lease.exists());
+        }
+
+        std::fs::create_dir_all(lease.join("owner").parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lease.with_extension("lease.reclaim")).unwrap();
+        let guard = lease.with_extension("lease.reclaim");
+        let old = std::process::Command::new("touch")
+            .arg("-t")
+            .arg("200001010000")
+            .arg(&guard)
+            .status()
+            .expect("age interrupted reclaim guard");
+        assert!(old.success());
+        std::fs::create_dir_all(&lease).unwrap();
+        if !lease.join("owner").exists() {
+            std::fs::write(lease.join("owner"), "99999999|ambiguous\n").unwrap();
+        }
+        let old_lease = std::process::Command::new("touch")
+            .arg("-t")
+            .arg("200001010000")
+            .arg(&lease)
+            .status()
+            .expect("age interrupted lease");
+        assert!(old_lease.success());
+        let recovered = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&lease_body)
+            .env("HOME", home.path())
+            .output()
+            .expect("run interrupted-reclaimer recovery");
+        assert!(recovered.status.success(), "{}", String::from_utf8_lossy(&recovered.stderr));
+        assert!(!lease.exists());
     }
 
     #[test]

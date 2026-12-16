@@ -211,6 +211,8 @@ import MUST run the contrast-contract audit on the mapped result and report
 failing pairs as warnings, MUST cap the input file size and parse untrusted
 input without panicking, and MUST funnel every color through hex parsing to
 numeric channels so an imported file cannot inject terminal escape sequences.
+JSON imports SHALL reject duplicate keys instead of silently choosing one
+value.
 Saved user themes use the user-theme TOML form; there is no export command.
 Import is local-file only; no network access is performed.
 
@@ -225,6 +227,11 @@ Import is local-file only; no network access is performed.
 
 - **WHEN** an imported scheme declares `variant: light`
 - **THEN** the mapped palette's surfaces are lighter than its text ramp
+
+#### Scenario: Duplicate JSON keys are rejected
+
+- **WHEN** a Gogh JSON object repeats a field such as `background`
+- **THEN** import fails with a duplicate-field error
 
 #### Scenario: A hostile file cannot reach the terminal
 
