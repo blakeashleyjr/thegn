@@ -7,6 +7,18 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.170] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.169, 0.1.0-alpha.168 and
+0.1.0-alpha.167. The 169 tag was created but its macOS release build failed in
+the smoke-harness self-test, so it was not published.
+
+### Fixed
+
+- The macOS smoke-harness self-test accepts the sandbox's "Operation not
+  permitted" denial and keeps its leaked-process fixture alive until the leak
+  check runs.
+
 ## [0.1.0-alpha.169] — 2026-12-16
 
 Ships everything listed under 0.1.0-alpha.168 and 0.1.0-alpha.167. Both tags
