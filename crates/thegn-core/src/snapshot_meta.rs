@@ -151,6 +151,14 @@ impl SnapshotManifest {
     /// artifact must be present and match exactly. Extra observations are an
     /// error too — the store returned something this manifest never wrote.
     pub fn verify(&self, got: &[(String, u64, String)]) -> Result<(), String> {
+        for (index, (name, _, _)) in got.iter().enumerate() {
+            if got[..index].iter().any(|(seen, _, _)| seen == name) {
+                return Err(format!(
+                    "snapshot {}: duplicate artifact observation {name}",
+                    self.id
+                ));
+            }
+        }
         for a in &self.artifacts {
             let hit = got
                 .iter()
@@ -356,6 +364,25 @@ mod tests {
         let mut extra = ok.clone();
         extra.push(("patch".to_string(), 1, "d".repeat(64)));
         assert!(man.verify(&extra).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_duplicate_observations() {
+        let man = SnapshotManifest::new(
+            Some("abc"),
+            "main",
+            1,
+            vec![ArtifactMeta {
+                name: "bundle".into(),
+                bytes: 10,
+                sha256: "a".repeat(64),
+            }],
+        );
+        let duplicate = vec![
+            ("bundle".to_string(), 10, "a".repeat(64)),
+            ("bundle".to_string(), 99, "b".repeat(64)),
+        ];
+        assert!(man.verify(&duplicate).is_err());
     }
 
     #[test]
