@@ -700,6 +700,28 @@ require a current trusted pipeline gate attestation; worker-authored PASS and
 - **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
   unchanged
 
+### Requirement: Merge admission gives actionable pipeline guidance
+
+When merge admission refuses a worktree because of its newest pipeline row,
+the refusal SHALL suggest running `dispatch gate` only when the row is
+finished and a trusted gate attestation can resolve the refusal. For unfinished
+or unrecognized rows, it SHALL direct the operator to finish or reconcile the
+row with `dispatch verify` and an allowed `dispatch set-status` transition.
+
+#### Scenario: An unfinished row does not suggest running its gate
+
+- **WHEN** merge admission is refused because the newest pipeline row is
+  unfinished
+- **THEN** the refusal directs the operator to finish or reconcile the row and
+  does not suggest `dispatch gate`
+
+#### Scenario: An unrecognized row does not suggest running its gate
+
+- **WHEN** merge admission is refused because the newest pipeline row has an
+  unrecognized status
+- **THEN** the refusal directs the operator to finish or reconcile the row and
+  does not suggest `dispatch gate`
+
 ### Requirement: Dispatch wait blocks on live workers
 
 `thegn dispatch wait` SHALL block until the exit of the session behind one
