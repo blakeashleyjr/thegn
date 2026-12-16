@@ -3710,6 +3710,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },

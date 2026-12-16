@@ -805,6 +805,7 @@ fn vercel_cred_cfg(provider: &str, mode: crate::config::ModelCredentials) -> cra
     let mut cfg = crate::config::Config::default();
     let mut env = crate::config::EnvConfig {
         provider: crate::config::EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             team_id: "team_abc1".into(),
             project_id: "prj_Xy9".into(),
@@ -915,6 +916,7 @@ fn sprites_cfg(
 ) -> crate::config::Config {
     let mut cfg = crate::config::Config::default();
     let mut provider = crate::config::EnvProviderConfig {
+            api_version: None,
         provider: "sprites".into(),
         ..Default::default()
     };
@@ -926,6 +928,26 @@ fn sprites_cfg(
     };
     cfg.env.insert("s".into(), env);
     cfg
+}
+
+#[test]
+fn sprites_api_version_admission_accepts_only_one_or_two() {
+    let errors_for = |api_version| {
+        validate_config(&sprites_cfg(
+            crate::config::PlacementMode::Provider,
+            |provider| provider.api_version = api_version,
+        ))
+    };
+    for version in [None, Some(1), Some(2)] {
+        assert!(errors_for(version).is_empty(), "{version:?}");
+    }
+    let errors = errors_for(Some(3));
+    assert!(
+        errors.iter().any(|error| {
+            error.contains("env.s.provider.api_version") && error.contains("1 or 2")
+        }),
+        "{errors:?}"
+    );
 }
 
 #[test]

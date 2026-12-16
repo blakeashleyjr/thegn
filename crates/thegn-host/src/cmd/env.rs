@@ -963,6 +963,7 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
             })?;
             Ok(Provider::Sprites(crate::provider_factory::sprites_policy(
                 SpritesProvider::new(&pc.api_base, &token, &pc.id)
+                    .with_api_version(pc.api_version.unwrap_or(1))
                     .with_custody_accounts(crate::provider_factory::managed_custody_accounts(pc)),
                 pc,
                 key_env,
@@ -3378,6 +3379,7 @@ mod vercel_surface_tests {
     #[test]
     fn vercel_token_error_names_the_ref_never_a_value() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "env:MY_VERCEL_REF".into(),
             ..Default::default()
@@ -5089,6 +5091,7 @@ mod hunt_host_26_tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -5350,5 +5353,36 @@ mod hunt_host_26_tests {
         assert_eq!(*forgotten.borrow(), vec![attempted_account]);
         assert!(!forgotten.borrow().contains(&winning_account));
         assert!(credentials.borrow().contains(&winning_account));
+    }
+}
+
+#[cfg(test)]
+mod sprites_api_version_tests {
+    use super::*;
+
+    #[test]
+    fn normal_api_provider_path_keeps_the_selected_sprites_generation() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "test-token")]);
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "sprites".into();
+        cfg.env.insert(
+            "sprites".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: "http://127.0.0.1:1/v1".into(),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let provider = api_provider(&cfg, None).expect("selected Sprites provider");
+        let thegn_svc::provider::Provider::Sprites(provider) = provider else {
+            panic!("expected Sprites provider");
+        };
+        assert_eq!(provider.api_version(), 2);
     }
 }

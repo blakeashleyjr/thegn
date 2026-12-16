@@ -475,6 +475,15 @@ pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
     let mut errors = Vec::new();
     for (env_name, env) in &cfg.env {
         let provider = env.provider.provider.trim().to_ascii_lowercase();
+        match (provider.as_str(), env.provider.api_version) {
+            ("sprites", Some(1 | 2)) | (_, None) => {}
+            ("sprites", Some(_)) => errors.push(format!(
+                "env.{env_name}.provider.api_version: Sprites API version must be 1 or 2"
+            )),
+            (_, Some(_)) => errors.push(format!(
+                "env.{env_name}.provider.api_version: api_version applies only to provider = \"sprites\""
+            )),
+        }
         // Custom and Daytona ids are vendor-opaque. Only thegn-managed kinds
         // use configured ids as local registry and SSH custody identities.
         let managed = matches!(

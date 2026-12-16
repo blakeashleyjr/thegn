@@ -334,6 +334,7 @@ mod tests {
 
     fn pc(provider: &str, workdir: &str) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             workdir: workdir.into(),
             ..Default::default()

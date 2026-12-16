@@ -29,6 +29,7 @@ fn config(allow_metered: bool) -> thegn_core::config::Config {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "fake-worker".into(),
                         ..Default::default()
                     },

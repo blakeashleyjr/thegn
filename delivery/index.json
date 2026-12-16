@@ -3626,6 +3626,18 @@
       "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
     },
     {
+      "change": "select-sprites-api-generation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3687",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Select Sprites 1 or 2 per environment and implement the supported Sprites 2 core API with bounded reporting and explicit unsupported operations."
+    },
+    {
       "change": "self-maintaining-state",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
