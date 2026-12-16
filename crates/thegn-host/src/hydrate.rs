@@ -2009,8 +2009,10 @@ fn collect_sidebar_status(
         crate::worktree_snapshot::BranchObservation,
     >,
 ) -> crate::sidebar::SidebarStatus {
-    let mut status = crate::sidebar::SidebarStatus::default();
-    status.observed_branches = git_observed_branches(branch_observations);
+    let mut status = crate::sidebar::SidebarStatus {
+        observed_branches: git_observed_branches(branch_observations),
+        ..Default::default()
+    };
     let t0 = std::time::Instant::now();
     // Worktrees mid-hibernation: drives the sidebar ⏾ badge + render cache.
     status.hibernated = crate::hibernator::refresh_hibernated(db);
@@ -2739,10 +2741,7 @@ fn collect_sidebar_status(
 /// Keep the branch identity used by plugin values separate from sidebar
 /// display fallbacks and Git's detached `HEAD` marker.
 fn git_observed_branches(
-    observations: &std::collections::HashMap<
-        String,
-        crate::worktree_snapshot::BranchObservation,
-    >,
+    observations: &std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
 ) -> std::collections::BTreeMap<String, String> {
     observations
         .iter()

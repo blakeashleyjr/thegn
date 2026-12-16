@@ -1313,16 +1313,15 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .into_iter()
                     .collect();
                 let cwd = pin_cwd(&pin, active_dir);
-                match respawn_pin(ctx.panes, ctx.model, &name, &argv, &cwd, &env, content) {
-                    Ok(fresh) => {
-                        ctx.supervisor.reattach(&name, fresh);
-                        *ctx.corner = Some(fresh);
-                        *ctx.corner_name = Some(name);
-                        // Corner panes parse on the loop (kitty relay feeds
-                        // text pieces at exact cursor positions).
-                        ctx.panes.enter_corner_role(fresh);
-                    }
-                    Err(_) => {}
+                if let Ok(fresh) =
+                    respawn_pin(ctx.panes, ctx.model, &name, &argv, &cwd, &env, content)
+                {
+                    ctx.supervisor.reattach(&name, fresh);
+                    *ctx.corner = Some(fresh);
+                    *ctx.corner_name = Some(name);
+                    // Corner panes parse on the loop (kitty relay feeds
+                    // text pieces at exact cursor positions).
+                    ctx.panes.enter_corner_role(fresh);
                 }
             }
         }
@@ -1352,7 +1351,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         .into_iter()
                         .collect();
                     let cwd = pin_cwd(&pin, active_dir);
-                    match respawn_pin(
+                    if let Ok(fresh) = respawn_pin(
                         ctx.panes,
                         ctx.model,
                         &name,
@@ -1361,8 +1360,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         &env,
                         ctx.chrome_center,
                     ) {
-                        Ok(fresh) => ctx.supervisor.reattach(&name, fresh),
-                        Err(_) => {}
+                        ctx.supervisor.reattach(&name, fresh);
                     }
                 }
             }
@@ -2221,16 +2219,8 @@ mod tests {
                 },
             ),
         ] {
-            let error = respawn_pin(
-                &mut panes,
-                &mut model,
-                name,
-                &argv,
-                temp.path(),
-                &[],
-                rect,
-            )
-            .expect_err("missing executable must fail the production respawn path");
+            let error = respawn_pin(&mut panes, &mut model, name, &argv, temp.path(), &[], rect)
+                .expect_err("missing executable must fail the production respawn path");
             assert!(model.status.contains(name));
             assert!(model.status.contains("NotFound"), "{error:?}");
             assert!(!model.status.contains("sensitive-positional-argument"));

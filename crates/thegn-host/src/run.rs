@@ -12957,10 +12957,7 @@ async fn event_loop<T: Terminal>(
                             spec,
                             &fallback_commands,
                         );
-                        SessionHandle::switch_to_group(
-                            &mut session,
-                            plan.target,
-                        );
+                        SessionHandle::switch_to_group(&mut session, plan.target);
                         if let Some(spec) = plan.spec {
                             apply_layout_to_active_tab(
                                 &spec,
@@ -12981,10 +12978,7 @@ async fn event_loop<T: Terminal>(
                         if let Some(restore) = plan.restore
                             && restore < session.worktrees.len()
                         {
-                            SessionHandle::switch_to_group(
-                                &mut session,
-                                restore,
-                            );
+                            SessionHandle::switch_to_group(&mut session, restore);
                         }
                         refresh_tab_model(&mut model, &session, &mut sb);
                         persist_session_layout(&mut session, &panes);
@@ -16003,10 +15997,7 @@ async fn event_loop<T: Terminal>(
                             .iter()
                             .position(|group| group.name == payload.tab)
                         {
-                            SessionHandle::switch_to_group(
-                                &mut session,
-                                target,
-                            );
+                            SessionHandle::switch_to_group(&mut session, target);
                         }
                         // A template `preset` ref (item 165) supplies the initial
                         // shape in place of the template's own layout/commands
@@ -16147,10 +16138,7 @@ async fn event_loop<T: Terminal>(
                         // Restore the user's tab unless the new worktree is still the one
                         // they're looking at.
                         if !is_active_new && previous_active < session.worktrees.len() {
-                            SessionHandle::switch_to_group(
-                                &mut session,
-                                previous_active,
-                            );
+                            SessionHandle::switch_to_group(&mut session, previous_active);
                         }
                         if !has_named_layout {
                             refresh_tab_model(&mut model, &session, &mut sb);
@@ -16644,11 +16632,10 @@ async fn event_loop<T: Terminal>(
                         reload_outcome.reschedule,
                     );
                     current_config = new_cfg;
+                    // The reload arm ends with an unconditional `dirty = true`.
                     if !current_config.model_proxy.enabled {
-                        if model.model_proxy_spend.take().is_some() {
-                            dirty = true;
-                        }
-                        dirty |= crate::detail::apply_usage(
+                        model.model_proxy_spend = None;
+                        crate::detail::apply_usage(
                             &mut bar_detail,
                             &model.usage,
                             &model.usage_history,
@@ -20334,14 +20321,22 @@ async fn event_loop<T: Terminal>(
                             model.status.clear();
                         } else {
                             let committed = match target {
-                                crate::pane_drag::DropTarget::Swap(t) =>
+                                crate::pane_drag::DropTarget::Swap(t) => {
                                     crate::session_handle::SessionHandle::rearrange_panes(
-                                        &mut session, dragged, t, None,
-                                    ),
-                                crate::pane_drag::DropTarget::Anchor(t, side) =>
+                                        &mut session,
+                                        dragged,
+                                        t,
+                                        None,
+                                    )
+                                }
+                                crate::pane_drag::DropTarget::Anchor(t, side) => {
                                     crate::session_handle::SessionHandle::rearrange_panes(
-                                        &mut session, dragged, t, Some(side),
-                                    ),
+                                        &mut session,
+                                        dragged,
+                                        t,
+                                        Some(side),
+                                    )
+                                }
                                 crate::pane_drag::DropTarget::None => false,
                             };
                             if committed {
@@ -20871,11 +20866,7 @@ async fn event_loop<T: Terminal>(
                             ticks.max(1),
                         ) {
                             let active_group = session.active;
-                            SessionHandle::switch_to_tab(
-                                &mut session,
-                                active_group,
-                                target,
-                            );
+                            SessionHandle::switch_to_tab(&mut session, active_group, target);
                             refresh_tab_model(&mut model, &session, &mut sb);
                             reconcile_drawer_runtime(
                                 &session,
@@ -21413,11 +21404,7 @@ async fn event_loop<T: Terminal>(
                             crate::chrome::center_tab_action(&model, chrome.center_tabs, mx, my)
                         {
                             let active_group = session.active;
-                            SessionHandle::switch_to_tab(
-                                &mut session,
-                                active_group,
-                                target,
-                            );
+                            SessionHandle::switch_to_tab(&mut session, active_group, target);
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
                             reconcile_drawer_runtime(
@@ -27774,22 +27761,24 @@ async fn event_loop<T: Terminal>(
                                             // overlay the statusbar chip and
                                             // `open-usage` open, rather than a
                                             // third rendering of the same data.
-                                            bar_detail = Some(if model.usage.is_empty()
-                                                && model.model_proxy_spend.is_none()
-                                            {
-                                                crate::detail::usage_loading(cols, rows)
-                                            } else {
-                                                crate::detail::usage_overlay(
-                                                    &model.usage,
-                                                    &model.usage_history,
-                                                    model.usage_tokens.as_ref(),
-                                                    model.model_proxy_spend.as_ref(),
-                                                    &model.usage_cfg,
-                                                    show_hidden_usage,
-                                                    cols,
-                                                    rows,
-                                                )
-                                            });
+                                            bar_detail = Some(
+                                                if model.usage.is_empty()
+                                                    && model.model_proxy_spend.is_none()
+                                                {
+                                                    crate::detail::usage_loading(cols, rows)
+                                                } else {
+                                                    crate::detail::usage_overlay(
+                                                        &model.usage,
+                                                        &model.usage_history,
+                                                        model.usage_tokens.as_ref(),
+                                                        model.model_proxy_spend.as_ref(),
+                                                        &model.usage_cfg,
+                                                        show_hidden_usage,
+                                                        cols,
+                                                        rows,
+                                                    )
+                                                },
+                                            );
                                         }
                                         Section::Environments => {
                                             // Enter = bind this env to the
@@ -29979,7 +29968,6 @@ async fn event_loop<T: Terminal>(
                                                 focus.zone = crate::focus::Zone::Center;
                                                 refresh_tab_model(&mut model, &session, &mut sb);
                                                 need_relayout = true;
-                                                dirty = true;
                                             }
                                             CustomShellActionLaunch::Detached(command) => {
                                                 crate::actions::spawn_detached_reaped(command);
@@ -31824,10 +31812,7 @@ async fn event_loop<T: Terminal>(
                                         std::time::Instant::now(),
                                         crate::perf::SwitchKind::Worktree,
                                     ));
-                                    SessionHandle::switch_to_group(
-                                        &mut session,
-                                        g,
-                                    );
+                                    SessionHandle::switch_to_group(&mut session, g);
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
