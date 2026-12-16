@@ -69,10 +69,6 @@ MAY create absent files and replace unchanged managed files, but MUST preserve
 unmarked, malformed-marker, or locally modified files with a diagnostic.
 Retired managed files MAY be removed only when unchanged and both registry
 discovery and destination survey are complete.
-For legacy merge-queue commands, an exact untracked copy of the shipped
-command body is also treated as managed during exclusion cleanup. A tracked
-copy is preserved, and local ignore rules are reconciled in the selected
-worktree's Git directory.
 
 #### Scenario: A local edit wins
 

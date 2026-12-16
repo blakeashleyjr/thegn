@@ -178,7 +178,7 @@ verifies the new commits. Otherwise they refuse with the reason; use
   removal) removes unclaimed queue rows and their events. A row held by an
   active drain stays until the drain releases it, and a recognized
   `BranchRetained` cleanup hold stays as retained history. `thegn repo forget
-  --apply` keeps the forget event it records after removing the queue row.
+--apply` keeps the forget event it records after removing the queue row.
 - Automatic landed-worktree cleanup (`on_landed = "remove"`/`"detach"`, the
   `expire` sweep, and `thegn merge sweep`) skips a row another drain still
   holds: nothing is removed, and the sweep lists it as `merge_claimed` without
@@ -628,13 +628,11 @@ worktree is seeded with three Claude-format assets:
   agent-autopilot equivalent of `thegn merge drain`, for when you'd rather
   drive than configure `conflict_handoff`.
 
-They are written at worktree-create time and back-filled at startup, and each
-is added to that worktree's Git `info/exclude`, so unchanged generated files do
-not show up as untracked changes. Ignore rules stay scoped to their worktree.
-Nothing is seeded while `[merge_queue] enabled = false`. Edits to marked files
-are preserved on reseed and become visible to `git status`. When `[skills].exclude`
-withholds `mq`, unchanged generated commands are removed; an exact untracked
-legacy command body is treated as generated, while a tracked copy is preserved.
+They are written at worktree-create time and back-filled at startup, and
+each is added to the repo's `.git/info/exclude`, so they never show up as
+untracked changes. Nothing is seeded while `[merge_queue] enabled = false`.
+Edit them freely — they are rewritten on the next launch, so keep local
+changes elsewhere.
 
 ### `merge.drain` over the control API
 

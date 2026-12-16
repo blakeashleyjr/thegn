@@ -92,13 +92,10 @@ the targeted host tests and names the stale skill command.
 
 Seeded files carry a thegn-managed marker, the binary version, and a SHA-256
 content hash. That proof makes reseeding idempotent and permits safe upgrades.
-thegn never overwrites or deletes an unmarked skill file. If you edit a managed
-file, its hash changes and thegn treats it as adopted: it is preserved and
-reported as modified. For legacy merge-queue commands, an exact untracked copy
-of the shipped command body is also recognized as managed for exclusion
-cleanup; a tracked copy is preserved. Exclusion and removal of retired skill
-entries remove only files whose marker and actual hash prove they are still
-unmodified.
+thegn never overwrites or deletes an unmarked file. If you edit a managed file,
+its hash changes and thegn treats it as adopted: it is preserved and reported
+as modified. Exclusion and removal of retired registry entries likewise remove
+only files whose marker and actual hash prove they are still unmodified.
 
 Run `thegn doctor` to inspect each configured harness's project root and its
 current, stale, modified, unmarked, or absent skill state. See
