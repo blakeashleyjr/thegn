@@ -169,9 +169,6 @@ values do not yet share this lock.
   agent, prompt, concurrency, execution environment, `next`), with per-stage
   `model` / `env` / `permissions` overrides. Structure only: thegn validates
   and displays it, the Lead executes it. See [[system-monitor]] for the board.
-- `[workflow]` and `[workflows.<name>]` — named declarative workflow charts.
-  Legacy `[[pipeline.stages]]` are projected into the reserved in-memory
-  `pipeline` chart; user-defined `workflows.pipeline` is rejected.
 - `[skills]` — embedded and user-authored prose recipes seeded into each
   configured harness's native project directory. See [[skills]].
 - `[hooks]` — host-side commands at worktree and session boundaries. Entries
@@ -825,8 +822,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
-`[weather]`, `[workers]`, `[workflow]`, `[workflows.<name>]`,
-`[workspace.<slug>]` (the legacy spelling),
+`[weather]`, `[workers]`, `[workspace.<slug>]` (the legacy spelling),
 `[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
 `[project.<slug>]`) — that subtree holds accounts, hooks, sandbox mounts, the

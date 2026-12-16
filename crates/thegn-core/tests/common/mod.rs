@@ -43,31 +43,6 @@ pub fn resolve<'a>(defs: &'a serde_json::Map<String, Value>, mut schema: &'a Val
     }
 }
 
-fn reference_name(mut schema: &Value) -> Option<String> {
-    loop {
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-            return reference.rsplit('/').next().map(str::to_string);
-        }
-        if let Some(all) = schema.get("allOf").and_then(Value::as_array)
-            && all.len() == 1
-        {
-            schema = &all[0];
-            continue;
-        }
-        if let Some(any) = schema.get("anyOf").and_then(Value::as_array) {
-            let non_null: Vec<&Value> = any
-                .iter()
-                .filter(|value| value.get("type").and_then(Value::as_str) != Some("null"))
-                .collect();
-            if non_null.len() == 1 {
-                schema = non_null[0];
-                continue;
-            }
-        }
-        return None;
-    }
-}
-
 /// Does this (resolved) schema describe a TOML table / array-of-tables — i.e.
 /// something documented with its own `[header]` — rather than a scalar key?
 pub fn is_table_like(defs: &serde_json::Map<String, Value>, schema: &Value) -> bool {
@@ -103,23 +78,6 @@ pub fn walk(
     path: &[String],
     out: &mut Required,
 ) {
-    walk_with_active_refs(defs, schema, path, out, &mut BTreeSet::new());
-}
-
-fn walk_with_active_refs(
-    defs: &serde_json::Map<String, Value>,
-    schema: &Value,
-    path: &[String],
-    out: &mut Required,
-    active_refs: &mut BTreeSet<String>,
-) {
-    let reference = reference_name(schema);
-    if reference
-        .as_ref()
-        .is_some_and(|reference| !active_refs.insert(reference.clone()))
-    {
-        return;
-    }
     let s = resolve(defs, schema);
     if let Some(props) = s.get("properties").and_then(Value::as_object) {
         let mut has_scalar_key = false;
@@ -128,7 +86,7 @@ fn walk_with_active_refs(
             if is_table_like(defs, r) {
                 let mut sub = path.to_vec();
                 sub.push(k.clone());
-                walk_with_active_refs(defs, v, &sub, out, active_refs);
+                walk(defs, r, &sub, out);
             } else {
                 out.keys.insert((path.join("."), k.clone()));
                 has_scalar_key = true;
@@ -151,7 +109,7 @@ fn walk_with_active_refs(
         if is_table_like(defs, r) {
             let mut sub = path.to_vec();
             sub.push("*".into());
-            walk_with_active_refs(defs, ap, &sub, out, active_refs);
+            walk(defs, r, &sub, out);
         }
     }
     // Arrays of tables (`Vec<T>` where T is a struct): `[[path]]` keeps the
@@ -161,11 +119,8 @@ fn walk_with_active_refs(
     {
         let r = resolve(defs, items);
         if r.get("properties").is_some() {
-            walk_with_active_refs(defs, items, path, out, active_refs);
+            walk(defs, r, path, out);
         }
-    }
-    if let Some(reference) = reference {
-        active_refs.remove(&reference);
     }
 }
 

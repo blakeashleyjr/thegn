@@ -188,8 +188,6 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "workers",
     "watch",
     "weather",
-    "workflow",
-    "workflows",
     "workspace",
     "worktree_templates",
     "worktrees_dir",
@@ -947,7 +945,11 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         }
     }
     for (name, zone) in &cfg.zone {
-        let Some(limit) = zone.budget.as_ref().and_then(|budget| budget.limit_compute_cost) else {
+        let Some(limit) = zone
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.limit_compute_cost)
+        else {
             continue;
         };
         if !limit.is_finite() || limit < 0.0 {
@@ -1045,7 +1047,6 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
-    batch!(crate::config_workflow::validate_workflows(cfg));
     // `model` / `env` on [[agents]]/[[tools]] and stage overrides: a
     // model must land on a harness with a model flag, env keys must be
     // exportable names.
@@ -3138,10 +3139,7 @@ template = "image:registry.example/dev:1"
 
         for (body, description) in [
             ("[zone.clientA]\n", "omitted"),
-            (
-                "[zone.clientA.budget]\nlimit_compute_cost = 0.0\n",
-                "zero",
-            ),
+            ("[zone.clientA.budget]\nlimit_compute_cost = 0.0\n", "zero"),
             (
                 "[zone.clientA.budget]\nlimit_compute_cost = 12.5\n",
                 "positive",
