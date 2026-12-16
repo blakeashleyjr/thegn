@@ -15,27 +15,45 @@ use super::http::{
 };
 use super::{IssueBackend, IssueError, IssuePage};
 use futures_util::future::BoxFuture;
+use serde_json::Value;
 
 const LINEAR_API: &str = "https://api.linear.app";
 const MAX_GRAPHQL_ERROR_MESSAGES: usize = 3;
 const MAX_GRAPHQL_ERROR_MESSAGE_CHARS: usize = 256;
 
-fn graphql_error_message(messages: impl IntoIterator<Item = String>) -> String {
-    let details = messages
+fn safe_linear_update_reason(messages: impl IntoIterator<Item = String>) -> String {
+    let messages = messages
         .into_iter()
         .take(MAX_GRAPHQL_ERROR_MESSAGES)
         .map(|message| {
             message
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
                 .collect::<String>()
         })
         .collect::<Vec<_>>();
-    if details.is_empty() {
-        "Linear GraphQL operation failed".into()
+    let normalized = messages.join(" ").to_ascii_lowercase();
+    let reason = if normalized.contains("permission")
+        || normalized.contains("forbidden")
+        || normalized.contains("not authorized")
+    {
+        "permission denied"
+    } else if normalized.contains("rate limit")
+        || normalized.contains("too many requests")
+        || normalized.contains("throttl")
+    {
+        "rate limited"
+    } else if normalized.contains("workflow state") || normalized.contains("state id") {
+        "requested workflow state is unavailable"
+    } else if normalized.contains("not found") {
+        "issue not found"
+    } else if normalized.contains("invalid") || normalized.contains("validation") {
+        "rejected requested values"
     } else {
-        format!("Linear GraphQL operation failed: {}", details.join("; "))
-    }
+        "rejected by Linear"
+    };
+    format!("Linear update failed: {reason}")
 }
 
 pub struct LinearBackend {
@@ -97,14 +115,31 @@ impl LinearBackend {
         query: &str,
         variables: Q,
     ) -> Result<R, IssueError> {
+        Self::gql_inner(op, query, variables, false).await
+    }
+
+    async fn gql_for_update<Q: Serialize, R: for<'de> Deserialize<'de>>(
+        op: &mut TrackerHttpOperation<'_>,
+        query: &str,
+        variables: Q,
+    ) -> Result<R, IssueError> {
+        Self::gql_inner(op, query, variables, true).await
+    }
+
+    async fn gql_inner<Q: Serialize, R: for<'de> Deserialize<'de>>(
+        op: &mut TrackerHttpOperation<'_>,
+        query: &str,
+        variables: Q,
+        update_diagnostic: bool,
+    ) -> Result<R, IssueError> {
         #[derive(Serialize)]
         struct Body<'a, V> {
             query: &'a str,
             variables: V,
         }
         #[derive(Deserialize)]
-        struct GqlResponse<D> {
-            data: Option<D>,
+        struct GqlEnvelope {
+            data: Option<Value>,
             errors: Option<Vec<GqlError>>,
         }
         #[derive(Deserialize)]
@@ -112,22 +147,62 @@ impl LinearBackend {
             message: String,
         }
 
-        let gql: GqlResponse<R> = op
-            .json(
+        let response = op
+            .json_envelope(
                 reqwest::Method::POST,
                 "/graphql",
                 &Body { query, variables },
             )
             .await?;
-        if let Some(errs) = gql.errors
-            && !errs.is_empty()
+        if response.status == reqwest::StatusCode::UNAUTHORIZED
+            || response.status == reqwest::StatusCode::FORBIDDEN
         {
-            return Err(IssueError::Api(graphql_error_message(
-                errs.into_iter().map(|error| error.message),
-            )));
+            if update_diagnostic {
+                return Err(IssueError::Api(format!(
+                    "Linear update failed: HTTP {}",
+                    response.status
+                )));
+            }
+            return Err(IssueError::Auth(format!("linear HTTP {}", response.status)));
         }
-        gql.data
-            .ok_or_else(|| IssueError::Parse("no data in response".into()))
+        let parsed = serde_json::from_slice::<GqlEnvelope>(&response.body);
+        let gql = match parsed {
+            Ok(gql) => gql,
+            Err(_) if !response.status.is_success() => {
+                let message = if update_diagnostic {
+                    format!("Linear update failed: HTTP {}", response.status)
+                } else {
+                    format!("linear HTTP {}", response.status)
+                };
+                return Err(IssueError::Api(message));
+            }
+            Err(_) => return Err(IssueError::Parse("tracker JSON decode failed".into())),
+        };
+        if let Some(errors) = gql.errors
+            && !errors.is_empty()
+        {
+            let message = if update_diagnostic {
+                safe_linear_update_reason(errors.into_iter().map(|error| error.message))
+            } else if !response.status.is_success() {
+                format!("linear HTTP {}", response.status)
+            } else {
+                "Linear GraphQL operation failed".into()
+            };
+            return Err(IssueError::Api(message));
+        }
+        if !response.status.is_success() {
+            let message = if update_diagnostic {
+                format!("Linear update failed: HTTP {}", response.status)
+            } else {
+                format!("linear HTTP {}", response.status)
+            };
+            return Err(IssueError::Api(message));
+        }
+        let data = gql
+            .data
+            .ok_or_else(|| IssueError::Parse("no data in response".into()))?;
+        serde_json::from_value(data)
+            .map_err(|_| IssueError::Parse("tracker JSON decode failed".into()))
     }
 }
 
@@ -386,10 +461,12 @@ fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, Issu
     let team = data
         .issue
         .as_ref()
-        .ok_or_else(|| IssueError::Api("Linear issue not found".into()))?
+        .ok_or_else(|| IssueError::Api("Linear update failed: issue not found".into()))?
         .team
         .as_ref()
-        .ok_or_else(|| IssueError::Api("Linear issue has no team".into()))?;
+        .ok_or_else(|| {
+            IssueError::Api("Linear update failed: issue has no team".into())
+        })?;
     let matches: Vec<&TeamStateNode> = team
         .states
         .nodes
@@ -408,9 +485,7 @@ fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, Issu
         })
         .map(|n| n.id.clone())
         .ok_or_else(|| {
-            IssueError::Api(format!(
-                "the issue's team has no workflow state of type {type_str}"
-            ))
+            IssueError::Api("Linear update failed: requested workflow state is unavailable".into())
         })
 }
 
@@ -1545,7 +1620,7 @@ impl IssueBackend for LinearBackend {
             let mut wanted_state_type: Option<&'static str> = None;
             if let Some(s) = patch.status {
                 let type_str = status_to_write_state_type(s);
-                let states: TeamStatesData = Self::gql(
+                let states: TeamStatesData = Self::gql_for_update(
                     &mut op,
                     TEAM_STATES_QUERY,
                     TeamStatesVars {
@@ -1564,7 +1639,8 @@ impl IssueBackend for LinearBackend {
             if fields.is_empty() {
                 // Nothing to change — fetch and return the current state.
                 let query = build_get_query(id.strip_prefix("linear:").unwrap_or(id));
-                let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
+                let data: LinearIssueWithComments =
+                    Self::gql_for_update(&mut op, &query, Vars {}).await?;
                 return linear_issue_to_domain(data.issue.issue);
             }
 
@@ -1576,11 +1652,13 @@ impl IssueBackend for LinearBackend {
                 }}
             }}"#
             );
-            let data: IssueUpdateData = Self::gql(&mut op, &query, Vars {}).await?;
+            let data: IssueUpdateData = Self::gql_for_update(&mut op, &query, Vars {}).await?;
             let updated = data
                 .issue_update
                 .issue
-                .ok_or_else(|| IssueError::Api("issueUpdate returned no issue".into()))?;
+                .ok_or_else(|| {
+                    IssueError::Api("Linear update failed: update returned no issue".into())
+                })?;
             let mut applied = Vec::new();
             let mut unverified = Vec::new();
             if let Some(want) = wanted_state_type {
@@ -1690,24 +1768,32 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn graphql_errors_preserve_bounded_tracker_diagnostics() {
+    fn linear_update_diagnostics_use_safe_reasons_and_hide_provider_text() {
         assert_eq!(
-            graphql_error_message(["You do not have permission to update this issue".into()]),
-            "Linear GraphQL operation failed: You do not have permission to update this issue"
+            safe_linear_update_reason(["You do not have permission to update this issue".into()]),
+            "Linear update failed: permission denied"
         );
         assert_eq!(
-            graphql_error_message(std::iter::repeat("x".to_string()).take(5)),
-            format!(
-                "Linear GraphQL operation failed: {}",
-                vec!["x"; MAX_GRAPHQL_ERROR_MESSAGES].join("; ")
-            )
+            safe_linear_update_reason(std::iter::repeat_n("x".to_string(), 5)),
+            "Linear update failed: rejected by Linear"
         );
         assert_eq!(
-            graphql_error_message(["x".repeat(MAX_GRAPHQL_ERROR_MESSAGE_CHARS + 1)]),
-            format!(
-                "Linear GraphQL operation failed: {}",
+            safe_linear_update_reason(
+                std::iter::repeat_n("x".to_string(), MAX_GRAPHQL_ERROR_MESSAGES)
+                    .chain(["permission denied".to_string()])
+            ),
+            "Linear update failed: rejected by Linear"
+        );
+        assert_eq!(
+            safe_linear_update_reason([format!(
+                "{} permission denied",
                 "x".repeat(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
-            )
+            )]),
+            "Linear update failed: rejected by Linear"
+        );
+        assert_eq!(
+            safe_linear_update_reason(["workflow state\nsecret-token".into()]),
+            "Linear update failed: requested workflow state is unavailable"
         );
     }
 
@@ -3435,7 +3521,10 @@ mod tests {
     fn pick_team_state_missing_type_is_a_clear_error_not_a_fallback() {
         let d = parse_states(team_states(&[("a-todo", "Todo", "unstarted")]));
         let err = pick_team_state(&d, "completed").unwrap_err().to_string();
-        assert!(err.contains("no workflow state of type completed"), "{err}");
+        assert_eq!(
+            err,
+            "api: Linear update failed: requested workflow state is unavailable"
+        );
     }
 
     fn positioned(states: &[(&str, &str, f64)]) -> TeamStatesData {

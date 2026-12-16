@@ -962,6 +962,102 @@ async fn generic_issue_writes_dispatch_account_and_repo_query_params() {
     );
 }
 
+struct FixtureLinearApi {
+    backend: crate::issue::linear::LinearBackend,
+}
+
+impl ControlApi for FixtureLinearApi {
+    fn issues_update<'a>(
+        &'a self,
+        id: &'a str,
+        patch: &'a thegn_core::issue::IssuePatch,
+        _repo: Option<&'a str>,
+        _account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            use crate::issue::IssueBackend;
+            self.backend.update_issue(id, patch).await.map_err(|error| match error {
+                crate::issue::IssueError::Api(message) => {
+                    super::ControlError::FailedPrecondition(message)
+                }
+                other => super::ControlError::Internal(anyhow::anyhow!(other.to_string())),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn issues_update_http_returns_safe_linear_reasons_for_graphql_envelopes() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request as AxumRequest;
+    use axum::http::HeaderValue;
+    use axum::response::IntoResponse;
+    use axum::routing::any;
+    use crate::issue::http::TrackerHttpBudget;
+
+    for (status, payload, reason) in [
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "data": {"issueUpdate": null},
+                "errors": [{"message": "You do not have permission to update this issue; token=private"}]
+            }),
+            "permission denied",
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "data": {"partial": true},
+                "errors": [{"message": "Rate limit exceeded; request-id=private"}]
+            }),
+            "rate limited",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(any(move |_: AxumRequest| {
+            let payload = payload.clone();
+            async move {
+                let mut response = (status, Body::from(payload.to_string())).into_response();
+                response.headers_mut().insert(
+                    reqwest::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                response
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let rig = rig(true);
+        let state = ControlState {
+            api: Arc::new(FixtureLinearApi {
+                backend: crate::issue::linear::LinearBackend::new_for_test(
+                    "test-token".into(),
+                    None,
+                    Arc::new(TrackerHttpBudget::with_permits(1)),
+                    &format!("http://{address}"),
+                ),
+            }),
+            ..rig.state
+        };
+        let (status, body) = dispatch_local(
+            state,
+            "issues.update",
+            "POST",
+            "/v1/issues/linear%3ATHE-1",
+            Some(serde_json::json!({"title": "updated"})),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        let message = body["error"].as_str().expect("control error text");
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("private"), "provider detail leaked: {message}");
+    }
+}
+
 async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

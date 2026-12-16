@@ -1920,6 +1920,11 @@ fn issue_router_control_error(
 ) -> ControlError {
     let message = format!("issues.{operation} {shown_id}: {error}");
     match error {
+        thegn_svc::issue::IssueError::Api(diagnostic)
+            if operation == "update" && safe_linear_update_diagnostic(&diagnostic) =>
+        {
+            ControlError::FailedPrecondition(format!("issues.update {shown_id}: {diagnostic}"))
+        }
         thegn_svc::issue::IssueError::Unsupported(_)
         | thegn_svc::issue::IssueError::UnsupportedPatchFields(_)
         | thegn_svc::issue::IssueError::EmptyPatch
@@ -1930,6 +1935,27 @@ fn issue_router_control_error(
         thegn_svc::issue::IssueError::Policy(_) => ControlError::FailedPrecondition(message),
         _ => ControlError::Internal(anyhow::anyhow!(message)),
     }
+}
+
+fn safe_linear_update_diagnostic(message: &str) -> bool {
+    let Some(reason) = message.strip_prefix("Linear update failed: ") else {
+        return false;
+    };
+    matches!(
+        reason,
+        "permission denied"
+            | "rate limited"
+            | "requested workflow state is unavailable"
+            | "issue not found"
+            | "issue has no team"
+            | "rejected requested values"
+            | "rejected by Linear"
+            | "update returned no issue"
+    ) || reason.strip_prefix("HTTP ").is_some_and(|status| {
+        status
+            .parse::<u16>()
+            .is_ok_and(|status| (100..=599).contains(&status))
+    })
 }
 
 /// One account's listing: (account label, provider id, result).
@@ -8772,6 +8798,34 @@ mod tests {
     fn issue_router_errors_keep_typed_control_statuses() {
         use thegn_svc::issue::IssueError;
 
+        match issue_router_control_error(
+            "update",
+            "linear:T-1",
+            IssueError::Api("Linear update failed: permission denied".into()),
+        ) {
+            ControlError::FailedPrecondition(message) => {
+                assert!(message.contains("permission denied"), "{message}");
+            }
+            other => panic!("expected a public update diagnostic, got {other:?}"),
+        }
+        assert!(matches!(
+            issue_router_control_error(
+                "update",
+                "linear:T-1",
+                IssueError::Api(
+                    "Linear update failed: requested workflow state is unavailable".into()
+                )
+            ),
+            ControlError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            issue_router_control_error(
+                "update",
+                "linear:T-1",
+                IssueError::Api("provider supplied arbitrary text".into())
+            ),
+            ControlError::Internal(_)
+        ));
         assert!(matches!(
             issue_router_control_error("get", "linear:T-1", IssueError::Unsupported("get")),
             ControlError::InvalidArgument(_)
