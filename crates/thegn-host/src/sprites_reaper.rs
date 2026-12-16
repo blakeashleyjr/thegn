@@ -566,6 +566,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at,
+            intent_id: None,
             owner: "ctl-a".into(),
             account: "acct1-a".into(),
             worktree: String::new(),

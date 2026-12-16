@@ -156,32 +156,52 @@ pub enum ReserveError {
 /// resource-creating call can have taken effect.
 pub struct IntentGuard {
     directory: PathBuf,
-    name: String,
+    record: Option<VpsRecord>,
+    inherited: bool,
     armed: bool,
 }
 
 impl IntentGuard {
-    pub fn new(name: &str) -> Self {
-        Self::at(&dir(), name)
+    /// An armed guard bound to the exact intent written to the process-local ledger.
+    pub fn for_record(record: &VpsRecord) -> Self {
+        Self::for_record_at(&dir(), record)
     }
 
-    /// An armed guard for `name`'s intent in an explicit ledger directory.
-    pub fn at(directory: &Path, name: &str) -> Self {
+    /// An armed guard bound to the exact intent written to an explicit ledger directory.
+    pub fn for_record_at(directory: &Path, record: &VpsRecord) -> Self {
         Self {
             directory: directory.to_path_buf(),
-            name: name.to_owned(),
+            record: Some(record.clone()),
+            inherited: false,
             armed: true,
         }
     }
 
     /// A guard that never removes anything: for callers that recorded no
     /// intent (or whose intent must always survive).
-    pub fn disarmed(name: &str) -> Self {
+    pub fn disarmed() -> Self {
         Self {
             directory: PathBuf::new(),
-            name: name.to_owned(),
+            record: None,
+            inherited: false,
             armed: false,
         }
+    }
+
+    /// Reservation record retained for explicit, identity-checked rejection cleanup.
+    pub fn record(&self) -> Option<&VpsRecord> {
+        self.record.as_ref()
+    }
+
+    /// Whether the reservation replaced an ownership record from an earlier attempt.
+    pub fn inherited(&self) -> bool {
+        self.inherited
+    }
+
+    /// Mark this reservation as a retry of existing ownership evidence.
+    pub(crate) fn mark_inherited(&mut self) {
+        self.inherited = true;
+        self.armed = false;
     }
 
     /// Keep the intent for reconciliation once a remote create may have begun.
@@ -194,14 +214,30 @@ impl Drop for IntentGuard {
     fn drop(&mut self) {
         if self.armed {
             let directory = self.directory.clone();
-            let name = self.name.clone();
+            let Some(expected) = self.record.clone() else {
+                return;
+            };
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                drop(runtime.spawn_blocking(move || remove_at(&directory, &name)));
+                drop(runtime.spawn_blocking(move || remove_intent_if_matches(directory, expected)));
             } else {
-                remove_at(&directory, &name);
+                remove_intent_if_matches(directory, expected);
             }
         }
     }
+}
+
+fn remove_intent_if_matches(directory: PathBuf, expected: VpsRecord) {
+    if let Err(error) = remove_locked_at(&directory, &expected.name, |current| {
+        Ok(current == &expected)
+    }) {
+        tracing::debug!(target: "thegn::vps", %error, name = %expected.name, "unable to remove matching VPS intent");
+    }
+}
+
+/// Remove the exact record under the ledger lock, preserving a replacement
+/// installed after the caller reserved this name.
+pub fn remove_record_if_matches_at(directory: &Path, expected: &VpsRecord) -> Result<bool> {
+    remove_locked_at(directory, &expected.name, |current| Ok(current == expected))
 }
 
 impl std::fmt::Display for ReserveError {
@@ -256,6 +292,9 @@ pub struct VpsRecord {
     pub ip: String,
     /// Unix seconds at intent time (the reaper's stale-`creating` clock).
     pub created_at: i64,
+    /// Optional identity distinguishing this reservation from same-second replacements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
     /// Credential-free provider-account fingerprint; empty means legacy/unknown.
@@ -264,6 +303,19 @@ pub struct VpsRecord {
     /// Local worktree path associated with this sandbox, when known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub worktree: String,
+}
+
+/// Mint a random identity for one creating reservation.
+pub(crate) fn new_intent_id() -> Result<String> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).context("vps registry: cannot mint reservation identity")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(random.len() * 2);
+    for byte in random {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(id)
 }
 
 /// Whether `name` is a bake source name: the fixed prefix and exactly sixteen
@@ -1350,6 +1402,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1_700_000_000,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2210,15 +2263,40 @@ mod tests {
     fn intent_guard_clears_pre_create_failure_and_preserves_ambiguous_intent() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        reserve_at(dir, &rec("cleanup", "creating"), 1, ReserveScope::All).unwrap();
-        drop(IntentGuard::at(dir, "cleanup"));
+        let cleanup = rec("cleanup", "creating");
+        reserve_at(dir, &cleanup, 1, ReserveScope::All).unwrap();
+        drop(IntentGuard::for_record_at(dir, &cleanup));
         assert!(read_at(dir, "cleanup").is_none());
 
-        reserve_at(dir, &rec("preserve", "creating"), 1, ReserveScope::All).unwrap();
-        let mut guard = IntentGuard::at(dir, "preserve");
+        let preserve = rec("preserve", "creating");
+        reserve_at(dir, &preserve, 1, ReserveScope::All).unwrap();
+        let mut guard = IntentGuard::for_record_at(dir, &preserve);
         guard.preserve();
         drop(guard);
         assert_eq!(read_at(dir, "preserve").unwrap().state, "creating");
+    }
+
+    #[test]
+    fn intent_guard_preserves_a_replacement_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let original = rec("replaced", "creating");
+        let original = VpsRecord {
+            intent_id: Some("intent-first".into()),
+            ..original
+        };
+        reserve_at(dir, &original, 1, ReserveScope::All).unwrap();
+        let guard = IntentGuard::for_record_at(dir, &original);
+
+        let replacement = VpsRecord {
+            intent_id: Some("intent-second".into()),
+            ..original.clone()
+        };
+        reserve_checked_replacement_at(dir, &replacement, 1, ReserveScope::All, |_| Ok(()))
+            .unwrap();
+        drop(guard);
+
+        assert_eq!(read_at(dir, "replaced"), Some(replacement));
     }
 
     #[test]
@@ -2304,8 +2382,10 @@ mod tests {
         let json = r#"{"name":"tg-a-x1","provider":"hetzner","state":"ready","instance_id":"i-1","ip":"192.0.2.1","created_at":7}"#;
         let record: VpsRecord = serde_json::from_str(json).unwrap();
         assert!(record.owner.is_empty());
+        assert!(record.intent_id.is_none());
         let encoded = serde_json::to_value(record).unwrap();
         assert!(encoded.get("owner").is_none());
+        assert!(encoded.get("intent_id").is_none());
     }
 
     #[test]

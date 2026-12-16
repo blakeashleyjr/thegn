@@ -3871,7 +3871,7 @@ pub use crate::config_forge::{ForgeConfig, ForgeKind};
 // keep working.
 pub use crate::config_issues::{
     GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssueStartConfig, IssuesConfig,
-    JiraConfig, LinearConfig,
+    JiraApiVersion, JiraConfig, LinearConfig,
 };
 pub use crate::config_loc::LocConfig;
 // The `[pipeline]` / `[[pipeline.stages]]` family lives in `config_pipeline`

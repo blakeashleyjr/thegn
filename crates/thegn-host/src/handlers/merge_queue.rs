@@ -2341,6 +2341,7 @@ mod tests {
                     worktree: wt.to_string(),
                     row: 7,
                     reason: "dispatch still running".into(),
+                    gate_hint: false,
                 },
             )),
             _ => Err(anyhow::anyhow!("database is locked")),

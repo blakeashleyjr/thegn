@@ -265,6 +265,7 @@ async fn sprites_passes_the_conformance_suite() {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1_700_000_000,
+            intent_id: None,
             owner: scope.owner.clone(),
             account: scope.account.clone(),
             worktree: String::new(),

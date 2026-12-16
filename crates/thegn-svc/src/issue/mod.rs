@@ -525,11 +525,13 @@ pub(crate) fn backend_from_account(
         }
         IssueProviderKind::Jira => {
             let api_token = secret::resolve_account_token(&a.token, "jira").unwrap_or_default();
-            Some(Box::new(jira::JiraBackend::new_with_budget(
+            Some(Box::new(jira::JiraBackend::new_with_options_and_budget(
                 a.base_url.clone(),
                 a.email.clone(),
                 api_token,
                 (!a.project_key.is_empty()).then(|| a.project_key.clone()),
+                a.api_version.as_str().to_owned(),
+                a.issue_type.clone(),
                 http_budget,
             )))
         }

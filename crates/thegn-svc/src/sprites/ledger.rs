@@ -60,6 +60,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
         },
         ip: String::new(),
         created_at,
+        intent_id: None,
         owner: scope.owner.clone(),
         account: scope.account.clone(),
         worktree: String::new(),
@@ -104,7 +105,8 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
         bail!("sprites: no owner scope; refusing to create an unrecorded sprite");
     }
     let cap = if cap == 0 { usize::MAX } else { cap };
-    let intent = record(scope, name, "creating", thegn_core::util::now());
+    let mut intent = record(scope, name, "creating", thegn_core::util::now());
+    intent.intent_id = Some(registry::new_intent_id()?);
     // The other-provider refusal runs under the reserve lock, on the same
     // single strict read as the owner/account checks.
     let mut foreign = None;
@@ -132,9 +134,34 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     Ok(if inherited {
         // A retry owns this name already. If cancelled before its POST, keep
         // the replacement creating record as the durable ownership evidence.
-        IntentGuard::disarmed(name)
+        let mut guard = IntentGuard::for_record_at(dir, &intent);
+        guard.mark_inherited();
+        guard
     } else {
-        IntentGuard::at(dir, name)
+        IntentGuard::for_record_at(dir, &intent)
+    })
+}
+
+/// Remove only this fresh create reservation after a definite provider rejection.
+/// A retry that inherited an earlier ownership record always keeps that evidence.
+pub fn forget_reservation_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    inherited: bool,
+) -> Result<()> {
+    if inherited {
+        return Ok(());
+    }
+    registry::remove_locked_at(dir, &expected.name, |current| {
+        Ok(current == expected && current.state == "creating" && in_scope(current, scope))
+    })
+    .map(|_| ())
+    .with_context(|| {
+        format!(
+            "sprites: cannot forget rejected reservation for {}",
+            expected.name
+        )
     })
 }
 
@@ -507,15 +534,18 @@ mod tests {
     fn reserve_retry_of_a_recorded_name_does_not_count_itself_against_the_cap() {
         let (_state, dir) = ledger();
         // An earlier attempt left its intent (an ambiguous create kept it).
-        reserve_at(dir.path(), &scope(), "sx-a", 1)
+        reserve_at(dir.path(), &scope(), "sx-a", 2)
+            .unwrap()
+            .preserve();
+        reserve_at(dir.path(), &scope(), "sx-b", 2)
             .unwrap()
             .preserve();
         // The retry replaces that record; it is not a second sprite.
-        let retry = reserve_at(dir.path(), &scope(), "sx-a", 1)
-            .expect("re-reserving the same name at cap 1 replaces its own record");
-        // Cancellation before POST must leave the only ownership record intact.
+        let retry = reserve_at(dir.path(), &scope(), "sx-a", 2)
+            .expect("re-reserving one of two names at cap 2 replaces its own record");
+        // Cancellation before POST must leave both ownership records intact.
         drop(retry);
-        assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 1);
+        assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 2);
         assert_eq!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()
@@ -523,10 +553,10 @@ mod tests {
                 .state,
             "creating"
         );
-        // A different name is still over the cap.
-        let error = reserve_at(dir.path(), &scope(), "sx-b", 1)
+        // A new name is still over the cap.
+        let error = reserve_at(dir.path(), &scope(), "sx-c", 2)
             .err()
-            .expect("a second sprite is over the cap");
+            .expect("a third sprite is over the cap");
         assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
     }
 

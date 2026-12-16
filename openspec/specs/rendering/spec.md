@@ -52,6 +52,33 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting reserves the same one-cell separator that painting emits,
   and the widget's hit span begins after that separator
 
+### Requirement: Statusbar keeper chips fit together under width pressure
+
+When key locking is active, the statusbar SHALL keep both the lock indication
+and the daemon/status affordance visible whenever the row can hold their compact
+forms. The compact lock chip SHALL retain its lock glyph and padding, and the
+right-cluster hit spans SHALL cover only cells painted for each keeper. This
+keeper pair takes priority over the left help chip and key hints at narrow
+widths.
+
+#### Scenario: Locked statusbar narrows to the keeper pair
+
+- **WHEN** a locked statusbar is ten columns wide
+- **THEN** the compact lock chip and daemon glyph are both painted, and their
+  hit spans match the painted cells
+
+### Requirement: Status ellipses do not preserve discarded padding
+
+When a status widget is clipped, the statusbar SHALL remove spaces at the end
+of the retained prefix before adding its ellipsis. Clipping SHALL preserve whole
+wide glyphs and omit a glyph that straddles the cutoff.
+
+#### Scenario: Status text clips at a wide-glyph boundary
+
+- **WHEN** the retained status prefix ends at a wide glyph
+- **THEN** the ellipsis immediately follows that glyph, or the whole glyph is
+  omitted when it does not fit
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position

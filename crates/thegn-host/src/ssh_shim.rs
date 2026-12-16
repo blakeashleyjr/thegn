@@ -58,7 +58,10 @@ mod tests {
         let config = "/home/u/.local/state/thegn/sandbox/ssh_config";
         assert!(ssh_config_visible(config, &[mount("/home", "/home")]));
         assert!(ssh_config_visible(config, &[mount("/", "/")]));
-        assert!(!ssh_config_visible(config, &[mount("/nix/store", "/nix/store")]));
+        assert!(!ssh_config_visible(
+            config,
+            &[mount("/nix/store", "/nix/store")]
+        ));
         assert!(!ssh_config_visible("", &[mount("/", "/")]));
         assert!(!ssh_config_visible("home/u/config", &[mount("/", "/")]));
     }

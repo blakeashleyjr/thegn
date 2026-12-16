@@ -68,6 +68,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shared_layouts: Arc::new(Mutex::new(HashMap::new())),
         layout_owners: Arc::new(Mutex::new(HashMap::new())),
+        layout_admissions: Arc::new(Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: AtomicBool::new(true),

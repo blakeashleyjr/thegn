@@ -73,9 +73,13 @@ legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
 
 When preparing SSH configuration for sandboxed Git, thegn SHALL inline
 well-formed top-level `Include` arguments, including double-quoted paths with
-spaces. It SHALL leave an `Include` inside a `Host` or `Match` section live so
-OpenSSH preserves the conditional scope and evaluates the included file. It
-SHALL preserve an include directive whose arguments it cannot safely parse.
+spaces. It SHALL decline to prepare the generated config when an `Include`
+occurs inside a `Host` or `Match` section, because flattening can change the
+scope and keeping the directive live can reference a file unavailable in the
+sandbox. After inlining each top-level include, it SHALL restore the all-host
+scope before processing following top-level directives, because included files
+may end inside a `Host` or `Match` section. It SHALL preserve a top-level
+include directive whose arguments it cannot safely parse.
 
 #### Scenario: Quoted top-level include is available to sandboxed SSH
 
@@ -83,12 +87,12 @@ SHALL preserve an include directive whose arguments it cannot safely parse.
   include can be read by the host
 - **THEN** the included settings remain in the prepared SSH config
 
-#### Scenario: Conditional include does not leak its host settings
+#### Scenario: Conditional include is declined instead of changing scope
 
 - **WHEN** `Include=extra` occurs under `Host a`, `extra` contains `Host *`,
   and a `Port` directive follows the include
-- **THEN** the prepared config leaves the include within `Host a` scope so
-  unrelated hosts do not inherit that port
+- **THEN** thegn does not create a generated SSH config and warns that the
+  config could not be safely flattened
 
 ### Requirement: Escape hatches are owner-controlled and visible
 
@@ -1109,6 +1113,22 @@ and credential-bearing authority inputs refused. Migration SHALL durably sync
 the scoped directory and its parent before retiring the legacy row, including
 when retrying an already published destination. Strict scoped reads SHALL take
 the shared registry lock so they cannot observe an in-progress migration.
+VPS and Sprites registry intent guards SHALL remove records through the
+registry lock only while the record still exactly matches the reserved intent.
+New guarded intents SHALL carry a unique identity so same-second replacements
+remain distinguishable, while older rows without one remain readable.
+Definite create-rejection cleanup SHALL retain the reservation identity and
+whether the reservation inherited prior ownership through the provider request.
+It SHALL remove only the matching fresh `creating` record under the ledger lock
+and SHALL preserve inherited ownership evidence. VPS SSH-key and definite
+provider-rejection cleanup SHALL use the same exact-record check.
+Replacing an existing Sprites record owned by the same controller and account
+SHALL exclude that record from the capacity count.
+SSH-backed remote file writes SHALL decode and chmod a same-directory
+owner-only temporary file with a bounded name before atomically renaming it to
+the exact destination. A directory at the destination SHALL cause the write to
+fail without placing the staged file inside it. Remote directory listings
+SHALL use NUL-delimited entries so names containing newlines remain intact.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -1155,6 +1175,40 @@ the shared registry lock so they cannot observe an in-progress migration.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: A stale intent guard preserves a replacement record
+
+- **WHEN** another create replaces the same-name intent before an armed guard
+  is dropped
+- **THEN** the guard removes the record only if it still equals the intent it
+  reserved, under the registry lock
+
+#### Scenario: Rejected create cleanup preserves a newer Sprites reservation
+
+- **WHEN** one Sprites create receives a definite rejection after another
+  reservation replaced its intent
+- **THEN** cleanup removes only the rejected create's matching fresh record and
+  leaves the replacement reservation intact
+- **AND** a rejected retry leaves ownership evidence inherited from an earlier
+  attempt intact
+
+#### Scenario: Re-reserving an owned Sprites name at the cap
+
+- **WHEN** a controller with two recorded Sprites at `max_instances = 2`
+  re-reserves one of those names
+- **THEN** the reservation succeeds without counting the same record twice
+
+#### Scenario: SSH file writes and listings preserve existing data and names
+
+- **WHEN** an SSH file write is interrupted before its temporary file is
+  complete, or a listed filename contains a newline
+- **THEN** the destination remains intact until a complete chmodded file is
+  renamed into place, and the listing returns the filename as one entry
+
+#### Scenario: SSH file writes reject directory destinations
+
+- **WHEN** the SSH write destination is a directory
+- **THEN** the write fails and leaves the directory without a staged file
 
 #### Scenario: Scoped VPS capacity is shared across controllers
 
@@ -1878,12 +1932,30 @@ delete-released spares by restoring them to their checkpoint in place instead
 of destroying and rebuilding, guarded by lockfile freshness, falling back to
 destroy on any restore failure.
 
+Pool reconciliation SHALL acquire the per-spare lease and re-read a candidate
+before recycling or destroying it. It SHALL act only while the ledger row still
+matches the observed ready generation. An undated or future-dated `claiming`
+row SHALL be quarantined when its spare lease is free.
+
 #### Scenario: A stale spare recycles in seconds
 
 - **WHEN** the pool maintainer finds a ready spare past its idle TTL with a
   fresh checkpoint
 - **THEN** the spare is restored to its checkpoint and returned to `ready`
   without a from-scratch rebuild
+
+#### Scenario: A concurrent claim wins over stale reconciliation
+
+- **WHEN** a worktree tries to claim the candidate after reconciliation's last
+  ledger read while reconciliation holds that spare's lease
+- **THEN** the claim leaves the row `ready` while the lease is held, so
+  reconciliation completes or skips its provider action before any later claim
+
+#### Scenario: An undated claim is not retried forever
+
+- **WHEN** reconciliation finds a `claiming` row with an unusable timestamp and
+  no process holds that spare's lease
+- **THEN** the row is quarantined for operator review
 
 #### Scenario: Lock-stale spares do not displace usable pool spares
 
@@ -2252,6 +2324,13 @@ diagnostics.
   `mise.ci.toml` and `mise.staging.toml`
 - **THEN** both local and remote detection include both files in the identity,
   so editing either one invalidates an earlier approval
+
+#### Scenario: Environment-specific config variants are trust-bound
+
+- **WHEN** a selected `MISE_ENV` profile has a `.local.toml`, dotfile, or
+  nested config variant supported by mise
+- **THEN** local and remote detection include each readable variant in the
+  identity, so editing any loaded file invalidates an earlier approval
 
 #### Scenario: MISE_ENV selector order is part of the activation identity
 

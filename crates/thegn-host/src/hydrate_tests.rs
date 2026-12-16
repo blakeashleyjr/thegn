@@ -3,6 +3,29 @@ use crate::hydrate_tuning::DEFAULT_MODEL_REFRESH_MS;
 use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
+#[test]
+fn git_observed_branches_exclude_detached_and_unavailable_rows() {
+    let observations = std::collections::HashMap::from([
+        (
+            "/wt/branch".to_string(),
+            crate::worktree_snapshot::BranchObservation::Branch("feat/a".to_string()),
+        ),
+        (
+            "/wt/detached".to_string(),
+            crate::worktree_snapshot::BranchObservation::Detached,
+        ),
+        (
+            "/wt/unavailable".to_string(),
+            crate::worktree_snapshot::BranchObservation::Unavailable,
+        ),
+    ]);
+
+    assert_eq!(
+        super::git_observed_branches(&observations),
+        std::collections::BTreeMap::from([("/wt/branch".to_string(), "feat/a".to_string())])
+    );
+}
+
 /// Real Git fixture at the size that exposed per-registry-row subprocesses.
 /// Creating 2,000 linked worktrees is intentionally reserved for Mac perf runs.
 #[test]

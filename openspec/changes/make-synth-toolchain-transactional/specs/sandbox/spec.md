@@ -19,8 +19,9 @@ treated as corruption, never as a cache hit.
 Materialization SHALL run in a native host boundary beneath an opened,
 owner-validated trusted root. Every path component and leaf SHALL be checked
 without following symlinks or reparse points. Thegn SHALL serialize each digest
-with a process-shared, deadline-bounded lease and publish a complete immutable
-generation from unique staging with durable atomic publication. It SHALL NOT
+with a process-shared, deadline-bounded native lease that releases after
+interruption, then publish a complete immutable generation from unique staging
+with durable atomic publication. It SHALL NOT
 replace or delete a generation that may be live or referenced.
 
 Nix lock, realization, and closure identity operations SHALL use the shared
@@ -55,6 +56,12 @@ quarantined only when ownership and no-follow checks are conclusive.
 - **WHEN** separate processes materialize the same admitted digest concurrently
 - **THEN** they serialize on the shared lease and observe one fully published
   immutable generation, while interruption leaves no partial ready generation
+
+#### Scenario: The current shell materializer recovers an abandoned lease
+
+- **WHEN** a process dies while holding a synthesized toolchain lease
+- **THEN** the current shell materializer can recover the abandoned lease and
+  continue without waiting for the full lease deadline
 
 #### Scenario: Required Nix failure remains a provisioning failure
 

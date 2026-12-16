@@ -631,11 +631,21 @@ For a lane approval request, the full requested commit SHALL match the exact
 missing or otherwise unreadable checkout SHALL not veto a match at another
 readable checkout.
 
+The Notifications section SHALL show an Approvals group header and `y`/`n`
+approval hints in Full view whenever an approval request is visible.
+
 #### Scenario: Lead requests approval
 
 - **WHEN** the Lead calls `approvals.request`
 - **THEN** a pending `agent_attention` notification exists and `approvals.list`
   shows it
+
+#### Scenario: Approval is visible in Full panel view
+
+- **WHEN** an approval request is visible in the Notifications section at Full
+  width
+- **THEN** the list labels the Approvals group and the footer explains the `y`
+  approve and `n` reject actions
 
 #### Scenario: Public notification topic cannot carry an approval nonce
 

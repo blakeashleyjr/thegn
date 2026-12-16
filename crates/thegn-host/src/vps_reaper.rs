@@ -741,6 +741,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),

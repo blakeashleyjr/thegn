@@ -72,6 +72,9 @@ const DAEMON_RUNTIME_WORKERS: usize = 4;
 /// of idle Tokio blocking threads.
 const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
 
+/// Keep an unresponsive control peer from holding the daemon past shutdown.
+const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
@@ -1850,6 +1853,7 @@ async fn run(
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        layout_admissions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
@@ -2039,6 +2043,7 @@ async fn run(
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: cfg.serve.require_approval,
@@ -2054,8 +2059,11 @@ async fn run(
         let local_grpc = thegn_svc::control::grpc::GrpcControl {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
+            lead_listener: false,
+            lead_token_ttl_secs: lead_token_ttl_secs(cfg),
             server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
         };
         let app = thegn_svc::control::http::router(state)
@@ -2099,6 +2107,7 @@ async fn run(
             let tcp_state = thegn_svc::control::http::ControlState {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 // With `[lead]` configured every code redeemed here parks for
@@ -2121,8 +2130,11 @@ async fn run(
             let grpc = thegn_svc::control::grpc::GrpcControl {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
+                lead_listener: false,
+                lead_token_ttl_secs: lead_token_ttl_secs(cfg),
                 server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
             };
             let tcp_app = thegn_svc::control::http::router(tcp_state).merge(
@@ -2228,6 +2240,7 @@ async fn run(
         let lead_state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: false,
             daemon_euid: None,
             require_approval: false,
@@ -2245,8 +2258,27 @@ async fn run(
             listener,
             app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
         )
-        .with_graceful_shutdown(shutdown.cancelled_owned());
-        serve.await.context("daemon serve")
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(serve));
+        // The drain deadline starts at shutdown, not at startup: serving runs
+        // until cancellation, then open control connections get
+        // CONTROL_DRAIN_DEADLINE to finish.
+        tokio::select! {
+            result = &mut serve => result.context("daemon serve"),
+            () = shutdown.cancelled() => {
+                match tokio::time::timeout(CONTROL_DRAIN_DEADLINE, serve).await {
+                    Ok(result) => result.context("daemon serve"),
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "thegn::daemon",
+                            deadline = ?CONTROL_DRAIN_DEADLINE,
+                            "control connections did not drain before shutdown deadline"
+                        );
+                        Ok(())
+                    }
+                }
+            }
+        }
     };
     with_daemon_teardown(body, &svc, &sock, socket_identity).await
 }

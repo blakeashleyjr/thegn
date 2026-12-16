@@ -29,6 +29,32 @@ fn row_to_zone(r: &rusqlite::Row) -> rusqlite::Result<ZoneRow> {
     })
 }
 
+fn delete_zone_in_transaction(db: &Db, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome> {
+    // Count → unassign → delete must be atomic: a concurrent process (a CLI
+    // `thegn` subcommand shares this DB file with the live compositor by
+    // design) that runs `assign_workspace_zone` between the count and the
+    // DELETE would otherwise leave a workspace pointing at the deleted zone.
+    // With rowid reuse (no AUTOINCREMENT) the next `create_zone` could then
+    // recycle that id and silently absorb the orphan — a policy-boundary
+    // error. The transaction closes that window; the unconditional unassign
+    // also sweeps any orphan that raced in.
+    let members: i64 = db.conn().query_row(
+        "SELECT COUNT(*) FROM workspaces WHERE zone_id=?1",
+        params![zone_id],
+        |r| r.get(0),
+    )?;
+    if members > 0 && !force {
+        return Ok(ZoneDeleteOutcome::RefusedNonEmpty(members));
+    }
+    db.conn().execute(
+        "UPDATE workspaces SET zone_id=NULL WHERE zone_id=?1",
+        params![zone_id],
+    )?;
+    db.conn()
+        .execute("DELETE FROM zones WHERE zone_id=?1", params![zone_id])?;
+    Ok(ZoneDeleteOutcome::Deleted)
+}
+
 impl ZoneStore for Db {
     fn create_zone(&self, name: &str, now: i64) -> Result<i64> {
         // `zones.zone_id` is INTEGER PRIMARY KEY *without* AUTOINCREMENT, so
@@ -80,30 +106,23 @@ impl ZoneStore for Db {
     }
 
     fn delete_zone(&self, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome> {
-        // Count → unassign → delete must be atomic: a concurrent process (a CLI
-        // `thegn` subcommand shares this DB file with the live compositor by
-        // design) that runs `assign_workspace_zone` between the count and the
-        // DELETE would otherwise leave a workspace pointing at the deleted zone.
-        // With rowid reuse (no AUTOINCREMENT) the next `create_zone` could then
-        // recycle that id and silently absorb the orphan — a policy-boundary
-        // error. The transaction closes that window; the unconditional unassign
-        // (dropping the `members > 0` guard) also sweeps any orphan that raced in.
-        self.transaction(|db| {
-            let members: i64 = db.conn().query_row(
-                "SELECT COUNT(*) FROM workspaces WHERE zone_id=?1",
-                params![zone_id],
-                |r| r.get(0),
-            )?;
-            if members > 0 && !force {
-                return Ok(ZoneDeleteOutcome::RefusedNonEmpty(members));
-            }
-            db.conn().execute(
-                "UPDATE workspaces SET zone_id=NULL WHERE zone_id=?1",
-                params![zone_id],
-            )?;
-            db.conn()
-                .execute("DELETE FROM zones WHERE zone_id=?1", params![zone_id])?;
-            Ok(ZoneDeleteOutcome::Deleted)
+        self.transaction_immediate(|db| delete_zone_in_transaction(db, zone_id, force))
+    }
+
+    fn delete_zone_by_name(&self, name: &str, force: bool) -> Result<ZoneDeleteOutcome> {
+        self.transaction_immediate(|db| {
+            let zone_id: Option<i64> = db
+                .conn()
+                .query_row(
+                    "SELECT zone_id FROM zones WHERE name=?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(zone_id) = zone_id else {
+                anyhow::bail!("no zone named {name:?}");
+            };
+            delete_zone_in_transaction(db, zone_id, force)
         })
     }
 
@@ -390,8 +409,72 @@ mod tests {
             .assign_workspace_zone_by_name("/r", "requested")
             .unwrap_err();
         assert!(assign_error.to_string().contains("no longer exists"));
+        let delete_error = db.delete_zone_by_name("requested", true).unwrap_err();
+        assert!(delete_error.to_string().contains("no zone named"));
         assert_eq!(db.list_zones().unwrap()[0].name, "replacement");
         assert!(db.zone_of_workspace("/r").unwrap().is_none());
+    }
+
+    #[test]
+    fn zone_removal_waits_for_competing_replacement_commit_before_name_lookup() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tg-db-zone-removal-contention-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let zone = db.create_zone("requested", 1).unwrap();
+
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let writer_db = Db::open_at(&writer_path).unwrap();
+            writer_db
+                .transaction_immediate(|writer_db| {
+                    writer_db
+                        .conn()
+                        .execute("DELETE FROM zones WHERE zone_id=?1", params![zone])?;
+                    writer_db.conn().execute(
+                        "INSERT INTO zones(name, created_at) VALUES(?1, ?2)",
+                        params!["replacement", 2],
+                    )?;
+                    assert_eq!(writer_db.conn().last_insert_rowid(), zone);
+                    staged_tx.send(()).unwrap();
+                    commit_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        staged_rx.recv().unwrap();
+
+        // WAL readers still see the committed name while the writer's
+        // deletion and replacement remain uncommitted.
+        assert_eq!(db.list_zones().unwrap()[0].name, "requested");
+
+        let (removing_tx, removing_rx) = mpsc::channel();
+        let removal_path = path.clone();
+        let removal = std::thread::spawn(move || {
+            let removal_db = Db::open_at(&removal_path).unwrap();
+            removing_tx.send(()).unwrap();
+            removal_db.delete_zone_by_name("requested", true)
+        });
+        removing_rx.recv().unwrap();
+        commit_tx.send(()).unwrap();
+
+        let error = removal.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("no zone named"), "{error:#}");
+        writer.join().unwrap();
+        let zones = db.list_zones().unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].zone_id, zone);
+        assert_eq!(zones[0].name, "replacement");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -82,6 +82,30 @@ render a zero bar; an unavailable reading SHALL render as `—` (THE-3318).
   instead of subtracting a partial pane sum from the system total
 - **AND** it SHALL keep the pane and attributed CPU readings unknown
 
+### Requirement: CPU and memory popups attribute process trees by worktree
+
+The masthead `cpu` and `mem` popups SHALL show workspace, worktree, pane, and
+process rows, plus the thegn and outside-thegn totals. Process ownership SHALL
+follow parent links from the complete process map before the bounded display
+rows are selected. Linux native sampling and portable sampling on macOS and
+Windows SHALL both provide per-pane CPU and RSS totals. The visible process
+list SHALL remain capped. Clicking a visible workspace, worktree, or pane row
+SHALL perform its existing worktree focus action using the row's position in
+the scrolled table.
+
+#### Scenario: Portable process-tree totals include hidden descendants
+
+- **WHEN** a pane-owned process has descendants outside the displayed process
+  rows on macOS or Windows
+- **THEN** the pane, worktree, workspace, and outside-thegn totals include the
+  complete pane process tree while the displayed rows remain capped
+
+#### Scenario: Click a scrolled attribution row
+
+- **WHEN** the user clicks a visible workspace, worktree, or pane row in the
+  scrolled CPU or memory popup
+- **THEN** the popup performs that row's worktree focus action
+
 ### Requirement: Git spawn telemetry attributes source sites
 
 The live performance rollup SHALL attribute recorded Git spawns by source
@@ -206,6 +230,27 @@ show a misleading minus sign.
 - **WHEN** the monitor formats a temperature that rounds to zero at the
   available display width
 - **THEN** it displays zero without overflow marks or a negative sign
+
+### Requirement: Compact monitor units preserve negative readings
+
+Compact monitor unit labels SHALL retain a negative reading's sign when
+applying SI prefixes, including GHz frequency labels, and SHALL remain within
+the five-cell graph gutter budget. If a signed mantissa and its suffix exceed
+that budget, formatting SHALL try a larger available SI prefix before clamping
+the mantissa.
+
+#### Scenario: A negative reading uses a compact unit
+
+- **WHEN** a negative watt or frequency reading is rendered with an SI prefix
+- **THEN** the compact label retains its negative sign and uses no more than
+  five terminal cells
+
+#### Scenario: A negative value needs a wider SI prefix
+
+- **WHEN** a negative reading cannot fit with its current suffix but a larger
+  SI prefix is available
+- **THEN** the formatter uses the larger prefix while retaining the reading's
+  sign and staying within five terminal cells
 
 ### Requirement: Linux monitor collectors preserve partial readings
 

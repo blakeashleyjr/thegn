@@ -483,6 +483,87 @@ fn native_summary_uses_every_live_entry_and_diffs_pid_start_identities() {
 }
 
 #[test]
+fn native_owner_totals_include_processes_beyond_the_display_cap() {
+    let mut fs = FakeProcFs::new();
+    for pid in 1..=100 {
+        fs.insert(
+            pid,
+            summary_process(
+                SummaryRow {
+                    pid,
+                    ppid: 1000,
+                    state: 'S',
+                    threads: 1,
+                    flags: 0,
+                    rss_pages: u64::from(pid),
+                },
+                10,
+                250,
+            ),
+        );
+    }
+    let mut native = NativeBackend::with(fs, 64, None, Some(100), Some(4096));
+    let mut primed = false;
+    let sample_time = Instant::now();
+
+    let (first, successful) = sample_with(
+        &mut native,
+        ProcSampleRequest {
+            rows: 1,
+            self_pid: 9999,
+            daemon_pid: None,
+            pane_pids: &[],
+            primed: false,
+        },
+        sample_time,
+        20,
+        &mut primed,
+    );
+    assert!(successful);
+    assert_eq!(first.procs.len(), 64, "the visible process list stays capped");
+    let summary = first.summary.as_ref().expect("native summary");
+    assert_eq!(summary.owners.other.count, 100);
+    assert_eq!(summary.owners.other.rss_bytes, Some(5050 * 4096));
+
+    for pid in 1..=100 {
+        native.table.fs_mut().insert(
+            pid,
+            summary_process(
+                SummaryRow {
+                    pid,
+                    ppid: 1000,
+                    state: 'S',
+                    threads: 1,
+                    flags: 0,
+                    rss_pages: u64::from(pid),
+                },
+                20,
+                250,
+            ),
+        );
+    }
+    let (second, successful) = sample_with(
+        &mut native,
+        ProcSampleRequest {
+            rows: 1,
+            self_pid: 9999,
+            daemon_pid: None,
+            pane_pids: &[],
+            primed: false,
+        },
+        sample_time + Duration::from_secs(2),
+        22,
+        &mut primed,
+    );
+    assert!(successful);
+    let summary = second.summary.as_ref().expect("native summary");
+    assert_eq!(summary.owners.other.count, 100);
+    let hz = crate::procs_linux::clock_ticks_per_second().unwrap_or(100);
+    let expected_cpu = 50_000.0 / hz as f64;
+    assert!((summary.owners.other.cpu_pct.unwrap_or(0.0) - expected_cpu).abs() < 1.0);
+}
+
+#[test]
 fn native_summary_splits_the_pane_bucket_per_pane() {
     // 99 = UI; panes 5 (root 77, child 20) and 6 (root 78); 31 = other.
     let rows = [(99, 1, 1), (77, 1, 3), (20, 77, 4), (78, 1, 5), (31, 1, 6)];
@@ -517,7 +598,8 @@ fn native_summary_splits_the_pane_bucket_per_pane() {
         pane_pids: &panes,
         primed: false,
     };
-    let (first, successful) = sample_with(&mut native, req(), Instant::now(), 20, &mut primed);
+    let sample_time = Instant::now();
+    let (first, successful) = sample_with(&mut native, req(), sample_time, 20, &mut primed);
     assert!(successful);
     let summary = first.summary.as_ref().expect("native summary");
     let ids = summary
@@ -549,7 +631,7 @@ fn native_summary_splits_the_pane_bucket_per_pane() {
     let (second, successful) = sample_with(
         &mut native,
         req(),
-        Instant::now() + Duration::from_secs(2),
+        sample_time + Duration::from_secs(2),
         22,
         &mut primed,
     );
@@ -565,6 +647,111 @@ fn native_summary_splits_the_pane_bucket_per_pane() {
     assert!((cpu_sum - panes_cpu).abs() < 1e-6);
     assert!((summary.pane_totals[0].1.cpu_pct.unwrap_or(0.0) - 10.0).abs() < 0.1);
     assert!((summary.pane_totals[1].1.cpu_pct.unwrap_or(0.0) - 5.0).abs() < 0.1);
+}
+
+#[test]
+fn native_pane_totals_include_descendants_outside_the_display_union() {
+    let mut fs = FakeProcFs::new();
+    fs.insert(
+        1000,
+        summary_process(
+            SummaryRow {
+                pid: 1000,
+                ppid: 1,
+                state: 'S',
+                threads: 1,
+                flags: 0,
+                rss_pages: 1,
+            },
+            10,
+            250,
+        ),
+    );
+    fs.insert(
+        1001,
+        summary_process(
+            SummaryRow {
+                pid: 1001,
+                ppid: 1000,
+                state: 'S',
+                threads: 1,
+                flags: 0,
+                rss_pages: 2,
+            },
+            10,
+            250,
+        ),
+    );
+    for pid in 1..=99 {
+        fs.insert(
+            pid,
+            summary_process(
+                SummaryRow {
+                    pid,
+                    ppid: 9999,
+                    state: 'S',
+                    threads: 1,
+                    flags: 0,
+                    rss_pages: 100 + u64::from(pid),
+                },
+                10,
+                250,
+            ),
+        );
+    }
+    let mut native = NativeBackend::with(fs, 64, None, Some(100), Some(4096));
+    let panes = [(1000, 7)];
+    let request = || ProcSampleRequest {
+        rows: 1,
+        self_pid: 9999,
+        daemon_pid: None,
+        pane_pids: &panes,
+        primed: false,
+    };
+    let mut primed = false;
+    let sample_time = Instant::now();
+    let (first, successful) =
+        sample_with(&mut native, request(), sample_time, 20, &mut primed);
+    assert!(successful);
+    assert_eq!(first.procs.len(), 64, "the visible process list stays capped");
+    assert!(first
+        .procs
+        .iter()
+        .all(|process| process.owner != crate::procs::ProcOwner::Pane(7)));
+    let first_summary = first.summary.as_ref().expect("native summary");
+    assert_eq!(first_summary.pane_totals[0].1.count, 2);
+    assert_eq!(first_summary.pane_totals[0].1.rss_bytes, Some(3 * 4096));
+
+    for pid in [1000, 1001] {
+        native.table.fs_mut().insert(
+            pid,
+            summary_process(
+                SummaryRow {
+                    pid,
+                    ppid: if pid == 1001 { 1000 } else { 1 },
+                    state: 'S',
+                    threads: 1,
+                    flags: 0,
+                    rss_pages: if pid == 1001 { 2 } else { 1 },
+                },
+                20,
+                250,
+            ),
+        );
+    }
+    let (second, successful) = sample_with(
+        &mut native,
+        request(),
+        sample_time + Duration::from_secs(2),
+        22,
+        &mut primed,
+    );
+    assert!(successful);
+    let summary = second.summary.as_ref().expect("native summary");
+    let hz = crate::procs_linux::clock_ticks_per_second().unwrap_or(100);
+    let expected_cpu = 1_000.0 / hz as f64;
+    assert!((summary.pane_totals[0].1.cpu_pct.unwrap_or(0.0) - expected_cpu).abs() < 0.1);
+    assert_eq!(summary.pane_totals[0].1.rss_bytes, Some(3 * 4096));
 }
 
 #[test]

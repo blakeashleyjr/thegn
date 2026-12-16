@@ -1175,12 +1175,25 @@ impl Db {
     /// List bounded dispatch status rows without reading report or note bodies.
     /// The truncation flag is part of the safety contract: consumers that need
     /// the complete active set must refuse or report an incomplete result.
+    /// Rows come oldest first, so reconcile and stage consumers drain in
+    /// dispatch order.
     pub fn list_roster_dispatches_with_status(
         &self,
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+    }
+
+    /// `list_roster_dispatches_with_status`, newest first: the bounded roster
+    /// views (Lead status, overview) show the most recent dispatches when the
+    /// active set is truncated.
+    pub fn list_roster_dispatches_newest_first(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, true, true, false)
     }
 
     /// List bounded reaper candidates with the report prefix needed for
@@ -2228,14 +2241,27 @@ mod tests {
             db.stamp_dispatch_note(id, "wide note").unwrap();
             ids.push(id);
         }
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET dispatched_at_ms=100 WHERE id IN (?1, ?2)",
+                params![ids[0], ids[1]],
+            )
+            .unwrap();
 
         let (rows, truncated) = db
             .list_roster_dispatches_with_status(&[S::Running], 1)
             .unwrap();
         assert!(truncated);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, ids[0]);
-        assert_eq!(rows[0].session_id.as_deref(), Some("/wt/old"));
+        assert_eq!(rows[0].id, ids[0], "the shared roster read is oldest first");
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_newest_first(&[S::Running], 1)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ids[1]);
+        assert_eq!(rows[0].session_id.as_deref(), Some("/wt/new"));
         assert!(rows[0].report.is_none());
         assert!(rows[0].note.is_none());
 

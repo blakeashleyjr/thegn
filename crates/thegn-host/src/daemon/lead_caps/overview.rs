@@ -154,10 +154,25 @@ fn gather(
     }
 
     let roster = section(&mut errors, "roster", || {
-        Ok(db
-            .list_dispatches()?
+        const ACTIVE: [thegn_core::issue::AgentDispatchStatus; 5] = [
+            thegn_core::issue::AgentDispatchStatus::Queued,
+            thegn_core::issue::AgentDispatchStatus::Spawning,
+            thegn_core::issue::AgentDispatchStatus::Running,
+            thegn_core::issue::AgentDispatchStatus::WaitingHuman,
+            thegn_core::issue::AgentDispatchStatus::PrOpen,
+        ];
+        let (dispatches, truncated) = db.list_roster_dispatches_newest_first(
+            &ACTIVE,
+            thegn_core::db::Db::ROSTER_ACTIVE_LIMIT,
+        )?;
+        if truncated {
+            anyhow::bail!(
+                "active dispatch roster exceeds the safety limit of {} rows",
+                thegn_core::db::Db::ROSTER_ACTIVE_LIMIT
+            );
+        }
+        Ok(dispatches
             .into_iter()
-            .filter(|d| d.status.is_active())
             .map(|d| RosterInput {
                 stage: d.stage.clone(),
                 view: RosterView {

@@ -331,7 +331,7 @@ pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<Str
 /// an even split of every spec; else one new tab per successfully spawned spec.
 pub(crate) fn apply_launch(
     apply: LaunchApply,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
@@ -366,7 +366,14 @@ pub(crate) fn apply_launch(
                 crate::launch_notice::post(&apply.worktree, &format!("pane launch failed: {error}"))
             })
             .ok()?;
-        if session.worktrees[gi].tabs[target.tab].split_focused(target.dir, id) {
+        if crate::session_handle::SessionHandle::split_tab_if_focused(
+            session,
+            &target.group,
+            target.tab,
+            target.focused_pane,
+            target.dir,
+            id,
+        ) {
             return Some(id);
         }
         panes.table.remove(&id);
@@ -877,5 +884,24 @@ mod tests {
             ]
         );
         assert_eq!(model.active_tab, 3);
+
+        let chrome = crate::layout::compute(120, 20, true, true);
+        let mut surface = termwiz::surface::Surface::new(120, 20);
+        crate::chrome::render_tab(
+            &mut surface,
+            &chrome,
+            &crate::center::CenterTree::Leaf(0),
+            0,
+            &model,
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        let frame = surface.screen_chars_to_string();
+        assert!(
+            frame.contains(" 1   2   3   4 "),
+            "agent tabs missing from frame: {frame:?}"
+        );
     }
 }

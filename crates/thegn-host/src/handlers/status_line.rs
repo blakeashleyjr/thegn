@@ -3,9 +3,9 @@
 //! The status slot is **loop-owned**: hydration never seeds it and the mode
 //! chip only *replaces* it when a non-default input mode is entered. Every
 //! other writer (`model.status = …` after a user action, a crash alert, a
-//! config error) gets a fixed lifetime — [`STATUS_TTL`] — after which the slot
+//! config error) gets a fixed lifetime — `STATUS_TTL` — after which the slot
 //! reverts to the mode text (empty in `Normal`). Expiry is driven by a one-shot
-//! waker pulse from the single replaceable-deadline [`StatusScheduler`], so an
+//! waker pulse from the single replaceable-deadline `StatusScheduler`, so an
 //! idle loop (which never polls on a timer) still clears it on time.
 //!
 //! Before this tracker existed the slot had no lifetime at all *and* was wiped
@@ -47,7 +47,7 @@ pub(crate) fn apply_mode(model: &mut FrameModel, mode: Mode) {
     }
 }
 
-/// Loop-local tracker; call [`StatusLine::tick`] once per iteration, right
+/// Loop-local tracker; call `StatusLine::tick` once per iteration, right
 /// before rendering. Timer commands are generation-tagged so replacement and
 /// expiry can be validated independently of the model's String value.
 #[derive(Debug, Default)]

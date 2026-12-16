@@ -3807,6 +3807,7 @@ mod tests {
                 instance_id: "instance-1".into(),
                 ip: "192.0.2.1".into(),
                 created_at: 1,
+                intent_id: None,
                 owner: String::new(),
                 account: String::new(),
                 worktree: String::new(),

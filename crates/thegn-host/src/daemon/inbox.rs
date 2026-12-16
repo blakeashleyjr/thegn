@@ -91,6 +91,7 @@ pub fn spawn(
     let state = ControlState {
         api: svc.clone(),
         store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: shutdown.clone(),
         // The inbox IS the authenticator: HMAC + freshness + replay + the
         // `allow ∩ scopes ∩ admin-deny` admission all ran in `evaluate` before a
         // message reaches dispatch. `local_admin` therefore only satisfies the
