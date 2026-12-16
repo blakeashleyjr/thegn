@@ -244,6 +244,33 @@ fn fixed_half_hour_observance_resolves_and_unknown_rule_quarantines_locally() {
 }
 
 #[test]
+fn historical_vtimezone_offset_seconds_do_not_quarantine_modern_events() {
+    // tzurl-style definitions can begin with a historical LMT observance,
+    // followed by rules that match a modern IANA zone.
+    let definition = "BEGIN:VTIMEZONE\nTZID:Vendor/Amsterdam\nBEGIN:STANDARD\nDTSTART:18350101T000000\nTZOFFSETFROM:+001932\nTZOFFSETTO:+001932\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:19810329T020000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:19961027T030000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\nEND:STANDARD\nEND:VTIMEZONE\n";
+    let input = format!(
+        "BEGIN:VCALENDAR\n{}{}END:VCALENDAR",
+        event("modern", "TZID=Vendor/Amsterdam:20250115T090000"),
+        definition
+    );
+    let (events, report) = parse_reported(&input);
+    assert_eq!(events.len(), 1, "{:?}", report.diagnostics());
+    assert_eq!(
+        start_instant(&events[0]),
+        Utc.with_ymd_and_hms(2025, 1, 15, 8, 0, 0).unwrap()
+    );
+    assert!(matches!(
+        &events[0].start,
+        EventTime::Zoned { zone, .. } if zone.as_str() == "Europe/Amsterdam"
+    ));
+    assert!(
+        !report
+            .diagnostics()
+            .contains(&IcsDiagnostic::UnmappedTimeZone)
+    );
+}
+
+#[test]
 fn outlook_india_fixed_offset_with_1601_onset_resolves_for_modern_event() {
     let definition = "BEGIN:VTIMEZONE\nTZID:India Standard Time\nBEGIN:STANDARD\nDTSTART:16010101T000000\nTZOFFSETFROM:+0530\nTZOFFSETTO:+0530\nEND:STANDARD\nEND:VTIMEZONE\n";
     let input = format!(

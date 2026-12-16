@@ -200,6 +200,10 @@ For iCalendar events, `updated_at_ms` MUST use a successfully parsed
 back to a successfully parsed `DTSTAMP` only when `LAST-MODIFIED` is absent or
 invalid. If neither timestamp parses, it MUST be zero.
 
+Embedded iCalendar `VTIMEZONE` observance offsets MUST accept signed `HHMM` and
+`HHMMSS` forms, preserving their exact offset in seconds when matching rules to
+the bundled timezone database.
+
 Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
