@@ -842,6 +842,7 @@ pub(crate) fn seed_with_options(
 /// stage it remotely, run [`syncstate::bundle_seed_script`] and fail on
 /// anything but a clean exit (the `TG-SEED-ERROR:` marker names the step).
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
+#[cfg(test)]
 pub(crate) fn seed_from_bundle_with(
     t: &dyn SeedTransport,
     worktree: &str,
@@ -851,6 +852,7 @@ pub(crate) fn seed_from_bundle_with(
     seed_from_bundle_with_cap(t, worktree, workdir, branch, MAX_SEED_BUNDLE_BYTES)
 }
 
+#[cfg(test)]
 fn seed_from_bundle_with_cap(
     t: &dyn SeedTransport,
     worktree: &str,
