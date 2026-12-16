@@ -40,7 +40,7 @@ pub struct ComputeMeterRow {
 
 pub trait ComputeLedgerStore {
     fn compute_budget(&self, scope: &str) -> Result<Option<ComputeBudgetRow>>;
-    /// Configured zone scopes that currently have a cap, for config reconciliation.
+    /// Capped ledger scopes with a `zone:` prefix, including zones absent from config.
     fn capped_zone_compute_budget_scopes(&self) -> Result<Vec<String>>;
     /// Backfill a monthly reset for legacy rows that have spend but no window.
     /// Existing spend and kill-switch state are preserved.

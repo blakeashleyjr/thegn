@@ -160,8 +160,8 @@ pub fn sync_compute_budget_caps<S: crate::store::ComputeLedgerStore>(
     cfg: &crate::config::Config,
     db: &S,
 ) {
-    let global_limit = (cfg.placement.max_monthly_spend > 0.0)
-        .then_some(cfg.placement.max_monthly_spend);
+    let global_limit =
+        (cfg.placement.max_monthly_spend > 0.0).then_some(cfg.placement.max_monthly_spend);
     if let Err(error) = db.set_compute_budget_limits("global", "monthly", global_limit, 0) {
         tracing::debug!(%error, "could not reconcile global compute budget cap");
     }
@@ -283,7 +283,10 @@ mod tests {
         ]
         .map(|scope| db.compute_budget(scope).unwrap().unwrap())
         .into();
-        assert_eq!(second_sync, first_sync, "repeated config sync is idempotent");
+        assert_eq!(
+            second_sync, first_sync,
+            "repeated config sync is idempotent"
+        );
     }
 
     #[test]

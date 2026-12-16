@@ -602,5 +602,35 @@ mod budget_config_precedence_tests {
                 .limit_cost,
             Some(15.0)
         );
+
+        cfg.placement.max_monthly_spend = 0.0;
+        budget(&cfg, "global", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "global", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            None
+        );
+
+        cfg.zone.get_mut("clientA").unwrap().budget = None;
+        budget(&cfg, "zone:clientA", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "zone:clientA", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            None
+        );
     }
 }
