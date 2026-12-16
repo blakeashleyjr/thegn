@@ -148,8 +148,18 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // its host). In `route_to_host` mode the fold still runs in the target repo's
     // object store, so a remote target must be folded on its own host.
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    let require_enqueue = resolved.require_enqueue && !args.all && args.order.is_none();
     {
-        let db = Db::open().context("remote-target guard database unavailable")?;
+        let db = Db::open().map_err(|error| {
+            if require_enqueue {
+                error.context(crate::PublicRefusal(
+                    "Merge queue database could not be read during preparation; integration held."
+                        .into(),
+                ))
+            } else {
+                error.context("remote-target guard database unavailable")
+            }
+        })?;
         let guard = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)?;
         if let Some(msg) = guard {
             outln!("{msg}");
@@ -247,12 +257,21 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
 
     // `--all` is the explicit, per-run opt out of the queue: fold every eligible
     // branch, the pre-`require_enqueue` behavior, without editing config.
-    let require_enqueue = mq.require_enqueue && !args.all;
+    let require_enqueue = mq.require_enqueue && !args.all && args.order.is_none();
     if require_enqueue && args.order.is_none() {
-        let db = Db::open()
-            .context("merge queue database unavailable during preparation; integration held")?;
+        let db = Db::open().map_err(|error| {
+            error.context(crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ))
+        })?;
         let enqueued = integrate::enqueued_worktrees(&db, &target)
-            .context("merge queue read failed during preparation; integration held")?;
+            .map_err(|error| {
+                error.context(crate::PublicRefusal(
+                    "Merge queue database could not be read during preparation; integration held."
+                        .into(),
+                ))
+            })?;
         let held = integrate::hold_unenqueued(&mut cands, &enqueued);
         if !held.is_empty() {
             outln!(
