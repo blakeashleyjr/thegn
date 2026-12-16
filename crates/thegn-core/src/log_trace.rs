@@ -1288,6 +1288,9 @@ mod tests {
         sink.0.lock().unwrap().cap_bytes = 8;
         sink.write_all(b"oversized\n").unwrap();
         std::fs::create_dir(dir.join("active.log.1")).unwrap();
+        // A non-empty `.2` blocks the shift, so `.1` stays a directory and the
+        // active rename fails.
+        std::fs::create_dir_all(dir.join("active.log.2").join("occupied")).unwrap();
         sink.write_all(b"still writable\n").unwrap();
         assert_eq!(sink.0.lock().unwrap().size, 25);
         assert_eq!(

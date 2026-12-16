@@ -4000,14 +4000,9 @@ mod tests {
                 &GitLoc::Local(std::path::PathBuf::from("/tmp/repo")),
                 &["status", "--porcelain=v1"]
             ),
-            vec![
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "status",
-                "--porcelain=v1"
-            ]
+            // `util::git_cmd` adds the fsmonitor override for every local
+            // command, so the read fence only carries the hooks guard.
+            vec!["-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1"]
         );
     }
 

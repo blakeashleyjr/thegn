@@ -34656,7 +34656,13 @@ mod startup_deferred_work_tests {
         let body = &body[..body.find("\n    pub ").unwrap_or(body.len())];
         assert!(!body.contains("capture_group_identities("));
         assert!(source.contains("tabs: Vec::new(),"));
-        assert!(!source.contains("let startup_identity_groups = session.worktrees.clone();"));
+        // Built at runtime so this assertion's own text cannot match.
+        let eager_clone = [
+            "let startup_identity_groups",
+            " = session.worktrees.clone();",
+        ]
+        .concat();
+        assert!(!source.contains(&eager_clone));
     }
 }
 

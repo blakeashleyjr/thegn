@@ -2839,8 +2839,36 @@ mod tests {
         set_desired_occupant(DrawerScope::Worktree, dir, None);
     }
 
+    /// A verified Git identity for drawer tests that reveal pooled panes:
+    /// worktree drawers stay hidden until startup identity capture lands.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn fixture_git_identity() -> (tempfile::TempDir, thegn_core::worktree::GitWorktreeIdentity) {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = temp.path().to_path_buf();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let identity = thegn_core::worktree::inspect_registered(&root, &root)
+            .expect("inspect fixture checkout");
+        (temp, identity)
+    }
+
     #[test]
     fn toggling_remembers_the_occupant_reconciled_into_the_active_worktree() {
+        let (_identity_repo, identity) = fixture_git_identity();
         let mut cfg = thegn_core::config::Config {
             tools: vec![drawer_tool("db", DrawerScope::Global)],
             ..Default::default()
@@ -2884,9 +2912,10 @@ mod tests {
             Some("files")
         );
 
-        runtime.reconcile(
+        runtime.reconcile_with_identity(
             &cfg,
             b,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2917,7 +2946,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2931,7 +2960,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2948,7 +2977,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2978,7 +3007,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             a,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2992,7 +3021,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             a,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -3013,6 +3042,7 @@ mod tests {
 
     #[test]
     fn reopening_skips_a_removed_global_occupant_and_uses_valid_worktree_choice() {
+        let (_identity_repo, identity) = fixture_git_identity();
         let cfg = thegn_core::config::Config {
             tools: vec![drawer_tool("local", DrawerScope::Worktree)],
             ..Default::default()
@@ -3034,7 +3064,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             dir,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,

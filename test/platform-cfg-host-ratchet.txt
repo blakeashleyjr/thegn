@@ -271,6 +271,9 @@ fff_backend.rs
 # (THE-3620), merge_ops.rs unix symlink-alias enqueue test (THE-230-S1),
 # pane_pty.rs unix child-exit tests (THE-3622); production code in these files
 # stays platform-free. Move behind platform:: helpers when touched next.
+# cmd/api.rs (fint-7, THE-3671): TEST-ONLY `#[cfg(unix)]` scope/channel test
+# serves a fake daemon over a UnixListener. No production cfg.
+cmd/api.rs
 handlers/worktree_delete.rs
 hydrate_tests.rs
 merge_ops.rs

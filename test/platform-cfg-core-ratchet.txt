@@ -99,3 +99,9 @@ editor.rs
 # usage.rs: TEST-ONLY `#[cfg(unix)]` symlinked-parent fixture for hidden
 # account homes; std::os::unix::fs::symlink has no portable equivalent.
 usage.rs
+# git_run.rs (fint-7, THE-3677): TEST-ONLY `#[cfg(unix)]` stale-executable retry
+# test removes an absolute git path. No production cfg.
+git_run.rs
+# log_trace.rs (fint-7, THE-3666): TEST-ONLY `#[cfg(unix)]` FIFO/symlink sink
+# refusal tests use nix mkfifo and unix symlinks. No production cfg.
+log_trace.rs

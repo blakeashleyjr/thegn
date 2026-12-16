@@ -1133,13 +1133,22 @@ mod tests {
         assert_eq!(path, "/v1/zones");
 
         // issues.list validates its filters before routing and fails closed.
+        let params = serde_json::json!({"cycle": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            build_call("issues.list", params).unwrap_err(),
+            "unknown issues.list filter `cycle`"
+        );
+        // `team` is a known filter now; a null value is still refused.
         let params = serde_json::json!({"team": null})
             .as_object()
             .cloned()
             .unwrap();
         assert_eq!(
             build_call("issues.list", params).unwrap_err(),
-            "unknown issues.list filter `team`"
+            "issues.list filter `team` must be a string"
         );
     }
 

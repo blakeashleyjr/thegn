@@ -731,6 +731,7 @@ fn doctor_json_schema() {
             "worker_readiness",
             "workers",
             "worktree_identity",
+            "worktree_registry_cleanup",
             "worktree_sandbox_pins",
         ]
     );

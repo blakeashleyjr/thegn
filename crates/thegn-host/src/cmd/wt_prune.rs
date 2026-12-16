@@ -206,7 +206,13 @@ fn contained_by_refs(
             continue;
         };
         if merged_tree == target_tree {
-            return Some(reference.clone());
+            // Refs are fully qualified for Git; report the branch name.
+            return Some(
+                reference
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(reference)
+                    .to_owned(),
+            );
         }
     }
     None

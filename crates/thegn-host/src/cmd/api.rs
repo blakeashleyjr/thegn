@@ -466,15 +466,10 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let state_home = temp.path().join("state");
-        std::fs::create_dir_all(&state_home).unwrap();
-        let state_home_text = state_home.to_string_lossy().into_owned();
-        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
-            ("XDG_STATE_HOME", Some(&state_home_text)),
-            ("THEGN_CONTROL_ADDR", None),
-            ("THEGN_CONTROL_TOKEN", None),
-            ("THEGN_SANDBOX", None),
-        ]);
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["THEGN_CONTROL_ADDR", "THEGN_CONTROL_TOKEN", "THEGN_SANDBOX"],
+        );
         let scope = crate::daemon::scope_aliases()[0].clone();
         let expected_channel = crate::channel_state::current().as_str();
         let other_channel = if expected_channel == "dev" {
@@ -513,12 +508,13 @@ mod tests {
         mismatch_server.abort();
 
         let matching_socket = temp.path().join("matching.sock");
+        let matching_scope_requests = Arc::new(AtomicUsize::new(0));
         let matching_server = serve_scope_and_sessions(
             matching_socket.clone(),
             scope.clone(),
             expected_channel.into(),
             other_channel.into(),
-            scope_requests.clone(),
+            matching_scope_requests.clone(),
             requests.clone(),
         )
         .await;
@@ -535,7 +531,7 @@ mod tests {
         assert_eq!(reply["instance"]["state_scope"], scope);
         assert_eq!(reply["instance"]["channel"], expected_channel);
         assert_eq!(reply["result"][0]["id"], "server-session");
-        assert_eq!(scope_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(matching_scope_requests.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         matching_server.abort();
     }

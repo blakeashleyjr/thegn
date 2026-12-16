@@ -63,9 +63,8 @@ fn host_logger_initialization_uses_admitted_settings_and_rotates() {
         return;
     }
 
-    assert!(
-        include_str!("run.rs").contains("install_host_logger(\n            admitted.as_ref(),")
-    );
+    let compact_run: String = include_str!("run.rs").split_whitespace().collect();
+    assert!(compact_run.contains("install_host_logger(admitted.as_ref(),"));
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("thegn.log");
     let mut oversized = std::fs::File::create(&active).unwrap();

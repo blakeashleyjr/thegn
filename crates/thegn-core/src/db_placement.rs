@@ -365,7 +365,7 @@ impl PlacementStore for Db {
 
     fn tenancy_release_if_matches(&self, observed: &TenancyRow, now: i64) -> Result<bool> {
         let changed = self.conn().execute(
-            "UPDATE host_tenancy SET state='released', released_at=?14
+            "UPDATE host_tenancy SET state='released', released_at=?13
               WHERE sandbox=?1 AND host_id=?2 AND state=?3 AND reserved_at=?4
                 AND activated_at IS ?5 AND mode=?6 AND worktree=?7 AND zone=?8
                 AND cpu_floor_milli=?9 AND mem_floor_mb=?10

@@ -163,13 +163,15 @@ fn ci_key_repo_root(
     roots: &mut HashMap<String, Option<std::path::PathBuf>>,
 ) -> std::path::PathBuf {
     let host_path = std::path::Path::new(path);
-    if !repo.is_empty() {
-        if std::fs::symlink_metadata(host_path.join(".git")).is_err() && host_path.is_dir() {
-            // A dormant checkout can be partially removed while its registry
-            // branch and CI cache remain useful. Use the registered repo key
-            // without rediscovering a main worktree from a `.git`-less path.
-            return std::path::PathBuf::from(repo);
-        }
+    let has_git = std::fs::symlink_metadata(host_path.join(".git")).is_ok();
+    if !repo.is_empty() && !has_git && host_path.is_dir() {
+        // A dormant checkout can be partially removed while its registry
+        // branch and CI cache remain useful. Use the registered repo key
+        // without rediscovering a main worktree from a `.git`-less path.
+        return std::path::PathBuf::from(repo);
+    }
+    // A missing row path (remote or deleted checkout) keys itself.
+    if !repo.is_empty() && has_git {
         let root = roots
             .entry(repo.to_string())
             .or_insert_with(|| thegn_core::repo::main_worktree(std::path::Path::new(repo)));

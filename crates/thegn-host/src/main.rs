@@ -1397,7 +1397,9 @@ fn write_startup_error_log(error: &anyhow::Error, path: &std::path::Path) -> boo
     let Some(parent) = path.parent() else {
         return false;
     };
-    if std::fs::create_dir_all(parent).is_err() {
+    // A failed command must not create state it would not otherwise touch:
+    // record only into a log directory that already exists.
+    if !parent.is_dir() {
         return false;
     }
     let cap =
@@ -1551,6 +1553,9 @@ mod user_error_tests {
         let path = dir.path().join("logs/thegn-stderr.log");
         let error = anyhow::anyhow!("request failed: TOKEN=live-secret\ncaused by: disk is full");
 
+        assert!(!super::write_startup_error_log(&error, &path));
+        assert!(!dir.path().join("logs").exists());
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
         assert!(super::write_startup_error_log(&error, &path));
 
         let contents = std::fs::read_to_string(path).unwrap();
