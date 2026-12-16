@@ -84,6 +84,19 @@ MUST NOT upload, replace, or delete release assets. Manual GitHub UI publication
 is break-glass: an owner MUST first stop all workflow runs for the tag and MUST
 not resume or dispatch producers against the draft afterward.
 
+GitHub reads on the release publication path SHALL retry recognized transient
+API and transport failures with bounded backoff and clean download staging.
+Terminal API failures and exhausted retries MUST stop publication. After an
+ambiguous draft-to-published edit failure, the workflow SHALL reread the
+verified release state before retrying the edit; it MUST treat a confirmed
+published release as success and MUST retry the edit only while GitHub confirms
+the release remains a draft. External publishers SHALL require a successful
+read whose exact `isDraft` value is `false` before downloading release assets.
+
+The checked-in release watcher SHALL poll the same workflow run ID, retry
+transient `gh run view` failures, and stop when that completed run has any
+conclusion other than `success`.
+
 #### Scenario: Producer and publish operation target the same tag
 
 - **WHEN** a build and `publish-release` are dispatched for the same tag
@@ -102,6 +115,26 @@ not resume or dispatch producers against the draft afterward.
 - **WHEN** the signed manifest, live tag identity, or exact asset set is
   missing or inconsistent
 - **THEN** the workflow refuses to publish
+
+#### Scenario: A transient GitHub read recovers
+
+- **WHEN** a release read fails with a recognized transient transport or API
+  error and a later attempt succeeds
+- **THEN** the workflow continues with that successful read of the same release
+  or workflow run
+
+#### Scenario: A publication edit response is ambiguous
+
+- **WHEN** GitHub may have applied the draft-to-published edit but the client
+  loses the response
+- **THEN** the workflow rereads release state and succeeds if publication is
+  confirmed, without issuing another edit
+
+#### Scenario: A terminal read error or exhausted retry blocks publication
+
+- **WHEN** a GitHub read returns a terminal error, retries are exhausted, or
+  the release state is not exactly confirmed as published
+- **THEN** the workflow stops before downloading assets or publishing externally
 
 ### Requirement: Release downloads have a selected aggregate byte budget
 

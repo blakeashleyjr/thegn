@@ -80,23 +80,144 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertEqual(["1"], (root / "count").read_text(encoding="utf-8").splitlines())
             self.assertFalse((root / "sleeps").exists())
 
+    def test_release_download_retry_discards_partial_attempt_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'while (($#)); do [[ $1 != --dir ]] || { destination=$2; break; }; shift; done\n'
+                'if ((count == 1)); then touch "$destination/partial"; echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                'echo complete > "$destination/asset.tar.gz"\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            sleeper = bindir / "sleep"
+            sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            sleeper.chmod(0o755)
+            destination = root / "assets"
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "COUNT_PATH": str(root / "count"),
+                }
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / ".github/scripts/download-release-assets.sh"),
+                    "v1.2.3",
+                    str(destination),
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["asset.tar.gz"], sorted(path.name for path in destination.iterdir()))
+
     def test_release_read_retry_refuses_mutating_commands(self) -> None:
-        result = subprocess.run(
-            [
-                "bash",
-                str(ROOT / ".github/scripts/gh-retry.sh"),
-                "gh",
-                "api",
-                "--method",
-                "POST",
-                "repos/example/repo/releases",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
+        commands = (
+            ["gh", "api", "--method", "POST", "repos/example/repo/releases"],
+            ["gh", "api", "repos/example/repo/releases", "--field", "tag_name=v1"],
+            ["gh", "api", "repos/example/repo/releases", "--raw-field", "tag_name=v1"],
         )
-        self.assertEqual(2, result.returncode)
-        self.assertIn("only accepts idempotent GET", result.stderr)
+        for command in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), *command],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn("only accepts idempotent GET", result.stderr)
+
+    def test_release_alpha_retries_the_same_run_and_stops_on_failed_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'if ((count == 1)); then echo "error connecting to api.github.com" >&2; exit 1; fi\n'
+                'if ((count == 2)); then echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                'if [[ "$GH_CASE" == failed ]]; then printf "completed\\tfailure\\n"; else printf "completed\\tsuccess\\n"; fi\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "GH_LOG": str(root / "gh.log"),
+                    "COUNT_PATH": str(root / "count"),
+                    "GH_CASE": "success",
+                    "RELEASE_POLL_INTERVAL": "0",
+                }
+            )
+            success = subprocess.run(
+                ["python3", str(ROOT / "scripts/release-alpha.py"), "watch", "123456"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, success.returncode, success.stderr)
+            calls = (root / "gh.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(3, len(calls))
+            self.assertTrue(all(call.startswith("run view 123456 ") for call in calls))
+
+            (root / "count").unlink()
+            (root / "gh.log").unlink()
+            environment["GH_CASE"] = "failed"
+            failed = subprocess.run(
+                ["python3", str(ROOT / "scripts/release-alpha.py"), "watch", "789"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(1, failed.returncode)
+            self.assertEqual(3, len((root / "gh.log").read_text(encoding="utf-8").splitlines()))
+            self.assertIn("concluded failure", failed.stderr)
+
+    def test_pre_push_gate_reports_failed_test_from_the_full_log(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            environment = os.environ.copy()
+            environment["THEGN_GATE_LOG_DIR"] = str(root / "logs")
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts/pre-push-test-gate.sh"),
+                    "bash",
+                    "-c",
+                    "printf '%s\\n' 'FAIL [  0.100s] thegn_core::tests::full_log_regression'; echo stderr-marker >&2; for i in {1..65}; do echo output-$i; done; exit 7",
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(7, result.returncode)
+            self.assertIn("thegn_core::tests::full_log_regression", result.stderr)
+            logs = list((root / "logs").glob("*.log"))
+            self.assertEqual(1, len(logs))
+            content = logs[0].read_text(encoding="utf-8")
+            self.assertIn("output-65", content)
+            self.assertIn("stderr-marker", content)
+            self.assertIn("thegn_core::tests::full_log_regression", content)
 
     def test_run_blocks_do_not_interpolate_untrusted_or_secret_expressions(self) -> None:
         forbidden = ("${{ github.event.inputs", "${{ inputs.", "${{ secrets.", "${{ steps.")
@@ -119,10 +240,39 @@ class WorkflowPolicyTests(unittest.TestCase):
                 step
                 for step in workflow["jobs"][job_name]["steps"]
                 if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") != "trusted-workflow"
             ]
             self.assertTrue(checkouts, f"{job_name} must check out admitted source")
             for step in checkouts:
                 self.assertEqual(expected, step.get("with", {}).get("ref"))
+
+    def test_build_jobs_stage_retry_helpers_from_trusted_workflow_before_tag_checkout(self) -> None:
+        workflow = read_workflow("release.yml")
+        for job_name in ("build", "upload", "package", "verify-manifest"):
+            steps = workflow["jobs"][job_name]["steps"]
+            trusted_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") == "trusted-workflow"
+            )
+            stage_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("name") == "Stage trusted release retry helper"
+            )
+            source_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") != "trusted-workflow"
+            )
+            with self.subTest(job=job_name):
+                self.assertEqual("${{ needs.admit.outputs.workflow_sha }}", steps[trusted_index]["with"]["ref"])
+                self.assertLess(trusted_index, stage_index)
+                self.assertLess(stage_index, source_index)
+                self.assertEqual("${{ needs.admit.outputs.sha }}", steps[source_index]["with"]["ref"])
+                self.assertIn("gh-retry.sh", steps[stage_index]["run"])
 
     def test_external_publication_uses_trusted_workflow_checkout(self) -> None:
         workflow = read_workflow("release.yml")
@@ -135,6 +285,14 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertEqual(1, len(checkouts))
                 self.assertEqual("${{ github.sha }}", checkouts[0].get("with", {}).get("ref"))
+                ruleset_index = next(
+                    index
+                    for index, step in enumerate(workflow["jobs"][job_name]["steps"])
+                    if step.get("name") == "Verify the active publication ledger ruleset"
+                )
+                self.assertLess(
+                    workflow["jobs"][job_name]["steps"].index(checkouts[0]), ruleset_index
+                )
 
     def test_no_workflow_trusts_first_seen_host_keys(self) -> None:
         for path in sorted((ROOT / ".github" / "workflows").rglob("*.yml")):
@@ -282,6 +440,95 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(0, invalid.returncode)
             self.assertEqual(["edit"], log_path.read_text(encoding="utf-8").splitlines())
 
+    def test_release_publication_edit_recovers_before_and_after_effect(self) -> None:
+        for mode in ("before", "after"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                state_path = root / "state"
+                count_path = root / "count"
+                edit_log = root / "edits"
+                gh = bindir / "gh"
+                gh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "$1 $2" == "release view" ]]; then cat "$STATE_PATH"; exit 0; fi\n'
+                    'if [[ "$1 $2" == "release edit" ]]; then\n'
+                    '  echo edit >> "$EDIT_LOG"\n'
+                    '  count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                    '  count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                    '  if [[ "$EDIT_MODE" == after ]]; then echo false > "$STATE_PATH"; fi\n'
+                    '  if ((count == 1)); then echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                    '  echo false > "$STATE_PATH"; exit 0\n'
+                    'fi\nexit 2\n',
+                    encoding="utf-8",
+                )
+                gh.chmod(0o755)
+                sleeper = bindir / "sleep"
+                sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                sleeper.chmod(0o755)
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                        "TAG": "v1.2.3",
+                        "GITHUB_TOKEN": "fixture",
+                        "STATE_PATH": str(state_path),
+                        "COUNT_PATH": str(count_path),
+                        "EDIT_LOG": str(edit_log),
+                        "EDIT_MODE": mode,
+                    }
+                )
+                state_path.write_text("true\n", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/finalize-release.sh")],
+                    cwd=root,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual("false\n", state_path.read_text(encoding="utf-8"))
+                expected_edits = 1 if mode == "after" else 2
+                self.assertEqual(expected_edits, len(edit_log.read_text(encoding="utf-8").splitlines()))
+
+    def test_external_publication_requires_successful_published_state_before_download(self) -> None:
+        script = (ROOT / ".github/scripts/require-published-release.sh").read_text(encoding="utf-8")
+        for failure_text in ("HTTP 404: not found", "TLS handshake timeout"):
+            with self.subTest(failure_text=failure_text), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                gh = bindir / "gh"
+                gh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'echo "$FAILURE_TEXT" >&2\nexit 1\n',
+                    encoding="utf-8",
+                )
+                gh.chmod(0o755)
+                sleeper = bindir / "sleep"
+                sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                sleeper.chmod(0o755)
+                marker = root / "downloaded"
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                        "FAILURE_TEXT": failure_text,
+                    }
+                )
+                result = subprocess.run(
+                    ["bash", "-c", f"{script} && touch {shlex.quote(str(marker))}", "gate", "v1.2.3"],
+                    cwd=ROOT,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(marker.exists())
+
     def test_homebrew_publisher_does_not_receive_nix_setup_or_pat(self) -> None:
         job = read_workflow("release.yml")["jobs"]["publish-homebrew"]
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
@@ -319,10 +566,13 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("create-gh-release-action", content)
         steps = read_workflow("release.yml")["jobs"]["create-release"]["steps"]
         self.assertTrue(steps, "create-release must have a rehearsal step")
-        self.assertTrue(
-            all("uses" not in step for step in steps),
-            "create-release must not invoke an action that manages releases",
+        actions = [step for step in steps if step.get("uses")]
+        self.assertEqual(1, len(actions), "create-release may only check out its trusted workflow revision")
+        self.assertEqual(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            actions[0]["uses"],
         )
+        self.assertEqual("${{ needs.admit.outputs.workflow_sha }}", actions[0]["with"]["ref"])
 
     def test_create_release_rehearsal(self) -> None:
         if shutil.which("bash") is None or shutil.which("awk") is None:
@@ -377,10 +627,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                             "GH_REPO": "o/r",
                             "GH_TOKEN": "x",
                             "TAG": tag,
+                            "GITHUB_WORKSPACE": str(ROOT),
                         }
                     )
                     result = subprocess.run(
                         ["bash", "-c", script],
+                        cwd=ROOT,
                         env=environment,
                         check=False,
                         capture_output=True,
@@ -1157,7 +1409,8 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("gh release view", script)
                 self.assertIn("check-asset-sizes", script)
                 self.assertLess(
-                    script.index("check-asset-sizes"), script.index("gh release download")
+                    script.index("check-asset-sizes"),
+                    script.index("download-release-assets.sh"),
                 )
 
     def test_package_provenance_rehearsal(self) -> None:
@@ -2396,7 +2649,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         ):
             self.assertIn(expected, provenance)
         download = steps[positions["Download every draft asset"]]["run"]
-        self.assertIn('gh release download "$TAG" --dir "$root/assets"', download)
+        self.assertIn('download-release-assets.sh" "$TAG" "$root/assets"', download)
         self.assertNotIn("--pattern", download)
         generation = steps[positions["Require this workflow's draft generation"]]["run"]
         self.assertIn("release.py verify-generation", generation)

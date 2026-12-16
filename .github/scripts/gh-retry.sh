@@ -11,25 +11,36 @@ shift
 case "$1 ${2:-}" in
   "api "*)
     method=GET
-    for arg in "$@"; do
+    explicit_method=false
+    request_data=false
+    api_args=("$@")
+    for ((index = 0; index < ${#api_args[@]}; index++)); do
+      arg=${api_args[index]}
       case "$arg" in
-        --method|-X) method=explicit ;;
-        --method=*) method=${arg#*=} ;;
-        -X?*) method=${arg#-X} ;;
-        *)
-          if [[ $method == explicit ]]; then
-            method=$arg
-          fi
+        --method|-X)
+          ((index + 1 < ${#api_args[@]})) || { echo "gh-retry.sh requires a method after $arg" >&2; exit 2; }
+          method=${api_args[index + 1]}
+          explicit_method=true
+          ((index += 1))
           ;;
+        --method=*) method=${arg#*=}; explicit_method=true ;;
+        -X?*) method=${arg#-X}; explicit_method=true ;;
+        --field|-f|--raw-field|-F|--input)
+          request_data=true
+          (($# >= 2)) || { echo "gh-retry.sh requires a value after $arg" >&2; exit 2; }
+          ((index += 1))
+          ;;
+        --field=*|--raw-field=*|--input=*|-f?*|-F?*) request_data=true ;;
+        *) ;;
       esac
     done
     method=${method^^}
-    [[ $method == GET ]] || {
+    [[ $method == GET && ( $explicit_method == true || $request_data == false ) ]] || {
       echo "gh-retry.sh only accepts idempotent GET requests" >&2
       exit 2
     }
     ;;
-  "release view") ;;
+  "release view"|"run view") ;;
   *)
     echo "gh-retry.sh only accepts GitHub read commands" >&2
     exit 2
