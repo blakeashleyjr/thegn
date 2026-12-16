@@ -196,7 +196,14 @@ bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 caches. No directory is bound from the allowlist (`~/.config/git` and
 `~/.config/zsh` hold `credentials` and `.zsh_history`). Each entry is
 resolved through symlinks and bound from its real target, which must be a
-regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
+regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`. Host git
+configuration (`~/.gitconfig`, `~/.config/git/config`) is not on the
+allowlist because it can name credential helpers. The default
+`[sandbox] mounts` entry `~/.gitconfig:ro` can still expose `~/.gitconfig`
+when the source exists on the host and the mount passes the sealed deny
+checks; remove it from `mounts` to withhold it. Because git configuration can
+contain credential-bearing values, this default exposure merits a policy
+follow-up.
 
 The default `~/.gitconfig:ro` mount (and `~/.config/git/config`) is dropped
 under sealed profiles because Git configuration can enable credential helpers

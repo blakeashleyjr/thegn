@@ -20,7 +20,7 @@
 //! [`SandboxPhase::PullProgress`] events, so the loading screen can draw a
 //! live byte bar for the one legitimately slow phase.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::progress::{self, SandboxPhase};
 use crate::pull_progress::PullParser;
@@ -130,7 +130,10 @@ fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful:
     use std::process::Stdio;
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new(&argv[0]);
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    let mut command = std::process::Command::new(program);
     command
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -183,6 +186,7 @@ fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful:
         }
         matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
     };
+    let mut exited_at = None;
     let ok = loop {
         let pipes_closed = drain(&mut parser);
         match child.try_wait() {
@@ -190,9 +194,17 @@ fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful:
                 if pipes_closed {
                     break status.success();
                 }
-                if Instant::now() >= deadline {
-                    cancel_pull(&mut child, rootful);
+                let now = Instant::now();
+                if now >= deadline {
+                    cancel_exited_pull(&child, rootful);
                     break false;
+                }
+                // The leader is done; a helper still holding the pipes must
+                // not stall the launch until the pull deadline.
+                let exited = *exited_at.get_or_insert(now);
+                if now.duration_since(exited) >= READER_GRACE {
+                    cancel_exited_pull(&child, rootful);
+                    break status.success();
                 }
             }
             Ok(None) if Instant::now() >= deadline => {
@@ -237,9 +249,31 @@ fn cancel_pull(child: &mut std::process::Child, rootful: bool) {
     }
 }
 
+/// How long pipes may stay open after the pull leader exits before the rest of
+/// its process group is terminated.
+const READER_GRACE: Duration = Duration::from_millis(500);
+
+/// Terminate what is left of an exited pull's process group. The leader is
+/// already reaped, so its pid may be reused: never signal it directly. A
+/// rootful pull's sudo monitor has already cleaned up the privileged command
+/// by the time its front end exits.
+fn cancel_exited_pull(child: &std::process::Child, rootful: bool) {
+    #[cfg(unix)]
+    if !rootful {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL); // best-effort: the group may already be empty
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child, rootful);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn docker_probes_with_inspect_podman_with_exists() {
@@ -284,6 +318,75 @@ mod tests {
         assert!(!skip_local_probe(false, true));
         // Remote, transport-wrapped (ssh placement, no oci_host) → skip.
         assert!(skip_local_probe(false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_timeout_is_not_held_open_by_a_grandchild() {
+        // The child spawns a descendant that inherits stdout/stderr and
+        // outlives it (rootful podman under `sudo -n`). The deadline must
+        // still return promptly instead of joining readers that wait for the
+        // descendant to close the pipes, and the descendant must be killed.
+        let td = tempfile::tempdir().unwrap();
+        let marker_dir = td.path().join("shell's path");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let started_marker = marker_dir.join("started marker");
+        let marker = marker_dir.join("survived");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "(touch \"$1\"; sleep 2; touch \"$2\") & sleep 10".to_string(),
+            "sh".to_string(),
+            started_marker.to_string_lossy().into_owned(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let started = Instant::now();
+        assert!(!pull_streaming(&argv, Duration::from_millis(300)));
+        assert!(
+            started_marker.exists(),
+            "descendant did not start and inherit the pipes"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "timeout held open by a grandchild for {elapsed:?}"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "grandchild survived the deadline kill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_streaming_cleans_up_descendant_after_leader_exits() {
+        // Wait until the descendant has started with inherited stdout/stderr,
+        // then let the leader exit successfully while the descendant holds the
+        // pipes open. Cleanup must still terminate it and return within bounds.
+        let td = tempfile::tempdir().unwrap();
+        let marker_dir = td.path().join("shell's path");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let started_marker = marker_dir.join("started marker");
+        let survived_marker = marker_dir.join("survived");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "(touch \"$1\"; sleep 2; touch \"$2\") & while [ ! -e \"$1\" ]; do sleep 0.01; done; exit 0".to_string(),
+            "sh".to_string(),
+            started_marker.to_string_lossy().into_owned(),
+            survived_marker.to_string_lossy().into_owned(),
+        ];
+        let started = Instant::now();
+        assert!(pull_streaming(&argv, Duration::from_secs(5)));
+        assert!(
+            started_marker.exists(),
+            "descendant did not start and inherit the pipes"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "cleanup took {elapsed:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !survived_marker.exists(),
+            "descendant survived leader-exit cleanup"
+        );
     }
 
     #[test]
