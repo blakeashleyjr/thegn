@@ -1415,6 +1415,24 @@ pub struct MergeQueueRow {
 }
 
 impl MergeQueueRow {
+    /// The typed headless capability reason encoded in this row's hold detail, if any.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        self.error_detail
+            .as_deref()
+            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail)
+    }
+
+    /// The human-readable portion of a typed headless hold detail, if any.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.error_detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            detail
+                .lines()
+                .filter(|line| !line.starts_with("[thegn-headless-hold:v1:"))
+                .next()
+        })
+    }
+
     /// The identity-drift reason encoded in this row's hold detail, if any.
     pub fn identity_drift(&self) -> Option<&str> {
         self.error_detail
@@ -1430,7 +1448,7 @@ impl serde::Serialize for MergeQueueRow {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut state = serializer.serialize_struct("MergeQueueRow", 15)?;
+        let mut state = serializer.serialize_struct("MergeQueueRow", 16)?;
         state.serialize_field("worktree", &self.worktree)?;
         state.serialize_field("branch", &self.branch)?;
         state.serialize_field("target_branch", &self.target_branch)?;
@@ -1454,6 +1472,7 @@ impl serde::Serialize for MergeQueueRow {
             crate::merge_sweep::CleanupHold::from_detail(self.error_detail.as_deref())
                 .map(crate::merge_sweep::CleanupHold::id);
         state.serialize_field("cleanup_hold", &cleanup_hold)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
         state.end()
     }
 }

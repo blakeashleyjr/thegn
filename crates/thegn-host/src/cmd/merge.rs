@@ -819,7 +819,10 @@ fn terminal_row_text(text: &str) -> String {
 /// raw (an ESC in either could rewrite the operator's screen).
 fn list_line(listed_row: &ListedRow<'_>, now_ms: i64, now_s: i64) -> String {
     let r = listed_row.row;
-    let detail_text = if let Some(paths) = r.conflict_paths.as_deref() {
+    let detail_text = if let Some(code) = r.headless_hold_code() {
+        r.headless_hold_reason()
+            .map(|reason| format!("{} — {reason}", code.as_str()))
+    } else if let Some(paths) = r.conflict_paths.as_deref() {
         Some(paths.to_string())
     } else {
         r.error_detail.as_deref().map(|detail| {
@@ -2443,6 +2446,25 @@ mod list_claim_tests {
         let value = serde_json::to_value(listed).unwrap();
         assert_eq!(value["identity_drift"]["reason"], "r");
         assert_eq!(value["claim"]["phase"], "claimed_no_child");
+    }
+
+    #[test]
+    fn listed_row_json_carries_headless_hold_code() {
+        let mut fixture_row = row();
+        fixture_row.error_detail = Some(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail("headless agent handoff is unsupported; held"),
+        );
+        let listed = ListedRow {
+            row: &fixture_row,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+
+        let value = serde_json::to_value(listed).unwrap();
+        assert_eq!(value["headless_hold_code"], "unsupported_headless_platform");
+        assert!(value["error_detail"].as_str().unwrap().contains("held"));
     }
 
     #[test]

@@ -1516,6 +1516,22 @@ fn drive_queue_with(
 
             // A land failure. Dispatch the agent to fix it, if we still can.
             if use_agent && agent_runs < cfg.agent_max_attempts {
+                if let Some(reason) = crate::agent_run::headless_unsupported() {
+                    let code =
+                        thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform;
+                    let detail = code.hold_detail(&reason);
+                    let fields = set(db, MqStatus::AgentBlocked, None, Some(&detail));
+                    stop_on_write_error!('attempt);
+                    progress(&DriveStep {
+                        fields: &fields,
+                        worktree: &item.worktree,
+                        branch: &item.branch,
+                        status: MqStatus::AgentBlocked.as_str(),
+                        detail: &reason,
+                    });
+                    out.agent_blocked.push(item.branch.clone());
+                    break;
+                }
                 // A cancel that arrived while the fold or gate ran must not
                 // start a fixing agent: hold the row without spending an
                 // attempt; the top of the item loop then stops the drain.
@@ -2898,26 +2914,63 @@ mod tests {
 
         #[test]
         fn unsupported_platform_holds_before_merge_agent_attempt_or_spawn() {
-            let (_fixture, root, feat_wt) = conflicting_repo("unsupported-agent");
-            let sentinel = root.join("unsupported-agent-was-run");
-            let db = Db::open_memory().unwrap();
-            let queued = item(&db, &feat_wt);
-            let unsupported = crate::agent_run::force_headless_unsupported();
-            let outcome = drive_queue(
-                &cfg(&format!("touch {} && {FIXER}", sentinel.display()), 2),
-                &Config::default(),
-                &root,
-                &db,
-                vec![queued],
-                |_| {},
-            );
-            drop(unsupported);
+            let code =
+                thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform;
+            for task_kind in ["merge conflict", "gate failure"] {
+                let (_fixture, root, feat_wt) = if task_kind == "merge conflict" {
+                    conflicting_repo("unsupported-agent-conflict")
+                } else {
+                    clean_repo("unsupported-agent-gate")
+                };
+                let sentinel = root.join("unsupported-agent-was-run");
+                let db = Db::open_memory().unwrap();
+                let queued = item(&db, &feat_wt);
+                let mut queue_cfg = cfg(&format!("touch {} && {FIXER}", sentinel.display()), 2);
+                if task_kind == "gate failure" {
+                    queue_cfg.gate_command = "false".into();
+                }
+                let unsupported = crate::agent_run::force_headless_unsupported();
+                let outcome = drive_queue(
+                    &queue_cfg,
+                    &Config::default(),
+                    &root,
+                    &db,
+                    vec![queued],
+                    |_| {},
+                );
+                drop(unsupported);
 
-            assert_eq!(outcome.agent_blocked, ["feat"]);
-            assert!(!sentinel.exists());
-            let row = db.list_merge_queue().unwrap().remove(0);
-            assert_eq!(row.agent_attempts, 0);
-            assert!(row.error_detail.unwrap().contains("THE-235"));
+                assert_eq!(outcome.agent_blocked, ["feat"], "{task_kind}");
+                if task_kind == "gate failure" {
+                    assert!(
+                        outcome
+                            .gate_verdicts
+                            .iter()
+                            .any(|verdict| verdict.verdict == "failed"),
+                        "the gate-failure case must reach the fixer handoff"
+                    );
+                }
+                assert!(!sentinel.exists(), "{task_kind} runner was invoked");
+                let row = db.list_merge_queue().unwrap().remove(0);
+                assert_eq!(row.status, MqStatus::AgentBlocked.as_str(), "{task_kind}");
+                assert_eq!(row.agent_attempts, 0, "{task_kind}");
+                assert!(
+                    row.headless_hold_reason()
+                        .is_some_and(|reason| reason.contains("THE-235")),
+                    "{task_kind} keeps a human-readable reason"
+                );
+                assert_eq!(
+                    row.headless_hold_code(),
+                    Some(code),
+                    "{task_kind} persisted typed hold"
+                );
+                let read_model = serde_json::to_value(&row).unwrap();
+                assert_eq!(
+                    read_model["headless_hold_code"],
+                    "unsupported_headless_platform",
+                    "{task_kind} read model exposes the typed hold"
+                );
+            }
         }
 
         #[test]

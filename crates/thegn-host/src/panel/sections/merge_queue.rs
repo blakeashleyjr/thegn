@@ -153,7 +153,13 @@ fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
         {
             crate::merge_sweep::safe_display(&headline)
         } else if status == MqStatus::AgentBlocked {
-            format!("environment/policy blocked — {reason}")
+            match r.headless_hold_code() {
+                Some(code) => format!(
+                    "environment/policy blocked [{}] — {reason}",
+                    code.as_str()
+                ),
+                None => format!("environment/policy blocked — {reason}"),
+            }
         } else {
             reason.to_string()
         }
@@ -278,6 +284,9 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
         // The whole recorded detail (gate log tail), line by line, wrapped —
         // the Normal row shows only the first line.
         for line in err.lines() {
+            if line.starts_with("[thegn-headless-hold:v1:") {
+                continue;
+            }
             if line.is_empty() {
                 detail.push(Vec::new());
             } else {
