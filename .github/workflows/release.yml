@@ -374,16 +374,31 @@ jobs:
       - name: Install GNU timeout for the native macOS smoke
         if: matrix.target == 'aarch64-apple-darwin'
         run: brew install coreutils
-      # nobody cannot read the runner workspace's parent directories, so macOS
-      # getcwd fails there; absolute paths keep the harness from needing it.
-      - name: Run native macOS first-run smoke
+      # The smokes run as nobody, which cannot traverse /Users/runner, so neither
+      # absolute workspace paths nor getcwd work from the checkout. Copy the
+      # harness and the binary into a world-readable staging directory first.
+      - name: Stage the macOS first-run smoke for nobody
         if: matrix.target == 'aarch64-apple-darwin'
         env:
           TARGET: ${{ matrix.target }}
-        run: sudo -u nobody -- bash "$GITHUB_WORKSPACE/scripts/first-run-smoke.sh" "$GITHUB_WORKSPACE/target/$TARGET/release/thegn"
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d /tmp/tg-smoke-stage-XXXXXX)"
+          mkdir -p "$stage/scripts" "$stage/test/lib"
+          cp scripts/first-run-smoke.sh "$stage/scripts/"
+          cp test/first-run-smoke-test.sh "$stage/test/"
+          cp test/lib/pty.sh "$stage/test/lib/"
+          cp "target/$TARGET/release/thegn" "$stage/thegn"
+          chmod -R a+rX "$stage"
+          echo "SMOKE_STAGE=$stage" >> "$GITHUB_ENV"
+      - name: Run native macOS first-run smoke
+        if: matrix.target == 'aarch64-apple-darwin'
+        working-directory: /tmp
+        run: sudo -u nobody -- bash "$SMOKE_STAGE/scripts/first-run-smoke.sh" "$SMOKE_STAGE/thegn"
       - name: Check first-run smoke harness regressions on macOS
         if: matrix.target == 'aarch64-apple-darwin'
-        run: sudo -u nobody -- bash "$GITHUB_WORKSPACE/test/first-run-smoke-test.sh"
+        working-directory: /tmp
+        run: sudo -u nobody -- bash "$SMOKE_STAGE/test/first-run-smoke-test.sh"
       - name: Stage archive and verified checksum
         env:
           TAG: ${{ needs.admit.outputs.tag }}
