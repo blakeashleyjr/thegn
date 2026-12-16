@@ -12,9 +12,12 @@ worktrees.
 ### Requirement: Cancellable bridge reads acknowledge remote cleanup
 
 The bridge SHALL provide an opt-in cancellable read request scoped to its RPC
-request ID. The remote agent SHALL own and terminate the command's process
-group on cancellation, timeout, or output exhaustion, and SHALL send the final
-typed outcome only after bounded process cleanup and output relay settlement.
+request ID. The remote agent SHALL own and terminate the command's complete
+process tree on cancellation, timeout, output exhaustion, and connection loss,
+including descendants that leave the initial process group. It SHALL send the
+final typed outcome only after bounded leader reaping, descendant cleanup, and
+output relay settlement. A platform that cannot prove that cleanup SHALL report
+the operation unavailable.
 A client whose transport closes before that response MUST report an error,
 never successful cleanup. Older agents SHALL report this operation unavailable
 while continuing to serve existing bridge methods.
@@ -34,6 +37,12 @@ while continuing to serve existing bridge methods.
 
 - **WHEN** the connection closes before cleanup acknowledgement arrives
 - **THEN** the caller receives a transport error and no successful outcome
+
+#### Scenario: A descendant leaves the initial process group
+
+- **WHEN** a cancellable read starts a descendant that changes process group
+- **THEN** the remote agent terminates and reaps the descendant before its final
+  outcome, or reports the operation unavailable
 
 ### Requirement: Bounded Git reads use shared capture budgets
 
