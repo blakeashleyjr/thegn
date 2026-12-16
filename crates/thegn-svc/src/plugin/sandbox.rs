@@ -302,6 +302,24 @@ fn protected_entry_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolve the existing part of a path and append any missing components.
+/// This keeps configured masked paths comparable when a socket is created
+/// after the sandbox starts, while resolving aliases in existing parents.
+fn existing_parent_path(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Some(mut resolved) = existing(ancestor) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        missing.push(ancestor.file_name()?.to_os_string());
+        ancestor = ancestor.parent()?;
+    }
+}
+
 fn existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths
         .iter()
@@ -356,6 +374,11 @@ pub fn mount_plan(
     };
     let control = existing_dirs(&host.control);
     let private = existing_dirs(&host.private);
+    let masked_files: Vec<PathBuf> = host
+        .masked_files
+        .iter()
+        .filter_map(|p| existing_parent_path(p))
+        .collect();
     let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
     tmpfs_roots.extend(control.iter().chain(&private).cloned());
@@ -365,13 +388,17 @@ pub fn mount_plan(
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
-        let hidden = control.iter().find(|c| path.starts_with(c)).or_else(|| {
-            control
-                .iter()
-                .chain(&private)
-                .chain(std::iter::once(&home))
-                .find(|c| c.starts_with(&path))
-        });
+        let hidden = control
+            .iter()
+            .find(|c| path.starts_with(c))
+            .or_else(|| {
+                control
+                    .iter()
+                    .chain(&private)
+                    .chain(std::iter::once(&home))
+                    .find(|c| c.starts_with(&path))
+            })
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -417,7 +444,8 @@ pub fn mount_plan(
         let hidden = protected
             .iter()
             .find(|c| overlaps(&path, c) || overlaps(&grant.path, c))
-            .or_else(|| home.starts_with(&path).then_some(&home));
+            .or_else(|| home.starts_with(&path).then_some(&home))
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "capability fs: path {} would expose {}, which the plugin sandbox always hides",
