@@ -1,5 +1,5 @@
-feat(bridge): add cancellable remote read acknowledgements
+fixup(bridge): restore batch deadlines and request teardown
 
-Add an opt-in request-scoped bridge read with cancellation, bounded cleanup,
-and typed outcomes while retaining the legacy exec methods.
+Restore the absolute exec.batch deadline contract, repair stale legacy calls,
+and keep cancellable request ownership through its terminal response and bounded EOF teardown.
 Refs: THE-390-S1-S2

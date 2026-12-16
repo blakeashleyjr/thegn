@@ -45,7 +45,9 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Upper bound accepted by the opt-in cancellable read protocol.
 const MAX_CANCELLABLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Worst-case JSON escaping expands captured control bytes sixfold. Five
-/// commands × two streams × the capture limit stays below the 64 MiB frame cap.
+/// commands × two streams × the capture limit stays just below the 64 MiB frame
+/// cap before the extra base64 stdout copy, so retain the response logic that
+/// sheds display stdout when a complete batch exceeds the frame budget.
 const MAX_BATCH_CMDS: usize = 5;
 /// Per-command limits keep OS argument/environment blocks comfortably below ARG_MAX.
 const MAX_ARGV_ITEMS: usize = 256;
@@ -373,9 +375,7 @@ pub enum CancellableExecOutcome {
     Canceled,
     Unavailable,
 }
-/// A cloneable local cancellation signal for one [`BridgeClient::exec_read_cancellable`]
-/// request. The bridge request ID is bound by the executing call, so this token
-/// cannot cancel another request. A handle can be bound to only one request.
+/// Internal state shared by a request-bound cancellation handle.
 #[derive(Debug, Default)]
 struct BridgeCancelState {
     request_id: AtomicU64,
@@ -386,7 +386,8 @@ struct BridgeCancelState {
 pub struct BridgeCancelHandle(Arc<BridgeCancelState>);
 
 impl BridgeCancelHandle {
-    /// Request cancellation of the associated bridge read.
+    /// Request cancellation of the associated bridge read. The handle is bound
+    /// to one live request and cannot cancel another request.
     pub fn cancel(&self) {
         self.0.canceled.store(true, Ordering::Release);
     }
@@ -1979,10 +1980,19 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                 "exec.read.cancellable" => {
                     let req_id = req.id;
                     let request_cancel = Arc::new(AtomicBool::new(false));
-                    cancellable
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(req_id, request_cancel.clone());
+                    {
+                        let mut requests = cancellable
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if requests.contains_key(&req_id) {
+                            write_frame(
+                                &writer,
+                                &resp_err(req_id, "duplicate in-flight request id".into()),
+                            );
+                            continue;
+                        }
+                        requests.insert(req_id, request_cancel.clone());
+                    }
                     let (w, registry) = (writer.clone(), cancellable.clone());
                     let expiry_writer = w.clone();
                     let cancel_writer = w.clone();
@@ -1993,17 +2003,13 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                         request_cancel,
                         move || {
                             let resp = cancellable_exec_response(&req, &work_cancel);
+                            write_frame(&w, &resp);
                             registry
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .remove(&req_id);
-                            write_frame(&w, &resp);
                         },
                         move || {
-                            expiry_registry
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .remove(&req_id);
                             write_frame(
                                 &expiry_writer,
                                 &resp_err(
@@ -2011,16 +2017,20 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                                     "bridge busy: queued past admission deadline".into(),
                                 ),
                             );
-                        },
-                        move || {
-                            cancel_registry
+                            expiry_registry
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .remove(&req_id);
+                        },
+                        move || {
                             write_frame(
                                 &cancel_writer,
                                 &resp_ok(req_id, serde_json::json!({"state": "canceled"})),
                             );
+                            cancel_registry
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&req_id);
                         },
                     );
                     match result {
@@ -2111,6 +2121,15 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
         .values()
     {
         request_cancel.store(true, Ordering::Release);
+    }
+    let teardown_deadline = Instant::now() + TEARDOWN_BOUND;
+    while !cancellable
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+        && Instant::now() < teardown_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
     }
     git_owners
         .lock()
@@ -2517,7 +2536,17 @@ fn cancellable_exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Respons
     }
 }
 
-fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
+fn batch_deadline(req: &Request) -> Instant {
+    let requested = serde_json::from_value::<BatchParams>(req.params.clone())
+        .ok()
+        .and_then(|params| params.deadline_ms)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_BATCH_DEADLINE)
+        .min(MAX_BATCH_DEADLINE);
+    Instant::now() + requested
+}
+
+fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Instant) -> Response {
     let p: BatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
         Err(e) => return resp_err(req.id, format!("bad exec.batch params: {e}")),
@@ -2891,6 +2920,18 @@ fn exec_deadline() -> Duration {
 fn do_exec(p: &ExecParams, cancel: &Arc<AtomicBool>) -> Result<ExecResult> {
     let deadline = env_timeout("THEGN_BRIDGE_EXEC_DEADLINE_SECS", 90);
     do_exec_with_timeout(p, cancel, deadline, false)
+}
+
+fn do_exec_until(
+    p: &ExecParams,
+    cancel: &Arc<AtomicBool>,
+    deadline_at: Instant,
+) -> Result<ExecResult> {
+    let remaining = deadline_at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("bridge exec deadline elapsed before launch");
+    }
+    do_exec_with_timeout(p, cancel, remaining, false)
 }
 
 fn do_exec_with_timeout(
@@ -5492,7 +5533,6 @@ mod tests {
                 env: vec![],
             },
             &Arc::new(AtomicBool::new(false)),
-            false,
         )
         .unwrap();
 
@@ -5516,7 +5556,6 @@ mod tests {
                 env: vec![],
             },
             &Arc::new(AtomicBool::new(false)),
-            false,
         )
         .unwrap();
 
@@ -5543,7 +5582,6 @@ mod tests {
                 env: vec![],
             },
             &Arc::new(AtomicBool::new(false)),
-            false,
         )
         .unwrap();
 
