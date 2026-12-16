@@ -397,25 +397,20 @@ pub(crate) fn git_stdout_bounded(
     if max_bytes == 0 {
         return Err("git identity probe has an invalid output bound".into());
     }
-    let mut command = git_cmd(dir);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let caller = std::panic::Location::caller();
     let deadline = git_stdout_deadline(args);
     let lane = if args == WORKTREE_LIST_Z {
         worktree_list_capture_lane()
     } else {
         identity_lane()
     };
-    let result = bounded_stdout(command, max_bytes, deadline, lane);
-    if !result
-        .as_ref()
-        .is_err_and(|error| error.starts_with("git identity capture capacity is held"))
-    {
-        crate::git_spawn_stats::record(args);
-    }
-    result
+    // The command is built (and counted by `git_cmd_inner`) only after the
+    // capture lane admits it, so a capacity refusal records no spawn.
+    bounded_stdout(max_bytes, deadline, lane, || {
+        let mut command = git_cmd_with_args_at(dir, args, caller);
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command
+    })
 }
 
 fn git_stdout_deadline(args: &[&str]) -> Duration {
@@ -562,22 +557,22 @@ impl Drop for IdentityCaptureBudget {
 
 /// Hard wall-clock bound of one identity probe.
 fn bounded_stdout(
-    command: Command,
     max_bytes: usize,
     deadline: Duration,
     lane: &'static IdentityCaptureLane,
+    build: impl FnOnce() -> Command,
 ) -> Result<Vec<u8>, String> {
-    bounded_stdout_with(command, max_bytes, deadline, lane)
+    bounded_stdout_with(max_bytes, deadline, lane, build)
 }
 
 fn bounded_stdout_with(
-    mut command: Command,
     max_bytes: usize,
     deadline: Duration,
     lane: &'static IdentityCaptureLane,
+    build: impl FnOnce() -> Command,
 ) -> Result<Vec<u8>, String> {
     let budget = lane.acquire(IDENTITY_CAPTURE_WAIT)?;
-    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    let mut command = build();
     let limits = thegn_proc::Limits {
         stdout: thegn_proc::Stream::HeadOrFail { cap: max_bytes },
         stderr: thegn_proc::Stream::Null,
@@ -1391,7 +1386,54 @@ fn resolve_git_program(path: &std::ffi::OsStr) -> std::ffi::OsString {
 /// hook, git exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE — often as paths
 /// RELATIVE to the outer repo — which would mis-target these explicit `-C`
 /// invocations (`git worktree add` dies with "index file open failed").
+#[track_caller]
 pub fn git_cmd(dir: &Path) -> Command {
+    git_cmd_inner(dir, &[], std::panic::Location::caller())
+}
+
+/// Build a Git command with its argv already available to spawn telemetry.
+/// Used by bounded launch paths that know the arguments before the command is
+/// constructed, so the stats table can retain the subcommand label.
+#[track_caller]
+pub(crate) fn git_cmd_with_args(dir: &Path, args: &[&str]) -> Command {
+    git_cmd_with_args_at(dir, args, std::panic::Location::caller())
+}
+
+/// Build a command with labels for its argv while preserving non-UTF-8 bytes
+/// in the actual arguments.
+#[track_caller]
+pub(crate) fn git_cmd_with_os_args<S: AsRef<std::ffi::OsStr>>(
+    dir: &Path,
+    labels: &[&str],
+    prefix: &[&str],
+    args: &[S],
+) -> Command {
+    let mut command = git_cmd_inner(dir, labels, std::panic::Location::caller());
+    command.args(prefix).args(args);
+    command
+}
+
+#[track_caller]
+fn git_cmd_with_args_at(
+    dir: &Path,
+    args: &[&str],
+    caller: &'static std::panic::Location<'static>,
+) -> Command {
+    let mut command = git_cmd_inner(dir, args, caller);
+    command.args(args);
+    command
+}
+
+fn git_cmd_inner(
+    dir: &Path,
+    args: &[&str],
+    caller: &'static std::panic::Location<'static>,
+) -> Command {
+    // This is the shared entry point for host-side commands that use the
+    // standard `Command` API directly (`output`, `status`, or `spawn`). Count
+    // here so those paths share the same budget as the bounded Git runners.
+    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    crate::git_spawn_stats::record_at(args, caller);
     let mut c = Command::new(git_program());
     c.arg("-C").arg(dir);
     // THE-225: host-side Git never runs a repository-configured fsmonitor
@@ -2350,7 +2392,11 @@ pub fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 
 static GIT_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Number of git subprocess invocations made through core's Git helpers.
+/// Number of Git launches requested through core's shared command entry point.
+///
+/// `git_cmd` returns `std::process::Command`, so this includes commands built
+/// through that entry point before the standard library is asked to launch
+/// them. Direct bounded runners are counted at their own launch seam.
 pub fn core_git_spawn_count() -> u64 {
     GIT_SPAWNS.load(Ordering::Relaxed)
 }
@@ -3353,24 +3399,14 @@ mod tests {
         let mut idle = Command::new("/bin/sh");
         idle.args(["-c", "exit 0"]);
         assert!(
-            bounded_stdout_with(
-                idle,
-                32,
-                crate::git_run::IDENTITY_DEADLINE,
-                test_lane(4),
-            )
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || idle)
                 .unwrap()
                 .is_empty()
         );
 
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "head -c 128 /dev/zero"]);
-        let error = bounded_stdout_with(
-            oversized,
-            32,
-            crate::git_run::IDENTITY_DEADLINE,
-            test_lane(4),
-        )
+        let error = bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || oversized)
         .unwrap_err();
         assert!(error.contains("exceeded its bound"));
     }
@@ -3382,12 +3418,7 @@ mod tests {
         let mut listing = Command::new("/bin/sh");
         listing.args(["-c", "sleep 2.2; printf listed"]);
         assert_eq!(
-            bounded_stdout_with(
-                listing,
-                crate::git_run::LIST_STDOUT_CAP,
-                git_stdout_deadline(&WORKTREE_LIST_Z),
-                list_lane,
-            )
+            bounded_stdout_with(crate::git_run::LIST_STDOUT_CAP, git_stdout_deadline(&WORKTREE_LIST_Z), list_lane, || listing)
             .unwrap(),
             b"listed"
         );
@@ -3403,12 +3434,7 @@ mod tests {
     fn bounded_stdout_cleans_a_child_that_holds_stdout_after_exit() {
         let mut holding = Command::new("/bin/sh");
         holding.args(["-c", "(sleep 10) & exit 0"]);
-        let error = bounded_stdout_with(
-            holding,
-            32,
-            crate::git_run::IDENTITY_DEADLINE,
-            test_lane(4),
-        )
+        let error = bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || holding)
         .unwrap_err();
         assert!(error.contains("reader") || error.contains("time bound"));
     }
@@ -3664,7 +3690,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf ok"]);
         assert_eq!(
-            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).unwrap(),
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, lane, || command).unwrap(),
             b"ok"
         );
         assert!(lane.acquire(Duration::ZERO).is_ok());
@@ -3678,7 +3704,7 @@ mod tests {
         command.args(["-c", "sleep 30"]);
         let started = Instant::now();
         let error =
-            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).unwrap_err();
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, lane, || command).unwrap_err();
         assert!(error.contains("time bound"));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(lane.acquire(Duration::ZERO).is_ok());
@@ -3689,7 +3715,7 @@ mod tests {
         let lane = test_lane(1);
         let command = Command::new("thegn-no-such-binary-729c");
         assert!(
-            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).is_err()
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, lane, || command).is_err()
         );
         assert!(lane.acquire(Duration::ZERO).is_ok());
     }

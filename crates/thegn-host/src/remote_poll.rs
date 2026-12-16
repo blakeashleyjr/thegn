@@ -381,7 +381,10 @@ fn run_fetch_with_timeout(
         &args,
     );
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
-    thegn_core::util::note_core_git_spawn_at_site();
+    if loc.is_remote() {
+        thegn_core::util::note_core_git_spawn();
+        thegn_core::git_spawn_stats::record(&args);
+    }
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let (mut child, group) = crate::platform::spawn_grouped(&mut cmd).map_err(|e| e.to_string())?;

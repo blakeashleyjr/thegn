@@ -126,7 +126,6 @@ impl Source<'_> {
 )]
 fn show(root: &Path, rev: &str, name: &str) -> Result<String> {
     let spec = format!("{rev}:{name}");
-    thegn_core::util::note_core_git_spawn_at_site();
     let out = thegn_core::util::git_cmd(root)
         .args(["show", &spec])
         .output()

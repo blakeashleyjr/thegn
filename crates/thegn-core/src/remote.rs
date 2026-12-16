@@ -768,6 +768,7 @@ impl GitLoc {
     }
 
     /// A `Command` running `git -C <path> <args>` — locally, or over ssh.
+    #[track_caller]
     pub fn git_command(&self, args: &[&str]) -> Command {
         match self {
             GitLoc::Local(p) => {
@@ -777,9 +778,7 @@ impl GitLoc {
                 // GIT_DIR pointing at the shared `.git` would make a `-C
                 // <worktree>` reinit/config op write a stray `core.worktree`
                 // into the shared config. See [`util::GIT_ENV_VARS`].
-                let mut c = util::git_cmd(p);
-                c.args(args);
-                c
+                util::git_cmd_with_args(p, args)
             }
             GitLoc::Remote { ssh, path } => self.ssh_command(ssh, {
                 let mut git = vec!["git".to_string(), "-C".into(), path.clone()];
@@ -908,14 +907,14 @@ impl GitLoc {
     /// variables. Locally they go on the `Command`; remotely they become an
     /// `env K=V … git …` prefix inside the ssh shell string (values
     /// sh-quoted), since ssh does not forward arbitrary client env.
+    #[track_caller]
     pub fn git_command_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Command {
         match self {
             GitLoc::Local(p) => {
                 // Scrub the parent's repo-targeting env first (see
                 // [`git_command`]); the caller's explicit `envs` are applied
                 // after, so an intentional GIT_* override still takes effect.
-                let mut c = util::git_cmd(p);
-                c.args(args);
+                let mut c = util::git_cmd_with_args(p, args);
                 for (k, v) in envs {
                     c.env(k, v);
                 }
@@ -1360,8 +1359,10 @@ impl GitLoc {
         policy: &crate::git_run::GitPolicy,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::git_run::GitOutcome {
-        crate::util::note_core_git_spawn();
-        crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        if self.is_remote() {
+            crate::util::note_core_git_spawn();
+            crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        }
         crate::git_run::run_command(&mut self.git_command_env(envs, args), policy, cancel)
     }
 
@@ -1374,8 +1375,10 @@ impl GitLoc {
         policy: &crate::git_run::GitPolicy,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::git_run::GitOutcome {
-        crate::util::note_core_git_spawn();
-        crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        if self.is_remote() {
+            crate::util::note_core_git_spawn();
+            crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        }
         crate::git_run::run_command_confirmed(&mut self.git_command_env(envs, args), policy, cancel)
     }
 
@@ -1387,8 +1390,10 @@ impl GitLoc {
         policy: &crate::git_run::GitPolicy,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::git_run::GitOutcome {
-        crate::util::note_core_git_spawn();
-        crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        if self.is_remote() {
+            crate::util::note_core_git_spawn();
+            crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+        }
         crate::git_run::run_command(&mut self.git_command(args), policy, cancel)
     }
 
