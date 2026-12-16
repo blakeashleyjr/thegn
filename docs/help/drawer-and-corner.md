@@ -88,8 +88,9 @@ dismiss.
 `Ctrl-Alt-1..9` launches or focuses `[[pins]]` daemon programs from your
 config — long-running tools that live in the top strip and survive tab
 switches. Their tabbar chips show `●` while running, `○` when stopped, and `✖`
-when the latest instance failed; a failed respawn also shows `✖`. See the
-[[config-reference]] `[[pins]]` section.
+when the latest instance failed; a failed respawn also shows `✖`. When a pin
+launch or respawn fails, the status line names the pin and shows the spawn
+error. See the [[config-reference]] `[[pins]]` section.
 
 `Ctrl-Alt-<digit>` has no legacy terminal encoding, so it only arrives on a
 terminal that reports modified keys; `thegn doctor` says whether yours does,

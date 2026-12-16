@@ -289,7 +289,10 @@ pub(crate) fn board(
                 {
                     Edge::Inbound
                 }
-                (Some(_), Some(&pc)) if pc == ci && r.depth > 0 => Edge::Child {
+                (Some(parent), Some(&pc))
+                    if pc == ci
+                        && r.depth > 0
+                        && !(hide_finished && parent.status.is_terminal()) => Edge::Child {
                     last: last_child.get(&p) == Some(&r.id),
                 },
                 _ => Edge::None,
@@ -624,14 +627,15 @@ mod tests {
     }
 
     #[test]
-    fn hidden_terminal_parent_keeps_child_edge_without_visible_outbound_row() {
-        let stages = [stage("b", None), stage("a", Some("b"))];
-        let mut parent = d(1, Some("a"), None, 10);
+    fn hidden_terminal_parent_does_not_leave_a_child_connector() {
+        let stages = [stage("code", None)];
+        let mut parent = d(1, Some("code"), None, 10);
         parent.status = AgentDispatchStatus::Done;
-        let rows = fold(&[parent, d(2, Some("b"), Some(1), 20)], &stages, 0);
+        let rows = fold(&[parent, d(2, Some("code"), Some(1), 20)], &stages, 0);
         let b = board(&rows, &config(&stages), 200, 0, true);
-        assert_eq!(b.columns[1].rows.len(), 0);
-        assert_eq!(b.columns[0].rows[0].edge, Edge::Inbound);
+        assert_eq!(b.columns[0].rows.len(), 1);
+        assert_eq!(b.columns[0].rows[0].row.id, 2);
+        assert_eq!(b.columns[0].rows[0].edge, Edge::None);
     }
 
     #[test]

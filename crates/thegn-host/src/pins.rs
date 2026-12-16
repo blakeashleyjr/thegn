@@ -504,7 +504,7 @@ pub(crate) fn spawn_pin(
     supervisor: &mut PinSupervisor,
     active_dir: Option<std::path::PathBuf>,
     center: Rect,
-) -> Option<u32> {
+) -> anyhow::Result<u32> {
     let argv = PinSupervisor::argv(pin);
     let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
     let cwd = pin_cwd(pin, active_dir);
@@ -512,9 +512,9 @@ pub(crate) fn spawn_pin(
     match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, center) {
         Ok(id) => {
             supervisor.attach(pin, id);
-            Some(id)
+            Ok(id)
         }
-        Err(_) => None,
+        Err(error) => Err(error),
     }
 }
 
@@ -977,6 +977,37 @@ mod tests {
         assert_eq!(sup.on_exit(1, false), RestartDecision::Respawn);
         // The caller's spawn failed, so no `reattach` followed.
         assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Failed.glyph());
+    }
+
+    #[test]
+    fn spawn_pin_preserves_the_spawn_error_and_does_not_register_a_pane() {
+        let mut pin = pin("missing-cwd", PinLocation::Strip);
+        let missing = std::env::temp_dir()
+            .join(format!("thegn-missing-pin-cwd-{}", std::process::id()));
+        pin.cwd = Some(missing.to_string_lossy().into_owned());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let mut supervisor = PinSupervisor::new(true, 0.2);
+
+        let error = spawn_pin(
+            &pin,
+            &mut panes,
+            &mut supervisor,
+            None,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .expect_err("a missing cwd must fail to spawn");
+
+        assert!(
+            error.chain().count() > 1,
+            "the spawn context must retain its underlying cause: {error:#}"
+        );
+        assert!(supervisor.instances().is_empty());
     }
 
     #[test]

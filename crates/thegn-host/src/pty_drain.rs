@@ -46,6 +46,10 @@ use crate::run::{
     update_crash_count,
 };
 
+fn pin_respawn_failure_status(name: &str, error: &anyhow::Error) -> String {
+    format!("Pin '{name}' failed to respawn: {error:#}")
+}
+
 /// A pane that exits within this of being spawned is a "fast crash" —
 /// bwrap/sandbox failures write their error to the PTY before dying, so
 /// output-based detection would mis-classify them as normal exits.
@@ -1313,16 +1317,26 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .into_iter()
                     .collect();
                 let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) = ctx
+                match ctx
                     .panes
                     .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
                 {
-                    ctx.supervisor.reattach(&name, fresh);
-                    *ctx.corner = Some(fresh);
-                    *ctx.corner_name = Some(name);
-                    // Corner panes parse on the loop (kitty relay feeds
-                    // text pieces at exact cursor positions).
-                    ctx.panes.enter_corner_role(fresh);
+                    Ok(fresh) => {
+                        ctx.supervisor.reattach(&name, fresh);
+                        *ctx.corner = Some(fresh);
+                        *ctx.corner_name = Some(name);
+                        // Corner panes parse on the loop (kitty relay feeds
+                        // text pieces at exact cursor positions).
+                        ctx.panes.enter_corner_role(fresh);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            pin = %name,
+                            error = %format!("{error:#}"),
+                            "pin respawn failed"
+                        );
+                        ctx.model.status = pin_respawn_failure_status(&name, &error);
+                    }
                 }
             }
         }
@@ -1352,11 +1366,19 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         .into_iter()
                         .collect();
                     let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) =
-                        ctx.panes
-                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
+                    match ctx
+                        .panes
+                        .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
                     {
-                        ctx.supervisor.reattach(&name, fresh);
+                        Ok(fresh) => ctx.supervisor.reattach(&name, fresh),
+                        Err(error) => {
+                            tracing::warn!(
+                                pin = %name,
+                                error = %format!("{error:#}"),
+                                "pin respawn failed"
+                            );
+                            ctx.model.status = pin_respawn_failure_status(&name, &error);
+                        }
                     }
                 }
             }
@@ -2135,6 +2157,15 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn pin_respawn_failure_status_names_the_pin_and_keeps_the_cause() {
+        let error = anyhow::anyhow!("working directory no longer exists");
+        assert_eq!(
+            pin_respawn_failure_status("watcher", &error),
+            "Pin 'watcher' failed to respawn: working directory no longer exists"
+        );
+    }
 
     #[test]
     fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {
