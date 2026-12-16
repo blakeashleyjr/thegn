@@ -22,7 +22,8 @@
 //! monitor adds no timer or wake source to the loop. The deep sampler thread
 //! exists only while the monitor is open and parks while paused or covered.
 //! Pausing freezes the *view* only: masthead history keeps filling underneath,
-//! so resuming shows a continuous timeline rather than a gap.
+//! so resuming shows a continuous timeline rather than a gap. After its first
+//! visible demand, the sampler parks across dismissal and resumes on reopen.
 
 use std::fmt::Write as _;
 use termwiz::input::{KeyCode, Modifiers};

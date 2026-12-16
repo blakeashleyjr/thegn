@@ -1578,6 +1578,13 @@
       ]
     },
     {
+      "issue": "THE-2822",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2822-s1-client-perf-caps"
+      ]
+    },
+    {
       "issue": "THE-2833",
       "project": "Agent & Workflow Platform",
       "changes": [
