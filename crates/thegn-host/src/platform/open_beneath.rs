@@ -329,7 +329,8 @@ impl DirBeneath {
             | libc::O_NOFOLLOW
             | libc::O_NOCTTY
             | libc::O_CLOEXEC;
-        openat_unix(&self.dir, name, flags, 0o666)
+        // Owner-only until `replace_atomically` copies the target's mode over.
+        openat_unix(&self.dir, name, flags, 0o600)
     }
 
     #[cfg(not(unix))]
@@ -493,6 +494,21 @@ mod tests {
             std::fs::read(root.join("sub.orig/a.txt")).unwrap(),
             b"BAR\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_is_private_and_never_reuses_an_existing_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = open_dir_beneath(root.path(), Path::new("")).unwrap();
+        let tmp = std::ffi::OsStr::new(".x.tmp");
+        drop(dir.create_new(tmp).unwrap());
+        let mode = crate::platform::archived_mode_bits(
+            &std::fs::metadata(root.path().join(".x.tmp")).unwrap(),
+        );
+        assert_eq!(mode.map(|m| m & 0o777), Some(0o600));
+        // An existing path (a planted file or symlink) is never opened.
+        assert!(dir.create_new(tmp).is_err());
     }
 
     #[cfg(unix)]

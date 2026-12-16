@@ -1,9 +1,9 @@
 //! The single guarded write path for workspace search & replace (THE-5).
 //!
 //! Every replacement — from the overlay, the CLI, and the structural tier —
-//! goes through [`apply`]. Per file it: rejects a path that would escape the
+//! goes through `apply`. Per file it: rejects a path that would escape the
 //! worktree root or touch `.git/`, re-reads the current bytes, runs the pure
-//! drift-checked edit computation ([`apply_edits`] / [`apply_span_edits`], which
+//! drift-checked edit computation (`apply_edits` / `apply_span_edits`, which
 //! skip a match whose snapshot no longer holds), and — only if something
 //! changed — writes atomically (temp-then-rename in the same directory,
 //! permissions preserved). On Unix the read, temp create and rename all go
@@ -75,30 +75,18 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
         error: None,
     };
 
-    // 1. Path confinement — reject escape and `.git/` before touching disk.
-    if let Err(e) = reject_unsafe_rel(rel) {
-        result.error = Some(e);
-        return result;
-    }
-    let abs = root.join(rel);
-
-    // 2. Symlink-escape defense: the resolved real path must stay under root.
-    //    Fail closed — a path we cannot resolve is a path we cannot vouch for.
-    match abs.canonicalize() {
-        Ok(canon) if canon.starts_with(canon_root) => {}
-        Ok(_) => {
-            result.error = Some("path resolves outside the worktree root".to_string());
-            return result;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            result.error = Some(format!("read failed: {e}"));
-            return result;
-        }
+    // 1. Validate before touching bytes. Search scanners select regular files;
+    //    refuse a symlink introduced after scanning rather than applying the
+    //    selected edit to an unselected referent.
+    let canon = match validate_target(canon_root, root, rel) {
+        Ok(canon) => canon,
         Err(e) => {
-            result.error = Some(format!("path could not be resolved: {e}"));
+            result.error = Some(e);
             return result;
         }
-    }
+    };
+
+    // 2. `validate_target` already confined the canonical path to the root.
 
     // 3. Pin the selected parent directory and keep the selected filename.
     //    The canonical path is only a containment check: using its parent or
@@ -150,12 +138,52 @@ fn apply_one(root: &Path, canon_root: &Path, rel: &str, edits: FileEdits) -> Fil
         && let Err(e) =
             dir.replace_atomically(name, &temp_name(name), out.content.as_bytes(), Some(&perms))
     {
-        // The write failed (read-only worktree, permission denied): report it,
-        // count nothing as applied, keep going.
+        // The write failed (read-only file or worktree, permission denied):
+        // report it, count nothing as applied, keep going.
         result.applied = 0;
-        result.error = Some(format!("write failed: {e}"));
+        result.error = Some(match std::fs::metadata(&canon) {
+            Ok(meta) if meta.permissions().readonly() => {
+                "write failed: file is read-only".to_string()
+            }
+            _ => format!("write failed: {e}"),
+        });
     }
     result
+}
+
+/// Validate a provider/scanner pathname before snapshot reads or writes.
+pub(crate) fn validate_target(root: &Path, worktree: &Path, rel: &str) -> Result<PathBuf, String> {
+    reject_unsafe_rel(rel)?;
+    let mut abs = worktree.to_path_buf();
+    let mut components = Path::new(rel).components().peekable();
+    while let Some(component) = components.next() {
+        if let Component::Normal(part) = component {
+            abs.push(part);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("symlinked search paths are refused".to_string());
+                }
+                Ok(meta) if components.peek().is_none() && !meta.file_type().is_file() => {
+                    return Err("search path is not a regular file".to_string());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("path could not be resolved: {e}")),
+            }
+        }
+    }
+    let canon = abs
+        .canonicalize()
+        .map_err(|e| format!("path could not be resolved: {e}"))?;
+    let inside = canon
+        .strip_prefix(root)
+        .map_err(|_| "path resolves outside the worktree root".to_string())?;
+    if inside
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
+    {
+        return Err("`.git/` is excluded (path resolves into it)".to_string());
+    }
+    Ok(canon)
 }
 
 /// Reject a relative path that would escape the root or touch the git dir.
@@ -274,12 +302,8 @@ mod tests {
         let mut perms = std::fs::metadata(&ro).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&ro, perms).unwrap();
-        // Also make its parent dir writable but the file itself unwritable; on
-        // Unix rename into a dir needs dir write, which we have — so force the
-        // failure by making the dir read-only would block ok.txt too. Instead we
-        // rely on create(tmp)+rename; a readonly *file* still gets replaced by
-        // rename on Unix. So assert the batch processes both and reports honestly
-        // rather than asserting a specific errno.
+        // A read-only file must fail even on Unix, where directory permissions
+        // alone would otherwise allow rename-over replacement.
         let h = fnv1a_64(b"foo");
         let e = |_p: &str| Edit {
             line: 1,
@@ -303,6 +327,10 @@ mod tests {
                 .iter()
                 .any(|f| f.path == "ok.txt" && f.applied == 1)
         );
+        assert!(report.files.iter().any(|f| {
+            f.path == "ro.txt" && f.error.as_deref() == Some("write failed: file is read-only")
+        }));
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "foo\n");
         assert_eq!(std::fs::read_to_string(&ok).unwrap(), "BAR\n");
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
@@ -409,6 +437,133 @@ mod tests {
             "foo\n"
         );
         assert!(!root.exists());
+        std::fs::remove_dir_all(&base).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    fn foo_edit() -> Edit {
+        Edit {
+            line: 1,
+            byte_start: 0,
+            byte_end: 3,
+            content_hash: fnv1a_64(b"foo"),
+            replacement: "BAR".into(),
+        }
+    }
+
+    #[test]
+    fn symlink_into_git_dir_is_refused() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let root = tmpdir();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "foo\n").unwrap();
+        // An in-worktree alias of the git dir: lexically clean, and its
+        // resolved path stays under the root, so only a check on the resolved
+        // path can see that it lands in `.git/`.
+        crate::platform::test_symlink(&root.join(".git"), &root.join("gitdir")).unwrap();
+        let report = apply(
+            &root,
+            vec![("gitdir/config".into(), FileEdits::Line(vec![foo_edit()]))],
+        );
+        assert_eq!(report.total_applied(), 0);
+        assert!(
+            report.files[0]
+                .error
+                .as_deref()
+                .is_some_and(|m| m.contains(".git") || m.contains("symlink")),
+            "{:?}",
+            report.files[0].error
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/config")).unwrap(),
+            "foo\n"
+        );
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn in_root_symlink_is_refused() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let root = tmpdir();
+        std::fs::write(root.join("real.txt"), "foo\n").unwrap();
+        crate::platform::test_symlink(Path::new("real.txt"), &root.join("alias.txt")).unwrap();
+        let report = apply(
+            &root,
+            vec![("alias.txt".into(), FileEdits::Line(vec![foo_edit()]))],
+        );
+        assert_eq!(report.total_applied(), 0, "{:?}", report.files);
+        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
+        assert_eq!(
+            std::fs::read_to_string(root.join("real.txt")).unwrap(),
+            "foo\n"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("alias.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn scanned_regular_file_replaced_by_in_root_link_does_not_edit_referent() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let root = tmpdir();
+        std::fs::write(root.join("selected.txt"), "foo\n").unwrap();
+        std::fs::write(root.join("deselected.txt"), "foo\n").unwrap();
+        std::fs::remove_file(root.join("selected.txt")).unwrap();
+        crate::platform::test_symlink(Path::new("deselected.txt"), &root.join("selected.txt"))
+            .unwrap();
+        let report = apply(
+            &root,
+            vec![("selected.txt".into(), FileEdits::Line(vec![foo_edit()]))],
+        );
+        assert_eq!(report.total_applied(), 0);
+        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
+        assert_eq!(std::fs::read_to_string(root.join("deselected.txt")).unwrap(), "foo\n");
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn target_validation_refuses_links_before_structural_snapshot_reads() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let root = tmpdir();
+        std::fs::write(root.join("target.txt"), "secret\n").unwrap();
+        crate::platform::test_symlink(Path::new("target.txt"), &root.join("match.txt")).unwrap();
+        let canon_root = root.canonicalize().unwrap();
+        let error = validate_target(&canon_root, &root, "match.txt").unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join("target.txt")).unwrap(), "secret\n");
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn escaping_symlink_is_refused_before_its_target_is_read() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let base = tmpdir();
+        let root = base.join("wt");
+        std::fs::create_dir_all(&root).unwrap();
+        // The outside target is a directory: reading it fails, so a read that
+        // happens before the containment check reports "read failed" instead
+        // of the refusal (and, for a FIFO or `/dev/zero`, would hang or
+        // exhaust memory on content outside the worktree).
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        crate::platform::test_symlink(&base.join("outside"), &root.join("out")).unwrap();
+        let report = apply(
+            &root,
+            vec![("out".into(), FileEdits::Line(vec![foo_edit()]))],
+        );
+        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
         std::fs::remove_dir_all(&base).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
