@@ -1338,12 +1338,47 @@ impl DetailOverlay {
             return DetailOutcome::Pending;
         };
         let scroll = self.scroll;
-        let DetailContent::Calendar(c) = &mut self.content else {
-            return DetailOutcome::Pending;
-        };
-        let out = match calendar::hit(inner, scroll, &c.st, x, y) {
-            Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
-            None => DetailOutcome::Pending,
+        let out = match &mut self.content {
+            DetailContent::Calendar(c) => match calendar::hit(inner, scroll, &c.st, x, y) {
+                Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
+                None => DetailOutcome::Pending,
+            },
+            DetailContent::Sections(detail) => {
+                let Some(cursor) = detail.cursor.as_ref() else {
+                    return DetailOutcome::Pending;
+                };
+                if x < inner.x
+                    || x >= inner.x + inner.cols
+                    || y < inner.y
+                    || y >= inner.y + inner.rows
+                {
+                    return DetailOutcome::Pending;
+                }
+                let table_top = detail
+                    .sections
+                    .iter()
+                    .take(cursor.table)
+                    .map(Section::height)
+                    .sum::<usize>();
+                let has_header = matches!(
+                    detail.sections.get(cursor.table),
+                    Some(Section::Table(t) | Section::FixedTable { table: t, .. }) if !t.header.is_empty()
+                );
+                let content_row = y - inner.y + scroll;
+                let Some(row) = content_row
+                    .checked_sub(table_top + usize::from(has_header))
+                    .and_then(|index| cursor.rows.get(index))
+                else {
+                    return DetailOutcome::Pending;
+                };
+                match row.enter.as_ref() {
+                    Some(action @ DetailAction::FocusWorktree(_)) => {
+                        DetailOutcome::Act(action.clone())
+                    }
+                    _ => DetailOutcome::Pending,
+                }
+            }
+            _ => DetailOutcome::Pending,
         };
         self.note_screen(screen);
         out

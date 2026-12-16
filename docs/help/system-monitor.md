@@ -398,11 +398,10 @@ useful rows off screen. The `cpu`, `mem` and `disk` popups share one width and
 a compact three-line graph, and each opens directly under its masthead chip.
 
 Attribution uses the same ancestry walk as the `owner` column: a process
-belongs to the pane whose shell it descends from. The per-pane totals come
-from the complete native process pass, which exists on Linux; elsewhere the
-heading reads "per-pane totals unavailable on this platform" and only the
-sampled processes are placed under their panes. Panes closed since the last
-sample fold into "unattributed panes". The list is capped at 64 rows —
+belongs to the pane whose shell it descends from. Per-pane totals come from
+the complete process map on Linux, macOS, and Windows, before the bounded
+display rows are selected. Panes closed since the last sample fold into
+"unattributed panes". The list is capped at 64 rows —
 processes are trimmed first, then gate/agent job rows nested under `thegn`,
 then panes, behind a "+N more" row; workspaces and worktrees always show. Like
 the Processes tab, sampling happens only while the popup is open.
@@ -417,6 +416,8 @@ worktree). `↵` on a process row opens the monitor's Processes tab, where kill
 and renice live behind their confirmation. The `thegn` and `outside thegn`
 rows have no jump of their own, so `↵` there opens the monitor, like `M` does
 from any row.
+Click a workspace, worktree, or pane row to jump to its worktree; this also
+works when the table is scrolled.
 
 #### Gate and agent jobs
 
