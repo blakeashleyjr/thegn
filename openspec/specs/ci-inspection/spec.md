@@ -82,6 +82,11 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **THEN** the statusbar shows a red CI badge and the panel section reflects the
   failure
 
+#### Scenario: Cancelled and skipped runs are marked in the summary
+
+- **WHEN** the latest run for a workflow is cancelled or skipped
+- **THEN** the CI panel summary marks its count with the cancelled glyph
+
 #### Scenario: Find CI actions in the command palette
 
 - **WHEN** the user searches the command palette for a CI run action such as

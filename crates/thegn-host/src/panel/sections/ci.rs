@@ -56,7 +56,7 @@ fn summary_line(label: &str, data: &crate::panel::PanelData, now: i64) -> Line {
         segs.push(seg(g(), format!(" {}○", sum.pending)));
     }
     if sum.other > 0 {
-        segs.push(seg(g(), format!(" {}", sum.other)));
+        segs.push(seg(g(), format!(" {}⊘", sum.other)));
     }
     let age = data
         .ci_fetched_at
@@ -327,5 +327,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn summary_marks_cancelled_and_skipped_runs() {
+        let data = crate::panel::PanelData {
+            ci_runs: vec![
+                CiRun {
+                    name: "cancelled workflow".into(),
+                    state: CiState::Cancelled,
+                    ..Default::default()
+                },
+                CiRun {
+                    name: "skipped workflow".into(),
+                    state: CiState::Skipped,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let line = summary_line("CI ", &data, 0);
+        let rendered = match line {
+            Line::Split { l, .. } => l
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        assert_eq!(rendered, "CI 2⊘");
     }
 }

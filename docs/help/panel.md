@@ -313,7 +313,9 @@ the section says so rather than silently searching every repo.
 
 A read-only list of what needs you across your worktrees. Right now that
 is each worktree's failing CI (the latest run per workflow), grouped by
-worktree. The hint line reads `(this project · a = all projects)`: the
+worktree. When multiple worktrees share a label, each group header also shows
+its worktree directory name. The hint line reads
+`(this project · a = all projects)`: the
 list covers the active project by default, and `a` switches it to every
 project. Press `a` again to go back. `↵` jumps to that worktree's tab,
 or opens the registered worktree if it has no open tab.
@@ -353,9 +355,10 @@ See [[review-a-pr]] for the full workflow.
 ### ci — pipeline state and cached logs
 
 Every run is listed. The header counts the latest run per workflow, so the
-`✓/✗` numbers match the current-state summary. Fan-out workflows (several
-sibling runs from one trigger) use a failing sibling for the summary when
-there is one. At Half and Full width, the detail follows the highlighted run.
+`✓/✗` numbers match the current-state summary; cancelled and skipped runs use
+the `⊘` marker. Fan-out workflows (several sibling runs from one trigger) use
+a failing sibling for the summary when there is one. At Half and Full width,
+the detail follows the highlighted run.
 
 {{keys:ci}}
 

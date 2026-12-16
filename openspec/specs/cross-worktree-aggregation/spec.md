@@ -67,6 +67,12 @@ to.
 - **THEN** the cross-worktree section lists those failures grouped by worktree,
   each row naming its worktree and source
 
+#### Scenario: Duplicate worktree labels remain distinguishable
+
+- **WHEN** two worktrees with the same display label have attention items
+- **THEN** each group header includes its worktree directory name in every
+  panel view
+
 #### Scenario: Section is empty when nothing needs attention
 
 - **WHEN** no worktree has an aggregated item

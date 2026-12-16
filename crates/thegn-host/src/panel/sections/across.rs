@@ -35,6 +35,37 @@ fn scope_hint(all: bool) -> &'static str {
     }
 }
 
+/// Add the worktree directory when a display label belongs to multiple
+/// worktrees, so group dividers remain distinguishable in every view.
+fn group_label(agg: &Aggregation, label: &str, worktree: &str) -> String {
+    if !agg
+        .excerpts()
+        .iter()
+        .any(|excerpt| excerpt.worktree_label == label && excerpt.worktree != worktree)
+    {
+        return label.to_string();
+    }
+
+    let directory = std::path::Path::new(worktree)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| worktree.to_string());
+    let directory_collides = agg.excerpts().iter().any(|excerpt| {
+        if excerpt.worktree_label != label || excerpt.worktree == worktree {
+            return false;
+        }
+        std::path::Path::new(&excerpt.worktree)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().as_ref() == directory.as_str())
+    });
+    let disambiguator = if directory_collides {
+        worktree
+    } else {
+        &directory
+    };
+    format!("{label} · {disambiguator}")
+}
+
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() && !ctx.model.panel.across.is_empty() {
         return full_view(ctx);
@@ -74,14 +105,24 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     // For row i of the list: Some(excerpt index) when it's an excerpt row.
     let mut list_hits: Vec<Option<usize>> = Vec::new();
     let mut excerpts: Vec<usize> = Vec::new();
+    let mut group_start = 0;
     for row in agg.rows() {
         match row {
             AggRow::Group { label, count } => {
+                let worktree = agg
+                    .jump_target(group_start)
+                    .map(|excerpt| excerpt.worktree.as_str());
                 list_rows.push(vec![
-                    seg(hue(Hue::Blue), display_cell(&label)),
+                    seg(
+                        hue(Hue::Blue),
+                        display_cell(&worktree.map_or(label.clone(), |worktree| {
+                            group_label(agg, &label, worktree)
+                        })),
+                    ),
                     seg(d(), format!(" ·{count}")),
                 ]);
                 list_hits.push(None);
+                group_start += count;
             }
             AggRow::Excerpt(i) => {
                 let Some(e) = agg.jump_target(i) else {
@@ -191,13 +232,23 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
     sum.push(seg(f(), scope_tail.to_string()));
     rows.push(PanelRow::plain(Line::segs(sum)));
 
+    let mut group_start = 0;
     for row in agg.rows() {
         match row {
             AggRow::Group { label, count } => {
+                let worktree = agg
+                    .jump_target(group_start)
+                    .map(|excerpt| excerpt.worktree.as_str());
                 rows.push(PanelRow::plain(Line::segs(vec![
-                    seg(hue(Hue::Blue), label),
+                    seg(
+                        hue(Hue::Blue),
+                        worktree.map_or(label.clone(), |worktree| {
+                            group_label(agg, &label, worktree)
+                        }),
+                    ),
                     seg(d(), format!(" ·{count}")),
                 ])));
+                group_start += count;
             }
             AggRow::Excerpt(i) => {
                 let Some(e) = agg.jump_target(i) else {
@@ -298,5 +349,35 @@ mod tests {
         for i in hits {
             assert!(agg.jump_target(i).is_some());
         }
+    }
+
+    #[test]
+    fn duplicate_group_labels_include_worktree_directory_in_all_views() {
+        let mut one = ex("main", ExcerptKind::CiFailure, "", "build");
+        one.worktree = "/repos/one".into();
+        let mut two = ex("main", ExcerptKind::CiFailure, "", "test");
+        two.worktree = "/repos/two".into();
+        let agg = Aggregation::from_excerpts(vec![one, two]);
+
+        let rows = build_rows(&agg, false);
+        let rendered = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("main · one"), "{rendered}");
+        assert!(rendered.contains("main · two"), "{rendered}");
+
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.across = agg;
+        let ui = crate::panel::PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = full_view(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 120,
+            rows: 20,
+        });
+        let rendered = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("main · one"), "{rendered}");
+        assert!(rendered.contains("main · two"), "{rendered}");
     }
 }
