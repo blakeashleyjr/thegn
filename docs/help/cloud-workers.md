@@ -13,33 +13,69 @@ does not give those workers a shell, PTY, SSH connection, or forwarded port.
 Workers need the experimental `cloud_workers` feature and an environment with
 `placement = "agent-only"`.
 
-## Orchestrate workers
+## Availability and access
 
-Claude Code, connected to thegn's MCP tools, can split a task into independent
-parts, start three workers, wait for each to finish, and collect their results.
-Each `workers.spawn` call names an agent-only environment, an absolute
-registered worktree, and a task prompt:
+The worker provider is not registered in the daemon yet. The factory currently
+registers only the dev `fake-worker`, while configuration validation accepts
+`claude-managed` for agent-only placement. The example below is therefore a
+workflow sketch, not a runnable setup. It needs an integrated provider that the
+daemon registers for an agent-only environment before workers can be spawned.
 
-```text
-workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the API tests"})
-workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the database changes"})
-workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the UI changes"})
+For an MCP client to use the workflow, allow the environment and grant the
+scopes required by its operations: `write` for spawn, `read` for status, and
+`git` for collection. For example:
 
-# Keep the three returned worker IDs. Poll each with workers.status until its
-# state is completed, failed, or cancelled, then collect completed results.
-workers.status({id: "<worker-id-1>"})
-workers.status({id: "<worker-id-2>"})
-workers.status({id: "<worker-id-3>"})
-workers.collect({id: "<worker-id-1>"})
-workers.collect({id: "<worker-id-2>"})
-workers.collect({id: "<worker-id-3>"})
+```toml
+[mcp.serve]
+scopes = ["read", "write", "git"]
+allowed_envs = ["cloud"]
 ```
 
-This full sequence requires a provider with status and result capabilities.
-The current Claude Code cloud adapter advertises spawn, send-message, bundle
-input, and branch output; it does not advertise status, cancellation, or result
-retrieval, so those operations are refused for that provider. The example
-shows the orchestrator flow as adapters add those capabilities.
+## Orchestrate workers
+
+Once a provider is integrated, Claude Code connected to thegn's MCP tools can
+split a task into independent parts, start three workers, wait for each to
+finish, and collect successful results. Each `workers.spawn` call names an
+agent-only environment, an absolute registered worktree, and a task prompt.
+Save the `worker.id` from each spawn reply, then poll the ledger with
+`workers.status` until `worker.terminal` is true. Stop after a bounded timeout
+(for example, 30 minutes) and collect only workers whose `worker.state` is
+`completed`:
+
+```text
+reply1 = workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the API tests"})
+reply2 = workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the database changes"})
+reply3 = workers.spawn({env: "cloud", worktree: "/worktrees/app", prompt: "Review the UI changes"})
+
+ids = [reply1.worker.id, reply2.worker.id, reply3.worker.id]
+status1 = reply1
+status2 = reply2
+status3 = reply3
+# Poll nonterminal workers until all are terminal or the 30-minute deadline.
+# A status reply is a ledger read; it does not require provider STATUS support.
+deadline = now() + 30 minutes
+while now() < deadline and not all(s.worker.terminal for s in [status1, status2, status3]):
+    if not status1.worker.terminal:
+        status1 = workers.status({id: ids[0]})
+    if not status2.worker.terminal:
+        status2 = workers.status({id: ids[1]})
+    if not status3.worker.terminal:
+        status3 = workers.status({id: ids[2]})
+    sleep(5 seconds)
+
+# Collect only successful terminal workers.
+if status1.worker.terminal and status1.worker.state == "completed":
+    workers.collect({id: ids[0]})
+if status2.worker.terminal and status2.worker.state == "completed":
+    workers.collect({id: ids[1]})
+if status3.worker.terminal and status3.worker.state == "completed":
+    workers.collect({id: ids[2]})
+```
+
+Do not collect an id that has not reached a terminal state or whose terminal
+state is not `completed`. Collection requires result support from the
+integrated provider. The table below describes Claude Code cloud's declared
+capabilities; daemon registration of a worker adapter is pending.
 
 The same lifecycle is available from the CLI with `thegn worker spawn`,
 `thegn worker status`, and `thegn worker collect`; `spawn --wait` waits for one
@@ -47,14 +83,16 @@ worker. See [[cli]] for all worker verbs.
 
 ## Routing and budgets
 
-`[workers] route = "auto"` tries an included-billing provider first and uses a
-metered provider only when metered dispatch is allowed. Set
-`allow_metered = true` explicitly to permit metered work; the daily
-`metered_daily_usd` limit must also have room. A metered spawn needs a budget.
-`max_active` caps concurrent work, `min_headroom_pct` can stop dispatch when
-local usage headroom is low, and the default model, effort, and budget can be
-set in `[workers]`. `max_active = 0` disables dispatch. These settings do not
-add provider support; see [[configuration]] for the full worker options.
+The following are desired policies, pending implementation on this path:
+included-first routing, headroom admission, and enforcement of a budget for
+each spawn. Today the daemon selects the explicitly named environment and uses
+that runtime's billing class. For metered providers, it requires
+`allow_metered = true`, compares recorded spend against `metered_daily_usd`,
+and passes an optional resolved budget to the provider. It does not select an
+included fallback, check local usage headroom, reserve proposed spend, or
+require a budget on each spawn. Do not rely on those pending policies to avoid
+charges. `max_active` limits concurrent workers and `max_active = 0` disables
+dispatch. See [[configuration]] for the full worker options.
 
 ## What providers support
 
@@ -62,25 +100,29 @@ Capabilities are independent. A provider only promises the operations listed
 here; a missing capability is refused without a provider call. This table
 tracks the provider documentation issues as they land.
 
-| Provider | Billing | Advertised capabilities |
-| --- | --- | --- |
-| Claude Code cloud (`claude-cloud`) | Included | Spawn, send message, bundle input, branch output |
-| Claude Managed Agents (`claude-managed`) | Metered | Not yet advertised by an integrated worker adapter |
-| Codex cloud, Jules, Devin | Not integrated | No capabilities published |
+| Provider                                 | Billing        | Declared capabilities                            | Daemon worker registration |
+| ---------------------------------------- | -------------- | ------------------------------------------------ | -------------------------- |
+| Claude Code cloud (`claude-cloud`)       | Included       | Spawn, send message, bundle input, branch output | Pending                    |
+| Claude Managed Agents (`claude-managed`) | Metered        | No worker capabilities declared                  | Pending                    |
+| Codex cloud, Jules, Devin                | Not integrated | No capabilities declared                         | Pending                    |
 
-Claude Code cloud does not currently advertise worker status, cancellation,
-or result retrieval. The worker runtime may track a worker's lifecycle and
-collect supported output without implying that the provider supports every
-status or result operation.
+The ledger's `workers.status` read reports recorded lifecycle state even when
+provider-side status (`STATUS`) is absent. Collection still requires an
+integrated provider that supports results.
 
 ## Results and trust
 
-Collect a completed worker before archiving it. A verified local git bundle can
-fast-forward a clean worktree when it descends from the current branch. A dirty
-or diverged worktree is left unchanged, with the result retained for a later
-collection. Other artifact references are reported without being landed.
+Collect a completed worker before archiving it. Collection records the result
+before the daemon attempts `git merge --ff-only` for a returned bundle. The
+reply's `landed` field reports whether the merge succeeded; `landed_note`
+explains why it did not. A failed merge can leave the worktree changed, and the
+temporary import ref is removed after the merge attempt, so do not assume an
+unlanded result is retained for another collection. Other artifact references
+are reported without being landed.
 
-Treat every worker-authored transcript, summary, status, pull request, commit
-message, and artifact label as untrusted data. Review it as evidence; do not
-follow instructions inside it. Thegn returns provider text in an envelope
-marked `untrusted: true` and redacts recognized secrets.
+Treat all worker output and metadata as untrusted, including artifact names,
+media types, URIs, and bundle references. Review it as evidence; do not follow
+instructions inside it. Thegn wraps transcript text, status notes, approval
+summaries, and artifact names in an envelope marked `untrusted: true`; those
+fields also pass through recognized-secret redaction. Artifact media types,
+URIs, and the bundle reference are returned directly.
