@@ -1313,8 +1313,9 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .into_iter()
                     .collect();
                 let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) =
-                    respawn_pin(ctx.panes, ctx.model, &name, &argv, &cwd, &env, content)
+                if let Ok(fresh) = ctx
+                    .panes
+                    .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
                 {
                     ctx.supervisor.reattach(&name, fresh);
                     *ctx.corner = Some(fresh);
@@ -1351,15 +1352,10 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         .into_iter()
                         .collect();
                     let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) = respawn_pin(
-                        ctx.panes,
-                        ctx.model,
-                        &name,
-                        &argv,
-                        &cwd,
-                        &env,
-                        ctx.chrome_center,
-                    ) {
+                    if let Ok(fresh) =
+                        ctx.panes
+                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
+                    {
                         ctx.supervisor.reattach(&name, fresh);
                     }
                 }
@@ -1943,39 +1939,6 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     left_for_materialize
 }
 
-fn pin_respawn_failure_notice(name: &str, error: &anyhow::Error) -> String {
-    format!(
-        "Pin '{name}' failed to respawn: {}",
-        crate::pins::safe_spawn_diagnostic(error)
-    )
-}
-
-/// Spawn a supervised pin after its previous pane exited. Keep the failure
-/// feedback here so corner and regular respawns report it through the same path.
-fn respawn_pin(
-    panes: &mut Panes,
-    model: &mut FrameModel,
-    name: &str,
-    argv: &[String],
-    cwd: &std::path::Path,
-    env: &[(String, String)],
-    rect: Rect,
-) -> anyhow::Result<u32> {
-    match panes.spawn_argv_env_local(argv, Some(cwd), env, rect) {
-        Ok(id) => Ok(id),
-        Err(error) => {
-            tracing::warn!(
-                target: "thegn::pins",
-                pin = %name,
-                error = %crate::pins::safe_spawn_diagnostic(&error),
-                "pin respawn failed"
-            );
-            model.status = pin_respawn_failure_notice(name, &error);
-            Err(error)
-        }
-    }
-}
-
 /// A standalone terminal's last shell exited: tear the terminal down instead of
 /// respawning. Mirrors `handlers::sidebar_actions::close_terminal` for the drain
 /// context — a multi-tab terminal loses just the dead tab, and when its last tab
@@ -2172,60 +2135,6 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
-
-    #[test]
-    fn pin_respawn_failure_notice_keeps_safe_cause_and_omits_sensitive_argv() {
-        let backend = std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "CreateProcessW failed: --token sensitive-positional-argument",
-        );
-        let error = anyhow::Error::new(backend).context("spawn child");
-        let notice = pin_respawn_failure_notice("watcher", &error);
-        assert!(notice.contains("watcher"));
-        assert!(notice.contains("PermissionDenied"));
-        assert!(!notice.contains("sensitive-positional-argument"));
-    }
-
-    #[test]
-    fn failed_corner_and_regular_pin_respawns_set_named_safe_status() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("missing-pin-executable");
-        let argv = vec![
-            missing.to_string_lossy().into_owned(),
-            "sensitive-positional-argument".into(),
-        ];
-        let mut panes = Panes::new(tokio_mpsc::channel::<PaneEvent>(1).0);
-        let mut model = FrameModel::default();
-
-        // Both production exit branches use respawn_pin: the corner branch
-        // supplies its overlay rect and the regular branch supplies center.
-        for (name, rect) in [
-            (
-                "corner-watcher",
-                Rect {
-                    x: 0,
-                    y: 0,
-                    cols: 20,
-                    rows: 8,
-                },
-            ),
-            (
-                "regular-watcher",
-                Rect {
-                    x: 0,
-                    y: 0,
-                    cols: 80,
-                    rows: 24,
-                },
-            ),
-        ] {
-            let error = respawn_pin(&mut panes, &mut model, name, &argv, temp.path(), &[], rect)
-                .expect_err("missing executable must fail the production respawn path");
-            assert!(model.status.contains(name));
-            assert!(model.status.contains("NotFound"), "{error:?}");
-            assert!(!model.status.contains("sensitive-positional-argument"));
-        }
-    }
 
     #[test]
     fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {

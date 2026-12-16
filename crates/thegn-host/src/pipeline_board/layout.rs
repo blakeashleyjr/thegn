@@ -289,14 +289,8 @@ pub(crate) fn board(
                 {
                     Edge::Inbound
                 }
-                (Some(parent), Some(&pc))
-                    if pc == ci
-                        && r.depth > 0
-                        && !(hide_finished && parent.status.is_terminal()) =>
-                {
-                    Edge::Child {
-                        last: last_child.get(&p) == Some(&r.id),
-                    }
+                (Some(_), Some(&pc)) if pc == ci && r.depth > 0 => Edge::Child {
+                    last: last_child.get(&p) == Some(&r.id),
                 },
                 _ => Edge::None,
             },
@@ -638,18 +632,6 @@ mod tests {
         let b = board(&rows, &config(&stages), 200, 0, true);
         assert_eq!(b.columns[1].rows.len(), 0);
         assert_eq!(b.columns[0].rows[0].edge, Edge::Inbound);
-    }
-
-    #[test]
-    fn hidden_finished_same_stage_parent_leaves_child_without_connector() {
-        let stages = [stage("code", None)];
-        let mut parent = d(1, Some("code"), None, 10);
-        parent.status = AgentDispatchStatus::Done;
-        let rows = fold(&[parent, d(2, Some("code"), Some(1), 20)], &stages, 0);
-        let b = board(&rows, &config(&stages), 200, 0, true);
-        assert_eq!(b.columns[0].rows.len(), 1);
-        assert_eq!(b.columns[0].rows[0].row.id, 2);
-        assert_eq!(b.columns[0].rows[0].edge, Edge::None);
     }
 
     #[test]

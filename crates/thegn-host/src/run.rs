@@ -1681,12 +1681,8 @@ fn summon_pin(
     let active_dir = active_cwd(session);
     let pin = (*pin).clone();
     match crate::pins::spawn_pin(&pin, panes, supervisor, active_dir, center) {
-        Ok(_) => Some(format!("Launched pin '{}'", pin.display_label())),
-        Err(error) => Some(format!(
-            "Pin '{}' failed to launch: {}",
-            pin.display_label(),
-            crate::pins::safe_spawn_diagnostic(&error)
-        )),
+        Some(_) => Some(format!("Launched pin '{}'", pin.display_label())),
+        None => Some(format!("Pin '{}' failed to launch", pin.display_label())),
     }
 }
 
@@ -10388,20 +10384,13 @@ async fn event_loop<T: Terminal>(
                 }
                 continue;
             }
-            if let Err(error) = crate::pins::spawn_pin(
+            crate::pins::spawn_pin(
                 pin,
                 &mut panes,
                 &mut supervisor,
                 active_dir.clone(),
                 chrome.center,
-            ) {
-                tracing::warn!(
-                    target: "thegn::pins",
-                    pin = %pin.name,
-                    error = %crate::pins::safe_spawn_diagnostic(&error),
-                    "pin launch failed"
-                );
-            }
+            );
         }
         if supervisor.has_strip_panes() {
             chrome = recompute_chrome!();
@@ -16066,20 +16055,13 @@ async fn event_loop<T: Terminal>(
                                     }
                                     continue;
                                 }
-                                if let Err(error) = crate::pins::spawn_pin(
+                                crate::pins::spawn_pin(
                                     &pin,
                                     &mut panes,
                                     &mut supervisor,
                                     active_dir.clone(),
                                     chrome.center,
-                                ) {
-                                    tracing::warn!(
-                                        target: "thegn::pins",
-                                        pin = %pin.name,
-                                        error = %crate::pins::safe_spawn_diagnostic(&error),
-                                        "pin launch failed"
-                                    );
-                                }
+                                );
                             }
                         }
                         // Restore the user's tab unless the new worktree is still the one

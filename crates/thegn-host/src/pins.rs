@@ -504,7 +504,7 @@ pub(crate) fn spawn_pin(
     supervisor: &mut PinSupervisor,
     active_dir: Option<std::path::PathBuf>,
     center: Rect,
-) -> anyhow::Result<u32> {
+) -> Option<u32> {
     let argv = PinSupervisor::argv(pin);
     let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
     let cwd = pin_cwd(pin, active_dir);
@@ -512,24 +512,9 @@ pub(crate) fn spawn_pin(
     match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, center) {
         Ok(id) => {
             supervisor.attach(pin, id);
-            Ok(id)
+            Some(id)
         }
-        Err(error) => Err(error),
-    }
-}
-
-/// Describe a failed child spawn without rendering backend error text that can
-/// include the full command line (and positional secrets on Windows).
-pub(crate) fn safe_spawn_diagnostic(error: &anyhow::Error) -> String {
-    let os_error = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-    match os_error {
-        Some(error) => match error.raw_os_error() {
-            Some(code) => format!("spawn child: {:?} (os error {code})", error.kind()),
-            None => format!("spawn child: {:?}", error.kind()),
-        },
-        None => "spawn child: backend error".to_string(),
+        Err(_) => None,
     }
 }
 
@@ -557,39 +542,6 @@ mod tests {
             corner_width: None,
             corner_height: None,
         }
-    }
-
-    #[test]
-    fn spawn_pin_returns_the_spawn_error_for_a_missing_executable() {
-        let workdir = tempfile::tempdir().unwrap();
-        let missing = workdir.path().join("missing-pin-executable");
-
-        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
-        let mut panes = crate::panes::Panes::new(pane_tx);
-        let mut supervisor = PinSupervisor::new(true, 0.2);
-        let mut configured = pin("broken-executable", PinLocation::Strip);
-        configured.command = missing.to_string_lossy().into_owned();
-        configured.args = vec!["credential-positional-argument".into()];
-
-        let result = spawn_pin(
-            &configured,
-            &mut panes,
-            &mut supervisor,
-            None,
-            Rect {
-                x: 0,
-                y: 0,
-                cols: 80,
-                rows: 24,
-            },
-        );
-
-        let error = result.expect_err("the caller must receive the PTY spawn cause");
-        let io_error = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-        assert_eq!(io_error.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
-        assert!(supervisor.instances().is_empty(), "failed spawns are not attached");
     }
 
     #[test]
