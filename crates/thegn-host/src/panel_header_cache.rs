@@ -37,26 +37,9 @@ struct HeaderRow {
     /// An ahead/behind read has succeeded at least once (even to "no upstream").
     ahead_behind_known: bool,
     merge: Option<MergeInfo>,
-    /// Last-use stamp from `tick`; the full cache evicts the smallest.
-    used: u64,
 }
 
-/// Monotonic use counter shared by both caches. A full cache evicts the entry
-/// with the oldest stamp — never an arbitrary `HashMap`-order key, which could
-/// be the active worktree's last-known-good header.
-fn tick() -> u64 {
-    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-}
-
-/// The key of the least-recently used entry, if any.
-fn lru_key<V>(map: &HashMap<String, V>, used: impl Fn(&V) -> u64) -> Option<String> {
-    map.iter()
-        .min_by_key(|(_, v)| used(v))
-        .map(|(k, _)| k.clone())
-}
-
-/// Result of `merge_header`: the adopted fields plus the upstream read state.
+/// Result of [`merge_header`]: the adopted fields plus the upstream read state.
 pub(crate) struct HeaderMerge {
     pub branch: String,
     pub ahead_behind: Option<(usize, usize)>,
@@ -77,8 +60,6 @@ struct ListRow {
     status: Vec<FileStatus>,
     log: Vec<LogRow>,
     incoming: std::collections::HashSet<String>,
-    /// Last-use stamp from `tick`; the full cache evicts the smallest.
-    used: u64,
 }
 
 fn list_cache() -> &'static Mutex<HashMap<String, ListRow>> {
@@ -128,16 +109,6 @@ pub(crate) fn merge_lists(
     incoming: Result<std::collections::HashSet<String>, ()>,
 ) -> MergedLists {
     let mut map = list_cache().lock().unwrap_or_else(|e| e.into_inner());
-    merge_lists_in(&mut map, path, status, log, incoming)
-}
-
-fn merge_lists_in(
-    map: &mut HashMap<String, ListRow>,
-    path: &str,
-    status: Result<Vec<FileStatus>, ()>,
-    log: Option<Result<Vec<LogRow>, ()>>,
-    incoming: Result<std::collections::HashSet<String>, ()>,
-) -> MergedLists {
     let prior = map.get(path).cloned().unwrap_or_default();
     let any_success =
         status.is_ok() || log.as_ref().is_some_and(|result| result.is_ok()) || incoming.is_ok();
@@ -163,17 +134,12 @@ fn merge_lists_in(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = lru_key(map, |row| row.used)
+        && let Some(oldest) = map.keys().next().cloned()
     {
         map.remove(&oldest);
     }
-    if let Some(row) = map.get_mut(path) {
-        // A failed pass still served this entry's rows: it is in use.
-        row.used = tick();
-    }
     if any_success {
         let row = map.entry(path.to_string()).or_default();
-        row.used = tick();
         if !status_unavailable {
             row.status.clone_from(&status);
         }
@@ -210,18 +176,8 @@ pub(crate) fn merge_header(
     ahead_behind: Result<Option<(usize, usize)>, ()>,
     merge: Result<Option<MergeInfo>, ()>,
 ) -> HeaderMerge {
-    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
-    merge_header_in(&mut map, path, branch, ahead_behind, merge)
-}
-
-fn merge_header_in(
-    map: &mut HashMap<String, HeaderRow>,
-    path: &str,
-    branch: Result<String, ()>,
-    ahead_behind: Result<Option<(usize, usize)>, ()>,
-    merge: Result<Option<MergeInfo>, ()>,
-) -> HeaderMerge {
     use crate::panel::UpstreamRead;
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     let prior = map.get(path).cloned().unwrap_or_default();
     let any_success = branch.is_ok() || ahead_behind.is_ok() || merge.is_ok();
 
@@ -243,13 +199,9 @@ fn merge_header_in(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = lru_key(map, |row| row.used)
+        && let Some(oldest) = map.keys().next().cloned()
     {
         map.remove(&oldest);
-    }
-    if let Some(row) = map.get_mut(path) {
-        // A failed read still served this entry's header: it is in use.
-        row.used = tick();
     }
     if any_success {
         map.insert(
@@ -259,7 +211,6 @@ fn merge_header_in(
                 ahead_behind,
                 ahead_behind_known: known,
                 merge: merge.clone(),
-                used: tick(),
             },
         );
     }
@@ -273,8 +224,6 @@ fn merge_header_in(
 
 #[cfg(test)]
 mod tests {
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     use super::*;
     use thegn_svc::git::MergeKind;
 
@@ -287,7 +236,6 @@ mod tests {
 
     #[test]
     fn successful_read_is_adopted_and_cached() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "/wt/adopt";
         let HeaderMerge {
             branch: b,
@@ -307,7 +255,6 @@ mod tests {
 
     #[test]
     fn transient_failure_reuses_last_known_good() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "/wt/retain";
         // Prime the cache with a good read.
         merge_header(p, Ok("main".into()), Ok(Some((0, 3))), Ok(None));
@@ -325,7 +272,6 @@ mod tests {
 
     #[test]
     fn invalidated_panel_header_uses_the_new_header() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let path = "/wt/panel-header-invalidation";
         merge_header(path, Ok("old-branch".into()), Ok(None), Ok(None));
         remove_worktree(path);
@@ -344,7 +290,6 @@ mod tests {
 
     #[test]
     fn first_failure_with_no_prior_falls_back_to_dash() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let HeaderMerge {
             branch: b,
             ahead_behind: ab,
@@ -358,7 +303,6 @@ mod tests {
 
     #[test]
     fn ok_none_is_a_real_absent_state_not_a_failure() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "/wt/clear";
         // Establish divergence + a live merge.
         merge_header(p, Ok("x".into()), Ok(Some((1, 1))), Ok(Some(merging("y"))));
@@ -375,7 +319,6 @@ mod tests {
 
     #[test]
     fn per_field_independence_mixes_fresh_and_prior() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "/wt/mixed";
         merge_header(p, Ok("main".into()), Ok(Some((5, 0))), Ok(None));
         // Branch reads fine, but divergence read fails: keep the prior arrows,
@@ -391,7 +334,6 @@ mod tests {
 
     #[test]
     fn upstream_state_fresh_stale_unavailable() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         use crate::panel::UpstreamRead;
         let p = "/wt/upstream-states";
         let cold = merge_header(p, Ok("m".into()), Err(()), Ok(None));
@@ -406,7 +348,6 @@ mod tests {
 
     #[test]
     fn err_after_ok_none_is_stale_not_unavailable() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         use crate::panel::UpstreamRead;
         let p = "/wt/upstream-known-none";
         merge_header(p, Ok("m".into()), Ok(None), Ok(None));
@@ -434,7 +375,6 @@ mod tests {
 
     #[test]
     fn lists_status_failure_keeps_last_known_rows() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "lists_status_failure_keeps_last_known_rows";
         let first = merge_lists(
             p,
@@ -462,7 +402,6 @@ mod tests {
 
     #[test]
     fn lists_first_failure_is_empty_and_flagged() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let failed = merge_lists(
             "lists_first_failure_is_empty_and_flagged",
             Err(()),
@@ -477,7 +416,6 @@ mod tests {
 
     #[test]
     fn lists_log_not_requested_keeps_cache_untouched() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "lists_log_not_requested_keeps_cache_untouched";
         let first = merge_lists(
             p,
@@ -498,7 +436,6 @@ mod tests {
 
     #[test]
     fn lists_incoming_failure_reuses_prior() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let p = "lists_incoming_failure_reuses_prior";
         let mut incoming = std::collections::HashSet::new();
         incoming.insert("src/incoming.rs".to_string());
@@ -512,7 +449,6 @@ mod tests {
 
     #[test]
     fn panel_caches_are_bounded_and_registry_cleanup_evicts_removed_worktrees() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         cache().lock().unwrap().clear();
         list_cache().lock().unwrap().clear();
         for index in 0..(CACHE_CAPACITY + 1) {
@@ -526,7 +462,6 @@ mod tests {
 
     #[test]
     fn registry_cleanup_keeps_and_removes_entries_below_capacity() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         cache().lock().unwrap().clear();
         list_cache().lock().unwrap().clear();
         merge_header(
@@ -579,7 +514,6 @@ mod tests {
 
     #[test]
     fn failed_new_path_at_capacity_does_not_evict_last_known_header() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         cache().lock().unwrap().clear();
         for index in 0..CACHE_CAPACITY {
             let path = format!("/panel-overflow/{index}");
@@ -591,94 +525,5 @@ mod tests {
         let before = cache().lock().unwrap().len();
         merge_header("/panel-overflow/failed", Err(()), Err(()), Err(()));
         assert_eq!(cache().lock().unwrap().len(), before);
-    }
-
-    /// Regression: at capacity the victim was `keys().next()` (arbitrary
-    /// `HashMap` order), so the active worktree's last-known-good header or
-    /// list rows could be evicted, flashing the header to "—" on the next
-    /// failed read. Both caches must evict the least-recently used entry.
-    #[test]
-    fn full_caches_evict_the_least_recently_used_worktree() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let mut headers = HashMap::<String, HeaderRow>::new();
-        let mut lists = HashMap::<String, ListRow>::new();
-        let path = |i: usize| format!("/panel-lru/{i}");
-        for i in 0..CACHE_CAPACITY {
-            merge_header_in(
-                &mut headers,
-                &path(i),
-                Ok(format!("b{i}")),
-                Ok(None),
-                Ok(None),
-            );
-            merge_lists_in(
-                &mut lists,
-                &path(i),
-                Ok(Vec::new()),
-                None,
-                Ok(Default::default()),
-            );
-        }
-        let mut last_touched = String::new();
-        let mut last_branch = String::new();
-        for extra in 0..4 {
-            let next = CACHE_CAPACITY + extra;
-            let header_active = headers
-                .keys()
-                .next()
-                .cloned()
-                .expect("full header cache has a first key");
-            let header_victim = lru_key(&headers, |row| row.used)
-                .filter(|key| key != &header_active)
-                .expect("header cache has an untouched key");
-            let list_active = lists
-                .keys()
-                .next()
-                .cloned()
-                .expect("full list cache has a first key");
-            let list_victim = lru_key(&lists, |row| row.used)
-                .filter(|key| key != &list_active)
-                .expect("list cache has an untouched key");
-            // Failed reads still count as use. Touch whichever entries HashMap
-            // currently yields first, then overflow both caches.
-            last_branch =
-                merge_header_in(&mut headers, &header_active, Err(()), Err(()), Err(())).branch;
-            last_touched = header_active.clone();
-            merge_lists_in(&mut lists, &list_active, Err(()), None, Err(()));
-            merge_header_in(
-                &mut headers,
-                &path(next),
-                Ok("new".into()),
-                Ok(None),
-                Ok(None),
-            );
-            merge_lists_in(
-                &mut lists,
-                &path(next),
-                Ok(Vec::new()),
-                None,
-                Ok(Default::default()),
-            );
-            assert!(
-                headers.contains_key(&header_active),
-                "header: touched key evicted"
-            );
-            assert!(
-                !headers.contains_key(&header_victim),
-                "header: {header_victim} evicted"
-            );
-            assert!(
-                lists.contains_key(&list_active),
-                "list: touched key evicted"
-            );
-            assert!(
-                !lists.contains_key(&list_victim),
-                "list: {list_victim} evicted"
-            );
-        }
-        assert_eq!(
-            merge_header_in(&mut headers, &last_touched, Err(()), Err(()), Err(())).branch,
-            last_branch
-        );
     }
 }

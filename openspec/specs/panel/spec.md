@@ -182,27 +182,6 @@ and show `1` when it has exactly one section.
 - **WHEN** the user opens the panel keys reference on a tab with zero or one section
 - **THEN** no jump row appears for zero sections and the row shows `1` for one section
 
-### Requirement: Bounded panel caches retain recently used worktrees
-
-The bounded per-worktree Git snapshot, header and list caches SHALL track
-recency of use and, when admitting a new entry at capacity, evict the least
-recently used entry. A cache hit SHALL refresh recency, including a failed live
-read that returns a cached header or list. A failed read with no cached value
-SHALL NOT evict an existing entry.
-
-#### Scenario: An active worktree survives cache overflow
-
-- **WHEN** a worktree's cached Git snapshot, header or list is used while its
-  cache is full and a new worktree entry is admitted
-- **THEN** the touched entry remains cached and the least recently used
-  untouched entry is evicted
-
-#### Scenario: A failed read preserves and touches cached panel data
-
-- **WHEN** a header or list read fails for a worktree with a cached value
-- **THEN** the cached value is returned and its recency is refreshed for later
-  eviction decisions
-
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.

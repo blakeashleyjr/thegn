@@ -112,7 +112,6 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 "usage tracking is off"
             },
         )])));
-        proxy_spend_rows(ctx, &mut rows);
         rows.push(hint_row(&[("\u{21b5}", "open"), ("r", "refresh")]));
         if ctx.deep() && !ctx.model.usage_cfg.allow_network {
             // The single most common reason for a permanently empty section:
@@ -143,9 +142,6 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             peak_only: !ctx.deep(),
         },
     );
-    // Keep the compact totals in the leading slice that the Normal panel can
-    // paint before its overflow row hides later account rows.
-    proxy_spend_rows(ctx, &mut rows);
     for (i, a) in view.accounts.iter().enumerate() {
         // A blank line between accounts, but not before the first — the
         // separator is between blocks, not a top margin.
@@ -168,6 +164,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() {
         token_rows(ctx, &mut rows);
     }
+    if ctx.deep() {
+        proxy_spend_rows(ctx, &mut rows);
+    }
     if ctx.full() {
         // The legend closes the body, directly above the hint row: the reader
         // meets it after the numbers it explains. Not at Normal/Half — there
@@ -184,12 +183,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 /// The model-proxy spend block (`[model_proxy]`): cost and token totals by route
 /// for the trailing week, beside the per-account quota windows. Absent when the
 /// proxy is disabled (`model_proxy_spend` is `None`) or has served nothing.
-/// Normal width shows cost and requests; Half adds token totals; Full adds the
-/// top routes.
 fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
-    if !ctx.model.usage_cfg.enabled {
-        return;
-    }
     let Some(r) = &ctx.model.model_proxy_spend else {
         return;
     };
@@ -201,21 +195,18 @@ fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
         seg(g2(), "model proxy ".to_string()),
         seg(g(), "spend, last 7d".to_string()),
     ])));
-    let mut totals = vec![
+    rows.push(PanelRow::plain(Line::segs(vec![
         sp(2),
         seg(t(), format!("${:.2}", r.totals.cost_usd)),
         seg(g2(), format!("   {} req", r.totals.requests)),
-    ];
-    if ctx.deep() {
-        totals.push(seg(
+        seg(
             d(),
             format!(
                 "   {} in / {} out",
                 r.totals.input_tokens, r.totals.output_tokens
             ),
-        ));
-    }
-    rows.push(PanelRow::plain(Line::segs(totals)));
+        ),
+    ])));
     if ctx.full() {
         for na in r.by_route.iter().take(3) {
             rows.push(PanelRow::plain(Line::segs(vec![
@@ -482,133 +473,6 @@ mod tests {
         let last_bar = full.iter().rposition(|r| bar_col(r).is_some()).unwrap();
         let facts = full.iter().position(|r| r.contains("org Acme")).unwrap();
         assert!(facts > last_bar, "facts after the metric rows: {full:?}");
-    }
-
-    /// The proxy spend totals show at every width (the help page promises the
-    /// Usage section grows the block whenever the proxy is on); token counts
-    /// join at Half and the route split at Full. Regression: the block used to
-    /// be Half/Full-only, so the resting panel hid spend entirely.
-    #[test]
-    fn proxy_spend_totals_show_at_every_width() {
-        use thegn_core::proxy::stats::{Agg, NamedAgg, Rollup};
-        let agg = Agg {
-            requests: 4,
-            input_tokens: 1200,
-            output_tokens: 300,
-            cost_usd: 1.25,
-            ..Agg::default()
-        };
-        let spend = Rollup {
-            totals: agg.clone(),
-            by_route: vec![NamedAgg {
-                name: "fast-lane".into(),
-                agg,
-            }],
-            ..Rollup::default()
-        };
-        let render_spend = |width| {
-            let m = FrameModel {
-                usage: vec![ok("a", "A", vec![UsageWindow::new("5h", 10.0, None)])],
-                model_proxy_spend: Some(spend.clone()),
-                ..FrameModel::default()
-            };
-            let u = PanelUi {
-                open: Section::Usage,
-                width,
-                ..Default::default()
-            };
-            let ctx = SectionCtx {
-                model: &m,
-                ui: &u,
-                cols: 39,
-                rows: 28,
-            };
-            content(&ctx)
-                .iter()
-                .map(|r| match &r.line {
-                    Line::Segs(v) => v.iter().map(|s| s.text.clone()).collect(),
-                    _ => String::new(),
-                })
-                .collect::<Vec<String>>()
-        };
-        let normal = render_spend(PanelWidth::Normal);
-        assert!(
-            normal.iter().any(|r| r.contains("model proxy")),
-            "spend heading at the resting width: {normal:?}"
-        );
-        assert!(
-            normal
-                .iter()
-                .any(|r| r.contains("$1.25") && r.contains("4 req")),
-            "spend totals at the resting width: {normal:?}"
-        );
-        assert!(
-            !normal.iter().any(|r| r.contains("fast-lane")),
-            "routes are a Full-width tier: {normal:?}"
-        );
-        let half = render_spend(PanelWidth::Half);
-        assert!(
-            half.iter().any(|r| r.contains("1200 in / 300 out")),
-            "token totals at Half: {half:?}"
-        );
-        let full = render_spend(PanelWidth::Full);
-        assert!(
-            full.iter().any(|r| r.contains("fast-lane")),
-            "routes at Full: {full:?}"
-        );
-    }
-
-    #[test]
-    fn proxy_spend_renders_without_quota_accounts_or_visible_accounts() {
-        use thegn_core::proxy::stats::{Agg, Rollup};
-
-        let spend = Rollup {
-            totals: Agg {
-                requests: 2,
-                cost_usd: 0.42,
-                ..Agg::default()
-            },
-            ..Rollup::default()
-        };
-        let render = |usage: Vec<AccountUsage>, hidden: Vec<String>| {
-            let m = FrameModel {
-                usage,
-                usage_cfg: thegn_core::config::UsageConfig {
-                    enabled: true,
-                    hidden,
-                    ..Default::default()
-                },
-                model_proxy_spend: Some(spend.clone()),
-                ..FrameModel::default()
-            };
-            let u = PanelUi {
-                open: Section::Usage,
-                width: PanelWidth::Normal,
-                ..Default::default()
-            };
-            let ctx = SectionCtx {
-                model: &m,
-                ui: &u,
-                cols: 39,
-                rows: 28,
-            };
-            content(&ctx)
-                .iter()
-                .map(|row| match &row.line {
-                    Line::Segs(segments) => segments.iter().map(|s| s.text.clone()).collect(),
-                    _ => String::new(),
-                })
-                .collect::<Vec<String>>()
-        };
-        let proxy_only = render(Vec::new(), Vec::new());
-        assert!(
-            proxy_only.iter().any(|row| row.contains("$0.42")),
-            "{proxy_only:?}"
-        );
-
-        let account = ok("a", "Work", vec![UsageWindow::new("5h", 10.0, None)]);
-        let hidden = render(vec![account], vec!["Work".into()]);
-        assert!(hidden.iter().any(|row| row.contains("$0.42")), "{hidden:?}");
     }
 
     // ── alignment ──────────────────────────────────────────────────────────

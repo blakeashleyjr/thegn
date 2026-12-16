@@ -129,21 +129,6 @@ fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
         .is_ok()
 }
 
-fn carry_model_proxy_spend(previous: &mut FrameModel, next: &mut FrameModel) {
-    next.model_proxy_spend = previous.model_proxy_spend.take();
-}
-
-fn clear_model_proxy_spend(model: &mut FrameModel) -> bool {
-    model.model_proxy_spend.take().is_some()
-}
-
-fn model_proxy_spend_from_poll(
-    proxy_enabled: bool,
-    spend: Option<thegn_core::proxy::stats::Rollup>,
-) -> Option<thegn_core::proxy::stats::Rollup> {
-    if proxy_enabled { spend } else { None }
-}
-
 struct ClipboardPasteAdmissionGuard;
 
 impl Drop for ClipboardPasteAdmissionGuard {
@@ -14292,9 +14277,6 @@ async fn event_loop<T: Terminal>(
             next_model.config_banner = crate::config_startup::banner();
             next_model.usage_history = std::mem::take(&mut model.usage_history);
             next_model.usage_tokens = model.usage_tokens.take();
-            // Proxy spend is loop-owned like quota usage: the off-loop usage
-            // poll publishes it, while ordinary hydration builds a fresh model.
-            carry_model_proxy_spend(&mut model, &mut next_model);
             // And the weather reading, for the same reason with a much longer
             // recovery: it is pushed by the weather task, never by hydration,
             // and the next push is up to `[weather] refresh_interval_secs`
@@ -16375,19 +16357,6 @@ async fn event_loop<T: Terminal>(
                         reload_outcome.reschedule,
                     );
                     current_config = new_cfg;
-                    if !current_config.model_proxy.enabled && clear_model_proxy_spend(&mut model) {
-                        crate::detail::apply_usage(
-                            &mut bar_detail,
-                            &model.usage,
-                            &model.usage_history,
-                            model.usage_tokens.as_ref(),
-                            None,
-                            &model.usage_cfg,
-                            show_hidden_usage,
-                            cols,
-                            rows,
-                        );
-                    }
                     if reload_outcome.automations {
                         crate::automation_runtime::install(&current_config);
                     }
@@ -16959,12 +16928,8 @@ async fn event_loop<T: Terminal>(
                     }
                     // Proxy spend moves independently of account quota; apply it
                     // whenever it changed so the spend block repaints on its own.
-                    let proxy_spend = model_proxy_spend_from_poll(
-                        current_config.model_proxy.enabled,
-                        p.proxy_spend,
-                    );
-                    if model.model_proxy_spend != proxy_spend {
-                        model.model_proxy_spend = proxy_spend;
+                    if model.model_proxy_spend != p.proxy_spend {
+                        model.model_proxy_spend = p.proxy_spend;
                         dirty = true;
                     }
                     tracing::debug!(
@@ -16983,7 +16948,6 @@ async fn event_loop<T: Terminal>(
                         &model.usage,
                         &model.usage_history,
                         model.usage_tokens.as_ref(),
-                        model.model_proxy_spend.as_ref(),
                         &model.usage_cfg,
                         show_hidden_usage,
                         cols,
@@ -17106,7 +17070,6 @@ async fn event_loop<T: Terminal>(
                             &model.usage,
                             &model.usage_history,
                             model.usage_tokens.as_ref(),
-                            model.model_proxy_spend.as_ref(),
                             &model.usage_cfg,
                             show_hidden_usage,
                             cols,
@@ -22392,7 +22355,6 @@ async fn event_loop<T: Terminal>(
                                 &model.usage,
                                 &model.usage_history,
                                 model.usage_tokens.as_ref(),
-                                model.model_proxy_spend.as_ref(),
                                 &model.usage_cfg,
                                 show_hidden_usage,
                                 cols,
@@ -27391,25 +27353,19 @@ async fn event_loop<T: Terminal>(
                                             // overlay the statusbar chip and
                                             // `open-usage` open, rather than a
                                             // third rendering of the same data.
-                                            bar_detail = Some(
-                                                if !crate::detail::usage_dash::has_cached_usage(
+                                            bar_detail = Some(if model.usage.is_empty() {
+                                                crate::detail::usage_loading(cols, rows)
+                                            } else {
+                                                crate::detail::usage_overlay(
                                                     &model.usage,
-                                                    model.model_proxy_spend.as_ref(),
-                                                ) {
-                                                    crate::detail::usage_loading(cols, rows)
-                                                } else {
-                                                    crate::detail::usage_overlay(
-                                                        &model.usage,
-                                                        &model.usage_history,
-                                                        model.usage_tokens.as_ref(),
-                                                        model.model_proxy_spend.as_ref(),
-                                                        &model.usage_cfg,
-                                                        show_hidden_usage,
-                                                        cols,
-                                                        rows,
-                                                    )
-                                                },
-                                            );
+                                                    &model.usage_history,
+                                                    model.usage_tokens.as_ref(),
+                                                    &model.usage_cfg,
+                                                    show_hidden_usage,
+                                                    cols,
+                                                    rows,
+                                                )
+                                            });
                                         }
                                         Section::Environments => {
                                             // Enter = bind this env to the
@@ -30816,7 +30772,6 @@ async fn event_loop<T: Terminal>(
                                     &model.usage,
                                     &model.usage_history,
                                     model.usage_tokens.as_ref(),
-                                    model.model_proxy_spend.as_ref(),
                                     &current_config.usage,
                                     show_hidden_usage,
                                     cols,
@@ -33993,84 +33948,6 @@ mod drain_budget_tests {
             budget.deadline_at(),
             start + Duration::from_millis(1) + LOOP_DEADLINE / 2
         );
-    }
-}
-
-#[cfg(test)]
-mod model_proxy_spend_hydration_tests {
-    use super::{carry_model_proxy_spend, clear_model_proxy_spend, model_proxy_spend_from_poll};
-    use crate::chrome::FrameModel;
-    use crate::detail::{DetailContent, usage_dash};
-    use thegn_core::config::UsageConfig;
-    use thegn_core::proxy::stats::{Agg, Rollup};
-
-    #[test]
-    fn usage_poll_spend_survives_hydration_and_warm_open_then_clears_on_disable() {
-        let spend = Rollup {
-            totals: Agg {
-                requests: 2,
-                cost_usd: 0.42,
-                ..Agg::default()
-            },
-            ..Rollup::default()
-        };
-        let mut polled_model = FrameModel {
-            model_proxy_spend: model_proxy_spend_from_poll(true, Some(spend)),
-            ..FrameModel::default()
-        };
-        let mut hydrated_model = FrameModel::default();
-        carry_model_proxy_spend(&mut polled_model, &mut hydrated_model);
-
-        let cfg = UsageConfig {
-            enabled: true,
-            ..UsageConfig::default()
-        };
-        let (overlay, should_poll) = usage_dash::open_usage(
-            &[],
-            &Default::default(),
-            None,
-            hydrated_model.model_proxy_spend.as_ref(),
-            &cfg,
-            false,
-            120,
-            40,
-        );
-        assert!(should_poll);
-        let DetailContent::Sections(detail) = &overlay.content else {
-            panic!("warm Usage open should contain sections");
-        };
-        assert!(detail.sections.iter().any(|section| matches!(
-            section,
-            crate::detail::Section::HeadingToned { label, .. }
-                if label.starts_with("model proxy")
-        )));
-
-        assert!(clear_model_proxy_spend(&mut hydrated_model));
-        assert!(
-            model_proxy_spend_from_poll(false, Some(Rollup::default())).is_none(),
-            "a poll completing after disable must be fenced out"
-        );
-        let mut slot = Some(overlay);
-        assert!(usage_dash::apply_usage(
-            &mut slot,
-            &[],
-            &Default::default(),
-            None,
-            hydrated_model.model_proxy_spend.as_ref(),
-            &cfg,
-            false,
-            120,
-            40,
-        ));
-        let DetailContent::Sections(detail) = slot.expect("usage overlay remains open").content
-        else {
-            panic!("Usage open should contain sections");
-        };
-        assert!(!detail.sections.iter().any(|section| matches!(
-            section,
-            crate::detail::Section::HeadingToned { label, .. }
-                if label.starts_with("model proxy")
-        )));
     }
 }
 

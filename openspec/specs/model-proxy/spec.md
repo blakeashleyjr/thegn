@@ -687,44 +687,23 @@ control boundary and backend-specific evidence.
 
 ### Requirement: Proxy spend is visible in the usage surfaces
 
-When both `[usage] enabled` and `[model_proxy] enabled` are true, the System ▸
-Usage panel section and the Alt-u dashboard SHALL include the proxy's existing
-trailing-seven-day rollup, hydrated off the event loop from audit rows on the
-usage refresh cadence with waker delivery. The block SHALL show aggregate cost,
-request, input-token and output-token totals. Normal panel width shows cost and
-requests, Half adds aggregate token totals, and Full adds cost for the top three
-routes; the dashboard shows all aggregate totals and the same top three route
-costs. Spend remains visible when quota discovery returns no accounts or every
-quota account is hidden. The block MUST be absent when either feature is
-disabled, and `docs/help/ai-usage.md` SHALL describe it under the existing
-`panel:usage` help context. Under the e2e determinism freeze the proxy and its UI
-are disabled.
+When the proxy is enabled, the System ▸ Usage panel section and the usage
+dashboard SHALL include a proxy-spend block — cost and token totals by route
+for the current day and trailing week — hydrated off the event loop from the
+audit rows on the existing usage refresh cadence with waker delivery. The
+block MUST be absent when the proxy is disabled, and the `docs/help/ai-usage.md`
+page SHALL describe it under the existing `panel:usage` help context. Under
+the e2e determinism freeze the proxy and its UI are disabled.
 
 #### Scenario: Spend appears beside quota
 
-- **WHEN** both features are enabled and the proxy has served requests
-- **THEN** aggregate spend totals render in System ▸ Usage alongside quota
-  windows, or by themselves when no quota account is available, without
-  blocking the UI loop
-
-#### Scenario: Spend totals at every panel width
-
-- **WHEN** the proxy has served requests and System ▸ Usage is at its resting
-  (Normal) width
-- **THEN** the trailing-week cost and request totals appear in the visible
-  Normal-width slice; aggregate token totals join at Half width and the top
-  three route costs at Full width
-
-#### Scenario: The Alt-u overlay shows the same spend
-
-- **WHEN** the proxy has served requests and the user opens the usage overlay
-- **THEN** the overlay renders the same trailing-week cost, request, input-token
-  and output-token totals and the top three route costs, from the model's last
-  spend rollup, even when quota accounts are absent or hidden
+- **WHEN** the proxy has served requests and the user opens System ▸ Usage
+- **THEN** per-route spend/token totals render alongside the per-account quota
+  windows without blocking the UI loop
 
 #### Scenario: Disabled means invisible
 
-- **WHEN** `[model_proxy]` is absent or `[usage] enabled` is false
+- **WHEN** `[model_proxy]` is absent
 - **THEN** the usage surfaces render exactly as they do today, with no proxy
   block
 

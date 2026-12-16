@@ -738,10 +738,11 @@ pub fn build_panel(
             // on rows the user couldn't see. A scrolled window gives one of
             // its granted rows to the "↑N above" indicator so the section
             // never exceeds its budget.
-            let changes_filter = ui.open == crate::panel::Section::Changes
-                && ui.git.filter.as_ref().is_some_and(|f| {
-                    f.view == super::gitui::GitView::Files && !f.query.is_empty()
-                });
+            let changes_filter =
+                ui.open == crate::panel::Section::Changes
+                    && ui.git.filter.as_ref().is_some_and(|f| {
+                        f.view == super::gitui::GitView::Files && !f.query.is_empty()
+                    });
             let cursor_source = if changes_filter {
                 super::gitui::display_map(&ui.git, super::gitui::GitView::Files, &model.panel)
                     .get(ui.cursor)
@@ -749,11 +750,9 @@ pub fn build_panel(
             } else {
                 Some(ui.cursor)
             };
-            let cursor_pos = content_raw
-                .iter()
-                .position(|r| cursor_source.is_some_and(|cursor| {
-                    r.hit == Some(PanelHit::Row(ui.open, cursor))
-                }));
+            let cursor_pos = content_raw.iter().position(|r| {
+                cursor_source.is_some_and(|cursor| r.hit == Some(PanelHit::Row(ui.open, cursor)))
+            });
             let (start, shown) = match cursor_pos {
                 Some(pos) if shown > 1 && pos >= shown => {
                     let win = shown - 1; // one row goes to the indicator
@@ -776,9 +775,8 @@ pub fn build_panel(
                 // preview) keeps its stronger accent.
                 if focused
                     && r.bg.is_none()
-                    && cursor_source.is_some_and(|cursor| {
-                        r.hit == Some(PanelHit::Row(ui.open, cursor))
-                    })
+                    && cursor_source
+                        .is_some_and(|cursor| r.hit == Some(PanelHit::Row(ui.open, cursor)))
                 {
                     r = r.with_bg(Tok::SelAccent);
                 }
@@ -1242,62 +1240,6 @@ mod tests {
             git_secs.len()
         );
         assert!(frame.rows.len() <= 50);
-    }
-
-    #[test]
-    fn normal_usage_frame_keeps_proxy_totals_before_overflowing_accounts() {
-        use crate::layout::PanelWidth;
-        use crate::panel::PanelTab;
-        use thegn_core::proxy::stats::{Agg, Rollup};
-        use thegn_core::usage::{AccountUsage, UsageWindow};
-
-        let model = FrameModel {
-            usage: (0..10)
-                .map(|index| {
-                    let label = format!("Account {index}");
-                    AccountUsage::ok(
-                        "claude",
-                        &label,
-                        None,
-                        vec![UsageWindow::new("5h", 10.0, None)],
-                    )
-                })
-                .collect(),
-            usage_cfg: thegn_core::config::UsageConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            model_proxy_spend: Some(Rollup {
-                totals: Agg {
-                    requests: 4,
-                    cost_usd: 1.25,
-                    ..Agg::default()
-                },
-                ..Rollup::default()
-            }),
-            ..FrameModel::default()
-        };
-        let ui = PanelUi {
-            open: Section::Usage,
-            tab: PanelTab::System,
-            width: PanelWidth::Normal,
-            ..Default::default()
-        };
-        let frame = build_panel(&model, &ui, 44, 20, true);
-        let text = frame
-            .rows
-            .iter()
-            .map(|row| text_of(&row.line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("$1.25"),
-            "proxy totals must fit the visible slice:\n{text}"
-        );
-        assert!(
-            text.contains("+"),
-            "the account body should still overflow:\n{text}"
-        );
     }
 
     #[test]
@@ -1819,7 +1761,10 @@ mod tests {
             "navigation count must allow advancing to environment rows below the viewport"
         );
         let next_cursor = ui.cursor + 1;
-        assert!(next_cursor < navigation_rows, "j can advance to the next environment");
+        assert!(
+            next_cursor < navigation_rows,
+            "j can advance to the next environment"
+        );
         let selected_ui = PanelUi {
             cursor: next_cursor,
             ..ui
