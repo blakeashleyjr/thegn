@@ -496,7 +496,12 @@ impl UnitFmt {
                         format!("{g:.0}G")
                     }
                 } else if magnitude < 10_000.0 {
-                    format!("{g:.0}G")
+                    let label = format!("{g:.0}G");
+                    if label.chars().count() <= 5 {
+                        label
+                    } else {
+                        si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"])
+                    }
                 } else {
                     si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"])
                 }
@@ -517,8 +522,9 @@ impl ByteBase {
 
 /// Divide by `step` until the value fits, tagging with a suffix.
 ///
-/// **Suffixes must be at most two cells.** The widest rendering is three digits
-/// plus a suffix, so a three-character suffix (the `kHz` this table used to
+/// **Suffixes must be at most two cells.** Positive readings can use three
+/// mantissa digits plus a suffix; negative readings spend one cell on the sign
+/// and may use fewer. A three-character suffix (the `kHz` this table used to
 /// carry) silently costs six cells — one past the budget.
 ///
 /// The loop threshold stays **1000 even when `step` is 1024**, on purpose: it is
@@ -539,19 +545,26 @@ fn si(v: f32, step: f32, suffixes: &[&str]) -> String {
         i += 1;
     }
     if negative {
-        let suffix = suffixes[i];
-        if v < 9.95 {
-            let precise = format!("-{v:.1}{suffix}");
-            if precise.chars().count() <= 5 {
-                return precise;
+        loop {
+            let suffix = suffixes[i];
+            if v < 9.95 {
+                let precise = format!("-{v:.1}{suffix}");
+                if precise.chars().count() <= 5 {
+                    return precise;
+                }
             }
+            let rounded = format!("-{v:.0}{suffix}");
+            if rounded.chars().count() <= 5 {
+                return rounded;
+            }
+            if i + 1 < suffixes.len() {
+                v /= step;
+                i += 1;
+                continue;
+            }
+            let digits = 5usize.saturating_sub(1 + suffix.chars().count());
+            return format!("-{}{suffix}", "9".repeat(digits));
         }
-        let rounded = format!("-{v:.0}{suffix}");
-        if rounded.chars().count() <= 5 {
-            return rounded;
-        }
-        let digits = 5usize.saturating_sub(1 + suffix.chars().count());
-        return format!("-{}{suffix}", "9".repeat(digits));
     }
     if i == 0 {
         format!("{v:.0}{}", suffixes[0])
@@ -850,12 +863,22 @@ mod tests {
         assert_eq!(ghz.fmt(Unit::Megahertz, -3200.0), "-3.2G");
         assert_eq!(ghz.fmt(Unit::Megahertz, -800.0), "-0.8G");
         assert_eq!(ghz.fmt(Unit::Megahertz, -9999.0), "-10G");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -999_500.0), "-1.0T");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -1_000_000.0), "-1T");
         assert_eq!(Unit::Megahertz.fmt(-3200.0), "-3.2G");
         let mhz = UnitFmt {
             freq: FreqMode::Mhz,
             ..UnitFmt::RAW
         };
         assert_eq!(mhz.fmt(Unit::Megahertz, -3200.0), "-3.2G");
+        let auto = UnitFmt::RAW;
+        assert_eq!(auto.fmt(Unit::Megahertz, -0.0005), "-0.5k");
+
+        let large_negative_watts = Unit::Watts.fmt(-900_000.0);
+        assert_eq!(large_negative_watts, "-1MW");
+        assert!(large_negative_watts.starts_with('-'));
+        assert!(large_negative_watts.chars().count() <= 5);
+
         for s in [
             Unit::Watts.fmt(-1500.0),
             ghz.fmt(Unit::Megahertz, -3200.0),
