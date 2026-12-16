@@ -8,7 +8,7 @@ This pass fixes both reviewer findings in `crates/thegn-core/src/viz.rs`.
 
 The expanded `large_negative_units_keep_their_sign_within_the_gutter_budget` test and the existing `unit_fmt_stays_within_five_cells_in_every_context` test cover these cases. Tests and builds were not run because this lane explicitly prohibits them. The required lint ratchets printed `ratchets-done` without any `ERROR` lines, and `git diff --check` passed.
 
-`just agent-context THE-3489` reported `/home/blake/.local/state/thegn/worktrees/a8657b99dd0a9096ce01615681278344a0b47c9e7ccaad4a0b9341400ca87462/pipeline/THE-3489/`. The directory could not be created because the state filesystem is read-only, so this checked-in handoff is the available record.
+`just agent-context THE-3489` reported `~/.local/state/thegn/worktrees/a8657b99dd0a9096ce01615681278344a0b47c9e7ccaad4a0b9341400ca87462/pipeline/THE-3489/`. The directory could not be created because the state filesystem is read-only, so this checked-in handoff is the available record.
 
 The base implementation commit is `768c9bdf64f8bd35ceb72e2c028a5c578443be0d`. This fix pass remains uncommitted as required by the lane. After committing, cite the resulting commit and `crates/thegn-core/src/viz.rs` in AgentMemory under `project=thegn`; no AgentMemory write tool or CLI command is available in this session.
 

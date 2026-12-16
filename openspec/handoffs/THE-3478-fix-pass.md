@@ -28,7 +28,7 @@ The current fix-up is intentionally uncommitted under the lane instruction.
 
 ## Handoff location
 
-`just agent-context THE-3478` printed `/home/blake/.local/state/thegn/worktrees/399974a6d572fc465f473e947bf93322d69e7a21e3a0c4ef041b8c35bc5c3a13/pipeline/THE-3478/`, but creating it failed with `Read-only file system`. This repository handoff is the fallback.
+`just agent-context THE-3478` printed `~/.local/state/thegn/worktrees/399974a6d572fc465f473e947bf93322d69e7a21e3a0c4ef041b8c35bc5c3a13/pipeline/THE-3478/`, but creating it failed with `Read-only file system`. This repository handoff is the fallback.
 
 ## AgentMemory
 

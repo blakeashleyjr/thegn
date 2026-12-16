@@ -22,6 +22,6 @@ Base implementation commit: `fe62699c839cbf848df9f435b5f0b533c73d241c` (`fix(pan
 - The required lint-ratchet script printed `ratchets-done` without any `ERROR` lines.
 - Builds and tests, including the `thegn-host` crate suite, were not run because the lane prohibits build/test commands. Results are pending central verification.
 - No source-level compile concern remained after checking the changed API signatures and existing call patterns. The change is not compiled in this lane.
-- The designated state handoff directory `/home/blake/.local/state/thegn/worktrees/d3f607007f766e136eb65ed7503146a961c20030b9617ac3b771959f8fb759b2/pipeline/THE-3630/` could not be created because the state filesystem is read-only. This repository handoff is the writable fallback.
+- The designated state handoff directory `~/.local/state/thegn/worktrees/d3f607007f766e136eb65ed7503146a961c20030b9617ac3b771959f8fb759b2/pipeline/THE-3630/` could not be created because the state filesystem is read-only. This repository handoff is the writable fallback.
 - AgentMemory is not exposed as a write tool, and the installed `agentmemory` CLI has no save command. After committing, the primary should record the final commit and source paths under `project=thegn`.
 - Final commit hash and crate-suite results remain open.
