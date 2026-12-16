@@ -629,24 +629,7 @@ fn credential_free_spec_at(
         }
     }
     if let Some(home) = home {
-        let identity_sources = thegn_core::ssh_creds::identity_mounts_at(home, &[])
-            .into_iter()
-            .map(|mount| mount.host)
-            .collect::<Vec<_>>();
-        let mut covered = spec
-            .mounts
-            .iter()
-            .filter(|mount| !identity_sources.contains(&mount.host))
-            .map(|mount| mount.dest.clone())
-            .collect::<Vec<_>>();
-        if spec.backend == thegn_core::sandbox::Backend::Bwrap {
-            covered.extend(
-                thegn_core::sandbox::BWRAP_SUBSTRATE
-                    .iter()
-                    .map(|destination| destination.to_string()),
-            );
-        }
-        let identity_dests = thegn_core::ssh_creds::identity_mounts_at(home, &covered)
+        let identity_dests = thegn_core::ssh_creds::identity_mounts_at(home, &[])
             .into_iter()
             .map(|mount| mount.dest)
             .collect::<Vec<_>>();
@@ -4075,50 +4058,6 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(remaining, expected);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn credential_free_spec_removes_identity_mount_using_planner_coverage() {
-        use std::os::unix::fs::symlink;
-
-        let root = tempfile::tempdir().unwrap();
-        let host_home = root.path().join("host/home");
-        let sandbox_home = root.path().join("sandbox/home");
-        let host_secret = root.path().join("host/secrets/key");
-        let sandbox_secret = root.path().join("sandbox/secrets/key");
-        std::fs::create_dir_all(host_home.join(".ssh")).unwrap();
-        std::fs::create_dir_all(host_secret.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(sandbox_secret.parent().unwrap()).unwrap();
-        std::fs::write(&host_secret, "host secret").unwrap();
-        std::fs::write(&sandbox_secret, "different sandbox spelling").unwrap();
-        symlink(&host_home, &sandbox_home).unwrap();
-        symlink("../../secrets/key", host_home.join(".ssh/id_ed25519")).unwrap();
-
-        let mut spec = sandbox_spec();
-        spec.mounts.push(thegn_core::sandbox::Mount {
-            host: host_home.to_string_lossy().into_owned(),
-            dest: sandbox_home.to_string_lossy().into_owned(),
-            ro: true,
-            cache: false,
-        });
-        let planned = thegn_core::ssh_creds::identity_mounts_at(
-            &sandbox_home,
-            &[sandbox_home.to_string_lossy().into_owned()],
-        );
-        assert_eq!(planned.len(), 1);
-        assert_eq!(
-            planned[0].dest,
-            sandbox_secret.to_string_lossy().into_owned()
-        );
-        spec.mounts.extend(planned);
-
-        let scrubbed = credential_free_spec_at(spec, Some(&sandbox_home));
-        assert!(scrubbed
-            .mounts
-            .iter()
-            .all(|mount| mount.dest != sandbox_secret.to_string_lossy().into_owned()));
-        assert_eq!(scrubbed.mounts.len(), 1);
     }
 
     struct GitControlFixture {
