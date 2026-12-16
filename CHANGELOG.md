@@ -7,6 +7,14 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.177] — 2026-12-16
+
+### Fixed
+
+- New Sprites and other provider worktrees finish provisioning again. Since alpha.165 the last setup step reported "another thegn process is finishing this sandbox's background setup" and destroyed the new sandbox.
+- Re-opening a provider worktree uploads only what its sandbox lacks: nothing when it already has the branch tip, or just the newer commits. Before, it uploaded the full repository history, which large repositories could not fit under the provider's upload limit.
+- A new provider or SSH checkout is seeded from the git remote plus the local commits only, so the full history no longer crosses a slow link (shipped in alpha.176, listed here).
+
 ## [0.1.0-alpha.176] — 2026-12-16
 
 ### Added
