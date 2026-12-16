@@ -157,6 +157,7 @@ pub enum ReserveError {
 pub struct IntentGuard {
     directory: PathBuf,
     record: Option<VpsRecord>,
+    inherited: bool,
     armed: bool,
 }
 
@@ -171,6 +172,7 @@ impl IntentGuard {
         Self {
             directory: directory.to_path_buf(),
             record: Some(record.clone()),
+            inherited: false,
             armed: true,
         }
     }
@@ -181,8 +183,25 @@ impl IntentGuard {
         Self {
             directory: PathBuf::new(),
             record: None,
+            inherited: false,
             armed: false,
         }
+    }
+
+    /// Reservation record retained for explicit, identity-checked rejection cleanup.
+    pub fn record(&self) -> Option<&VpsRecord> {
+        self.record.as_ref()
+    }
+
+    /// Whether the reservation replaced an ownership record from an earlier attempt.
+    pub fn inherited(&self) -> bool {
+        self.inherited
+    }
+
+    /// Mark this reservation as a retry of existing ownership evidence.
+    pub(crate) fn mark_inherited(&mut self) {
+        self.inherited = true;
+        self.armed = false;
     }
 
     /// Keep the intent for reconciliation once a remote create may have begun.
@@ -213,6 +232,12 @@ fn remove_intent_if_matches(directory: PathBuf, expected: VpsRecord) {
     }) {
         tracing::debug!(target: "thegn::vps", %error, name = %expected.name, "unable to remove matching VPS intent");
     }
+}
+
+/// Remove the exact record under the ledger lock, preserving a replacement
+/// installed after the caller reserved this name.
+pub fn remove_record_if_matches_at(directory: &Path, expected: &VpsRecord) -> Result<bool> {
+    remove_locked_at(directory, &expected.name, |current| Ok(current == expected))
 }
 
 impl std::fmt::Display for ReserveError {

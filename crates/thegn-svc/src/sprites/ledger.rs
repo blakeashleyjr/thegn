@@ -134,9 +134,34 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     Ok(if inherited {
         // A retry owns this name already. If cancelled before its POST, keep
         // the replacement creating record as the durable ownership evidence.
-        IntentGuard::disarmed()
+        let mut guard = IntentGuard::for_record_at(dir, &intent);
+        guard.mark_inherited();
+        guard
     } else {
         IntentGuard::for_record_at(dir, &intent)
+    })
+}
+
+/// Remove only this fresh create reservation after a definite provider rejection.
+/// A retry that inherited an earlier ownership record always keeps that evidence.
+pub fn forget_reservation_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    inherited: bool,
+) -> Result<()> {
+    if inherited {
+        return Ok(());
+    }
+    registry::remove_locked_at(dir, &expected.name, |current| {
+        Ok(current == expected && current.state == "creating" && in_scope(current, scope))
+    })
+    .map(|_| ())
+    .with_context(|| {
+        format!(
+            "sprites: cannot forget rejected reservation for {}",
+            expected.name
+        )
     })
 }
 

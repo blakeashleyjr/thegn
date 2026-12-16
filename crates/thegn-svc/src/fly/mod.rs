@@ -1142,10 +1142,6 @@ impl RemoteProvider for FlyProvider {
             let key_path = self.spec.key_path.clone();
             let pubkey = self.spec.pubkey.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
-                let mut intent = intent;
-                intent.intent_id = Some(
-                    registry::new_intent_id().map_err(registry::ReserveError::Store)?,
-                );
                 registry::reserve_new(
                     &intent,
                     cap,

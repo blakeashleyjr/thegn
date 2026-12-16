@@ -424,6 +424,47 @@ fn start_create_mock_with_echo(
     (format!("http://127.0.0.1:{port}/v1"), posts, requests)
 }
 
+fn start_blocked_create_rejection(
+    status: &'static str,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut writer = stream.try_clone().unwrap();
+            let mut line = String::new();
+            if read_line(&mut stream, &mut line).is_none() {
+                return;
+            }
+            loop {
+                let mut header = String::new();
+                if read_line(&mut stream, &mut header).is_none() || header.trim_end().is_empty() {
+                    break;
+                }
+            }
+            reached_tx.send(()).unwrap();
+            if release_rx.recv().is_err() {
+                return;
+            }
+            let body = b"rejected";
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = writer.write_all(head.as_bytes());
+            let _ = writer.write_all(body);
+            let _ = writer.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), reached_rx, release_tx)
+}
+
 /// A mock that answers `GET /fs/list` with `404` for the first `fail_first`
 /// calls, then a valid listing — for the post-create readiness probe
 /// ([`Provider::wait_ready`]): a cold-booting sprite's guest fs API is absent for
@@ -509,6 +550,59 @@ fn create_gives_up_bounded_on_persistent_500() {
         3,
         "exactly the bounded number of attempts, then give up"
     );
+}
+
+#[test]
+fn rejected_create_does_not_remove_a_replacement_reserved_during_post() {
+    let (base, reached, release) = start_blocked_create_rejection("400 Bad Request");
+    let (provider, ledger) = scoped(&base, "newone");
+    let runtime = rt();
+    let create = runtime.spawn(async move { provider.create().await });
+    reached
+        .recv_timeout(Duration::from_secs(5))
+        .expect("create POST should reach the mock");
+
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "newone", 0)
+        .unwrap()
+        .preserve();
+    release.send(()).unwrap();
+    let error = runtime.block_on(create).unwrap().unwrap_err();
+    assert!(format!("{error:#}").contains("400"), "{error:#}");
+    let record = thegn_svc::sprites::ledger::scoped_record_at(
+        ledger.path(),
+        &scope(),
+        "newone",
+    )
+    .unwrap()
+    .expect("replacement reservation must survive delayed rejection cleanup");
+    assert_eq!(record.state, "creating");
+}
+
+#[test]
+fn rejected_retry_preserves_inherited_ownership_evidence() {
+    let (base, reached, release) = start_blocked_create_rejection("400 Bad Request");
+    let (provider, ledger) = scoped(&base, "newone");
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "newone", 0)
+        .unwrap()
+        .preserve();
+    thegn_svc::sprites::ledger::commit_at(ledger.path(), &scope(), "newone").unwrap();
+
+    let runtime = rt();
+    let create = runtime.spawn(async move { provider.create().await });
+    reached
+        .recv_timeout(Duration::from_secs(5))
+        .expect("retry POST should reach the mock");
+    release.send(()).unwrap();
+    let error = runtime.block_on(create).unwrap().unwrap_err();
+    assert!(format!("{error:#}").contains("400"), "{error:#}");
+    let record = thegn_svc::sprites::ledger::scoped_record_at(
+        ledger.path(),
+        &scope(),
+        "newone",
+    )
+    .unwrap()
+    .expect("rejected retry must preserve existing ownership evidence");
+    assert_eq!(record.state, "creating");
 }
 
 #[test]

@@ -690,6 +690,7 @@ mod tests {
                 instance_id: name.into(),
                 ip: String::new(),
                 created_at,
+                intent_id: None,
                 owner: scope.owner.clone(),
                 account: scope.account.clone(),
                 worktree: String::new(),

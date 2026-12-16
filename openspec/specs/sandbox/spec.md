@@ -1113,12 +1113,18 @@ VPS and Sprites registry intent guards SHALL remove records through the
 registry lock only while the record still exactly matches the reserved intent.
 New guarded intents SHALL carry a unique identity so same-second replacements
 remain distinguishable, while older rows without one remain readable.
+Definite create-rejection cleanup SHALL retain the reservation identity and
+whether the reservation inherited prior ownership through the provider request.
+It SHALL remove only the matching fresh `creating` record under the ledger lock
+and SHALL preserve inherited ownership evidence. VPS SSH-key and definite
+provider-rejection cleanup SHALL use the same exact-record check.
 Replacing an existing Sprites record owned by the same controller and account
 SHALL exclude that record from the capacity count.
 SSH-backed remote file writes SHALL decode and chmod a same-directory
-temporary file before atomically renaming it over the destination. Remote
-directory listings SHALL use NUL-delimited entries so names containing
-newlines remain intact.
+owner-only temporary file with a bounded name before atomically renaming it to
+the exact destination. A directory at the destination SHALL cause the write to
+fail without placing the staged file inside it. Remote directory listings
+SHALL use NUL-delimited entries so names containing newlines remain intact.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -1173,6 +1179,15 @@ newlines remain intact.
 - **THEN** the guard removes the record only if it still equals the intent it
   reserved, under the registry lock
 
+#### Scenario: Rejected create cleanup preserves a newer Sprites reservation
+
+- **WHEN** one Sprites create receives a definite rejection after another
+  reservation replaced its intent
+- **THEN** cleanup removes only the rejected create's matching fresh record and
+  leaves the replacement reservation intact
+- **AND** a rejected retry leaves ownership evidence inherited from an earlier
+  attempt intact
+
 #### Scenario: Re-reserving an owned Sprites name at the cap
 
 - **WHEN** a controller with two recorded Sprites at `max_instances = 2`
@@ -1185,6 +1200,11 @@ newlines remain intact.
   complete, or a listed filename contains a newline
 - **THEN** the destination remains intact until a complete chmodded file is
   renamed into place, and the listing returns the filename as one entry
+
+#### Scenario: SSH file writes reject directory destinations
+
+- **WHEN** the SSH write destination is a directory
+- **THEN** the write fails and leaves the directory without a staged file
 
 #### Scenario: Scoped VPS capacity is shared across controllers
 

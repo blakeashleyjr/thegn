@@ -494,17 +494,16 @@ fn write_script(path: &str, data: &[u8], mode: &str) -> String {
     use base64::Engine;
 
     let p = thegn_core::util::sh_quote(path);
-    let dir = thegn_core::util::sh_quote(
-        std::path::Path::new(path)
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| ".".into())
-            .as_str(),
-    );
+    let directory = std::path::Path::new(path)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".".into());
+    let dir = thegn_core::util::sh_quote(&directory);
+    let template = thegn_core::util::sh_quote(&format!("{directory}/.thegn-write.XXXXXXXXXX"));
     let b64 = base64::engine::general_purpose::STANDARD.encode(data);
     format!(
-        "mkdir -p {dir} && tmp={p}.tmp.$$ && {{ printf %s {b64} | base64 -d > \"$tmp\" && chmod {mode} \"$tmp\" && mv -f \"$tmp\" {p} || {{ rm -f \"$tmp\"; false; }}; }}"
+        "mkdir -p {dir} && tmp=$(mktemp {template}) && {{ trap 'rm -f -- \"$tmp\"' EXIT; printf %s {b64} | base64 -d > \"$tmp\" && chmod {mode} \"$tmp\" && mv -fT -- \"$tmp\" {p}; }}"
     )
 }
 
@@ -693,7 +692,7 @@ mod tests {
         let executable = dir.path().join("ssh");
         std::fs::write(
             &executable,
-            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;;\nesac\n",
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) case \"$script\" in *\"-printf '%y\\\\t%s\\\\t%f\\\\0'\"*) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;; *) exit 97 ;; esac ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1337,9 +1336,10 @@ mod tests {
     #[test]
     fn write_script_decodes_and_chmods_a_same_directory_temporary_before_rename() {
         let script = write_script("/remote dir/script", b"echo safe", "700");
-        assert!(script.contains("tmp='/remote dir/script'.tmp.$$"), "{script}");
+        assert!(script.contains("mktemp '/remote dir/.thegn-write.XXXXXXXXXX'"), "{script}");
+        assert!(script.contains("trap 'rm -f -- \"$tmp\"' EXIT"));
         assert!(script.contains("base64 -d > \"$tmp\" && chmod 700 \"$tmp\""));
-        assert!(script.contains("&& mv -f \"$tmp\" '/remote dir/script'"));
+        assert!(script.contains("&& mv -fT -- \"$tmp\" '/remote dir/script'"));
         assert!(!script.contains(" > '/remote dir/script'"));
     }
 
@@ -1362,6 +1362,37 @@ mod tests {
             0o700
         );
         assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_handles_a_long_destination_basename() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("n".repeat(240));
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(target.to_str().unwrap(), b"long name\n", "600"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"long name\n");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_fails_for_a_directory_destination_without_staging_inside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(target.to_str().unwrap(), b"must not appear", "600"))
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
