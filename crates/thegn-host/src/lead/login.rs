@@ -6,8 +6,7 @@
 //! sandbox's read-only root refuses an OAuth flow inside. This verb runs the
 //! agent binary (or the named `[mcp_servers.<server>]` argv) on the host, with
 //! host network and a fresh throwaway config/cache dir (never a dir the Lead
-//! can write), waits on it, then installs the resulting credentials and seeds
-//! `.claude.json` only when the Lead's private home has none.
+//! can write), waits on it, then installs only the resulting credentials.
 //! Nothing is minted and no sandbox is built: it is a host-trust act, the same
 //! class as the `mcp_proxy` upstreams, and it is refused anywhere but an
 //! operator's own terminal (a Lead, a worker, a pipeline stage, a pipe).
@@ -102,9 +101,9 @@ pub(crate) struct AgentLogin {
     pub tmp: tempfile::TempDir,
 }
 
-/// The configured Lead agent's login: its binary alone (the first parsed argv
-/// word, no shell and no flags, so none of the Lead's permission-bypass flags
-/// run on the host), with a fresh config dir.
+/// The configured Lead agent's login: its binary alone (the first word of
+/// its interactive command, no shell and no flags, so none of the Lead's
+/// permission-bypass flags run on the host), with a fresh config dir.
 pub(crate) fn agent_login(cfg: &Config) -> anyhow::Result<AgentLogin> {
     let lead = cfg
         .lead
@@ -118,11 +117,11 @@ pub(crate) fn agent_login(cfg: &Config) -> anyhow::Result<AgentLogin> {
     let command = eff
         .interactive_command()
         .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?;
-    let word = crate::lead::launch::lead_program_arg(&command)
-        .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?;
-    let cwd = std::env::current_dir().context("resolving the login working directory")?;
-    let prog = crate::lead::launch::which_program_at(&word, &cwd)
-        .map(|path| path.to_string_lossy().into_owned())
+    let word = command
+        .split_whitespace()
+        .next()
+        .context("[lead] agent has an empty command")?;
+    let prog = thegn_core::util::which_path(word)
         .with_context(|| format!("[lead] agent: {word:?} was not found on PATH"))?;
     let tmp = tempfile::Builder::new()
         .prefix("thegn-lead-login-")
@@ -375,55 +374,6 @@ fn wait_interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn agent_login_resolves_a_quoted_claude_path_without_an_explicit_harness() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let root = tempfile::tempdir().unwrap();
-        let bin_dir = root.path().join("My Tools");
-        std::fs::create_dir(&bin_dir).unwrap();
-        let program = bin_dir.join("claude");
-        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let command = format!("'{}' --flag", program.display());
-        let mut cfg = Config::default();
-        cfg.agents.push(
-            toml::from_str(&format!(
-                "name = \"lead-agent\"\ncommand = {}",
-                toml::Value::String(command)
-            ))
-            .unwrap(),
-        );
-        cfg.lead = Some(thegn_core::config_lead::LeadConfig {
-            agent: "lead-agent".into(),
-            ..Default::default()
-        });
-
-        let login = agent_login(&cfg).unwrap();
-
-        assert_eq!(Path::new(&login.prog), program.canonicalize().unwrap());
-    }
-
-    #[test]
-    fn agent_login_rejects_a_leading_environment_assignment() {
-        let mut cfg = Config::default();
-        let mut agent: thegn_core::config::NamedCommand = toml::from_str(
-            "name = \"lead-agent\"\ncommand = \"FOO=1 claude\"\nharness = \"claude\"",
-        )
-        .unwrap();
-        agent.harness = Some("claude".into());
-        cfg.agents.push(agent);
-        cfg.lead = Some(thegn_core::config_lead::LeadConfig {
-            agent: "lead-agent".into(),
-            ..Default::default()
-        });
-
-        let error = agent_login(&cfg).err().expect("assignment is refused");
-
-        assert!(error.to_string().contains("environment assignment"), "{error}");
-    }
 
     fn tty() -> LoginEnv {
         LoginEnv {

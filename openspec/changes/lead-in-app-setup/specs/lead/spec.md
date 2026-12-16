@@ -33,25 +33,6 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **THEN** the setup describes the Lead as a preview, writes `[lead] preview = true` with the rest
   of the config, and continues to the daemon restart with no relaunch step
 
-#### Scenario: Login command with quoted program path
-
-- **WHEN** the Lead's configured Claude command begins with a quoted executable path containing spaces
-- **THEN** login and sandbox admission resolve that complete path as the program
-- **AND** a command beginning with a `NAME=value` assignment is refused
-
-#### Scenario: Login seeds missing Claude state
-
-- **WHEN** the login writes `.credentials.json` and `.claude.json` in its temporary directory
-- **AND** the Lead's private home has no `.claude.json`
-- **THEN** both files are copied into the private home
-- **AND** an existing `.claude.json` in the private home is preserved
-
-#### Scenario: MCP config publication fails during prepare
-
-- **WHEN** Lead MCP prepare mints a pairing and cannot publish its config file
-- **THEN** prepare revokes the pairing minted by that call
-- **AND** any newer pairing for the same label remains live
-
 ### Requirement: Stable keeps an explicitly set-up Lead
 
 On the stable channel the config clamp SHALL keep `[lead]` only when `[lead] preview = true`, and

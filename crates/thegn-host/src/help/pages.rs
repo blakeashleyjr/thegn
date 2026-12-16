@@ -311,24 +311,6 @@ mod tests {
         assert!(with_tables >= 3, "several pages use tables");
     }
 
-    #[test]
-    fn lead_login_help_explains_conditional_claude_json_seeding() {
-        let lead = SOURCES
-            .iter()
-            .find(|page| page.starts_with("# Lead\n"))
-            .expect("embedded Lead help page");
-        let section = lead
-            .split_once("## Log in\n")
-            .map(|(_, section)| section.split("\n## ").next().unwrap_or(section))
-            .expect("Log in section");
-        let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
-
-        assert!(
-            normalized.contains("seeds `.claude.json` only when that file is absent there"),
-            "{normalized}"
-        );
-    }
-
     /// The config-reference page is *generated* from `config.toml.example`, so a
     /// malformed comment block above a `[table]` can silently drop that whole
     /// section from the docs while every other gate stays green. Spot-check the
