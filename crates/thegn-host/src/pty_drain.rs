@@ -226,7 +226,7 @@ impl PtyBacklog {
         self.total == 0 && self.pending_exits.is_empty()
     }
 
-    fn push(&mut self, id: u32, chunk: Vec<u8>) {
+    pub(crate) fn push(&mut self, id: u32, chunk: Vec<u8>) {
         self.total += chunk.len();
         let q = self.per_pane.entry(id).or_default();
         if q.is_empty() && !self.rr.contains(&id) {
@@ -592,7 +592,7 @@ fn note_discarded_clipboard_after_fallbacks(
 }
 
 #[derive(Default)]
-struct BacklogDrainSummary {
+pub(crate) struct BacklogDrainSummary {
     fed_panes: Vec<u32>,
     completed_exits: Vec<(u32, Option<i32>)>,
     preempted: bool,
@@ -602,7 +602,7 @@ struct BacklogDrainSummary {
 /// tails. The full drain supplies the emulator/clipboard callback; tests can
 /// supply a recording parser and deterministic input source without bypassing
 /// the scheduling path itself.
-fn drain_backlog_work(
+pub(crate) fn drain_backlog_work(
     backlog: &mut PtyBacklog,
     max_bytes: usize,
     deadline: Duration,
@@ -2172,6 +2172,44 @@ mod tests {
         assert!(
             degraded_at.contains_key(&9),
             "queued old-session bytes do not count as output from the silent fresh session"
+        );
+    }
+
+    #[test]
+    fn prior_generation_output_does_not_retire_degraded_watchdog() {
+        let (event_tx, _event_rx) = tokio_mpsc::channel(1);
+        let (control_tx, _control_rx) = tokio_mpsc::channel(1);
+        let mut panes = Panes::new(event_tx);
+        let mut pane = crate::pane::PtyPane::test_stream(control_tx, 24, 80);
+        pane.set_loop_fed(true);
+        panes.table.insert(9, pane);
+        let mut backlog = PtyBacklog::default();
+        backlog.push(9, b"old-session-fragment".to_vec());
+        // The receive loop handles SessionFallback after this fragment was
+        // queued, advancing the generation before the parse pass.
+        backlog.barrier(9);
+        let mut degraded_at = HashMap::from([(9, Instant::now())]);
+
+        drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, admitted| {
+                let pane = panes.table.get_mut(&id).unwrap();
+                pane.feed_generation(bytes, admitted);
+            },
+            || false,
+        );
+        prune_output_degraded(&mut degraded_at, &panes);
+
+        assert!(
+            panes.table[&9].output_stamps().0.is_none(),
+            "old-generation bytes do not stamp the fresh shell as active"
+        );
+        assert!(
+            degraded_at.contains_key(&9),
+            "the silent replacement remains eligible for watchdog expiry"
         );
     }
 

@@ -172,8 +172,9 @@ gesture below has a keyboard equivalent.
 - **Right-click** opens that row's action menu, anchored under it; the menu
   then takes clicks and the wheel until you pick an entry or click away. On a
   short sidebar, the menu scrolls to keep the selected entry visible
-- **Wheel** scrolls the tree, walking the selection with it (and focuses
-  the sidebar, like a click)
+- **Wheel** scrolls the tree without moving the selection or taking focus;
+  a later cursor-relative key handled by the sidebar first brings the
+  selection back onto a visible row
 - **Drag** a worktree to reorder it. Release **on** a row to put the dragged
   worktree in that row's place — the row you drop on moves aside. Drop on the
   **last** row to land at the end. This works _inside_ a folder too, which

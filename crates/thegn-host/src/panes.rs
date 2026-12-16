@@ -1738,6 +1738,11 @@ impl Panes {
         self.spawn_times.get(&id).map(|t| t.elapsed())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_spawn_time_for_test(&mut self, id: u32, at: std::time::Instant) {
+        self.spawn_times.insert(id, at);
+    }
+
     /// Remove the spawn-time entry for a pane that has exited.
     pub(crate) fn forget_spawn_time(&mut self, id: u32) {
         self.spawn_times.remove(&id);

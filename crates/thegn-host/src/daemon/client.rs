@@ -1176,10 +1176,11 @@ fn exec_exit_code(code: Option<i32>) -> i32 {
 }
 
 /// Bridge an [`AttachStream`] (decoded control-wire frames) to the pane
-/// machinery's [`ExecSession`] shape: snapshot and deltas both become raw
-/// `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
-/// like any output), `SessionExit` becomes `Exit`, and stdin/resize/close map
-/// onto the attach control channel.
+/// machinery's [`ExecSession`] shape: output-bearing snapshots and deltas
+/// become raw `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
+/// like any output), while a sequence-zero snapshot is omitted because the
+/// fresh pane is already blank. `SessionExit` becomes `Exit`, and
+/// stdin/resize/close map onto the attach control channel.
 fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSession {
     let AttachStream {
         mut frames,
@@ -1196,8 +1197,32 @@ fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSess
         loop {
             tokio::select! {
                 frame = frames.recv() => match frame {
-                    Some(EventFrame::PaneSnapshot { session, bytes, .. })
-                    | Some(EventFrame::PaneDelta { session, bytes, .. }) => {
+                    Some(EventFrame::PaneSnapshot { session, seq, bytes, .. }) => {
+                        if session != session_id {
+                            return;
+                        }
+                        // A zero-sequence snapshot is only the daemon's ANSI
+                        // clear/home repaint for a session that has emitted no
+                        // PTY bytes. The fresh pane emulator is already blank;
+                        // feeding the repaint would falsely arm output-based
+                        // watchdog evidence. A prompt in the snapshot advances
+                        // the daemon sequence and is forwarded below.
+                        if seq == 0 {
+                            continue;
+                        }
+                        if !forward_frame_while_servicing_control(
+                            &out_tx,
+                            ExecFrame::Stdout(bytes),
+                            &mut budget,
+                            &mut in_rx,
+                            &control,
+                        )
+                        .await
+                        {
+                            return; // pane gone
+                        }
+                    }
+                    Some(EventFrame::PaneDelta { session, bytes, .. }) => {
                         if session != session_id {
                             return;
                         }
@@ -2518,7 +2543,7 @@ mod tests {
         );
         let snapshot = || EventFrame::PaneSnapshot {
             session: "session-1".into(),
-            seq: 0,
+            seq: 1,
             cols: 80,
             rows: 24,
             bytes: Vec::new(),
@@ -2571,6 +2596,90 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_initial_snapshot_is_not_forwarded_but_prompt_snapshot_is() {
+        let (frame_tx, frame_rx) = tokio_mpsc::channel(2);
+        let (attach_control_tx, _attach_control_rx) = tokio_mpsc::channel(1);
+        let stream = AttachStream {
+            frames: frame_rx,
+            control: attach_control_tx,
+            end: tokio::sync::oneshot::channel().1,
+        };
+        let mut session = adapt(
+            "session-1".into(),
+            stream,
+            gap_tracker(Duration::from_secs(600)),
+        );
+        let (pane_events, _pane_events_rx) = tokio_mpsc::channel(1);
+        let (pane_control, _pane_control_rx) = tokio_mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_events);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(pane_control, 24, 80));
+        let mut backlog = crate::pty_drain::PtyBacklog::default();
+        let mut degraded_at = std::collections::HashMap::from([(9, std::time::Instant::now())]);
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 0,
+                cols: 80,
+                rows: 24,
+                bytes: b"\x1b[2J\x1b[H".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.frames.recv())
+                .await
+                .is_err(),
+            "a blank snapshot must not become output evidence"
+        );
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |_, _, _| unreachable!("the adapter delivered no zero-sequence bytes"),
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            degraded_at.contains_key(&9),
+            "the drain keeps a silent shell eligible for its one-time swap"
+        );
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                bytes: b"user$ ".to_vec(),
+            })
+            .await
+            .unwrap();
+        let Some(ExecFrame::Stdout(prompt)) = session.frames.recv().await else {
+            unreachable!("the prompt-bearing snapshot is output")
+        };
+        assert_eq!(prompt.as_slice(), b"user$ ");
+        backlog.push(9, prompt);
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |id, bytes, admitted| {
+                let pane = panes.table.get_mut(&id).unwrap();
+                pane.feed_generation(bytes, admitted);
+            },
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            !degraded_at.contains_key(&9),
+            "the drain retires the watchdog once the snapshot contains a prompt"
         );
     }
 
