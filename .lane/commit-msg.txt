@@ -1,0 +1,5 @@
+feat(bridge): add cancellable remote read acknowledgements
+
+Add an opt-in request-scoped bridge read with cancellation, bounded cleanup,
+and typed outcomes while retaining the legacy exec methods.
+Refs: THE-390-S1-S2
