@@ -699,9 +699,10 @@ When the proxy is enabled, the System ▸ Usage panel section and the usage
 dashboard SHALL include a proxy-spend block — cost and token totals by route
 for the current day and trailing week — hydrated off the event loop from the
 audit rows on the existing usage refresh cadence with waker delivery. The
-block MUST be absent when the proxy is disabled, and the `docs/help/ai-usage.md`
-page SHALL describe it under the existing `panel:usage` help context. Under
-the e2e determinism freeze the proxy and its UI are disabled.
+panel SHALL show the totals at every width and the route breakdown at full
+width. The block MUST be absent when the proxy is disabled, and the
+`docs/help/ai-usage.md` page SHALL describe it under the existing `panel:usage`
+help context. Under the e2e determinism freeze the proxy and its UI are disabled.
 
 #### Scenario: Spend appears beside quota
 

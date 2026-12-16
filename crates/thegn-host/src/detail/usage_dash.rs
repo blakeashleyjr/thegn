@@ -138,10 +138,12 @@ pub fn usage_loading(cols: usize, rows: usize) -> DetailOverlay {
 
 /// Build the first frame for opening Usage and report whether an account poll
 /// should be scheduled. Disabled opens render their final state immediately.
+#[allow(clippy::too_many_arguments)] // Mirrors the live overlay inputs from the model.
 pub(crate) fn open_usage(
     accounts: &[AccountUsage],
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
+    proxy_spend: Option<&thegn_core::proxy::stats::Rollup>,
     cfg: &UsageConfig,
     show_hidden: bool,
     cols: usize,
@@ -149,14 +151,14 @@ pub(crate) fn open_usage(
 ) -> (DetailOverlay, bool) {
     if !cfg.enabled {
         return (
-            usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows),
+            usage_overlay(accounts, history, tokens, proxy_spend, cfg, show_hidden, cols, rows),
             false,
         );
     }
     let overlay = if accounts.is_empty() {
         usage_loading(cols, rows)
     } else {
-        usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows)
+        usage_overlay(accounts, history, tokens, proxy_spend, cfg, show_hidden, cols, rows)
     };
     (overlay, true)
 }
@@ -168,10 +170,12 @@ pub(crate) fn open_usage(
 /// `cfg` carries the **configured** `[usage] warn_percent` / `crit_percent` —
 /// the same thresholds the panel section and the statusbar badge tone against,
 /// so a window cannot be amber in one surface and green in another.
+#[allow(clippy::too_many_arguments)] // One call shape carries all cached overlay data.
 pub fn usage_overlay(
     accounts: &[AccountUsage],
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
+    proxy_spend: Option<&thegn_core::proxy::stats::Rollup>,
     cfg: &UsageConfig,
     show_hidden: bool,
     cols: usize,
@@ -181,22 +185,17 @@ pub fn usage_overlay(
     if show_hidden {
         visible_cfg.hidden.clear();
     }
+    let payload = UsagePayload {
+        accounts: accounts.to_vec(),
+        history: history.clone(),
+        proxy_spend: proxy_spend.cloned(),
+    };
+    let mut sections = usage_sections(&payload, tokens, &visible_cfg).0;
+    proxy_spend_sections(payload.proxy_spend.as_ref(), &mut sections);
     shell(
         DetailContent::Sections(SectionsDetail {
             cursor: None,
-            sections: usage_sections(
-                &UsagePayload {
-                    accounts: accounts.to_vec(),
-                    history: history.clone(),
-                    // Transport-only on this path: the spend rollup reaches the UI
-                    // as `model.model_proxy_spend` (the panel's usage section), and
-                    // `usage_sections` never reads it, so the re-render carries none.
-                    proxy_spend: None,
-                },
-                tokens,
-                &visible_cfg,
-            )
-            .0,
+            sections,
         }),
         cols.saturating_sub(4).min(BOX_COLS),
         rows,
@@ -214,6 +213,7 @@ pub fn apply_usage(
     accounts: &[AccountUsage],
     history: &std::collections::BTreeMap<String, Vec<(i64, f32)>>,
     tokens: Option<&TokenRollupView>,
+    proxy_spend: Option<&thegn_core::proxy::stats::Rollup>,
     cfg: &UsageConfig,
     show_hidden: bool,
     cols: usize,
@@ -222,7 +222,16 @@ pub fn apply_usage(
     if let Some(ov) = slot.as_mut()
         && ov.title == TITLE
     {
-        let refreshed = usage_overlay(accounts, history, tokens, cfg, show_hidden, cols, rows);
+        let refreshed = usage_overlay(
+            accounts,
+            history,
+            tokens,
+            proxy_spend,
+            cfg,
+            show_hidden,
+            cols,
+            rows,
+        );
         ov.content = refreshed.content;
         ov.rows = refreshed.rows;
         // Keep the reading position across a poll. If the refreshed content is
@@ -565,6 +574,35 @@ fn usage_sections(
     (secs, Vec::new())
 }
 
+/// Append the model-proxy rollup to the account view when it has served traffic.
+fn proxy_spend_sections(
+    spend: Option<&thegn_core::proxy::stats::Rollup>,
+    sections: &mut Vec<Section>,
+) {
+    let Some(spend) = spend.filter(|rollup| rollup.totals.requests > 0) else {
+        return;
+    };
+    if !sections.is_empty() {
+        sections.push(spacer());
+    }
+    sections.push(Section::Heading {
+        label: "Model proxy spend, last 7d".into(),
+        note: Some(format!(
+            "${:.2} · {} req · {} in / {} out",
+            spend.totals.cost_usd,
+            spend.totals.requests,
+            spend.totals.input_tokens,
+            spend.totals.output_tokens,
+        )),
+    });
+    for route in spend.by_route.iter().take(3) {
+        sections.push(Section::Heading {
+            label: route.name.clone(),
+            note: Some(format!("${:.2}", route.agg.cost_usd)),
+        });
+    }
+}
+
 /// The metric name without its redundant " window" suffix, re-padded to the
 /// view's shared name width so every account's bar and % still line up.
 fn window_name_cell(name: &str) -> String {
@@ -665,6 +703,7 @@ mod tests {
                 &accounts,
                 &Default::default(),
                 None,
+                None,
                 &cfg,
                 show_hidden,
                 120,
@@ -686,6 +725,50 @@ mod tests {
         };
         assert!(!labels(false).contains(&"› Test".to_string()));
         assert!(labels(true).contains(&"› Test".to_string()));
+    }
+
+    #[test]
+    fn usage_overlay_renders_model_proxy_spend_and_routes() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 3,
+                input_tokens: 12,
+                output_tokens: 8,
+                cost_usd: 1.25,
+                ..Default::default()
+            },
+            by_route: vec![thegn_core::proxy::stats::NamedAgg {
+                name: "review".into(),
+                agg: thegn_core::proxy::stats::Agg {
+                    cost_usd: 1.25,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let overlay = usage_overlay(
+            &[],
+            &Default::default(),
+            None,
+            Some(&spend),
+            &cfg(),
+            false,
+            120,
+            40,
+        );
+        let DetailContent::Sections(detail) = overlay.content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(detail.sections.iter().any(|section| {
+            matches!(section, Section::Heading { label, note: Some(note) }
+                if label == "Model proxy spend, last 7d"
+                    && note.contains("$1.25")
+                    && note.contains("3 req"))
+        }));
+        assert!(detail.sections.iter().any(|section| {
+            matches!(section, Section::Heading { label, note: Some(note) }
+                if label == "review" && note == "$1.25")
+        }));
     }
 
     #[test]
@@ -727,7 +810,16 @@ mod tests {
                 && account.home.as_deref() == Some(discovered_home.as_path())
         }));
 
-        let overlay = usage_overlay(&accounts, &Default::default(), None, &cfg, false, 120, 40);
+        let overlay = usage_overlay(
+            &accounts,
+            &Default::default(),
+            None,
+            None,
+            &cfg,
+            false,
+            120,
+            40,
+        );
         let DetailContent::Sections(detail) = overlay.content else {
             panic!("usage overlay should contain sections");
         };
@@ -754,7 +846,7 @@ mod tests {
     fn opening_disabled_usage_renders_off_state_without_scheduling_a_poll() {
         let cfg = UsageConfig::default();
         let (overlay, schedule_poll) =
-            open_usage(&[], &Default::default(), None, &cfg, false, 120, 40);
+            open_usage(&[], &Default::default(), None, None, &cfg, false, 120, 40);
         assert!(!schedule_poll);
         let DetailContent::Sections(detail) = overlay.content else {
             panic!("usage overlay should contain sections");
@@ -972,7 +1064,17 @@ mod usage_actions_regressions {
 
     /// Re-render an open overlay from a payload, as the loop does.
     fn apply(slot: &mut Option<DetailOverlay>, p: &UsagePayload) -> bool {
-        apply_usage(slot, &p.accounts, &p.history, None, &cfg(), false, 120, 40)
+        apply_usage(
+            slot,
+            &p.accounts,
+            &p.history,
+            None,
+            p.proxy_spend.as_ref(),
+            &cfg(),
+            false,
+            120,
+            40,
+        )
     }
 
     #[test]
@@ -1041,6 +1143,7 @@ mod usage_actions_regressions {
             &accounts,
             &history,
             None,
+            None,
             &cfg(),
             false,
             40,
@@ -1074,6 +1177,7 @@ mod usage_actions_regressions {
             &accounts,
             &history,
             None,
+            None,
             &cfg(),
             false,
             40,
@@ -1100,6 +1204,7 @@ mod usage_actions_regressions {
             &accounts,
             &Default::default(),
             None,
+            None,
             &cfg(),
             false,
             40,
@@ -1111,6 +1216,7 @@ mod usage_actions_regressions {
             &mut slot,
             &[],
             &Default::default(),
+            None,
             None,
             &cfg(),
             false,

@@ -4,12 +4,14 @@
 //!
 //! The three width tiers answer three different questions:
 //!   * **Normal** — "how much have I got left?" One row per account: its
-//!     worst window as a bar, the percentage, and the reset countdown.
+//!     worst window as a bar, the percentage, the reset countdown, and proxy
+//!     spend totals when available.
 //!   * **Half** — "on which window?" Every window of every account, indented
 //!     under the account, plus the plan.
 //!   * **Full** — "which account is this, exactly?" The above plus identity
 //!     (org, seat, rate-limit tier, credential home) summarised on one facts
-//!     line below the numbers, the host-wide token rollup, and a legend.
+//!     line below the numbers, the host-wide token rollup, route-level proxy
+//!     spend, and a legend.
 //!
 //! Every decision that is not layout — which account leads, what a window is
 //! called in plain language, what tone a percentage gets, the reset/forecast
@@ -124,9 +126,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         }
         // The proxy spend block is independent of the quota accounts: an
         // empty (or still-gathering) account list must not hide it.
-        if ctx.deep() {
-            proxy_spend_rows(ctx, &mut rows);
-        }
+        proxy_spend_rows(ctx, &mut rows);
         return rows;
     }
 
@@ -169,9 +169,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() {
         token_rows(ctx, &mut rows);
     }
-    if ctx.deep() {
-        proxy_spend_rows(ctx, &mut rows);
-    }
+    proxy_spend_rows(ctx, &mut rows);
     if ctx.full() {
         // The legend closes the body, directly above the hint row: the reader
         // meets it after the numbers it explains. Not at Normal/Half — there
@@ -402,7 +400,7 @@ mod tests {
         };
         let u = PanelUi {
             open: Section::Usage,
-            width: PanelWidth::Half,
+            width: PanelWidth::Normal,
             ..Default::default()
         };
         let ctx = SectionCtx {
