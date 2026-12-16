@@ -1666,6 +1666,10 @@ impl PrivateDir {
                     "private directory entry is owned by another user",
                 ));
             }
+            if append {
+                use nix::sys::stat::{Mode, fchmod};
+                fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+            }
             Ok(std::fs::File::from(fd))
         }
         #[cfg(not(unix))]

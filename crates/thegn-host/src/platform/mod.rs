@@ -1402,18 +1402,26 @@ pub fn redirect_stderr_to_logfile(log_dir: &std::path::Path) -> Option<StderrGua
 /// The stderr capture file, opened for append in `log_dir` — the same path
 /// startup rotation and `doctor` use, so the configured cap applies to it.
 fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(log_dir).ok()?;
+    let default_log_dir = thegn_core::util::xdg_state_home().join("thegn/logs");
+    ensure_stderr_log_dir(log_dir, &default_log_dir).ok()?;
     let path = log_dir.join("thegn-stderr.log");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
             .open(path)
             .ok()?;
-        file.metadata().ok()?.is_file().then_some(file)
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+            return None;
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .ok()?;
+        Some(file)
     }
     #[cfg(windows)]
     {
@@ -1438,6 +1446,17 @@ fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
             .open(path)
             .ok()?;
         file.metadata().ok()?.is_file().then_some(file)
+    }
+}
+
+fn ensure_stderr_log_dir(
+    log_dir: &std::path::Path,
+    default_log_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    if log_dir == default_log_dir {
+        thegn_core::fsperm::ensure_private_dir(log_dir)
+    } else {
+        std::fs::create_dir_all(log_dir)
     }
 }
 
@@ -1521,6 +1540,91 @@ mod stderr_log_tests {
 #[cfg(all(test, unix))]
 mod stderr_log_destination_tests {
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stderr_default_directory_and_log_are_owner_only() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("state/thegn/logs");
+        super::ensure_stderr_log_dir(&log_dir, &log_dir).expect("create private default log dir");
+        assert_eq!(
+            std::fs::metadata(&log_dir)
+                .expect("log directory metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let file = super::open_stderr_logfile(&log_dir).expect("open stderr log");
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log"))
+                .expect("stderr log metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn stderr_configured_parent_mode_is_preserved_and_file_is_private() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("shared-logs");
+        std::fs::create_dir(&log_dir).expect("create configured log directory");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set shared parent mode");
+        let file = super::open_stderr_logfile(&log_dir).expect("open configured stderr log");
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&log_dir)
+                .expect("parent metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log"))
+                .expect("stderr log metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn startup_rotation_secures_loose_stderr_generation_and_replacement() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir(&log_dir).expect("create log directory");
+        let active = log_dir.join("thegn-stderr.log");
+        std::fs::write(&active, vec![b'x'; 2 * 1024 * 1024]).expect("create oversized log");
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644))
+            .expect("make fixture loose");
+
+        thegn_core::log_trace::rotate_if_over(&active, 1);
+        let replacement = super::open_stderr_logfile(&log_dir).expect("open replacement log");
+        drop(replacement);
+
+        for path in [active, log_dir.join("thegn-stderr.log.1")] {
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("generation metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log.1"))
+                .expect("rotated stderr metadata")
+                .len(),
+            2 * 1024 * 1024
+        );
+    }
 
     #[test]
     fn stderr_capture_refuses_a_symlink_destination() {

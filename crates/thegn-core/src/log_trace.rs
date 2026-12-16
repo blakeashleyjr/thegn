@@ -124,9 +124,21 @@ pub fn over_cap(size_bytes: u64, cap_mb: u64) -> bool {
 /// if it exceeds `cap_mb` MiB. Best-effort and one-generation — used to bound
 /// the otherwise-uncapped `thegn-stderr.log` and `audit.log` across restarts.
 pub fn rotate_if_over(path: &Path, cap_mb: u64) {
-    if let Ok(meta) = std::fs::metadata(path)
+    if let Ok(file) = crate::fsperm::open_regular_file_nofollow(path)
+        && let Ok(meta) = file.metadata()
+        && crate::fsperm::owned_by_current_user(&meta)
         && over_cap(meta.len(), cap_mb)
     {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                return;
+            }
+        }
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
         let _ = std::fs::rename(path, PathBuf::from(rotated)); // best-effort: rotation is advisory: a failed rotate just keeps appending
@@ -135,11 +147,13 @@ pub fn rotate_if_over(path: &Path, cap_mb: u64) {
 
 pub fn audit(event: &str) {
     let dir = crate::util::thegn_dir();
-    let audit_log = dir.join("audit.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_log)
+    audit_to_dir(&dir, event);
+}
+
+fn audit_to_dir(dir: &Path, event: &str) {
+    if let Ok(()) = crate::fsperm::ensure_private_dir(dir)
+        && let Ok(dir) = crate::fsperm::open_private_dir(&dir)
+        && let Ok(mut file) = dir.open_or_create_regular_nofollow_append("audit.log")
     {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -1216,6 +1230,109 @@ mod tests {
             assert!(BridgeFileSink::open(&link).is_err());
             assert_eq!(std::fs::read(&victim).unwrap(), b"untouched\n");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_creates_and_reopens_owner_only_while_preserving_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-file-sink");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            ..LogConfig::default()
+        };
+        let path = dir.join("active.log");
+        let mut fresh = FileSink::open(&cfg, "active.log").unwrap();
+        fresh.write_all(b"fresh record\n").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(fresh);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut reopened = FileSink::open(&cfg, "active.log").unwrap();
+        reopened.write_all(b"reopened record\n").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fresh record\nreopened record\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_rotation_keeps_both_generations_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-rotation");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 8;
+        sink.write_all(b"old record\n").unwrap();
+        sink.write_all(b"new record\n").unwrap();
+
+        for path in [dir.join("active.log"), dir.join("active.log.1")] {
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            std::fs::read(dir.join("active.log.1")).unwrap(),
+            b"old record\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("active.log")).unwrap(),
+            b"new record\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_sink_creates_and_reopens_owner_only_without_losing_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-audit");
+        audit_to_dir(&dir, "fresh audit record");
+        let path = dir.join("audit.log");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        audit_to_dir(&dir, "reopened audit record");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let records = std::fs::read_to_string(&path).unwrap();
+        assert!(records.contains("fresh audit record"), "{records}");
+        assert!(records.contains("reopened audit record"), "{records}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rotation_secures_loose_audit_generation_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-audit-rotation");
+        let active = dir.join("audit.log");
+        let history = vec![b'a'; 2 * 1024 * 1024];
+        std::fs::write(&active, &history).unwrap();
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        rotate_if_over(&active, 1);
+        audit_to_dir(&dir, "replacement audit event");
+
+        for path in [active, dir.join("audit.log.1")] {
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read(dir.join("audit.log.1")).unwrap(), history);
+        assert!(
+            std::fs::read_to_string(dir.join("audit.log"))
+                .unwrap()
+                .contains("replacement audit event")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
