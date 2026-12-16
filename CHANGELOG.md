@@ -7,6 +7,18 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.171] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.170 and earlier unpublished tags back
+to 0.1.0-alpha.167. The 170 tag was created but its macOS release build failed
+in the first-run smoke, so it was not published.
+
+### Fixed
+
+- The first-run smoke's leaked-process check counts only processes owned by
+  the user thegn runs as, so the build machine's own background jobs no longer
+  fail it.
+
 ## [0.1.0-alpha.170] — 2026-12-16
 
 Ships everything listed under 0.1.0-alpha.169, 0.1.0-alpha.168 and
