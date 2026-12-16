@@ -648,6 +648,11 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
+    append_config_args(
+        &mut cmd,
+        crate::config_source::path().as_deref(),
+        &crate::config_source::overrides(),
+    );
     // The watch only shortens the wait. On a fresh boot the runtime directory
     // does not exist until the daemon creates it, so a failed watch falls back
     // to polling rather than refusing to start the daemon at all.
@@ -707,6 +712,19 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
                 SPAWN_WAIT_DEADLINE.as_secs()
             ))
         }
+    }
+}
+
+fn append_config_args(
+    cmd: &mut std::process::Command,
+    config_path: Option<&std::path::Path>,
+    overrides: &[String],
+) {
+    if let Some(path) = config_path {
+        cmd.arg("--config").arg(path);
+    }
+    for value in overrides {
+        cmd.arg("--set").arg(value);
     }
 }
 
@@ -1435,6 +1453,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+
+    #[test]
+    fn detached_daemon_receives_host_config_path_and_overrides() {
+        let config = std::path::Path::new("/tmp/host-config.toml");
+        let overrides = vec!["log.file=true".to_owned(), "log.dir=/tmp/host-logs".to_owned()];
+        let mut command = std::process::Command::new("thegn");
+        append_config_args(&mut command, Some(config), &overrides);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "--config",
+                "/tmp/host-config.toml",
+                "--set",
+                "log.file=true",
+                "--set",
+                "log.dir=/tmp/host-logs",
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn scheduled_fresh_daemon_open_refuses_lock_on_an_absent_worktree() {

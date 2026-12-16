@@ -1794,18 +1794,24 @@ fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyh
         Ok(host) if !host.trim().is_empty() => Some(host),
         Ok(_) | Err(_) => None,
     };
-    resolve_docker_target_with(target, spec, host, context, |argv| {
-        use crate::sandbox::proc::{Capture, run_bounded};
-        run_bounded(
-            argv,
-            COMPOSE_CONFIG_TIMEOUT,
-            Capture {
-                stdout: Some(4096),
-                stderr: Some(4096),
-            },
-        )
-        .into_stdout()
-    })
+    resolve_docker_target_with(
+        target,
+        spec,
+        host,
+        context,
+        |argv| {
+            use crate::sandbox::proc::{Capture, run_bounded};
+            run_bounded(
+                argv,
+                COMPOSE_CONFIG_TIMEOUT,
+                Capture {
+                    stdout: Some(4096),
+                    stderr: Some(4096),
+                },
+            )
+            .into_stdout()
+        },
+    )
 }
 
 fn resolve_docker_target_with(

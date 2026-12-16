@@ -2,6 +2,107 @@ use super::*;
 use crate::hydrate::load_or_seed_session;
 use thegn_svc::git::GitBackend;
 
+fn admitted_log_config(dir: &std::path::Path) -> thegn_core::config_admission::AdmittedConfig {
+    use thegn_core::config::{Config, EnvSource, PathExpansionContext};
+    use thegn_core::config_admission::{AdmissionInputs, SourceInput, admit};
+    use thegn_core::host_definition_snapshot::HostDefinitionsSnapshot;
+
+    let body = format!(
+        "[log]\nfile = true\ndir = {:?}\nrotation_size_mb = 1\nmax_files = 2\n",
+        dir.to_string_lossy()
+    );
+    struct EmptyEnv;
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+    let env = EmptyEnv;
+    let hosts = HostDefinitionsSnapshot::empty(thegn_core::db::SCHEMA_VERSION);
+    let paths = PathExpansionContext::from_home(std::env::temp_dir());
+    admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, body.as_bytes()),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &hosts,
+        paths: &paths,
+    })
+    .expect("valid admitted logging configuration")
+}
+
+#[test]
+fn host_logging_preserves_admitted_file_sink_settings() {
+    let configured = thegn_core::config::LogConfig {
+        file: true,
+        dir: "/tmp/thegn-host-log-test".into(),
+        rotation_size_mb: 17,
+        max_files: 9,
+        ..thegn_core::config::LogConfig::default()
+    };
+
+    let resolved = super::host_log_config(&configured, false);
+    assert!(resolved.file);
+    assert_eq!(resolved.dir, configured.dir);
+    assert_eq!(resolved.rotation_size_mb, 17);
+    assert_eq!(resolved.max_files, 9);
+}
+
+#[test]
+fn host_logger_initialization_uses_admitted_settings_and_rotates() {
+    const CHILD_DIR: &str = "THEGN_HOST_LOG_TEST_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let admitted = admitted_log_config(std::path::Path::new(&dir));
+        super::install_host_logger(&admitted, false);
+        tracing::info!(target: "thegn::startup", "host logger integration marker");
+        return;
+    }
+
+    assert!(include_str!("run.rs").contains("install_host_logger(\n            admitted.as_ref(),"));
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("thegn.log");
+    let mut oversized = std::fs::File::create(&active).unwrap();
+    use std::io::Write as _;
+    oversized.write_all(&vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    drop(oversized);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "run::tests::host_logger_initialization_uses_admitted_settings_and_rotates",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .env_remove("THEGN_LOG")
+        .env_remove("THEGN_LOG_LEVEL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "host logger child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&active)
+            .unwrap()
+            .contains("host logger integration marker")
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path().join("thegn.log.1"))
+            .unwrap()
+            .len(),
+        1024 * 1024 + 1
+    );
+}
+
+#[test]
+fn host_logging_filter_request_enables_file_sink() {
+    let configured = thegn_core::config::LogConfig::default();
+    assert!(!super::host_log_config(&configured, false).file);
+    assert!(super::host_log_config(&configured, true).file);
+}
+
 #[test]
 fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
     let dir = tempfile::tempdir().unwrap();
