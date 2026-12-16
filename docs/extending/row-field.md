@@ -43,7 +43,9 @@ After `activate`, send an `update` notification:
 ```
 
 Each update replaces the complete field value set; `rows: []` clears it.
-`worktree` may be an absolute worktree path or its branch name. The host strips
+`worktree` may be an absolute worktree path or its branch name. A branch-name
+key matches only the worktree that has that branch checked out, so a worktree
+on a detached HEAD matches path keys only. The host strips
 controls and bidi markers, keeps one display line, and caps values at 48
 display columns (badge values are capped to 12 at render time). It maps
 `Good`, `Warn`, and `Bad` through the active theme; unknown roles are dim and

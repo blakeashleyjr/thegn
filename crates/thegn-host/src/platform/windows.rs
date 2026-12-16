@@ -1459,20 +1459,39 @@ mod tests {
 /// gracefully. Must be called inside a tokio runtime.
 pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
     tokio::spawn(async move {
+        use super::ShutdownEvent;
         use tokio::signal::windows;
-        let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = (
-            windows::ctrl_c(),
-            windows::ctrl_close(),
-            windows::ctrl_shutdown(),
-        ) else {
+        // Register each event on its own: one that fails is logged and the
+        // rest still shut down (THE-3496).
+        let events = vec![
+            (
+                "ctrl_c",
+                windows::ctrl_c().map(|mut s| -> ShutdownEvent {
+                    Box::pin(async move {
+                        s.recv().await;
+                    })
+                }),
+            ),
+            (
+                "ctrl_close",
+                windows::ctrl_close().map(|mut s| -> ShutdownEvent {
+                    Box::pin(async move {
+                        s.recv().await;
+                    })
+                }),
+            ),
+            (
+                "ctrl_shutdown",
+                windows::ctrl_shutdown().map(|mut s| -> ShutdownEvent {
+                    Box::pin(async move {
+                        s.recv().await;
+                    })
+                }),
+            ),
+        ];
+        if !super::compositor_shutdown_event(&flag, events).await {
             return;
-        };
-        tokio::select! {
-            _ = ctrl_c.recv() => {}
-            _ = close.recv() => {}
-            _ = shut.recv() => {}
         }
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
 }

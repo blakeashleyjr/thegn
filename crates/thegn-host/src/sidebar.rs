@@ -527,12 +527,16 @@ pub struct SidebarStatus {
     /// Hydrated off-loop alongside the worktree registry.
     pub delete_placements: std::collections::BTreeMap<String, RemoteDeletePlacement>,
     pub branch_meta: std::collections::BTreeMap<String, BranchMeta>,
-    /// The worktree's LIVE `HEAD` branch, keyed by path — read by the same git
-    /// scan that produces `git`. The row's `{slug}/{branch}` tab name is only a
-    /// creation-time identity (it never moves when you `git checkout` inside the
-    /// worktree), so the displayed branch must come from here or it goes stale
-    /// forever. Absent for a detached HEAD or a worktree never scanned.
+    /// The branch displayed for a worktree row, keyed by path. The row's
+    /// `{slug}/{branch}` tab name is only a creation-time identity (it never
+    /// moves when you `git checkout` inside the worktree), so a live or
+    /// last-known branch observation is preferred. This map may include
+    /// creation-time display fallbacks when the observation is unavailable.
     pub branches: std::collections::BTreeMap<String, String>,
+    /// Branch keys verified by a Git scan or branch observation. Unlike
+    /// `branches`, this omits display-only creation-time fallbacks and detached
+    /// HEAD markers; plugin row-field projection and scan invalidation use it.
+    pub verified_branches: std::collections::BTreeMap<String, String>,
     /// Read-only devcontainer variant/provider status, keyed by worktree path.
     pub devcontainer_status: std::collections::BTreeMap<String, String>,
     pub agent: std::collections::BTreeMap<String, String>,

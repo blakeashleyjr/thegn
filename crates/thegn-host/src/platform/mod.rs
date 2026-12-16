@@ -151,6 +151,48 @@ pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result
     }
 }
 
+/// One registered compositor shutdown event (a signal or console-control
+/// stream), resolving when the event arrives.
+pub(crate) type ShutdownEvent = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Wait for the first registered event. Returns `false` at once when all
+/// registrations failed; the caller leaves graceful signal shutdown
+/// unavailable in that case.
+pub(crate) async fn first_shutdown_event(
+    events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
+) -> bool {
+    let live: Vec<ShutdownEvent> = events
+        .into_iter()
+        .filter_map(|(event, registered)| match registered {
+            Ok(future) => Some(future),
+            Err(error) => {
+                tracing::warn!(event, %error, "could not register shutdown event; it will not stop thegn");
+                None
+            }
+        })
+        .collect();
+    if live.is_empty() {
+        tracing::warn!("no shutdown event registered; graceful signal shutdown is unavailable");
+        return false;
+    }
+    futures::future::select_all(live).await;
+    true
+}
+
+/// Production compositor path shared with the Windows registration seam.
+/// Keeps the shutdown flag clear when Tokio's process-wide console handler
+/// registration fails.
+pub(crate) async fn compositor_shutdown_event(
+    flag: &std::sync::atomic::AtomicBool,
+    events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
+) -> bool {
+    if !first_shutdown_event(events).await {
+        return false;
+    }
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -1561,5 +1603,51 @@ mod state_file_tests {
             .collect();
         assert_eq!(names, vec!["state".to_string()]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    }
+
+    fn failed() -> std::io::Result<super::ShutdownEvent> {
+        Err(std::io::Error::other("registration refused"))
+    }
+
+    fn run_logged(
+        events: Vec<(&'static str, std::io::Result<super::ShutdownEvent>)>,
+    ) -> (bool, bool, String) {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let fired = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(super::compositor_shutdown_event(&flag, events))
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        (fired, flag.load(std::sync::atomic::Ordering::Relaxed), log)
+    }
+
+    #[test]
+    fn compositor_registration_failure_logs_diagnostic_and_leaves_flag_clear() {
+        // Tokio 1.54.1 registers one process-wide console handler and caches
+        // its result for all subscriptions, so per-event mixed outcomes do
+        // not reproduce. A shared registration failure makes all fail.
+        let (fired, flag, log) = run_logged(vec![
+            ("ctrl_c", failed()),
+            ("ctrl_close", failed()),
+            ("ctrl_shutdown", failed()),
+        ]);
+        assert!(!fired);
+        assert!(!flag);
+        assert!(log.contains("could not register shutdown event"));
+        assert!(log.contains("ctrl_c"));
+        assert!(log.contains("registration refused"));
+        assert!(log.contains("ctrl_close"));
+        assert!(log.contains("ctrl_shutdown"));
+        assert!(log.contains("graceful signal shutdown is unavailable"));
     }
 }
