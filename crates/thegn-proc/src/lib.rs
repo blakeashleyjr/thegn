@@ -1,6 +1,6 @@
 pub use std::process::ExitStatus;
 use std::{
-    io,
+    io::{self, Read},
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
     sync::atomic::AtomicBool,
     thread::JoinHandle,
@@ -111,6 +111,39 @@ pub struct StreamingChild {
     pub stderr_reader: JoinHandle<()>,
 }
 
+/// Exposes at most [`STREAMING_READER_BYTE_LIMIT`] bytes to a reader starter,
+/// then drains and discards the rest until EOF.
+pub struct BoundedOutputReader<R> {
+    inner: R,
+    remaining: usize,
+}
+
+/// Maximum retained output exposed to either streaming reader.
+pub const STREAMING_READER_BYTE_LIMIT: usize = 1024 * 1024;
+
+impl<R: Read> Read for BoundedOutputReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut discard = [0_u8; 8192];
+            loop {
+                match self.inner.read(&mut discard) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let limit = buffer.len().min(self.remaining);
+        let count = self.inner.read(&mut buffer[..limit])?;
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
 /// Which startup stage failed while creating a streaming child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingStartStage {
@@ -118,6 +151,13 @@ pub enum StreamingStartStage {
     Cancelled,
     StdoutReader,
     StderrReader,
+}
+
+/// Whether Windows containment setup cleanup confirmed termination and reaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCleanupState {
+    Complete,
+    Incomplete,
 }
 
 /// Startup error and the result of cleaning up any process and readers already started.
@@ -128,6 +168,7 @@ pub struct StreamingStartError {
     /// `None` means no process was successfully spawned. `Unverified` means
     /// process-tree cleanup did not complete within the startup deadline.
     pub cleanup: Option<TreeStopOutcome>,
+    pub setup_cleanup: Option<SetupCleanupState>,
     pub stdout_reader_joined: bool,
     pub stderr_reader_joined: bool,
 }
@@ -156,8 +197,8 @@ impl std::error::Error for StreamingStartError {
 }
 
 /// Start a contained child and its two output readers before returning ownership.
-/// Reader starters must promptly create and return a named reader thread that
-/// applies the caller's output bounds. On any later startup failure, the process
+/// Reader starters receive readers that expose at most one MiB and then drain
+/// and discard output. On any later startup failure, the process
 /// tree is stopped and started readers are joined within the remaining
 /// `startup_timeout` where possible.
 pub fn spawn_streaming_tree<StartOut, StartErr>(
@@ -168,8 +209,8 @@ pub fn spawn_streaming_tree<StartOut, StartErr>(
     start_stderr: StartErr,
 ) -> Result<StreamingChild, StreamingStartError>
 where
-    StartOut: FnOnce(ChildStdout) -> io::Result<JoinHandle<()>>,
-    StartErr: FnOnce(ChildStderr) -> io::Result<JoinHandle<()>>,
+    StartOut: FnOnce(BoundedOutputReader<ChildStdout>) -> io::Result<JoinHandle<()>>,
+    StartErr: FnOnce(BoundedOutputReader<ChildStderr>) -> io::Result<JoinHandle<()>>,
 {
     let deadline = Instant::now() + startup_timeout.min(Duration::from_secs(60));
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -182,24 +223,26 @@ where
             deadline,
         ));
     }
-    let mut spawned = spawn_tree(
-        cmd,
-        OwnedPipeRequest {
-            stdout: true,
-            stderr: true,
-            ..OwnedPipeRequest::default()
-        },
-    )
-    .map_err(|error| {
-        streaming_start_error(
+    let mut spawned = spawn_streaming_spawn(cmd, deadline).map_err(|failure| {
+        let mut start_error = streaming_start_error(
             StreamingStartStage::Spawn,
-            error,
+            failure.startup_error,
             None,
             None,
             None,
             deadline,
-        )
+        );
+        start_error.setup_cleanup = failure.cleanup;
+        start_error
     })?;
+
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::Spawn,
+            io::Error::new(io::ErrorKind::TimedOut, "streaming startup deadline elapsed"),
+            Some(spawned.owner), None, None, deadline,
+        ));
+    }
 
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return Err(streaming_start_error(
@@ -224,7 +267,7 @@ where
             ));
         }
     };
-    let stdout_reader = match start_stdout(stdout) {
+    let stdout_reader = match start_stdout(BoundedOutputReader { inner: stdout, remaining: STREAMING_READER_BYTE_LIMIT }) {
         Ok(reader) => reader,
         Err(error) => {
             return Err(streaming_start_error(
@@ -237,6 +280,13 @@ where
             ));
         }
     };
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::StdoutReader,
+            io::Error::new(io::ErrorKind::TimedOut, "streaming startup deadline elapsed"),
+            Some(spawned.owner), Some(stdout_reader), None, deadline,
+        ));
+    }
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return Err(streaming_start_error(
             StreamingStartStage::Cancelled,
@@ -260,7 +310,7 @@ where
             ));
         }
     };
-    let stderr_reader = match start_stderr(stderr) {
+    let stderr_reader = match start_stderr(BoundedOutputReader { inner: stderr, remaining: STREAMING_READER_BYTE_LIMIT }) {
         Ok(reader) => reader,
         Err(error) => {
             return Err(streaming_start_error(
@@ -273,6 +323,13 @@ where
             ));
         }
     };
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::StderrReader,
+            io::Error::new(io::ErrorKind::TimedOut, "streaming startup deadline elapsed"),
+            Some(spawned.owner), Some(stdout_reader), Some(stderr_reader), deadline,
+        ));
+    }
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return Err(streaming_start_error(
             StreamingStartStage::Cancelled,
@@ -307,6 +364,7 @@ fn streaming_start_error(
         stage,
         startup_error,
         cleanup,
+        setup_cleanup: None,
         stdout_reader_joined,
         stderr_reader_joined,
     }
@@ -319,11 +377,60 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
     while !reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    if reader.is_finished() {
-        reader.join().is_ok()
-    } else {
-        false
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if thread::Builder::new()
+        .name("thegn-reader-reaper".to_owned())
+        .spawn(move || {
+            let _ = done_tx.send(reader.join().is_ok());
+        })
+        .is_err()
+    {
+        return false;
     }
+    done_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false)
+}
+
+struct StreamingSpawnFailure {
+    startup_error: io::Error,
+    cleanup: Option<SetupCleanupState>,
+}
+
+#[cfg(windows)]
+fn spawn_streaming_spawn(
+    cmd: &mut Command,
+    deadline: Instant,
+) -> Result<OwnedChild, StreamingSpawnFailure> {
+    fallback::spawn_streaming_tree(cmd, deadline).map_err(|(startup_error, complete)| {
+        StreamingSpawnFailure {
+            startup_error,
+            cleanup: Some(if complete {
+                SetupCleanupState::Complete
+            } else {
+                SetupCleanupState::Incomplete
+            }),
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_streaming_spawn(
+    cmd: &mut Command,
+    _deadline: Instant,
+) -> Result<OwnedChild, StreamingSpawnFailure> {
+    spawn_tree(
+        cmd,
+        OwnedPipeRequest {
+            stdout: true,
+            stderr: true,
+            ..OwnedPipeRequest::default()
+        },
+    )
+    .map_err(|startup_error| StreamingSpawnFailure {
+        startup_error,
+        cleanup: None,
+    })
 }
 
 #[cfg(all(test, unix))]
