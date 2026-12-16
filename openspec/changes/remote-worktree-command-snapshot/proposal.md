@@ -23,6 +23,10 @@ modes while refusing paths or inputs that cannot safely be replayed elsewhere.
   encodings are refused instead of rewritten.
 - The source tree pin must equal the Git tree object ID produced by replaying the
   manifest onto the base. It is distinct from the transport identity.
+- An internal exact-commit source resolves a claimed full commit id and
+  captures only that commit's files, independent of branch, index, or working
+  tree state. Unknown ids and ids that do not resolve exactly are refused
+  before runner admission.
 
 ## Slice status
 
