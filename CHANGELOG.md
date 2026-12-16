@@ -11,11 +11,13 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Added
 
+- Sprites and ssh worktrees of a large repository now provision over a slow link. A new remote checkout fetches what the git remote already has itself, and only the local commits are uploaded; if the remote is unreachable, only the branch tip is sent (23 MB for thegn instead of a 480 MB bundle that Sprites refused). An existing remote checkout still only fast-forwards.
 - Click the CPU or memory widget for a breakdown by project, worktree and process.
 - `thegn doctor` checks the non-interactive Codex Cloud CLI.
 
 ### Fixed
 
+- The macOS release smoke detects processes left running after quit; it compared uids in two formats and matched none. alpha.175 was never published; this release carries its changes.
 - The daemon now ends its sessions on SIGTERM even while an events client is connected. Control requests keep being answered until shutdown starts.
 - Logs (stderr, tracing and audit) are created and reopened with owner-only permissions.
 - Control gRPC authentication runs asynchronously; a broken control-store lock returns an error instead of crashing the daemon.
