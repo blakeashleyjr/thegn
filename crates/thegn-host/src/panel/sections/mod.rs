@@ -280,6 +280,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
         Section::Issues => Some(issues::sorted_issues(ctx).len()),
         Section::Ci => Some(ci::display_runs(&ctx.model.panel).len()),
         Section::Hosts => Some(ctx.model.panel.hosts.len()),
+        Section::Environments => Some(ctx.model.panel.environments.len()),
         Section::Notifications => {
             Some(notifications::visible_indices(&ctx.model.panel, ctx.ui).len())
         }

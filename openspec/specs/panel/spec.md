@@ -105,6 +105,11 @@ before repository mutation.
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
 
+For cursor-windowed section lists, row navigation SHALL advance through the
+complete actionable list, and rendering SHALL keep the selected item in view.
+The selected item may move beyond the currently visible rows as the user
+navigates.
+
 #### Scenario: Switch panel tab
 
 - **WHEN** the user switches the panel tab
@@ -123,6 +128,12 @@ widths.
   notice, and the panel is Full width
 - **THEN** it shows both pieces of state alongside the container and timeline
   view
+
+#### Scenario: Navigate beyond the visible rows of a long list
+
+- **WHEN** the selected item in a long section list is below the currently
+  visible rows
+- **THEN** `j` and `k` can advance to that item and the panel renders it in view
 
 ### Requirement: Plain terminal contexts omit Git noise
 
