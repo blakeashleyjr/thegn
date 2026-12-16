@@ -11700,8 +11700,9 @@ async fn event_loop<T: Terminal>(
         // keypress/center click clears `center_dormant` and the next loop turn
         // materializes the shell.
         if !center_dormant && first_frame_logged && !session.worktrees.is_empty() {
+            let active = session.active;
             let (name, path, ti, is_terminal) = {
-                let g = &mut session.worktrees[session.active];
+                let g = &mut session.worktrees[active];
                 let ti = g.active_tab.min(g.tabs.len().saturating_sub(1));
                 g.active_tab = ti;
                 (
@@ -13441,8 +13442,7 @@ async fn event_loop<T: Terminal>(
                 .worktrees
                 .get(session.active)
                 .map(|g| g.name.clone());
-            session.worktrees.push(group);
-            session.active = session.worktrees.len() - 1;
+            crate::session_handle::SessionHandle::restore_group(&mut session, group);
             if !was_terminal {
                 region_last_w = here;
             }
@@ -18704,8 +18704,7 @@ async fn event_loop<T: Terminal>(
                 &panel_ui.docs.daemon,
                 model.persistent_pane,
             );
-            let tree = session
-                .active_tab()
+            let tree = crate::session_handle::SessionHandle::active_tab_view(&session)
                 .map(|t| crate::handlers::pane_zoom::grown_tree(t.grow, focused, &t.center))
                 .unwrap_or(crate::center::CenterTree::Leaf(0));
             // Layout changes (panel toggles/expansion, zoom) need NO physical
@@ -20149,13 +20148,11 @@ async fn event_loop<T: Terminal>(
                 let (hit_pane, frames) = match pre {
                     crate::handlers::overlay::MousePre::Consumed => continue,
                     crate::handlers::overlay::MousePre::StackBar(id) => {
-                        if !session.focus_pane(id) {
-                            tracing::debug!(
-                                pane = id,
-                                "session model rejected focus for a missing pane"
-                            );
-                        }
-                        focus.zone = crate::focus::Zone::Center;
+                        crate::handlers::pane_zoom::activate_stack_member(
+                            &mut session,
+                            &mut focus,
+                            id,
+                        );
                         need_relayout = true;
                         dirty = true;
                         continue;
@@ -20220,14 +20217,14 @@ async fn event_loop<T: Terminal>(
                             model.status.clear();
                         } else {
                             let committed = match target {
-                                crate::pane_drag::DropTarget::Swap(t) => session
-                                    .active_tab_mut()
-                                    .map(|tab| tab.center.swap(dragged, t))
-                                    .unwrap_or(false),
-                                crate::pane_drag::DropTarget::Anchor(t, side) => session
-                                    .active_tab_mut()
-                                    .map(|tab| tab.center.anchor(dragged, t, side))
-                                    .unwrap_or(false),
+                                crate::pane_drag::DropTarget::Swap(t) =>
+                                    crate::session_handle::SessionHandle::rearrange_panes(
+                                        &mut session, dragged, t, None,
+                                    ),
+                                crate::pane_drag::DropTarget::Anchor(t, side) =>
+                                    crate::session_handle::SessionHandle::rearrange_panes(
+                                        &mut session, dragged, t, Some(side),
+                                    ),
                                 crate::pane_drag::DropTarget::None => false,
                             };
                             if committed {
@@ -30042,7 +30039,9 @@ async fn event_loop<T: Terminal>(
                                                     if session.split(split_dir, new) {
                                                         need_relayout = true;
                                                     } else {
-                                                        panes.table.remove(&new);
+                                                        // Preserve the reserved pane when the
+                                                        // session has no active tab, matching the
+                                                        // pre-handle path.
                                                     }
                                                 }
                                                 Err(e) => {
@@ -32117,7 +32116,10 @@ async fn event_loop<T: Terminal>(
                             // Tab/pane rearranging: pure `Session` ops. Panes keep
                             // their ids, so no PTY is touched — only the layout.
                             Action::MoveTabLeft | Action::MoveTabRight => {
-                                if session.move_active_tab(action == Action::MoveTabRight) {
+                                if crate::session_handle::SessionHandle::move_active_tab(
+                                    &mut session,
+                                    action == Action::MoveTabRight,
+                                ) {
                                     tab_lift = None;
                                     crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     refresh_tab_model(&mut model, &session, &mut sb);
@@ -32126,7 +32128,10 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::BreakPaneToTab => {
-                                if session.break_pane_to_tab(focused) {
+                                if crate::session_handle::SessionHandle::break_pane_to_tab(
+                                    &mut session,
+                                    focused,
+                                ) {
                                     tab_lift = None;
                                     crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     focus.zone = crate::focus::Zone::Center;
@@ -32222,13 +32227,11 @@ async fn event_loop<T: Terminal>(
                                     };
                                     match crate::focus::route(focus.zone, mv, &ctx) {
                                         FocusMove::CenterPane(n) => {
-                                            if !session.focus_pane(n) {
-                                                tracing::debug!(
-                                                    pane = n,
-                                                    "session rejected focus for a missing pane"
-                                                );
-                                            }
-                                            focus.zone = Zone::Center;
+                                            crate::handlers::pane_zoom::activate_stack_member(
+                                                &mut session,
+                                                &mut focus,
+                                                n,
+                                            );
                                             // Follow-focus while grown: the newly
                                             // focused pane must fill the screen.
                                             if crate::handlers::pane_zoom::active_grow(&session)
@@ -32764,10 +32767,7 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if !session.open_pane(new) {
-                                    panes.table.remove(&new);
-                                    panes.leaf_request_ids.remove(&new);
-                                }
+                                session.open_pane(new);
                                 refresh_tab_model(&mut model, &session, &mut sb);
                                 need_relayout = true;
                             }

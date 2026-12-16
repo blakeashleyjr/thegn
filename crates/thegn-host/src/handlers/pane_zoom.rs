@@ -271,15 +271,12 @@ pub(crate) fn nav_layout(tab: Option<&crate::session::Tab>, center: Rect) -> Vec
 /// also needs its `active` index moved, or restoring tiled would display a
 /// different pane from the one receiving keyboard input.
 pub(crate) fn activate_stack_member(
-    session: &mut crate::session::Session,
+    session: &mut crate::session_handle::LocalSession,
     focus: &mut FocusState,
     pane: PaneId,
 ) {
-    if let Some(tab) = session.active_tab_mut() {
-        let op = crate::session::SessionOp::FocusPane { pane };
-        if !tab.apply_op(&op) {
-            tracing::debug!(pane, "session model rejected focus for a missing pane");
-        }
+    if !crate::session_handle::SessionHandle::activate_stack_member(session, pane) {
+        tracing::debug!(pane, "session model rejected focus for a missing pane");
     }
     focus.zone = Zone::Center;
 }
@@ -639,7 +636,9 @@ mod tests {
 
     #[test]
     fn activating_a_stack_bar_focuses_that_pane() {
-        let mut session = crate::session::Session::default();
+        let mut session = crate::session_handle::LocalSession::new(
+            crate::session::Session::default(),
+        );
         let mut g =
             crate::session::WorktreeGroup::new("main", crate::session::GroupKind::Home, "/tmp/x");
         let tab = &mut g.tabs[0];
@@ -688,10 +687,12 @@ mod tests {
                     };
                     group.tabs[0].focused_pane = 1;
                     group.tabs[0].grow = initial;
-                    let mut session = crate::session::Session {
-                        worktrees: vec![group],
-                        ..Default::default()
-                    };
+                    let mut session = crate::session_handle::LocalSession::new(
+                        crate::session::Session {
+                            worktrees: vec![group],
+                            ..Default::default()
+                        },
+                    );
                     let mut f = focus(Zone::Center);
                     let geometry = nav_layout(session.active_tab(), center_rect());
                     // Alt first resolves to the directional focus action; Ctrl

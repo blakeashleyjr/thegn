@@ -331,7 +331,7 @@ pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<Str
 /// an even split of every spec; else one new tab per successfully spawned spec.
 pub(crate) fn apply_launch(
     apply: LaunchApply,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
@@ -366,7 +366,14 @@ pub(crate) fn apply_launch(
                 crate::launch_notice::post(&apply.worktree, &format!("pane launch failed: {error}"))
             })
             .ok()?;
-        if session.worktrees[gi].tabs[target.tab].split_focused(target.dir, id) {
+        if crate::session_handle::SessionHandle::split_tab_if_focused(
+            session,
+            &target.group,
+            target.tab,
+            target.focused_pane,
+            target.dir,
+            id,
+        ) {
             return Some(id);
         }
         panes.table.remove(&id);
