@@ -756,8 +756,7 @@ mod tests {
             // Dropping the listener: every later attempt is refused.
         });
         let url = url::Url::parse(&format!("http://{addr}/health")).expect("url");
-        crate::install_ring_crypto_provider();
-        let client = reqwest::Client::builder()
+        let client = crate::reqwest_client_builder()
             .no_proxy()
             .build()
             .expect("proxy-free health client");
