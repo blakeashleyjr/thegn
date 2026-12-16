@@ -526,6 +526,8 @@ fn render(report: &ReapReport) -> String {
 /// (`vps::registry`, `provider = "sprites"`) against each account's listing.
 ///
 /// Classes (one row per sprite or record):
+/// - `unresolved-create`: a listed `creating` record remains unresolved,
+///   regardless of its lifetime; inventory presence is not ownership proof.
 /// - `orphan-record`: a ready record under this host's scope whose sprite the
 ///   (complete) listing no longer shows → `--apply` removes the record only.
 /// - `stale-creating`: a `creating` record older than an hour with no sprite →
@@ -616,6 +618,7 @@ mod sprites {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
     #[serde(rename_all = "kebab-case")]
     pub(super) enum Class {
+        UnresolvedCreate,
         OrphanRecord,
         StaleCreating,
         OverLifetime,
@@ -626,6 +629,7 @@ mod sprites {
     impl Class {
         fn label(self) -> &'static str {
             match self {
+                Class::UnresolvedCreate => "unresolved-create",
                 Class::OrphanRecord => "orphan-record",
                 Class::StaleCreating => "stale-creating",
                 Class::OverLifetime => "over-lifetime",
@@ -639,7 +643,7 @@ mod sprites {
             match self {
                 Class::OrphanRecord | Class::StaleCreating => Some("remove record"),
                 Class::OverLifetime => Some("destroy sprite"),
-                Class::OverLifetimeBound | Class::Unrecorded => None,
+                Class::UnresolvedCreate | Class::OverLifetimeBound | Class::Unrecorded => None,
             }
         }
     }
@@ -948,6 +952,25 @@ mod sprites {
             for record in &mine {
                 match by_name.get(record.name.as_str()) {
                     Some(row) => {
+                        if record.state == "creating" {
+                            let created = lifetime_start_ms(row, record);
+                            entries.push(Entry {
+                                name: record.name.clone(),
+                                class: Class::UnresolvedCreate,
+                                status: row.state.clone().unwrap_or_else(|| "?".into()),
+                                created_ms: created,
+                                age: crate::cmd::fleet::age(created, now_ms),
+                                proof: "ledger",
+                                note: Some(
+                                    "listed while create intent is unresolved; kept for reconciliation"
+                                        .into(),
+                                ),
+                                cpu_hours_30d: None,
+                                gb_hours_30d: None,
+                                usage_error: false,
+                            });
+                            continue;
+                        }
                         let created = lifetime_start_ms(row, record);
                         if over(created, lifetime, now_ms) {
                             let (class, note) = match bound.holder(&record.name) {
@@ -1115,7 +1138,9 @@ mod sprites {
                 Class::OrphanRecord | Class::StaleCreating => {
                     remove_record(&name, scope.as_ref(), class)
                 }
-                Class::OverLifetimeBound | Class::Unrecorded => Err("never deleted".into()),
+                Class::UnresolvedCreate | Class::OverLifetimeBound | Class::Unrecorded => {
+                    Err("never deleted".into())
+                }
             };
             report.results.push(ActionResult {
                 name,
@@ -1271,10 +1296,12 @@ mod sprites {
                 String::new()
             };
             out.push(format!(
-                "{} over-lifetime{kept}, {} orphan record(s), {} stale creating record(s)",
+                "{} over-lifetime{kept}, {} orphan record(s), \
+                 {} stale creating record(s), {} unresolved create(s)",
                 report.count(Class::OverLifetime),
                 report.count(Class::OrphanRecord),
-                report.count(Class::StaleCreating)
+                report.count(Class::StaleCreating),
+                report.count(Class::UnresolvedCreate)
             ));
             out.push("dry run: nothing deleted; re-run with --apply".into());
         } else if let Some(refused) = &report.refused {
@@ -1569,6 +1596,109 @@ mod sprites {
             assert!(text.contains("dry run: nothing deleted"), "{text}");
             assert!(text.contains("never deleted by thegn"), "{text}");
             assert_eq!(report.accounts[0].recorded, 5);
+        }
+
+        #[test]
+        fn sprites_reap_reports_unresolved_create_without_deleting() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            write("sx-create-young", "creating", now_s - 30, "ctl-a");
+            write("sx-create-old", "creating", now_s - 2 * 3600, "ctl-a");
+            let fake = fake(Listing::Complete(vec![
+                row("sx-create-young", Some(NOW_MS - 30_000)),
+                row("sx-create-old", Some(NOW_MS - 2 * HOUR_MS)),
+            ]));
+
+            let report = reap(
+                &envs(&fake, 3600),
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+
+            assert_eq!(
+                classes(&report),
+                [
+                    ("sx-create-old".into(), Class::UnresolvedCreate),
+                    ("sx-create-young".into(), Class::UnresolvedCreate),
+                ]
+            );
+            assert!(fake.destroys.lock().unwrap().is_empty());
+            assert!(report.results.is_empty());
+            assert!(registry::read_checked("sx-create-young").unwrap().is_some());
+            assert!(registry::read_checked("sx-create-old").unwrap().is_some());
+
+            let text = render(&report);
+            assert!(text.contains("unresolved-create"), "{text}");
+            let json = serde_json::to_value(&report).unwrap();
+            let classes = json["accounts"][0]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["class"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                classes,
+                vec!["unresolved-create", "unresolved-create"]
+            );
+        }
+
+        #[test]
+        fn sprites_reap_only_forgets_an_absent_intent_after_complete_inventory() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+
+            write("sx-complete-absent", "creating", now_s - 2 * 3600, "ctl-a");
+            let complete = fake(Listing::Complete(Vec::new()));
+            let complete_report = reap(
+                &envs(&complete, 3600),
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            assert_eq!(complete_report.results.len(), 1);
+            assert_eq!(complete_report.results[0].class, Class::StaleCreating);
+            assert!(complete_report.results[0].ok);
+            assert!(registry::read_checked("sx-complete-absent").unwrap().is_none());
+            assert!(complete.destroys.lock().unwrap().is_empty());
+
+            write("sx-partial-absent", "creating", now_s - 2 * 3600, "ctl-a");
+            let partial = fake(Listing::Partial {
+                rows: Vec::new(),
+                reason: "inventory incomplete".into(),
+            });
+            let partial_report = reap(
+                &envs(&partial, 3600),
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            assert!(partial_report.refused.is_some());
+            assert!(registry::read_checked("sx-partial-absent").unwrap().is_some());
+            assert!(partial.destroys.lock().unwrap().is_empty());
+
+            write("sx-unavailable-absent", "creating", now_s - 2 * 3600, "ctl-a");
+            let unavailable = SpritesEnv {
+                name: "sx-unavailable".into(),
+                api: None,
+                max_lifetime_secs: 3600,
+            };
+            let unavailable_report = reap(
+                &[unavailable],
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            assert!(unavailable_report.refused.is_some());
+            assert!(registry::read_checked("sx-unavailable-absent").unwrap().is_some());
         }
 
         #[test]
