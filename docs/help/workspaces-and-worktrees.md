@@ -111,7 +111,9 @@ removed when cloning ends.
 A clone keeps the destination's parent directory open while it runs and
 promotes the staged clone relative to that directory without replacing an
 existing destination. If the parent is replaced during the clone, promotion
-is refused and the staging directory is left for the startup sweep. A
+is refused and thegn attempts to remove the staging directory through the
+original parent directory it still holds open. A failed removal is logged
+and can leave the staging directory behind. A
 configured workspace directory that is itself a symlink still works; thegn
 resolves it first. The parent directory must be owned by you.
 

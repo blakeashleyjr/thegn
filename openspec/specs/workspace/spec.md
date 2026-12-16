@@ -131,6 +131,12 @@ non-fatal and SHALL be surfaced after the workspace creation request is queued.
 - **WHEN** a URL clone succeeds but submodule initialization fails
 - **THEN** workspace creation continues and the failure is shown in status
 
+URL clones always name the configured Git remote `origin`, including when
+`clone.defaultRemoteName` is set in Git configuration. URL identity removes at
+most one trailing `.git` suffix, so `repo.git.git` remains distinct from
+`repo.git` and `repo`. Existing clones from earlier versions are still reused
+when their recorded `origin` matches the requested URL.
+
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
 - **WHEN** the canonical destination for a URL already exists
