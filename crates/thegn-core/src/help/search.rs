@@ -21,6 +21,8 @@ pub struct Snippet {
     pub hl_start: usize,
     pub hl_len: usize,
     pub section: Option<String>,
+    /// Zero-based position of `section` in the page's heading sequence.
+    pub section_ordinal: Option<usize>,
 }
 
 /// One search result, best first.
@@ -55,7 +57,11 @@ pub const MAX_SNIPPETS_PER_PAGE: usize = 4;
 fn body_snippets(page: &HelpPage, query: &str, cap: usize) -> Vec<Snippet> {
     let mut out: Vec<Snippet> = Vec::new();
     let mut section: Option<String> = None;
-    let check = |text: String, section: Option<&String>, out: &mut Vec<Snippet>| {
+    let mut section_ordinal: Option<usize> = None;
+    let check = |text: String,
+                 section: Option<&String>,
+                 section_ordinal: Option<usize>,
+                 out: &mut Vec<Snippet>| {
         if out.len() < cap
             && let Some((hl_start, hl_len)) = find_ci(&text, query)
         {
@@ -64,6 +70,7 @@ fn body_snippets(page: &HelpPage, query: &str, cap: usize) -> Vec<Snippet> {
                 hl_start,
                 hl_len,
                 section: section.cloned(),
+                section_ordinal,
             });
         }
     };
@@ -74,20 +81,21 @@ fn body_snippets(page: &HelpPage, query: &str, cap: usize) -> Vec<Snippet> {
         match block {
             Block::Heading { spans, .. } => {
                 let text = plain(spans);
-                check(text.clone(), section.as_ref(), &mut out);
+                check(text.clone(), section.as_ref(), section_ordinal, &mut out);
                 section = Some(text);
+                section_ordinal = Some(section_ordinal.map_or(0, |ordinal| ordinal + 1));
             }
             Block::Para(spans) | Block::Quote(spans) => {
-                check(plain(spans), section.as_ref(), &mut out)
+                check(plain(spans), section.as_ref(), section_ordinal, &mut out)
             }
             Block::List(items) => {
                 for item in items {
-                    check(plain(&item.spans), section.as_ref(), &mut out);
+                    check(plain(&item.spans), section.as_ref(), section_ordinal, &mut out);
                 }
             }
             Block::Code { text, .. } => {
                 for line in text.lines() {
-                    check(line.to_string(), section.as_ref(), &mut out);
+                    check(line.to_string(), section.as_ref(), section_ordinal, &mut out);
                 }
             }
             // Each row is one snippet line — a table row reads as a unit
@@ -95,7 +103,7 @@ fn body_snippets(page: &HelpPage, query: &str, cap: usize) -> Vec<Snippet> {
             Block::Table { header, rows } => {
                 for row in std::iter::once(header).chain(rows.iter()) {
                     let line = row.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" — ");
-                    check(line, section.as_ref(), &mut out);
+                    check(line, section.as_ref(), section_ordinal, &mut out);
                 }
             }
             Block::Rule => {}
@@ -211,6 +219,7 @@ mod tests {
         let snip = hits[0].snippet.as_ref().unwrap();
         assert_eq!(snip.text, "run the drain command");
         assert_eq!(snip.section.as_deref(), Some("Draining"));
+        assert_eq!(snip.section_ordinal, Some(1));
         assert_eq!(&snip.text[..snip.hl_start], "run the ");
     }
 
