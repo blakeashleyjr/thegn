@@ -12,13 +12,29 @@ use crate::monitor_sampler::{Demand, Mode, MonitorSampler};
 
 /// Typed owner for the client-local performance sampler.
 pub(crate) struct ClientCaps {
-    waker: termwiz::terminal::TerminalWaker,
+    sampler_factory: std::sync::Arc<dyn Fn() -> MonitorSampler + Send + Sync>,
     perf: Option<PerfHandle>,
+    retiring_perf: Option<MonitorSampler>,
 }
 
 impl ClientCaps {
     pub(crate) fn new(waker: termwiz::terminal::TerminalWaker) -> Self {
-        Self { waker, perf: None }
+        Self {
+            sampler_factory: std::sync::Arc::new(move || MonitorSampler::new(waker.clone())),
+            perf: None,
+            retiring_perf: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sampler_factory(
+        sampler_factory: impl Fn() -> MonitorSampler + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            sampler_factory: std::sync::Arc::new(sampler_factory),
+            perf: None,
+            retiring_perf: None,
+        }
     }
 
     /// Resolve current config at the call site and sync the client performance
@@ -30,8 +46,12 @@ impl ClientCaps {
         mode: Mode,
         demand: Demand,
     ) {
+        self.reap_retired_perf();
         if !selects_local_perf(config, relation) {
-            self.perf = None;
+            self.retire_perf();
+            return;
+        }
+        if self.retiring_perf.is_some() {
             return;
         }
 
@@ -40,11 +60,28 @@ impl ClientCaps {
         };
         if self.perf.is_none() && mode == Mode::Open {
             self.perf = Some(PerfHandle {
-                sampler: MonitorSampler::new(self.waker.clone()),
+                sampler: (self.sampler_factory)(),
             });
         }
         if let Some(perf) = self.perf.as_mut() {
             perf.sampler.sync(mode, demand);
+        }
+    }
+
+    fn retire_perf(&mut self) {
+        if let Some(mut perf) = self.perf.take() {
+            perf.sampler.sync(Mode::Closed, Demand::all(15000));
+            self.retiring_perf = Some(perf.sampler);
+        }
+    }
+
+    fn reap_retired_perf(&mut self) {
+        if self
+            .retiring_perf
+            .as_mut()
+            .is_some_and(MonitorSampler::reap_retired)
+        {
+            self.retiring_perf = None;
         }
     }
 

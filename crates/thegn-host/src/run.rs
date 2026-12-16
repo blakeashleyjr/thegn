@@ -8,6 +8,11 @@
 //! diffs against the prior frame and emits only changed cells (no clear-and-redraw
 //! → no flashing).
 
+#[path = "client_caps/mod.rs"]
+mod client_caps;
+#[cfg(test)]
+pub(crate) use self::client_caps::ClientCaps as TestClientCaps;
+
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -8627,7 +8632,7 @@ async fn event_loop<T: Terminal>(
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
     let mut monitor: Option<crate::monitor::MonitorOverlay> = None;
-    let mut client_caps = crate::client_caps::ClientCaps::new(waker.clone());
+    let mut client_caps = client_caps::ClientCaps::new(waker.clone());
     let mut monitor_history = crate::monitor::history::MonitorHistory::new();
     // The agent-pipeline board. Its own slot beside the monitor rather than a
     // tab of it: a stage pipeline is not a hardware metric, it wants the whole
@@ -15317,15 +15322,14 @@ async fn event_loop<T: Terminal>(
         if let Some(perf) = client_caps.perf(
             &current_config,
             thegn_core::client_scope::HostRelation::Same,
-        ) {
-            if let Some(frame) = perf.take_latest() {
-                loop_perf.tick(crate::perf::WakeSource::Stats);
-                monitor_history.ingest_frame(&frame, crate::monitor::history::wall_now_ms());
-                dirty |= monitor
-                    .as_mut()
-                    .is_some_and(|overlay| overlay.ingest_frame(&frame));
-                perf.recycle(frame);
-            }
+        ) && let Some(frame) = perf.take_latest()
+        {
+            loop_perf.tick(crate::perf::WakeSource::Stats);
+            monitor_history.ingest_frame(&frame, crate::monitor::history::wall_now_ms());
+            dirty |= monitor
+                .as_mut()
+                .is_some_and(|overlay| overlay.ingest_frame(&frame));
+            perf.recycle(frame);
         }
         // Hydration can clear process state while a Processes overlay remains
         // open (for example when config disables then re-enables sampling).
