@@ -149,7 +149,11 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // object store, so a remote target must be folded on its own host.
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     {
-        let db = Db::open().context("remote-target guard database unavailable")?;
+        let db = Db::open().map_err(|error| {
+            anyhow::anyhow!(
+                "integration held during preparation: target guard database unavailable: {error:#}"
+            )
+        })?;
         let guard = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)?;
         if let Some(msg) = guard {
             outln!("{msg}");
@@ -249,9 +253,16 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // branch, the pre-`require_enqueue` behavior, without editing config.
     let require_enqueue = mq.require_enqueue && !args.all;
     if require_enqueue && args.order.is_none() {
-        let enqueued = Db::open()
-            .map(|db| integrate::enqueued_worktrees(&db, &target))
-            .unwrap_or_default();
+        let db = Db::open().map_err(|error| {
+            anyhow::anyhow!(
+                "integration held during preparation: merge queue database unavailable: {error:#}"
+            )
+        })?;
+        let enqueued = integrate::enqueued_worktrees(&db, &target).map_err(|error| {
+            anyhow::anyhow!(
+                "integration held during preparation: merge queue database read failed: {error:#}"
+            )
+        })?;
         let held = integrate::hold_unenqueued(&mut cands, &enqueued);
         if !held.is_empty() {
             outln!(

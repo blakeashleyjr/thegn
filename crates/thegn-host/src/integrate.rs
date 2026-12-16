@@ -1475,6 +1475,31 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
     }
 }
 
+/// Append diagnostics without exceeding the shared byte budget. When the
+/// entry does not fit, retain its available prefix and mark later details as
+/// omitted.
+fn append_bounded_diagnostic(diagnostics: &mut String, entry: &str) {
+    const MAX_DIAGNOSTICS: usize = 32 * 1024;
+    const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
+    if diagnostics.ends_with(TRUNCATED) {
+        return;
+    }
+    let available = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
+    if entry.len() <= available {
+        diagnostics.push_str(entry);
+        return;
+    }
+    let entry_budget = available.saturating_sub(TRUNCATED.len());
+    let mut boundary = entry_budget.min(entry.len());
+    while !entry.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    diagnostics.push_str(&entry[..boundary]);
+    if diagnostics.len() + TRUNCATED.len() <= MAX_DIAGNOSTICS {
+        diagnostics.push_str(TRUNCATED);
+    }
+}
+
 /// Bind the union gate diagnostics to the target base and ordered captured
 /// source tips. Keep this one line bounded even for unusually large queues.
 fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
@@ -1498,13 +1523,31 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
     if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
         diagnostics.push_str(&line);
     } else {
-        let keep = MAX_DIAGNOSTICS - TRUNCATED.len();
-        let mut boundary = keep;
-        while !diagnostics.is_char_boundary(boundary) {
+        let available = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
+        let marker_fits = available >= TRUNCATED.len();
+        let line_budget = if marker_fits {
+            available - TRUNCATED.len()
+        } else {
+            available
+        };
+        let suffix = " [source list truncated]\n";
+        let keep_suffix = line_budget >= suffix.len();
+        let prefix_budget = if keep_suffix {
+            line_budget - suffix.len()
+        } else {
+            line_budget
+        };
+        let mut boundary = prefix_budget.min(line.len());
+        while !line.is_char_boundary(boundary) {
             boundary -= 1;
         }
-        diagnostics.truncate(boundary);
-        diagnostics.push_str(TRUNCATED);
+        diagnostics.push_str(&line[..boundary]);
+        if keep_suffix {
+            diagnostics.push_str(suffix);
+        }
+        if marker_fits {
+            diagnostics.push_str(TRUNCATED);
+        }
     }
 }
 
@@ -1634,7 +1677,11 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
-    let db = Db::open().context("target location database unavailable")?;
+    let db = Db::open().map_err(|error| {
+        anyhow::anyhow!(
+            "integration held during preparation: target location database unavailable: {error:#}"
+        )
+    })?;
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
         anyhow::bail!("{message}");
@@ -1647,7 +1694,11 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = enqueued_worktrees(&db, &target);
+        let enqueued = enqueued_worktrees(&db, &target).map_err(|error| {
+            anyhow::anyhow!(
+                "integration held during preparation: merge queue database read failed: {error:#}"
+            )
+        })?;
         hold_unenqueued(&mut cands, &enqueued);
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
@@ -1683,13 +1734,19 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
 /// `gate_failed` one is a branch that already had its turn and stopped — those
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
-pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> HashSet<String> {
-    db.list_merge_queue()
-        .unwrap_or_default()
+pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> Result<HashSet<String>> {
+    enqueued_worktrees_from_rows(db.list_merge_queue(), target_branch)
+}
+
+fn enqueued_worktrees_from_rows(
+    rows: Result<Vec<thegn_core::db::MergeQueueRow>>,
+    target_branch: &str,
+) -> Result<HashSet<String>> {
+    Ok(rows?
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)
-        .collect()
+        .collect())
 }
 
 /// Collect a repo's foldable worktree branches: every linked worktree (not the
@@ -2080,7 +2137,10 @@ impl DiagnosisBudget {
 
     fn record_exhaustion(&mut self, diagnostics: &mut String) {
         if !self.exhausted_recorded {
-            diagnostics.push_str("[diagnosis] failure not localized within budget\n");
+            append_bounded_diagnostic(
+                diagnostics,
+                "[diagnosis] failure not localized within budget\n",
+            );
             self.exhausted_recorded = true;
         }
     }
@@ -6302,14 +6362,59 @@ mod tests {
     }
 
     #[test]
-    fn union_provenance_reserves_a_truncation_marker() {
+    fn union_provenance_uses_remaining_space_when_no_omission_marker_fits() {
         let mut diagnostics = "x".repeat(32 * 1024 - 10);
         let plan = empty_plan("tip");
 
         record_gate_sources(&mut diagnostics, "base", &plan);
 
         assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[union pro"));
+    }
+
+    #[test]
+    fn union_provenance_keeps_a_shortened_line_near_the_diagnostic_cap() {
+        let mut diagnostics = "x".repeat(30 * 1024);
+        let mut plan = empty_plan("tip");
+        for _ in 0..40 {
+            plan.landed.push(thegn_core::fold::Landed {
+                branch: Branch {
+                    name: "source".repeat(4),
+                    tip: "abcdef".repeat(20),
+                },
+                commit: "commit".into(),
+            });
+        }
+
+        record_gate_sources(&mut diagnostics, "base", &plan);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[union provenance] target base base; sources"));
+        assert!(diagnostics.contains("[source list truncated]"));
         assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn diagnosis_exhaustion_stays_within_the_diagnostic_cap() {
+        let mut diagnostics = "x".repeat(32 * 1024 - 51);
+        let mut budget = DiagnosisBudget::new(0, Duration::ZERO);
+
+        budget.record_exhaustion(&mut diagnostics);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[diagnosis]"));
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn enqueue_membership_read_errors_are_propagated() {
+        let error = enqueued_worktrees_from_rows(
+            Err(anyhow::anyhow!("queue table is unavailable")),
+            "main",
+        )
+        .expect_err("a failed queue read must not look like an empty queue");
+
+        assert!(format!("{error:#}").contains("queue table is unavailable"));
     }
 
     #[test]
