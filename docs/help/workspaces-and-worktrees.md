@@ -226,8 +226,10 @@ aliases; their chords do not change.
   When the sidebar has focus and its cursor is on a live tab, that tab is the
   target; otherwise Alt-X targets the active tab. For a clean worktree, the
   `confirm_delete` setting controls whether Alt-X asks for confirmation. A
-  dirty worktree always gets a warning confirmation. The Lead terminal cannot
-  be closed when Alt-X targets it.
+  dirty worktree always gets a warning confirmation. If edits appear after a
+  clean status snapshot, Git refuses the background removal and keeps the
+  checkout and its edits unless force-delete was explicitly chosen. The Lead
+  terminal cannot be closed when Alt-X targets it.
 - The sidebar `d` delete chooser offers separate close and delete choices.
   Alt-X uses its own confirmation flow, which follows `confirm_delete` for a
   clean worktree.

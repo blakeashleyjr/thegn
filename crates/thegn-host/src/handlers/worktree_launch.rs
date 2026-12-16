@@ -381,6 +381,9 @@ fn resume_command_override(
         .worktrees()
         .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
         .unwrap_or_default();
+    // Filter by the harness that will actually render the resume command.
+    // A recorded pipeline stage may override the remembered entry's harness.
+    let harness = crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?.id();
     let newest = thegn_svc::sessions::discover(
         cfg,
         &thegn_svc::sessions::SessionFilter {
@@ -1380,6 +1383,50 @@ mod tests {
                 argv.contains("--setting-sources user"),
                 "resumed stage launch must disable project hooks; argv: {argv}"
             );
+        });
+    }
+
+    #[test]
+    fn resume_discovery_ignores_newer_transcripts_from_other_harnesses() {
+        with_state("mixed-harness-resume", |state| {
+            let mut cfg = cfg_with(&[("claude", true)]);
+            let claude_home = state.join("claude-home");
+            let codex_home = state.join("codex-home");
+            cfg.usage = UsageConfig {
+                enabled: true,
+                allow_network: false,
+                discover_profiles: false,
+                profile_roots: Vec::new(),
+                providers: vec!["claude".into(), "codex".into()],
+                accounts: vec![
+                    thegn_core::usage::UsageAccount {
+                        name: "claude-test".into(),
+                        provider: "claude".into(),
+                        dir: claude_home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    thegn_core::usage::UsageAccount {
+                        name: "codex-test".into(),
+                        provider: "codex".into(),
+                        dir: codex_home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let wt = worktree_path("mixed-harness-resume");
+            seed_session(&claude_home, &wt, "claude-session");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seed_codex_session(&codex_home, &wt, "codex-session");
+
+            let db = Db::open().unwrap();
+            let command = resume_command_override(&cfg, "claude", &wt, &db, None)
+                .expect("the remembered Claude harness has a resumable session");
+
+            assert!(command.contains("claude --resume claude-session"), "{command}");
+            assert!(!command.contains("codex-session"), "{command}");
         });
     }
 
