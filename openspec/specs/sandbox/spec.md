@@ -1950,12 +1950,30 @@ delete-released spares by restoring them to their checkpoint in place instead
 of destroying and rebuilding, guarded by lockfile freshness, falling back to
 destroy on any restore failure.
 
+Pool reconciliation SHALL acquire the per-spare lease and re-read a candidate
+before recycling or destroying it. It SHALL act only while the ledger row still
+matches the observed ready generation. An undated or future-dated `claiming`
+row SHALL be quarantined when its spare lease is free.
+
 #### Scenario: A stale spare recycles in seconds
 
 - **WHEN** the pool maintainer finds a ready spare past its idle TTL with a
   fresh checkpoint
 - **THEN** the spare is restored to its checkpoint and returned to `ready`
   without a from-scratch rebuild
+
+#### Scenario: A concurrent claim wins over stale reconciliation
+
+- **WHEN** a worktree tries to claim the candidate after reconciliation's last
+  ledger read while reconciliation holds that spare's lease
+- **THEN** the claim leaves the row `ready` while the lease is held, so
+  reconciliation completes or skips its provider action before any later claim
+
+#### Scenario: An undated claim is not retried forever
+
+- **WHEN** reconciliation finds a `claiming` row with an unusable timestamp and
+  no process holds that spare's lease
+- **THEN** the row is quarantined for operator review
 
 #### Scenario: Lock-stale spares do not displace usable pool spares
 
