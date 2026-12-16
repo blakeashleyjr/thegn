@@ -1378,7 +1378,8 @@ fn go_test_reruns_anchor_and_escape_test_ids() {
         crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
     );
     assert!(
-        task.command.contains("-run '^TestFoo/\\[case\\]\\(1\\)$'"),
+        task.command
+            .contains("-run '^TestFoo$/^\\[case\\]\\(1\\)$'"),
         "{}",
         task.command
     );
@@ -1395,6 +1396,35 @@ fn go_test_reruns_anchor_and_escape_test_ids() {
     );
     assert!(
         task.command.ends_with("-run '^(TestA|TestB)$'"),
+        "{}",
+        task.command
+    );
+
+    failed.nodes = vec![
+        t_node(
+            "TestFoo/[case](1)",
+            "[case](1)",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestOther/failed",
+            "failed",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(
+        &failed,
+        TestRun::Failed,
+        crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
+    );
+    assert!(
+        task.command.ends_with("-run '^TestFoo$/^\\[case\\]\\(1\\)$|^TestOther$/^failed$'"),
         "{}",
         task.command
     );

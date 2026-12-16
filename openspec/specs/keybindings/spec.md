@@ -112,6 +112,12 @@ modifier bits, and match outcomes without changing dispatched or forwarded input
 - **WHEN** an input event resolves to an action carrying a custom payload
 - **THEN** the log reports a match without serializing the action payload
 
+### Requirement: Custom action dispatch
+
+Configured `[[actions]]` shell actions SHALL run as detached commands with
+stdin, stdout and stderr disconnected from the terminal UI. They SHALL NOT
+expose pane placement or close-on-exit options.
+
 #### Scenario: A custom shell action runs
 
 - **WHEN** a configured `[[actions]]` shell action is invoked

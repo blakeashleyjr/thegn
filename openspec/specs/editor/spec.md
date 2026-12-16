@@ -36,12 +36,18 @@ The system SHALL compose the launch line using the target program's own line-jum
 
 ### Requirement: Placement per program, overridable
 
-`Editor::open` SHALL return a placement — `Pane` for terminal editors, `External` for windowed editors per the program table when `[editor] open_in = "auto"` — and `open_in = "pane"` or `"external"` SHALL force the placement. The host SHALL honour it: `Pane` opens a center tab (or split), `External` spawns the command detached and reaped, leaving no dead pane.
+`Editor::open` SHALL return a placement — `Pane` for terminal editors,
+`External` for windowed editors per the program table when
+`[editor] open_in = "auto"` — and `open_in = "pane"` or `"external"` SHALL
+force the placement. The host SHALL honour it: `Pane` opens a center tab (or
+split), `External` spawns the command detached and reaped with stdin, stdout
+and stderr disconnected, leaving no dead pane.
 
 #### Scenario: Windowed editor detaches
 
 - WHEN `$EDITOR` resolves to `code` with `open_in = "auto"` and a panel "open in editor" action fires
-- THEN the launch is spawned via `spawn_detached_reaped` and no center tab is created
+- THEN the launch is spawned via `spawn_detached_reaped` with stdin, stdout and stderr disconnected
+- AND no center tab is created
 
 ### Requirement: Editor config and env knobs
 

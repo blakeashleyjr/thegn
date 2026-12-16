@@ -6916,11 +6916,11 @@ enum TestNarrow {
     None,
     /// `(filter_id, display_label)`
     Id(String, String),
-    /// A single Go test id, matched as an escaped exact-name expression.
+    /// A single Go test id, matched by escaped exact-name path components.
     GoTestId(String, String),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
-    /// Multiple Go test ids, matched as escaped exact names.
+    /// Multiple Go test ids, matched by escaped exact-name path components.
     GoTestIds(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
@@ -7017,7 +7017,7 @@ fn test_task_for_run(
             label
         }
         TestNarrow::GoTestId(id, label) => {
-            let pattern = format!("^{}$", regex::escape(&id));
+            let pattern = go_test_id_pattern(&id);
             task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
             label
         }
@@ -7058,11 +7058,10 @@ fn test_task_for_run(
         TestNarrow::GoTestIds(ids, label) => {
             let alternatives = ids
                 .iter()
-                .map(|id| regex::escape(id))
+                .map(|id| go_test_id_pattern(id))
                 .collect::<Vec<_>>()
                 .join("|");
-            let pattern = format!("^({alternatives})$");
-            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&alternatives));
             label
         }
         TestNarrow::Path(path, label) => {
@@ -7072,6 +7071,16 @@ fn test_task_for_run(
     };
     task.name = format!("{} ({})", task.name, label);
     task
+}
+
+/// Go splits `-run` expressions on ungrouped slashes before matching the
+/// corresponding test-name components, so anchor and escape every component
+/// separately and keep path alternatives at the top level.
+fn go_test_id_pattern(id: &str) -> String {
+    id.split('/')
+        .map(|component| format!("^{}$", regex::escape(component)))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,

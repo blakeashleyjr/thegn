@@ -2036,24 +2036,32 @@ mod tests {
     }
 
     #[test]
-    fn custom_shell_action_uses_default_pane_options() {
-        let mut cfg = Config::default();
-        cfg.actions.push(crate::config::CustomAction {
-            name: "plain".into(),
-            key: "Alt P".into(),
-            run: Some("ls".into()),
-            action: None,
-            params: Default::default(),
-            menu: false,
-            hint: None,
-        });
-        let kdl = render_keybinds_kdl(&effective(&cfg));
+    fn custom_action_ignores_removed_pane_flags() {
+        let cfg: Config = toml::from_str(
+            "[[actions]]\n\
+             name = 'legacy'\n\
+             key = 'Alt L'\n\
+             run = 'lazygit'\n\
+             floating = false\n\
+             close_on_exit = false\n",
+        )
+        .expect("legacy custom action parses");
+
+        assert_eq!(cfg.actions.len(), 1);
+        assert_eq!(cfg.actions[0].run.as_deref(), Some("lazygit"));
+        let serialized = toml::to_string(&cfg).expect("config serializes");
         assert!(
-            kdl.contains("        bind \"Alt P\" {\n            Run \"sh\" \"-c\" \"ls\""),
-            "{kdl}"
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("floating =")),
+            "{serialized}"
         );
-        assert!(kdl.contains("floating true\n"), "{kdl}");
-        assert!(kdl.contains("close_on_exit true\n"), "{kdl}");
+        assert!(
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("close_on_exit =")),
+            "{serialized}"
+        );
     }
 
     /// Regression: the native host rejects an unnamed multi-character key and

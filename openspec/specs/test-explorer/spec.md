@@ -58,6 +58,18 @@ Test results SHALL be ingested via text, JSON, and report (JUnit XML / TRX) pars
 - **THEN** only valid alias names from the Cargo configuration are offered as jobs
 - **AND** `.cargo/config` takes precedence when both files exist
 
+### Requirement: Selected Go test reruns match exact test-name components
+
+Selected and failed Go test reruns SHALL escape and anchor each slash-delimited
+test-name component so prefix matches and regex metacharacters cannot select
+other tests. Package and group reruns SHALL retain their existing narrowing.
+
+#### Scenario: Failed Go subtests rerun by exact component paths
+
+- **WHEN** multiple failed Go test IDs include slash-delimited subtest names
+- **THEN** each test-name component is matched exactly, with regex syntax
+  escaped, and only those paths are selected
+
 ### Requirement: Tests never auto-run and are resource-capped
 
 Test runs SHALL be explicit (run selected / all / failed); a file change MUST only mark results stale, never trigger a run; and each discovery/run child MUST be wrapped in a CPU/memory cap with single-flight per-worktree cancellation of a superseded run.
