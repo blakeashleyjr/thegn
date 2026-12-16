@@ -2067,8 +2067,11 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "implement"
 # kind = "implement"          # implement | review | docs | agent | gate | approval | lead_decision | land
+# when = { all = [{ label = "urgent" }, { any = [{ path = "src/**" }, { not = { tests = "test-failure" } }] }, { verdict = "pass" }, { cost = ">=10" }, { visits = "<2" }] }
 # agent = "coder"
 # prompt = "Implement the requested change."
+# inputs = []
+# after = []
 # verdicts = ["pass", "fail", "needs_human"]
 # block_verdict = "needs_human"
 # block_severity = "high"
@@ -2078,12 +2081,26 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "review"
 # kind = "review"
+# inputs = ["implement"]
+# after = ["implement"]
+# verdict_of = "implement"
+# requires = ["parent_artifact"]
+# use = "implement"
+# max_visits = 2
+# max_step_runs = 4
+# on_exhausted = "gate"
 # verdicts = ["pass", "fail", "needs_human"]
 # next = [
-#   { if = { verdict = "pass" }, goto = "gate" },
+#   { if = { verdict = "pass" }, goto = "decision" },
 #   { if = { verdict = "fail" }, goto = "implement" },
-#   { goto = "gate" },
+#   { goto = "decision" },
 # ]
+#
+# [[workflows.project.steps]]
+# name = "decision"
+# kind = "lead_decision"
+# choices = ["gate", "land"]
+# next = "gate"
 #
 # [[workflows.project.steps]]
 # name = "gate"
