@@ -1151,11 +1151,10 @@ crash_sink = ""           # RESERVED: external Sentry-protocol forwarding is not
 # run = "just deploy"
 # menu = true
 # hint = "deploy"        # short statusbar hint (defaults to `name`)
-# floating = true        # run a `run` command in a floating pane (false = tiled)
-# close_on_exit = true   # close the pane when the command exits
 
-# Composite actions invoke a built-in operation in-process (a shell `run`
-# cannot — it runs in a pane, outside the compositor). Supported `action`s:
+# Composite actions invoke a built-in operation in-process. A shell `run`
+# launches as a detached command with terminal stdin, stdout and stderr
+# disconnected. Supported `action`s:
 #
 #   new-worktree — create a worktree non-interactively (the Alt+w wizard,
 #     headless). params: `name` (a tail, or omit/"random" for an adjective-noun
@@ -4846,10 +4845,9 @@ remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto t
                               # drains its OWN clone (fold+gate+advance), then `git push`es the
                               # target to origin — no host reach; origin is the convergence point.
 target_branch = "auto"        # branch to advance; "auto" = repo HEAD/default
-gate_command = ""             # e.g. "just test" / "cargo nextest run --workspace"; "" disables the gate.
-                              # Prefer a LEAN gate: the pre-push hook already ran clippy + full
-                              # test + smoke before enqueue, so "just lint && just test" mostly
-                              # repeats that compile work. "just test" alone is ~3x cheaper.
+gate_command = "just release-gate" # Builds and gates a release candidate on each folded tip.
+                              # "" disables the gate. Includes release-feature clippy,
+                              # shell checks, smoke and first-run smoke.
                               # NOTE: this runs in a BARE checkout of the folded tip — no
                               # node_modules, no virtualenv, no .direnv. A command whose entry
                               # point is a project-local binary (turbo, pytest in a venv, a Go

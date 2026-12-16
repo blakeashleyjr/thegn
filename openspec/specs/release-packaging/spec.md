@@ -88,3 +88,16 @@ natively.
 - **WHEN** a maintainer runs the pre-push smoke gate on Linux or macOS
 - **THEN** the built-binary smoke and first-run harness regression test run
   before the gate succeeds
+
+### Requirement: The pre-push test gate retains its complete log
+
+The Thegn-owned pre-push test hook SHALL stream and retain the combined output
+from the full test gate. It SHALL preserve the gate command's exit status and,
+on failure, report the retained log path and the failed test names extracted
+from the complete log.
+
+#### Scenario: A failed test appears before the end of a long log
+
+- **WHEN** a test fails and more than 60 lines follow its failure output
+- **THEN** the hook keeps the complete log and reports the failed test name and
+  the path to that log while returning failure

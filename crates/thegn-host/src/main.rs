@@ -51,6 +51,7 @@ mod chrome_text;
 mod ci_flight;
 mod ci_refresh;
 mod cli_help;
+mod client_caps;
 mod clipboard;
 mod close_teardown;
 mod cmd;
@@ -1546,6 +1547,25 @@ mod user_error_tests {
         assert!(!message.contains("rusqlite"));
         assert!(!message.contains("SENTINEL_TOKEN"));
         assert!(!message.contains("/home/foreign-user"));
+    }
+
+    #[test]
+    fn queue_preparation_refusal_hides_database_cause_from_public_text() {
+        let error = anyhow::anyhow!("SQLITE_SENTINEL: /private/state.db is corrupt").context(
+            crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ),
+        );
+
+        let message = user_error_message(&error);
+        assert_eq!(
+            message,
+            "Merge queue database could not be read during preparation; integration held."
+        );
+        assert!(!message.contains("SQLITE_SENTINEL"));
+        assert!(!message.contains("/private/state.db"));
+        assert!(format!("{error:#}").contains("SQLITE_SENTINEL"));
     }
 
     #[test]

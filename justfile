@@ -667,6 +667,7 @@ integration-check crate filter first_tip second_tip:
     @if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then echo "Local edits included. Repeat on the clean combined commit for handoff evidence."; fi
     cargo clippy -p "$1" -- -D warnings
     cargo nextest run -p "$1" --no-tests=fail -E "$2"
+    just release-gate
 
 [positional-arguments]
 agent-metrics csv:
@@ -705,6 +706,29 @@ ci: lint deps-audit build check-cross check-features check-msrv test test-doc do
 # re-recorded — so `ci` itself stays green-able on a clean checkout.
 ci-local: ci e2e
     @echo "ci-local: all green"
+
+# Shared integration and pre-tag gate. Without a candidate, build one from this
+# checkout; pre-tag callers supply the release-configured candidate they built.
+[positional-arguments]
+release-gate *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    candidate="${1:-}"
+    if [ -z "$candidate" ]; then
+      CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p thegn-host --bin thegn --features iroh
+      candidate=target/release/thegn
+    fi
+    candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
+    case "$candidate" in
+      /*|..|../*|*/../*|*/..) echo "release-gate: candidate must be inside the checkout: $candidate" >&2; exit 1 ;;
+    esac
+    [ -x "$candidate" ] || { echo "release-gate: candidate is missing or not executable: $candidate" >&2; exit 1; }
+    cargo clippy --locked -p thegn-host --no-default-features --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
+    just _test-shell
+    just smoke
+    just release-smoke "$candidate"
 
 # Feature matrix: every named feature compiles alone and all together, so a
 # feature nobody enables by default (`control-grpc`, `test-utils`, `profiling`,
@@ -909,6 +933,7 @@ coverage-html:
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
     bash test/blocking-handler-ratchet.sh
+    bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
     python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS
@@ -1086,7 +1111,10 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
+    @echo "test shell checks passed"
+
+test: _test-shell
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1272,10 +1300,15 @@ smoke: build
 # Release-only first-run gate. Supply the release-configured candidate binary;
 # Linux runs it in the release workflow's Ubuntu image, while Darwin runs as the
 # unprivileged nobody account so leak cleanup cannot signal unrelated jobs.
+[positional-arguments]
 release-smoke binary:
     #!/usr/bin/env bash
     set -euo pipefail
-    candidate="{{binary}}"
+    candidate="$1"
+    candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
+    case "$candidate" in
+      /*|..|../*|*/../*|*/..) echo "release-smoke: candidate must be inside the checkout: $candidate" >&2; exit 1 ;;
+    esac
     [ -x "$candidate" ] || { echo "release-smoke: candidate is missing or not executable: $candidate" >&2; exit 1; }
     case "$(uname -s)" in
       Linux)

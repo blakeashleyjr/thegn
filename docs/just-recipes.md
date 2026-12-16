@@ -30,7 +30,7 @@ compile, so treat every `Mac` row as off-limits locally. Iterate with
 | Full lint                           | `just lint` (clippy, treefmt, shellcheck, yamllint, taplo, delivery-check; Mac)                                                                                                                                    |
 | Format                              | `just fmt`                                                                                                                                                                                                         |
 | Pre-push gate                       | `just test`, `just smoke`, `just lint`; `just ci` for everything (Mac)                                                                                                                                             |
-| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; publish with the personal `release-alpha.py`       |
+| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; watch with `scripts/release-alpha.py watch <run-id>` |
 
 ### `just update`
 
@@ -194,6 +194,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | --------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- | ------ |
 | `ci`                  |                                     | The full gate: lint, deps-audit, build, cross, features, msrv, test, doctests, docs, openspec, coverage, smoke, sandbox-e2e-db, term-check, nix-build. | Mac                             | OK     |
 | `ci-local`            |                                     | `ci` plus the muse e2e suite.                                                                                                                          | Mac                             | OK     |
+| `release-gate`        | `[candidate]`                        | Release-feature clippy, all `just test` shell legs, `just smoke`, and first-run smoke for a fresh or supplied candidate.                                   | Mac                             | OK     |
 | `lint`                |                                     | Ratchets, perf-selftest, treefmt, clippy, shellcheck, yamllint, taplo, then `delivery-check`.                                                          | Mac                             | OK     |
 | `ratchets`            |                                     | Source-only architecture ratchets and grep guards; no compile, seconds. Safe for merge-queue gates.                                                    | light                           | OK     |
 | `ratchets-all`        |                                     | `ratchets` plus every Rust-side ratchet test (compiles).                                                                                               | Mac                             | DUP    |
@@ -205,7 +206,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `fmt-check`           |                                     | `nix fmt -- --ci`; `lint` already runs `treefmt --ci`.                                                                                                 | light                           | DUP    |
 | `changelog-lint`      |                                     | CHANGELOG heading lint.                                                                                                                                | light                           | OK     |
 | `delivery-check`      |                                     | Offline OpenSpec and delivery-state validation (date-dependent).                                                                                       | light                           | OK     |
-| `integration-check`   | `crate filter first_tip second_tip` | Verify two lane tips are in HEAD, then clippy and nextest a crate.                                                                                     | Mac                             | OK     |
+| `integration-check`   | `crate filter first_tip second_tip`  | Verify two lane tips are in HEAD, run focused clippy/nextest, then run the shared gate with a candidate built from HEAD.                                  | Mac                             | OK     |
 | `doctor`              |                                     | Report missing dev tools; non-zero if any are missing.                                                                                                 | light                           | OK     |
 | `heal-git`            |                                     | Strip a leaked `core.worktree` from `.git/config`.                                                                                                     | light                           | OK     |
 | `act`                 | `*ARGS`                             | Run the CI workflow locally with `act`.                                                                                                                | Mac (container)                 | OK     |
@@ -244,7 +245,7 @@ Machine-dependent benchmarks run as developer commands. The release flood gate a
 
 ## Release and packaging
 
-The actual release is driven by RELEASING.md and the personal `release-alpha.py`; these recipes are the local rehearsals.
+The actual release is driven by RELEASING.md and `.github/workflows/release.yml`; use `scripts/release-alpha.py watch <run-id>` to monitor the release run. These recipes are the local rehearsals.
 
 | Recipe                          | Params            | Purpose                                                         | Heavy              | Status  |
 | ------------------------------- | ----------------- | --------------------------------------------------------------- | ------------------ | ------- |

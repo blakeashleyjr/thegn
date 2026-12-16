@@ -80,8 +80,6 @@ privacy.guard
 privacy.hooks
 accounts.provider
 actions.action
-actions.close_on_exit
-actions.floating
 actions.hint
 actions.key
 actions.menu

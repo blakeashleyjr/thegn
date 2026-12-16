@@ -2225,8 +2225,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: Some("tests".into()),
-            floating: true,
-            close_on_exit: true,
         });
         let items = build_command_palette_items(&cfg);
         let custom = items
@@ -2253,8 +2251,6 @@ mod tests {
                     .collect(),
                 menu: false,
                 hint: None,
-                floating: true,
-                close_on_exit: true,
             });
         }
         cfg
@@ -2277,8 +2273,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         assert_eq!(
             configured_file_worktree_folders(&cfg),

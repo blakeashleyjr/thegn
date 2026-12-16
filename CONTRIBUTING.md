@@ -165,7 +165,7 @@ Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 
 ### Early integration of dependent branches
 
-When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
+When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. It runs the shared `just release-gate`, which builds a candidate from that combined checkout before reporting success. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
 
 ## Programme conventions (sandbox + remote, 2026-11)
 

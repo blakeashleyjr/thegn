@@ -118,6 +118,9 @@ parity.rs
 # does not belong behind src/platform/. This is explicit shrink-only debt.
 profile.rs
 probe.rs
+# TEST-ONLY cfg: the missing-executable spawn regression asserts the OS-specific
+# error text (CreateProcessW on Windows, ENOENT on Unix); production pins code is platform-free.
+pins.rs
 # TEST-ONLY cfg: the ssh pull-back / worktree-removal regressions run a fake `ssh`
 # POSIX shell script on PATH. The provider-git production code is platform-free.
 provider_git.rs

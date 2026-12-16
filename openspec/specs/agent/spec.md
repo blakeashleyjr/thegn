@@ -763,6 +763,9 @@ concurrency, issue or artifact, age, and next-stage information. Selection
 SHALL be preserved by stable dispatch ID across refreshes when the selected
 record remains present.
 
+When finished rows are hidden, a visible same-stage child of a hidden finished
+row SHALL render without a child connector to the absent parent.
+
 The board SHALL be read-only over dispatch state: rendering or activating it
 MUST NOT advance a stage or enforce a concurrency policy.
 

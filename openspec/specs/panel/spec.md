@@ -126,6 +126,10 @@ reporting zero added and deleted lines. When panel height limits an overflowing
 list, the selected actionable row SHALL remain visible whenever a body row is
 available, and spare rows SHALL identify hidden rows above or below; an
 expandable accordion overflow indicator SHALL retain its expand hit target.
+The Full-width Files detail and stash regions SHALL stay within their allocated
+row budgets; the Files detail SHALL keep its `enter to stage lines` hint visible
+when a file is selected. Commit file summaries SHALL display decoded Git-quoted
+paths.
 
 #### Scenario: Binary-only change summary
 
@@ -144,6 +148,16 @@ expandable accordion overflow indicator SHALL retain its expand hit target.
   item is selected
 - **THEN** the spare row identifies hidden rows above and carries the expand
   action
+
+#### Scenario: Full-width Files detail fits its region
+
+- **WHEN** the selected file has more hunk rows than the Full-width detail region can show
+- **THEN** the detail shows only rows that fit and keeps `enter to stage lines` visible
+
+#### Scenario: Commit path requires Git quoting
+
+- **WHEN** a changed path contains characters Git quotes in its patch output
+- **THEN** the commit file summary displays the decoded path
 
 ### Requirement: Sandbox state stays visible at every panel width
 

@@ -16,7 +16,9 @@ set `enabled = false` to turn it off. A landing requires a successful
 `gate_command` on the folded tip. If the command is empty or `gate_on = false`,
 the queue holds the branch; `thegn land --trust-gate` can skip the run only when
 a trusted attestation matches both the branch commit and current target tip.
-Set `gate_command` to run a check on each folded tip before it lands.
+Set `gate_command` to run a check on each folded tip before it lands. For this
+repository, use `gate_command = "just release-gate"` to build and check a fresh
+release candidate from the folded checkout.
 
 ## Queueing
 
@@ -96,6 +98,8 @@ and `thegn config validate` warns when queue agent settings are configured.
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to
   fold non-interactively).
+  If the state database cannot be opened or the queue cannot be read, the
+  integration is held during preparation and reports the database error.
 
 For a one-off stacked fold, `thegn integrate --order a,b,c` nominates exactly
 those candidate branches in that order, even when `require_enqueue` is on.

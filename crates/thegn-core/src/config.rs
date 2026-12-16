@@ -2436,10 +2436,6 @@ pub struct CustomAction {
     /// Short statusbar hint (defaults to `name`).
     #[serde(default)]
     pub hint: Option<String>,
-    #[serde(default = "default_true")]
-    pub floating: bool,
-    #[serde(default = "default_true")]
-    pub close_on_exit: bool,
 }
 
 config_enum! {

@@ -1098,12 +1098,7 @@ pub enum CompositeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCustomAction {
     /// A shell command (`[[actions]] run = "…"`).
-    Shell {
-        name: String,
-        run: String,
-        floating: bool,
-        close_on_exit: bool,
-    },
+    Shell { name: String, run: String },
     /// A built-in composite operation (`[[actions]] action = "…"`).
     Composite {
         name: String,
@@ -2038,8 +2033,6 @@ pub fn default_keymap_for(
             (Some(run), None) => HostCustomAction::Shell {
                 name: action.name.clone(),
                 run: run.clone(),
-                floating: action.floating,
-                close_on_exit: action.close_on_exit,
             },
             (None, Some(act)) => match parse_composite(cfg, &action.name, act, &action.params) {
                 Some(composite) => HostCustomAction::Composite {
@@ -3446,9 +3439,10 @@ mod tests {
             ),
             MatchResult::Matched(Action::FocusDown)
         );
-        assert!(map
-            .repo_keybind_warning_summary()
-            .is_some_and(|summary| summary.contains("ignored 5 unsafe repo keybind(s)")));
+        assert!(
+            map.repo_keybind_warning_summary()
+                .is_some_and(|summary| summary.contains("ignored 5 unsafe repo keybind(s)"))
+        );
     }
 
     #[test]
@@ -3633,8 +3627,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         cfg
     }
@@ -3732,8 +3724,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let mut map = default_keymap_for(&cfg, None, None);
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
@@ -3780,8 +3770,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         };
         let mut cfg = thegn_core::config::Config::default();
         cfg.actions.push(mk("a", "Alt m f r", "Ready to merge"));

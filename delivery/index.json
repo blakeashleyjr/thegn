@@ -4068,6 +4068,18 @@
       "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
     },
     {
+      "change": "the-2822-s1-client-perf-caps",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2822",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "A UI-owned performance sampler resolves local placement from client scope and host relation, parks after first visible demand, and stays outside control and daemon dispatch."
+    },
+    {
       "change": "the-2972-host-hygiene",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

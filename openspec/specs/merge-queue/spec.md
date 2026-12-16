@@ -107,6 +107,20 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Queue read failures hold integration during preparation
+
+When enqueue is required, integration SHALL read queue membership successfully
+before folding candidates. A database open or queue read failure SHALL hold the
+integration during preparation and report the failure; it MUST NOT be treated as
+an empty queue or reported as candidates that were not enqueued.
+
+#### Scenario: The queue database cannot be read
+
+- **WHEN** integration requires enqueue and opening the database or reading
+  queue membership fails
+- **THEN** integration holds during preparation and reports the database error
+  without folding candidates
+
 ### Requirement: Worktree removal retires merge-queue state
 
 When a worktree is closed by tab or removed from a workspace, thegn SHALL

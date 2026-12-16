@@ -1679,8 +1679,12 @@ fn summon_pin(
     let active_dir = active_cwd(session);
     let pin = (*pin).clone();
     match crate::pins::spawn_pin(&pin, panes, supervisor, active_dir, center) {
-        Some(_) => Some(format!("Launched pin '{}'", pin.display_label())),
-        None => Some(format!("Pin '{}' failed to launch", pin.display_label())),
+        Ok(_) => Some(format!("Launched pin '{}'", pin.display_label())),
+        Err(error) => Some(format!(
+            "Pin '{}' failed to launch: {}",
+            pin.display_label(),
+            crate::panes::spawn_failure_line(&error),
+        )),
     }
 }
 
@@ -6927,8 +6931,12 @@ enum TestNarrow {
     None,
     /// `(filter_id, display_label)`
     Id(String, String),
+    /// A single Go test id, matched by escaped exact-name path components.
+    GoTestId(String, String),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
+    /// Multiple Go test ids, matched by escaped exact-name path components.
+    GoTestIds(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
 }
@@ -6956,19 +6964,38 @@ fn test_task_for_run(
         base.matcher.as_str(),
         "pytest" | "vitest" | "jest" | "javascript"
     );
+    let go_test = base.matcher == "go-test";
     let narrow = match kind {
         TestRun::All => TestNarrow::None,
-        TestRun::Selected => id_of(selected),
+        TestRun::Selected => match selected {
+            Some(node) if go_test => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+            _ => id_of(selected),
+        },
         TestRun::Failed => {
             let ids = tests.failing_ids();
             match ids.len() {
+                0 if go_test => match selected {
+                    Some(node) => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+                    None => TestNarrow::None,
+                },
                 0 => id_of(selected),
+                1 if go_test => {
+                    let id = ids[0].clone();
+                    let label = tests
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.label.clone())
+                        .unwrap_or_else(|| id.clone());
+                    TestNarrow::GoTestId(id, label)
+                }
                 1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0])),
                 count if count > 64 => {
                     let mut task = base;
                     task.name = format!("{} ({} failed: whole suite)", task.name, count);
                     return task;
                 }
+                count if go_test => TestNarrow::GoTestIds(ids, format!("{count} failed")),
                 count => TestNarrow::Ids(ids, format!("{count} failed")),
             }
         }
@@ -7004,12 +7031,13 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestId(id, label) => {
+            let pattern = go_test_id_pattern(&id);
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
+            label
+        }
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
-                "go-test" => {
-                    let pattern = ids.join("|");
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
-                }
                 "nix-flake" => {
                     let attrs = ids
                         .iter()
@@ -7042,6 +7070,15 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestIds(ids, label) => {
+            let alternatives = ids
+                .iter()
+                .map(|id| go_test_id_pattern(id))
+                .collect::<Vec<_>>()
+                .join("|");
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&alternatives));
+            label
+        }
         TestNarrow::Path(path, label) => {
             task.command = format!("{} {}", task.command, test_shell_quote(&path));
             label
@@ -7049,6 +7086,16 @@ fn test_task_for_run(
     };
     task.name = format!("{} ({})", task.name, label);
     task
+}
+
+/// Go splits `-run` expressions on ungrouped slashes before matching the
+/// corresponding test-name components, so anchor and escape every component
+/// separately and keep path alternatives at the top level.
+fn go_test_id_pattern(id: &str) -> String {
+    id.split('/')
+        .map(|component| format!("^{}$", regex::escape(component)))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,
@@ -8649,7 +8696,7 @@ async fn event_loop<T: Terminal>(
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
     let mut monitor: Option<crate::monitor::MonitorOverlay> = None;
-    let mut monitor_sampler = crate::monitor_sampler::MonitorSampler::new(waker.clone());
+    let mut client_caps = crate::client_caps::ClientCaps::new(waker.clone());
     let mut monitor_history = crate::monitor::history::MonitorHistory::new();
     // The agent-pipeline board. Its own slot beside the monitor rather than a
     // tab of it: a stage pipeline is not a hardware metric, it wants the whole
@@ -10391,13 +10438,19 @@ async fn event_loop<T: Terminal>(
                 }
                 continue;
             }
-            crate::pins::spawn_pin(
+            if let Err(error) = crate::pins::spawn_pin(
                 pin,
                 &mut panes,
                 &mut supervisor,
                 active_dir.clone(),
                 chrome.center,
-            );
+            ) {
+                tracing::warn!(
+                    pin = %pin.name,
+                    error = %crate::panes::spawn_failure_line(&error),
+                    "pin launch failed"
+                );
+            }
         }
         if supervisor.has_strip_panes() {
             chrome = recompute_chrome!();
@@ -15342,13 +15395,15 @@ async fn event_loop<T: Terminal>(
             dirty |= crate::detail::cpu_attrib::refresh_open(&mut bar_detail, &model, &sctx);
         }
         // F7 ingests frames here; F6b reads the history later. Recycle to keep the pool bounded.
-        if let Some(frame) = monitor_sampler.take_latest() {
+        if let Some(frame) = client_caps.perf().and_then(|perf| perf.take_latest()) {
             loop_perf.tick(crate::perf::WakeSource::Stats);
             monitor_history.ingest_frame(&frame, crate::monitor::history::wall_now_ms());
             dirty |= monitor
                 .as_mut()
                 .is_some_and(|overlay| overlay.ingest_frame(&frame));
-            monitor_sampler.recycle(frame);
+            if let Some(perf) = client_caps.perf() {
+                perf.recycle(frame);
+            }
         }
         // Hydration can clear process state while a Processes overlay remains
         // open (for example when config disables then re-enables sampling).
@@ -16061,13 +16116,19 @@ async fn event_loop<T: Terminal>(
                                     }
                                     continue;
                                 }
-                                crate::pins::spawn_pin(
+                                if let Err(error) = crate::pins::spawn_pin(
                                     &pin,
                                     &mut panes,
                                     &mut supervisor,
                                     active_dir.clone(),
                                     chrome.center,
-                                );
+                                ) {
+                                    tracing::warn!(
+                                        pin = %pin.name,
+                                        error = %crate::panes::spawn_failure_line(&error),
+                                        "pin launch failed"
+                                    );
+                                }
                             }
                         }
                         // Restore the user's tab unless the new worktree is still the one
@@ -18025,7 +18086,12 @@ async fn event_loop<T: Terminal>(
             || crate::monitor_sampler::Demand::all(crate::monitor_sampler::base_ms_for(window)),
             |overlay| overlay.demand(crate::monitor_sampler::base_ms_for(window)),
         );
-        monitor_sampler.sync(sampler_mode, demand);
+        client_caps.sync_perf(
+            &current_config,
+            thegn_core::client_scope::HostRelation::Same,
+            sampler_mode,
+            demand,
+        );
         // The expensive `stats --no-stream` + `system df` container enrichment
         // runs ONLY while a per-container-stats surface is visible: the monitor's
         // Containers tab, or the Sandbox panel section (its expanded stats). One
@@ -22632,11 +22698,7 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                     }
-                    match d.handle_key_on_screen(
-                        &k.key,
-                        k.modifiers,
-                        Rect::full(cols, rows),
-                    ) {
+                    match d.handle_key_on_screen(&k.key, k.modifiers, Rect::full(cols, rows)) {
                         crate::detail::DetailOutcome::Close => bar_detail = None,
                         crate::detail::DetailOutcome::Pending => {}
                         crate::detail::DetailOutcome::Refused(refusal) => {

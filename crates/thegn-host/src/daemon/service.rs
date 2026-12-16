@@ -2876,6 +2876,7 @@ impl DaemonService {
                         })
                     })
                 });
+            let agent_launch = spec.agent.is_some();
             if let Some(origin) = &spec.automation_origin {
                 crate::automation_runtime::register_session_origin(
                     &id,
@@ -2904,6 +2905,7 @@ impl DaemonService {
                     cols,
                     worktree: worktree.clone(),
                     program,
+                    agent_launch,
                     recipe,
                     forked_from: None,
                     handoff: None,
@@ -3814,25 +3816,31 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             // During teardown an id may briefly exist in both maps; the live
             // entry is the fresher answer.
-            let live = self
-                .sessions
-                .lock()
-                .await
-                .get(session)
-                .map(|entry| (entry.meta.worktree.clone(), entry.meta.program.clone()));
-            let (worktree, program, live) = match live {
-                Some((worktree, program)) => (worktree, program, true),
+            let live = self.sessions.lock().await.get(session).map(|entry| {
+                let actor_identified = entry.live.lock().map(|live| live.agent).unwrap_or(false);
+                (
+                    entry.meta.worktree.clone(),
+                    entry.meta.program.clone(),
+                    entry.meta.agent_launch || actor_identified,
+                )
+            });
+            let (worktree, program, agent_launch, live) = match live {
+                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
-                        Some(tomb) => {
-                            (tomb.meta.worktree.clone(), tomb.meta.program.clone(), false)
-                        }
+                        Some(tomb) => (
+                            tomb.meta.worktree.clone(),
+                            tomb.meta.program.clone(),
+                            tomb.meta.agent_launch,
+                            false,
+                        ),
                         None => return Err(Self::not_found(session)),
                     }
                 }
             };
-            let is_agent_pane = super::session::is_agent_program(&program, &self.config);
+            let is_agent_pane =
+                agent_launch || super::session::is_agent_program(&program, &self.config);
             Ok(SessionFacts {
                 worktree,
                 is_agent_pane,
@@ -6489,7 +6497,11 @@ mod tests {
         assert!(matches!(error, ControlError::Internal(_)));
         assert!(!error.to_string().contains("/private/state/thegn.db"));
         assert!(!error.to_string().contains("SQL detail"));
-        assert!(error.to_string().contains("check daemon health"));
+        assert!(
+            error
+                .to_string()
+                .contains("check daemon health with `thegn doctor` and retry")
+        );
     }
 
     #[cfg(unix)]
@@ -7088,6 +7100,7 @@ mod tests {
                 id: "s1".into(),
                 worktree: None,
                 program: "test".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
@@ -7404,6 +7417,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -7464,6 +7478,7 @@ mod tests {
                         cols: 80,
                         worktree: None,
                         program: "sh".into(),
+                        agent_launch: false,
                         recipe: None,
                         forked_from: None,
                         handoff: None,
@@ -7509,6 +7524,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -7732,6 +7748,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -11542,6 +11559,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "claude".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -11586,7 +11604,25 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn list_sessions_omits_agent_fields_for_ordinary_command() {
-        let (svc, _events) = service(0);
+        let mut config = thegn_core::config::Config::default();
+        config.agents.push(thegn_core::config::NamedCommand {
+            name: "cat".into(),
+            command: "claude --model opus".into(),
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let (svc, _events) = service_with_config(0, config);
         crate::daemon::fork::spawn_session(
             &svc,
             crate::daemon::fork::SpawnRequest {
@@ -11597,7 +11633,8 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 worktree: None,
-                program: "/bin/cat".into(),
+                program: "cat".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -11615,6 +11652,8 @@ mod tests {
         let json = serde_json::to_value(row).expect("serialize row");
         assert!(json.get("agent").is_none());
         assert!(json.get("state").is_none());
+        let facts = svc.session_facts("cat1").await.expect("raw session facts");
+        assert!(!facts.is_agent_pane);
         svc.shutdown_sessions().await;
     }
 
@@ -11834,6 +11873,7 @@ mod tests {
                     id: "s1".into(),
                     worktree: None,
                     program: "claude".into(),
+                    agent_launch: false,
                     cwd: None,
                     created_at_ms: 0,
                     pid: None,
@@ -14308,6 +14348,7 @@ mod tests {
             id: id.into(),
             worktree: None,
             program: "sh".into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
@@ -15304,6 +15345,61 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_open_preserves_identity_from_fresh_named_agent_config() {
+        let state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let config_dir = state.config_home().join("thegn");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[sandbox]\nenabled = false\n\n[[agents]]\nname = \"claude-opus\"\ncommand = \"sh -c 'sleep 30'\"\n",
+        )
+        .expect("fresh config");
+        crate::config_source::install(Vec::new(), None);
+
+        let mut boot = thegn_core::config::Config::default();
+        boot.sandbox.enabled = false;
+        let (svc, _events) = service_with_config(0, boot);
+        let opened = svc
+            .open(OpenSpec {
+                cwd: Some(worktree.path().to_string_lossy().into_owned()),
+                worktree: Some(worktree.path().to_string_lossy().into_owned()),
+                rows: 24,
+                cols: 80,
+                agent: Some(thegn_svc::control::AgentLaunch {
+                    agent: "claude-opus".into(),
+                    backend: None,
+                    prompt: String::new(),
+                    headless: Some(true),
+                    bind_worktree: false,
+                    resume: None,
+                    continue_last: false,
+                    stage: None,
+                    permissions: Vec::new(),
+                    widen_permissions: false,
+                    fork: false,
+                    native_session_id: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("open agent from fresh config");
+
+        let rows = svc.list_sessions().await.expect("list sessions");
+        let row = rows
+            .iter()
+            .find(|row| row.id == opened.id)
+            .expect("live row");
+        assert!(row.agent);
+        assert_eq!(row.state.as_deref(), Some("idle"));
+
+        svc.kill(&opened.id).await.expect("kill agent session");
+        svc.shutdown_sessions().await;
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     #[expect(
         clippy::disallowed_methods,
         reason = "synchronous Git fixture in a test"
@@ -15977,6 +16073,7 @@ mod tests {
                     cols: 80,
                     worktree: None,
                     program: "true".into(),
+                    agent_launch: false,
                     recipe: None,
                     forked_from: None,
                     handoff: None,
@@ -16025,6 +16122,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -16088,6 +16186,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: Some("source".into()),
                 handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),

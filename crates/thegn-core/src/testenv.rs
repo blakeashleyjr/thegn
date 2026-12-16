@@ -734,7 +734,10 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD=KEY", "value")])
         });
-        assert!(result.is_err(), "an equals sign in a key must make set_var panic");
+        assert!(
+            result.is_err(),
+            "an equals sign in a key must make set_var panic"
+        );
         let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(std::env::var_os(KEY), None);
     }
