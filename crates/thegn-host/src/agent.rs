@@ -194,6 +194,8 @@ pub struct LaunchSpec {
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Owns launch-scoped sandbox secret input until the pane backend finishes.
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// The effective containment backend used for this launch (`host` after fallback).
     pub backend: String,
     /// Human-visible notes when an explicitly-authorized fallback was selected.
@@ -7985,12 +7987,15 @@ pub fn compose_spec(
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
-    let argv = match (&sb.spec, &provider_session) {
+    let (argv, secret_env_file) = match (&sb.spec, &provider_session) {
         (None, Some(session)) => match session.exec_argv(&cmd) {
-            Ok(argv) => thegn_core::sandbox_cpucap::wrap_provider_pane_argv(
-                argv,
-                &thegn_core::sandbox::SandboxLimits::from(&cfg.sandbox.limits),
-                thegn_core::sandbox_cpucap::detect_cpu_cap(),
+            Ok(argv) => (
+                thegn_core::sandbox_cpucap::wrap_provider_pane_argv(
+                    argv,
+                    &thegn_core::sandbox::SandboxLimits::from(&cfg.sandbox.limits),
+                    thegn_core::sandbox_cpucap::detect_cpu_cap(),
+                ),
+                None,
             ),
             Err(error) => {
                 tracing::warn!(target: "thegn::config_trust", "devcontainer session rejected: {error}");
@@ -8017,7 +8022,8 @@ pub fn compose_spec(
                 thegn_core::msg::warn(&warning);
                 warnings.push(warning);
             }
-            entered.into_spawned()
+            let (argv, secret_env_file) = entered.into_parts();
+            (argv, secret_env_file)
         }
         (None, None) => {
             // Never the host for an env that claims to be remote/provider.
@@ -8029,11 +8035,14 @@ pub fn compose_spec(
             // capping is not sandboxing: this pane runs the same builds as any other
             // and needs the same ceiling. Without the wrap it escaped `thegn.slice`
             // entirely, which is how the aggregate cap came to govern nothing.
-            thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(vec![
-                thegn_core::util::shell(),
-                "-lc".to_string(),
-                cmd,
-            ])
+            (
+                thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(vec![
+                    thegn_core::util::shell(),
+                    "-lc".to_string(),
+                    cmd,
+                ]),
+                None,
+            )
         }
     };
     // The label must describe the argv, not the resolver's intent. For a LOCAL
@@ -8066,6 +8075,7 @@ pub fn compose_spec(
         argv,
         cwd,
         env,
+        secret_env_file,
         backend,
         warnings,
         degraded,

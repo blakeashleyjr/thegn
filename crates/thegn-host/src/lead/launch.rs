@@ -606,6 +606,7 @@ fn launch_spec_with(
             argv,
             cwd: Some(notes),
             env,
+            secret_env_file: None,
             backend: match backend {
                 SandboxBackend::Bwrap => "bwrap",
                 SandboxBackend::Seatbelt => "sandbox-exec",

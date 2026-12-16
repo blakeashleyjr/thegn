@@ -63,14 +63,17 @@ pub enum OpenField {
     EgressLease,
     /// `shell` (WS09-P5-05): a shell intent resolved by the daemon.
     Shell,
+    /// `secret_env_file_path`: daemon-owned cleanup after PTY spawn acceptance.
+    SecretEnvFile,
 }
 
 impl OpenField {
     /// Every security-relevant field, in a stable order.
-    pub const ALL: [OpenField; 3] = [
+    pub const ALL: [OpenField; 4] = [
         OpenField::EnvScrub,
         OpenField::EgressLease,
         OpenField::Shell,
+        OpenField::SecretEnvFile,
     ];
 
     /// The field's `OpenSpec` property name, as echoed in `honoured`.
@@ -79,6 +82,7 @@ impl OpenField {
             OpenField::EnvScrub => "env_scrub",
             OpenField::EgressLease => "egress_lease",
             OpenField::Shell => "shell",
+            OpenField::SecretEnvFile => "secret_env_file_path",
         }
     }
 }
@@ -166,15 +170,28 @@ mod tests {
     #[test]
     fn open_field_names_are_stable() {
         let names: Vec<&str> = OpenField::ALL.iter().map(|f| f.as_str()).collect();
-        assert_eq!(names, ["env_scrub", "egress_lease", "shell"]);
+        assert_eq!(
+            names,
+            ["env_scrub", "egress_lease", "shell", "secret_env_file_path"]
+        );
     }
 
     #[test]
     fn check_honoured_passes_when_nothing_sent() {
         assert_eq!(check_honoured(&[], &[]), Ok(()));
         assert_eq!(check_honoured(&[], &names(&["env_scrub"])), Ok(()));
-        // WS00: no OpenSpec sets a security field, so every open passes.
         assert!(OpenSpec::default().security_fields().is_empty());
+    }
+
+    #[test]
+    fn secret_env_file_path_requires_a_daemon_acknowledgement() {
+        let spec = OpenSpec {
+            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            ..Default::default()
+        };
+        assert_eq!(spec.security_fields(), vec![OpenField::SecretEnvFile]);
+        assert!(check_honoured(&spec.security_fields(), &[]).is_err());
+        assert!(check_honoured(&spec.security_fields(), &names(&["secret_env_file_path"])).is_ok());
     }
 
     #[test]

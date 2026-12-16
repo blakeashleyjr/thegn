@@ -310,6 +310,10 @@ pub struct OpenSpec {
     /// their own rule chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_origin: Option<AutomationOrigin>,
+    /// Owner-only path for the private fallback env-file used by a pane spawn.
+    /// The daemon validates and adopts it before acknowledging the open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env_file_path: Option<String>,
 }
 
 /// Who is asking for an MCP proxy profile's env (`mcp_proxy.profile_env`,
@@ -359,11 +363,13 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
 
 impl OpenSpec {
     /// The security-relevant fields this spec sets, which the daemon must echo
-    /// in the open reply's `honoured` ([`open_fields`], WS00-P1-11). Always
-    /// empty until the first such field lands; its owner (WS02-P4-15,
-    /// WS04-P2-09, WS09-P5-05) adds the mapping here.
+    /// in the open reply's `honoured` ([`open_fields`], WS00-P1-11).
     pub fn security_fields(&self) -> Vec<open_fields::OpenField> {
-        Vec::new()
+        if self.secret_env_file_path.is_some() {
+            vec![open_fields::OpenField::SecretEnvFile]
+        } else {
+            Vec::new()
+        }
     }
 }
 

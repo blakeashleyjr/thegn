@@ -4928,7 +4928,82 @@ fn secret_env_guard_drop_unlinks_unspawned_systemd_env_file() {
     let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
     assert!(path.is_file());
     drop(guarded);
-    assert!(!path.exists());
+    assert_secret_env_file_removed(&path);
+}
+
+#[test]
+fn secret_env_guard_from_parts_lives_until_the_backend_owner_drops() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-lifecycle-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-owner-transfer".into();
+    s.env = vec![("API_KEY".into(), "sentinel-lifecycle-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (argv, owner) = guarded.into_parts();
+    assert!(argv.iter().any(|arg| arg == &property));
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.contains("sentinel-lifecycle-value")),
+        "the sentinel stays out of backend argv"
+    );
+    let owner = owner.expect("host secret owner");
+    let backend_owner = SecretEnvFile::adopt_private_path(path.clone())
+        .expect("backend validates and adopts the private path");
+    owner.clone().disarm();
+    drop(owner);
+    assert!(path.is_file(), "the backend owner retains the launch input");
+    drop(backend_owner);
+    assert_secret_env_file_removed(&path);
+}
+
+#[test]
+fn secret_env_guard_from_parts_cleans_up_after_pre_exec_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-preexec-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-preexec-failure".into();
+    s.env = vec![("API_KEY".into(), "sentinel-preexec-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (_, owner) = guarded.into_parts();
+    assert!(path.is_file());
+    drop(owner);
+    assert_secret_env_file_removed(&path);
+}
+
+fn assert_secret_env_file_removed(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!path.exists(), "secret env file cleanup did not complete");
 }
 
 #[test]

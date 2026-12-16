@@ -2312,6 +2312,35 @@ impl DaemonService {
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
+            let requested_secret_env_file = match spec.secret_env_file_path.as_deref() {
+                Some(path) => {
+                    if spec.agent.is_some() {
+                        return Err(ControlError::InvalidArgument(
+                            "secret env-file path is only valid for a raw pane argv".into(),
+                        ));
+                    }
+                    if !spec
+                        .argv
+                        .iter()
+                        .any(|arg| arg.strip_prefix("EnvironmentFile=") == Some(path))
+                    {
+                        return Err(ControlError::InvalidArgument(
+                            "secret env-file path does not match the requested argv".into(),
+                        ));
+                    }
+                    Some(
+                        thegn_core::sandbox::SecretEnvFile::adopt_private_path(
+                            std::path::PathBuf::from(path),
+                        )
+                        .ok_or_else(|| {
+                            ControlError::InvalidArgument(
+                                "secret env-file path is not an owned private sandbox file".into(),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
             if !self.accepting.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(ControlError::Conflict("daemon is shutting down".into()));
             }
@@ -2524,7 +2553,7 @@ impl DaemonService {
             // agent, derive the recipe and launch from one effective config:
             // deriving the recipe from self.config can retain a provider that
             // was not the one actually launched.
-            let (recipe, resolved, assigned) = match &spec.agent {
+            let (recipe, mut resolved, assigned) = match &spec.agent {
                 Some(launch) => {
                     let snapshot = (*self.config).clone();
                     let mut launch = launch.clone();
@@ -2742,6 +2771,20 @@ impl DaemonService {
                 Some(a) => a.agent.clone(),
                 None => crate::pane::program_name(&argv),
             };
+            let resolved_secret_env_file = resolved
+                .as_mut()
+                .and_then(|launch| launch.secret_env_file.take());
+            let secret_env_file = requested_secret_env_file
+                .or(resolved_secret_env_file)
+                .or_else(|| {
+                    argv.iter().find_map(|arg| {
+                        arg.strip_prefix("EnvironmentFile=").and_then(|path| {
+                            thegn_core::sandbox::SecretEnvFile::adopt_private_path(
+                                std::path::PathBuf::from(path),
+                            )
+                        })
+                    })
+                });
             if let Some(origin) = &spec.automation_origin {
                 crate::automation_runtime::register_session_origin(
                     &id,
@@ -2774,6 +2817,7 @@ impl DaemonService {
                     forked_from: None,
                     handoff: None,
                     prompt_file,
+                    secret_env_file,
                 },
             )
             .await
@@ -2830,6 +2874,11 @@ impl DaemonService {
                         .to_string(),
                 );
             }
+            info.honoured = spec
+                .security_fields()
+                .iter()
+                .map(|field| field.as_str().to_owned())
+                .collect();
 
             // THE-733: a tracker dispatch names the row it recorded before the
             // session existed; bind the fresh session id to it NOW, in the
@@ -2938,13 +2987,15 @@ impl DaemonService {
                 guard.commit(&info);
             }
             // The daemon-skew echo (WS00-P1-11, `thegn_svc::control::open_fields`):
-            // `info.honoured` names each security-relevant `OpenSpec` field this
-            // open applied to the spawn. None exists yet, so it stays
-            // `Vec::new()` (from `SessionMeta::info`) and is never serialised.
-            // Each field's owner pushes its name here only after applying it:
-            // `env_scrub` (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell`
-            // (WS09-P5-05).
-            debug_assert!(info.honoured.is_empty());
+            // Each security-relevant field is echoed only after its owner has
+            // validated and applied it to this accepted spawn.
+            debug_assert_eq!(
+                info.honoured,
+                spec.security_fields()
+                    .iter()
+                    .map(|field| field.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            );
             Ok(info)
         })
     }
@@ -7148,6 +7199,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -7207,6 +7259,7 @@ mod tests {
                         forked_from: None,
                         handoff: None,
                         prompt_file: None,
+                        secret_env_file: None,
                     },
                 )
                 .await
@@ -7251,6 +7304,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await;
@@ -7473,6 +7527,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -9972,6 +10027,91 @@ mod tests {
         service_with_config(grace_ms, thegn_core::config::Config::default())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().expect("state tempdir");
+        let state_home = state.path().to_string_lossy().into_owned();
+        let _env =
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
+        let secret_dir = state.path().join("thegn/sandbox-env");
+        std::fs::create_dir_all(&secret_dir).expect("create secret directory");
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict secret directory");
+        let secret_file = |name: &str, value: &str| {
+            let path = secret_dir.join(name);
+            std::fs::write(&path, format!("API_KEY={value}\n")).expect("write sentinel");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict sentinel");
+            path
+        };
+        let path = secret_file("daemon-success.env", "daemon-child-sentinel");
+        let observed = state.path().join("observed-secret.txt");
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("cat '{}' > '{}'", path.display(), observed.display()),
+            format!("EnvironmentFile={}", path.display()),
+        ];
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("daemon-child-sentinel"))
+        );
+        let (svc, _events) = service(0);
+        let opened = svc
+            .open(OpenSpec {
+                argv,
+                rows: 24,
+                cols: 80,
+                secret_env_file_path: Some(path.to_string_lossy().into_owned()),
+                already_capped: true,
+                ..Default::default()
+            })
+            .await
+            .expect("spawn daemon-backed child");
+        assert_eq!(opened.honoured, vec!["secret_env_file_path"]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !observed.is_file() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&observed).expect("child read secret input"),
+            "API_KEY=daemon-child-sentinel\n"
+        );
+        while path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!path.exists(), "daemon child exit releases secret input");
+
+        let failed_path = secret_file("daemon-failed.env", "daemon-failed-sentinel");
+        let error = svc
+            .open(OpenSpec {
+                argv: vec![
+                    "/no/such/thegn-test-program".into(),
+                    format!("EnvironmentFile={}", failed_path.display()),
+                ],
+                rows: 24,
+                cols: 80,
+                secret_env_file_path: Some(failed_path.to_string_lossy().into_owned()),
+                already_capped: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("missing executable fails before exec");
+        assert!(!error.to_string().contains("daemon-failed-sentinel"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while failed_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !failed_path.exists(),
+            "failed daemon spawn releases secret input"
+        );
+        svc.shutdown_sessions().await;
+    }
+
     /// [`service`] with a caller-supplied config — the transport-retry tests
     /// shrink the backoff so a park→re-check cycle runs in milliseconds.
     fn service_with_config(
@@ -11195,6 +11335,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -11250,6 +11391,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -15557,6 +15699,7 @@ mod tests {
             pane_tx,
             None,
             None,
+            None,
         )
         .expect("open silent PTY child");
         let child_pid_file = temp.path().join("c.pid");
@@ -15627,6 +15770,7 @@ mod tests {
                     forked_from: None,
                     handoff: None,
                     prompt_file: None,
+                    secret_env_file: None,
                 },
             )
         };
@@ -15674,6 +15818,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
@@ -15736,6 +15881,7 @@ mod tests {
                 forked_from: Some("source".into()),
                 handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),
                 prompt_file: None,
+                secret_env_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
