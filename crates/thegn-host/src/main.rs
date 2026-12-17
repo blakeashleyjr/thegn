@@ -341,6 +341,8 @@ mod stage_worker_hold;
 mod stale_daemon;
 mod startup_heal;
 mod state_gc;
+#[cfg(target_os = "linux")]
+mod systemd_secret_exec;
 mod tab_titles;
 mod worktree_discovery;
 // THE-603 is an unwired capture primitive; THE-592 owns future startup admission.
@@ -1907,6 +1909,11 @@ mod user_error_tests {
 }
 
 fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__systemd-secret-exec"))
+    {
+        return systemd_secret_exec::run(std::env::args_os().skip(2));
+    }
     run::mark_process_start();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
