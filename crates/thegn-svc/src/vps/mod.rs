@@ -22,7 +22,7 @@ pub mod ssh_shim;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -274,6 +274,27 @@ fn reject_duplicate_names(inventory: Inventory<VpsInstance>) -> Inventory<VpsIns
         .iter()
         .any(|server| !names.insert(server.name.trim().to_ascii_lowercase()))
     {
+        Inventory::Partial {
+            rows,
+            reason: PartialReason::DuplicateName,
+        }
+    } else {
+        Inventory::Complete(rows)
+    }
+}
+
+fn reject_duplicate_names_in_scope(
+    inventory: Inventory<VpsInstance>,
+    controller: &str,
+) -> Inventory<VpsInstance> {
+    let Inventory::Complete(rows) = inventory else {
+        return inventory;
+    };
+    let mut names = HashSet::with_capacity(rows.len());
+    if rows.iter().any(|server| {
+        server.labels.get(CONTROLLER_KEY).map(String::as_str) == Some(controller)
+            && !names.insert(server.name.trim().to_ascii_lowercase())
+    }) {
         Inventory::Partial {
             rows,
             reason: PartialReason::DuplicateName,
@@ -755,10 +776,9 @@ pub struct VpsProvider {
     client: reqwest::Client,
     owner: Option<String>,
     credential_ref: Option<String>,
-    /// Resolved public IPs keyed by instance name (registry, then API). Keyed
-    /// by name because every lifecycle/exec call takes the target id.
+    /// Resolved public IPs keyed by the complete scoped registry identity.
     ips: Mutex<HashMap<String, String>>,
-    resolve_epochs: Mutex<HashMap<String, u64>>,
+    resolve_epochs: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl VpsProvider {
@@ -789,16 +809,16 @@ impl VpsProvider {
         &self,
         key: &registry::ScopedKey,
     ) -> Result<Option<registry::ScopedRecord>> {
-        let directory = registry::dir();
         let name = key.name().to_owned();
         let legacy = off_runtime("scoped VPS legacy lookup", move || {
+            let directory = registry::dir();
             registry::read_checked_at(&directory, &name)
         })
         .await?;
         let scoped = {
-            let directory = registry::dir();
             let key = key.clone();
             off_runtime("scoped VPS lookup", move || {
+                let directory = registry::dir();
                 registry::read_scoped_at(&directory, &key)
             })
             .await?
@@ -838,9 +858,9 @@ impl VpsProvider {
             snapshot: legacy,
             resource_id: instance.id,
         };
-        let directory = registry::dir();
         let key = key.clone();
         off_runtime("scoped VPS legacy migration", move || {
+            let directory = registry::dir();
             registry::migrate_legacy_scoped_at(&directory, &key, &proof)
         })
         .await
@@ -875,7 +895,7 @@ impl VpsProvider {
             owner: None,
             credential_ref: None,
             ips: Mutex::new(HashMap::new()),
-            resolve_epochs: Mutex::new(HashMap::new()),
+            resolve_epochs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1068,7 +1088,14 @@ impl VpsProvider {
             |server: &VpsInstance| server.id.clone(),
         )
         .await;
-        reject_duplicate_names(inventory)
+        let controller = match tokio::task::spawn_blocking(controller::controller_id).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(error)) => return Inventory::Unknown(format!("{error:#}")),
+            Err(error) => {
+                return Inventory::Unknown(format!("controller id worker failed: {error}"));
+            }
+        };
+        reject_duplicate_names_in_scope(inventory, &controller)
     }
 
     pub async fn list_detailed(&self) -> Result<Vec<VpsInstance>> {
@@ -1087,20 +1114,30 @@ impl VpsProvider {
     /// Find one managed instance by name.
     async fn find_by_name(&self, name: &str) -> Result<Option<VpsInstance>> {
         registry::checked_name(name)?;
+        let key = self.scoped_key(name, None).await?;
         Ok(self
             .list_detailed()
             .await?
             .into_iter()
-            .find(|s| s.name == name))
+            .find(|s| {
+                s.name == name
+                    && s.labels.get(CONTROLLER_KEY).map(String::as_str)
+                        == Some(key.controller())
+            }))
     }
 
     async fn find_by_name_priority(&self, name: &str) -> Result<Option<VpsInstance>> {
         registry::checked_name(name)?;
+        let key = self.scoped_key(name, None).await?;
         Ok(self
             .list_detailed_priority()
             .await?
             .into_iter()
-            .find(|s| s.name == name))
+            .find(|s| {
+                s.name == name
+                    && s.labels.get(CONTROLLER_KEY).map(String::as_str)
+                        == Some(key.controller())
+            }))
     }
 
     /// Confirm that a deleted instance is absent from the complete managed inventory.
@@ -1286,24 +1323,37 @@ impl VpsProvider {
             worktree: String::new(),
         };
         let cache_record = registry::ScopedRecord::new(key.clone(), cache_record)?;
+        let observed = existing.as_ref().cloned();
+        let epochs = Arc::clone(&self.resolve_epochs);
+        let epoch_name = name.to_owned();
+        let cache_write = off_runtime("scoped address cache", move || {
+            let epochs = epochs.lock().unwrap();
+            if epochs.get(&epoch_name).copied().unwrap_or_default() != resolve_epoch {
+                anyhow::bail!("instance was destroyed while resolving its address");
+            }
+            let directory = registry::dir();
+            registry::refresh_scoped_address_at(
+                &directory,
+                &cache_record.key,
+                observed.as_ref(),
+                &cache_record,
+            )
+        })
+        .await;
+        let cache_published = match cache_write {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::debug!(target: "thegn::vps", %error, "registry cache write failed");
+                false
+            }
+        };
         let epochs = self.resolve_epochs.lock().unwrap();
         if epochs.get(name).copied().unwrap_or_default() != resolve_epoch {
             anyhow::bail!("vps: instance {name} was destroyed while resolving its address");
         }
-        let directory = registry::dir();
-        let cache_write = off_runtime("scoped address cache", move || {
-            registry::upsert_scoped_at(&directory, &cache_record).map(|_| ())
-        })
-        .await;
-        if let Err(error) = cache_write {
-            tracing::debug!(
-                target: "thegn::vps",
-                %error,
-                "registry cache write failed"
-            );
+        if cache_published {
+            self.ips.lock().unwrap().insert(cache_key, ip.clone());
         }
-        self.ips.lock().unwrap().insert(cache_key, ip.clone());
-        drop(epochs);
         Ok(ip)
     }
 
@@ -1311,9 +1361,16 @@ impl VpsProvider {
     /// writing the shared name-only IP cache.
     pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
         registry::checked_name(name)?;
+        let key = self.scoped_key(name, None).await?;
         let instance = self
-            .find_by_name(name)
+            .list_detailed()
             .await?
+            .into_iter()
+            .find(|instance| {
+                instance.name == name
+                    && instance.labels.get(CONTROLLER_KEY).map(String::as_str)
+                        == Some(key.controller())
+            })
             .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
         instance
             .ip
@@ -1327,7 +1384,7 @@ impl VpsProvider {
             ip,
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
-            scope: None,
+            scope: Some(self.scoped_key(name, None).await?),
         })
     }
 
@@ -1397,7 +1454,7 @@ impl VpsProvider {
             ip: ip.to_string(),
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
-            scope: None,
+            scope: Some(self.scoped_key(name, None).await?),
         };
         let script = "command -v cloud-init >/dev/null 2>&1 && \
                       cloud-init status --wait >/dev/null 2>&1; true"
@@ -1479,11 +1536,18 @@ impl VpsProvider {
         off_runtime("destroy ledger retire", move || {
             let observed = std::cell::Cell::new(false);
             let removed = match expected_record.as_ref() {
-                Some(expected) => registry::compare_remove_scoped_at(
-                    &registry::dir(),
-                    &expected.key,
-                    expected,
-                )?,
+                Some(expected) => {
+                    let directory = registry::dir();
+                    let removed = registry::compare_remove_scoped_at(
+                        &directory,
+                        &expected.key,
+                        expected,
+                    )?;
+                    if removed {
+                        registry::remove_scoped_known_hosts_pin_at(&directory, &expected.key)?;
+                    }
+                    removed
+                }
                 None => false,
             };
             observed.set(expected_record.is_some());
@@ -1494,8 +1558,18 @@ impl VpsProvider {
                 return Ok(());
             }
             if removed || (expected_record.is_none() && !observed.get()) {
-                thegn_core::managed_ssh::record_revoked(kind, &custody_account, &name)
-                    .context("vps: retire managed SSH custody")?;
+                let sibling_scope_remains = match expected_record.as_ref() {
+                    Some(expected) => registry::has_scoped_name_at(
+                        &registry::dir(),
+                        expected.key.name(),
+                    )
+                    .unwrap_or(true),
+                    None => false,
+                };
+                if !sibling_scope_remains {
+                    thegn_core::managed_ssh::record_revoked(kind, &custody_account, &name)
+                        .context("vps: retire managed SSH custody")?;
+                }
             } else if observed.get() {
                 tracing::debug!(
                     target: "thegn::vps",
@@ -1976,10 +2050,19 @@ impl RemoteProvider for VpsProvider {
             };
             let custody_present =
                 custody_check.context("vps: validate managed SSH custody before destroy")?;
-            anyhow::ensure!(
-                scoped_record.is_some(),
-                "vps destroy {id}: no proven scoped ledger row; preserving the provider resource and SSH custody"
-            );
+            if scoped_record.is_none() {
+                let live = self.list_detailed_priority().await?;
+                let present = live.iter().any(|instance| {
+                    instance.name == id
+                        && instance.labels.get(CONTROLLER_KEY).map(String::as_str)
+                            == Some(key.controller())
+                });
+                anyhow::ensure!(
+                    !present,
+                    "vps destroy {id}: no proven scoped ledger row; preserving the provider resource and SSH custody"
+                );
+                return Ok(());
+            }
             // Resolve name → vendor instance id (registry first, then the API).
             let record = scoped_record.as_ref().map(|row| row.record.clone());
             // The ledger is shared with Fly and the other VPS vendor: a record
@@ -3078,7 +3161,7 @@ mod tests {
             },
         )
         .unwrap();
-        registry::upsert_scoped_at(&registry::dir(), &record).unwrap();
+        registry::refresh_scoped_address_at(&registry::dir(), &record.key, None, &record).unwrap();
 
         let error = crate::provider::Provider::Vps(provider)
             .ensure_exists(name)
@@ -3442,7 +3525,8 @@ mod tests {
     async fn resolve_started_before_destroy_cannot_restore_the_deleted_address() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
-        registry::write(&ledger_record(name, "hetzner", "", "42")).unwrap();
+        let controller_id = controller::controller_id().unwrap();
+        let server_controller_id = controller_id.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3476,7 +3560,7 @@ mod tests {
                             if let Some(receiver) = release_rx.lock().await.take() {
                                 let _ = receiver.await;
                             }
-                            (200, r#"{"servers":[{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{"ipv4":{"ip":"192.0.2.42"}}}],"meta":{"pagination":{"next_page":null,"total_entries":1}}}"#.to_string())
+                            (200, format!(r#"{{"servers":[{{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{{"ipv4":{{"ip":"192.0.2.42"}}}},"labels":{{"tg-ctl":"{server_controller_id}"}}}}],"meta":{{"pagination":{{"next_page":null,"total_entries":1}}}}}}"#))
                         } else {
                             (200, r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#.to_string())
                         }
@@ -3492,14 +3576,37 @@ mod tests {
                 });
             }
         });
-        let provider = std::sync::Arc::new(destroy_test_provider(name, base));
+        let provider = std::sync::Arc::new(
+            destroy_test_provider(name, base).with_credential_ref("test-account-a"),
+        );
+        let key = provider.scoped_key(name, Some(controller_id)).await.unwrap();
+        let record = registry::ScopedRecord::new(
+            key.clone(),
+            registry::VpsRecord {
+                name: name.into(),
+                provider: "hetzner".into(),
+                state: "ready".into(),
+                instance_id: "42".into(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &record, 1).unwrap();
         let resolving_provider = provider.clone();
         let resolving = tokio::spawn(async move { resolving_provider.resolve_ip(name).await });
-        started_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("resolve request started")
+            .unwrap();
         provider.destroy(name).await.unwrap();
         release_tx.send(()).unwrap();
         assert!(resolving.await.unwrap().is_err());
-        assert!(registry::read(name).is_none());
+        assert!(registry::read_scoped_at(&registry::dir(), &key).unwrap().is_none());
         assert!(provider.resolve_ip(name).await.is_err());
         server.abort();
     }
@@ -3613,7 +3720,10 @@ mod tests {
             destroy_test_provider(name, base.clone()).with_credential_ref("hetzner-account-b");
         let destroy_name = name.to_owned();
         let destroy = tokio::spawn(async move { provider.destroy(&destroy_name).await });
-        request_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), request_rx)
+            .await
+            .expect("destroy request started")
+            .unwrap();
 
         let account_a = destroy_test_provider(name, base)
             .with_credential_ref("hetzner-account-a")
@@ -3695,7 +3805,10 @@ mod tests {
             .await
             .unwrap();
         let create = tokio::spawn(async move { provider.create().await });
-        request_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), request_rx)
+            .await
+            .expect("destroy request started")
+            .unwrap();
 
         let registry_dir = registry::dir();
         let reserve_lock = registry::open_lock_at(&registry_dir, registry::RESERVE_LOCK).unwrap();
@@ -4064,7 +4177,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(registry::upsert_scoped_at(&registry::dir(), &row).unwrap());
+        assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
 
         assert_eq!(
             provider.resolve_ip("tg-vps-scoped-cache").await.unwrap(),
@@ -4102,7 +4215,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(registry::upsert_scoped_at(&registry::dir(), &row).unwrap());
+            assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
         }
 
         assert_eq!(first.resolve_ip(name).await.unwrap(), "192.0.2.31");
@@ -4144,7 +4257,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(registry::upsert_scoped_at(&registry::dir(), &row).unwrap());
+            assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
         }
 
         assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.41");
@@ -4153,9 +4266,10 @@ mod tests {
     #[tokio::test]
     async fn legacy_row_without_live_controller_proof_is_preserved() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        let provider = destroy_test_provider("tg-vps-legacy-proof", "http://127.0.0.1:1".into())
+        let (base, _server, _) = fake_hetzner_server(200, true, 42, 200).await;
+        let provider = destroy_test_provider("tg-vps-legacy-proof", base)
             .with_credential_ref("test-account-a");
-        let mut legacy = ledger_record("tg-vps-legacy-proof", "hetzner", "", "server-1");
+        let mut legacy = ledger_record("tg-vps-legacy-proof", "hetzner", "", "42");
         legacy.account = provider.account().unwrap();
         registry::write(&legacy).unwrap();
         let key = provider
@@ -4180,16 +4294,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn scoped_reservation_store_failure_sends_no_create_request() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let directory = registry::dir();
-        registry::open_lock_at(&directory, registry::RESERVE_LOCK).unwrap();
-        std::os::unix::fs::symlink("/", directory.join(registry::SCOPED_RECORDS_DIR)).unwrap();
         let provider = VpsProvider::new(VpsSpec {
             kind: VpsKind::Hetzner,
             api_base: base,
@@ -4206,7 +4316,9 @@ mod tests {
         })
         .with_credential_ref("test-account-a");
 
-        assert!(provider.create().await.is_err());
+        registry::fail_scoped_reservation_write_for_test("tg-vps-reserve-failure");
+        let error = provider.create().await.unwrap_err();
+        assert!(format!("{error:#}").contains("could not reserve ledger capacity"));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

@@ -17,6 +17,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,14 @@ pub const RESERVE_LOCK: &str = ".reserve.lock";
 pub const MACHINE0_CREATE_LOCK: &str = ".machine0-create.lock";
 pub const BAKE_NAME_PREFIX: &str = "tg-bake-";
 pub const SCOPED_RECORDS_DIR: &str = "scoped.d";
+
+#[cfg(test)]
+static FAIL_SCOPED_RESERVATION_WRITE_FOR: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+pub fn fail_scoped_reservation_write_for_test(name: &str) {
+    *FAIL_SCOPED_RESERVATION_WRITE_FOR.lock().unwrap() = Some(name.to_owned());
+}
 
 /// Complete identity for a VPS or Fly registry row. The fields are private so
 /// callers cannot construct a key without passing the validation boundary.
@@ -490,6 +500,33 @@ pub fn scoped_known_hosts_path(key: &ScopedKey) -> Result<PathBuf> {
     Ok(dir().join("known_hosts.d").join(format!("scoped-{name}")))
 }
 
+/// Remove only the known_hosts pin belonging to this provider identity.
+pub fn remove_scoped_known_hosts_pin_at(d: &Path, key: &ScopedKey) -> Result<()> {
+    let Some(root) = open_root(d, false)? else {
+        return Ok(());
+    };
+    if !root.entry_exists_nofollow("known_hosts.d")? {
+        return Ok(());
+    }
+    let directory = thegn_core::fsperm::open_private_dir(&d.join("known_hosts.d"))?;
+    let path = scoped_path_for_pin(key)?;
+    if directory.entry_exists_nofollow(&path)? {
+        directory.remove_file(&path)?;
+    }
+    Ok(())
+}
+
+fn scoped_path_for_pin(key: &ScopedKey) -> Result<String> {
+    validate_scoped_key(key)?;
+    let bytes = serde_json::to_vec(key)?;
+    let digest = Sha256::digest(bytes);
+    let name = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!("scoped-{name}"))
+}
+
 fn validate_scoped_key(key: &ScopedKey) -> Result<()> {
     let checked = ScopedKey::new(
         &key.provider,
@@ -697,10 +734,45 @@ pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>>
     read_scoped_locked(&root, key)
 }
 
-/// Publish a scoped cache row only when the key is empty or already contains
-/// the exact scoped identity. A legacy row at the same name is never replaced.
-pub fn upsert_scoped_at(d: &Path, row: &ScopedRecord) -> Result<bool> {
+/// Whether any scoped lifecycle row exists for this name. Interim name-only
+/// reapers use this as a quarantine fence until they carry scoped identity.
+pub fn has_scoped_name_at(d: &Path, name: &str) -> Result<bool> {
+    checked_name(name)?;
+    let Some(root) = open_root(d, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_ledger(&root)?;
+    let Some(directory) = open_scoped_dir(&root, false)? else {
+        return Ok(false);
+    };
+    for file_name in directory.file_names()? {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.ends_with(".json") {
+            continue;
+        }
+        let mut file = directory.open_regular_nofollow(file_name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let row: ScopedRecord = serde_json::from_slice(&bytes)?;
+        if row.key.name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refresh an address only while the exact pre-inventory scoped snapshot is
+/// still current. A legacy row at the same name is never replaced.
+pub fn refresh_scoped_address_at(
+    d: &Path,
+    key: &ScopedKey,
+    expected: Option<&ScopedRecord>,
+    row: &ScopedRecord,
+) -> Result<bool> {
     validate_scoped_record(row)?;
+    anyhow::ensure!(row.key == *key, "scoped key mismatch");
     let root =
         open_root(d, true)?.ok_or_else(|| anyhow::anyhow!("registry root was not opened"))?;
     let _lock = lock_ledger(&root)?;
@@ -709,10 +781,18 @@ pub fn upsert_scoped_at(d: &Path, row: &ScopedRecord) -> Result<bool> {
     if read_checked_in(&root, &row.key.name)?.is_some() {
         return Ok(false);
     }
-    match read_scoped_in(&directory, &row.key)? {
-        Some(current) if current.key == row.key => write_scoped_in(&directory, row).map(|()| true),
-        Some(_) => Ok(false),
-        None => write_scoped_in(&directory, row).map(|()| true),
+    match (read_scoped_in(&directory, key)?, expected) {
+        (Some(mut current), Some(expected))
+            if current == *expected && current.record.state == "ready" =>
+        {
+            if current.record.instance_id != row.record.instance_id {
+                return Ok(false);
+            }
+            current.record.ip = row.record.ip.clone();
+            write_scoped_in(&directory, &current).map(|()| true)
+        }
+        (None, None) => write_scoped_in(&directory, row).map(|()| true),
+        _ => Ok(false),
     }
 }
 
@@ -763,6 +843,21 @@ pub fn reserve_scoped_at(
     let occupied = scoped_occupied_at(&root, &directory, &row.key).map_err(ReserveError::Store)?;
     if occupied >= cap {
         return Err(ReserveError::AtCap { occupied, cap });
+    }
+    #[cfg(test)]
+    let inject_failure = {
+        let mut fail_for = FAIL_SCOPED_RESERVATION_WRITE_FOR.lock().unwrap();
+        if fail_for.as_deref() == Some(row.key.name()) {
+            fail_for.take().is_some()
+        } else {
+            false
+        }
+    };
+    #[cfg(test)]
+    if inject_failure {
+        return Err(ReserveError::Store(anyhow::anyhow!(
+            "injected scoped reservation storage failure"
+        )));
     }
     write_scoped_in(&directory, row).map_err(ReserveError::Store)
 }
@@ -2990,6 +3085,46 @@ mod tests {
                 .count(),
             5
         );
+    }
+
+    #[test]
+    fn address_refresh_requires_the_observed_ready_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut ready = scoped_row("hetzner", "https://api.example", "acct", "ctl", "refresh");
+        ready.record.state = "ready".into();
+        ready.record.instance_id = "server-1".into();
+        ready.record.ip = "192.0.2.1".into();
+        reserve_scoped_at(dir, &ready, 1).unwrap();
+
+        let mut refreshed = ready.clone();
+        refreshed.record.ip = "192.0.2.2".into();
+        assert!(refresh_scoped_address_at(dir, &ready.key, Some(&ready), &refreshed).unwrap());
+        let current = read_scoped_at(dir, &ready.key).unwrap().unwrap();
+        assert_eq!(current.record.ip, "192.0.2.2");
+        assert_eq!(current.record.state, "ready");
+
+        let mut creating = current.clone();
+        creating.record.state = "creating".into();
+        assert!(compare_update_scoped_at(dir, &ready.key, &current, &creating).unwrap());
+        assert!(!refresh_scoped_address_at(dir, &ready.key, Some(&current), &refreshed).unwrap());
+        assert_eq!(read_scoped_at(dir, &ready.key).unwrap(), Some(creating));
+        assert!(has_scoped_name_at(dir, "refresh").unwrap());
+    }
+
+    #[test]
+    fn legacy_reaper_quarantine_detects_scoped_only_and_dual_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let scoped = scoped_row("hetzner", "https://api.example", "acct", "ctl", "auto-host");
+        reserve_scoped_at(dir, &scoped, 1).unwrap();
+        assert!(has_scoped_name_at(dir, "auto-host").unwrap());
+
+        let mut legacy = rec("auto-host", "ready");
+        legacy.provider = "hetzner".into();
+        legacy.account = "acct".into();
+        write_at(dir, &legacy).unwrap();
+        assert!(has_scoped_name_at(dir, "auto-host").unwrap());
     }
 
     #[test]
