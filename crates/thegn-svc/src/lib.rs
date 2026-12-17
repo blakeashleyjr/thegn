@@ -15,6 +15,8 @@ pub mod claude_cloud;
 pub mod codex_cloud_probe;
 
 pub mod claude_managed;
+
+pub mod codex_cloud_transport;
 pub mod conformance;
 pub mod control;
 pub mod fly;

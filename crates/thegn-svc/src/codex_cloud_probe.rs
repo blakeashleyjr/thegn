@@ -67,7 +67,7 @@ fn unavailable(version: Option<String>, reason: impl Into<String>) -> CodexCloud
     }
 }
 
-fn resolve_codex_on_path(path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_codex_on_path(path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
     let path = path?;
     for directory in std::env::split_paths(path) {
         // Do not let an empty or relative PATH component select a worktree-local executable.
