@@ -2,6 +2,27 @@
 
 ## Requirements
 
+### Requirement: Live local PTY sessions suspend and resume in place
+
+The host SHALL suspend and resume a daemon-owned local PTY only while its
+session ID and child PID still identify the same live process owner. Suspension
+SHALL retain the PTY, reader, and actor state, and SHALL NOT launch a replacement
+shell. The host SHALL return a typed refusal when the identity is stale, the
+process has exited, or the transport cannot prove a resumable process group.
+
+#### Scenario: Resuming the exact local shell
+
+- **WHEN** a live daemon-owned PTY process group is suspended and resumed with
+  its original session ID and PID
+- **THEN** the same PTY and shell continue with their existing terminal state
+
+#### Scenario: Refusing an unsupported or stale local session
+
+- **WHEN** suspension or resumption is requested for a transport without a
+  proven process-group capability, a replaced PID, or an exited process
+- **THEN** the operation returns a typed refusal and does not target another
+  process
+
 ### Requirement: Failed hibernation recovery is isolated per worktree
 
 The host SHALL warn and apply the per-worktree failure backoff when a stale

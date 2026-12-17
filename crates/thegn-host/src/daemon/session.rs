@@ -124,6 +124,18 @@ pub(crate) enum SessionMsg {
         spec: RecordSpec,
         reply: oneshot::Sender<Result<RecordStatus, ControlError>>,
     },
+    /// Stop the exact actor-owned PTY process tree without dropping its PTY.
+    Suspend {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
+    /// Continue the same actor-owned PTY process tree after suspension.
+    Resume {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
     Kill,
 }
 
@@ -570,6 +582,14 @@ impl SessionActor {
                     Some(SessionMsg::Record { spec, reply }) => {
                         let _ = reply.send(self.on_record(spec)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
+                    Some(SessionMsg::Suspend { session_id, pid, reply }) => {
+                        let result = self.on_suspend(&session_id, pid);
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
+                    Some(SessionMsg::Resume { session_id, pid, reply }) => {
+                        let result = self.on_resume(&session_id, pid);
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
                     Some(SessionMsg::Kill) | None => break (None, false),
                 },
             }
@@ -739,6 +759,28 @@ impl SessionActor {
             }),
         );
         tracing::debug!(target: "thegn::daemon", session = %self.meta.id, code = ?exit_code, "session ended");
+    }
+
+    fn on_suspend(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        if session_id != self.meta.id || self.meta.pid != Some(pid) {
+            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
+        }
+        self.pty.process.suspend(pid)
+    }
+
+    fn on_resume(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        if session_id != self.meta.id || self.meta.pid != Some(pid) {
+            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
+        }
+        self.pty.process.resume(pid)
     }
 
     /// Send the terminal `SessionExit` frame to every subscriber.
@@ -1458,6 +1500,9 @@ impl SessionActor {
                         "record reply receiver closed after session exit"
                     );
                 }
+            }
+            SessionMsg::Suspend { reply, .. } | SessionMsg::Resume { reply, .. } => {
+                let _ = reply.send(Err(crate::pane_pty::PtyProcessRefusal::Exited));
             }
             _ => {}
         }

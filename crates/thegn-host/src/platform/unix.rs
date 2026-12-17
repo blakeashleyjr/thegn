@@ -1426,6 +1426,16 @@ impl GroupHandle {
     }
 }
 
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let signal = if stopped {
+        nix::sys::signal::Signal::SIGSTOP
+    } else {
+        nix::sys::signal::Signal::SIGCONT
+    };
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group.pgid), signal)
+        .map_err(io::Error::from)
+}
+
 /// `killpg(..., 0)` includes zombies, which may remain after their parent was
 /// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
 /// distinguish those dead members from processes that can still use the group.
