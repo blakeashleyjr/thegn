@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.180] — 2026-12-17
+
+### Fixed
+
+- The macOS (Apple silicon) build compiles again; alpha.179 was tagged but its macOS build failed, so this release carries everything listed under alpha.179.
+
 ## [0.1.0-alpha.179] — 2026-12-17
 
 ### Changed
