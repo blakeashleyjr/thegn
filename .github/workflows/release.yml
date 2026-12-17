@@ -1474,6 +1474,9 @@ jobs:
             git -C "$PUBLISH_ROOT/tap" reset --hard "$candidate_oid"
             resuming=true
           elif [ "$prior_matches" = true ]; then
+            printf 'old=%s\n' "$prior_old" >> "$GITHUB_OUTPUT"
+            printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+            printf 'observed=%s\n' "$old" >> "$GITHUB_OUTPUT"
             echo "::error::Homebrew registry tip diverged from the approved old tip and candidate; leaving it untouched."
             exit 1
           fi
@@ -1506,10 +1509,19 @@ jobs:
           }
           trap persist_ledger_outcome EXIT
           {
-            printf 'old=%s\n' "$old"
+            printf 'old=%s\n' "$approved_old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
+          if [ "$prior_matches" = true ]; then
+            approved_formula="$(jq -r '.targets.homebrew.approved_blobs["Formula/thegn.rb"] // empty' <<< "$prior_ledger")"
+            candidate_formula="$(git -C "$PUBLISH_ROOT/tap" cat-file blob \
+              "$candidate_oid:Formula/thegn.rb" | sha256sum | awk '{print $1}')"
+            if [ -z "$approved_formula" ] || [ "$candidate_formula" != "$approved_formula" ]; then
+              echo "::error::The approved Homebrew candidate does not match its stored metadata digest."
+              exit 1
+            fi
+          fi
           mkdir -p "$PUBLISH_ROOT/tap/Formula"
           if [ "$resuming" != true ] && { [ "$prior_candidate" != "$old" ] \
             || [ "$prior_destination" != "$TAP_REPOSITORY" ] \
@@ -1547,7 +1559,8 @@ jobs:
             }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged Homebrew remote branch."
               exit 1
@@ -1565,11 +1578,26 @@ jobs:
               if ! GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
                 push --force-with-lease="refs/heads/$branch:$approved_old" origin \
                 "$candidate_oid:refs/heads/$branch"; then
+                if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
+                  ls-remote origin "refs/heads/$branch" \
+                  | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                  outcome_oid="$remote"
+                  printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+                else
+                  outcome_oid=unknown
+                  printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                fi
                 echo "::error::Resumed Homebrew push failed; approved candidate remains available for reconciliation."
                 exit 1
               fi
-              remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"
+              if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                outcome_oid=unknown
+                printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                echo "::error::Could not verify the resumed Homebrew registry branch."
+                exit 1
+              fi
               outcome_oid="$remote"
               printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               [ "$remote" = "$candidate_oid" ] || {
@@ -1616,7 +1644,8 @@ jobs:
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
                 outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
@@ -1626,7 +1655,8 @@ jobs:
               exit 1
             fi
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the Homebrew remote branch after push."
               exit 1
@@ -1985,6 +2015,9 @@ jobs:
             git -C "$PUBLISH_ROOT/aur" reset --hard "$candidate_oid"
             resuming=true
           elif [ "$prior_matches" = true ]; then
+            printf 'old=%s\n' "$prior_old" >> "$GITHUB_OUTPUT"
+            printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+            printf 'observed=%s\n' "$old" >> "$GITHUB_OUTPUT"
             echo "::error::AUR registry tip diverged from the approved old tip and candidate; leaving it untouched."
             exit 1
           fi
@@ -2017,10 +2050,24 @@ jobs:
           }
           trap persist_ledger_outcome EXIT
           {
-            printf 'old=%s\n' "$old"
+            printf 'old=%s\n' "$approved_old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
+          if [ "$prior_matches" = true ]; then
+            approved_pkgbuild="$(jq -r '.targets.aur.approved_blobs.PKGBUILD // empty' <<< "$prior_ledger")"
+            approved_srcinfo="$(jq -r '.targets.aur.approved_blobs[".SRCINFO"] // empty' <<< "$prior_ledger")"
+            candidate_pkgbuild="$(git -C "$PUBLISH_ROOT/aur" cat-file blob \
+              "$candidate_oid:PKGBUILD" | sha256sum | awk '{print $1}')"
+            candidate_srcinfo="$(git -C "$PUBLISH_ROOT/aur" cat-file blob \
+              "$candidate_oid:.SRCINFO" | sha256sum | awk '{print $1}')"
+            if [ -z "$approved_pkgbuild" ] || [ -z "$approved_srcinfo" ] \
+              || [ "$candidate_pkgbuild" != "$approved_pkgbuild" ] \
+              || [ "$candidate_srcinfo" != "$approved_srcinfo" ]; then
+              echo "::error::The approved AUR candidate does not match its stored metadata digests."
+              exit 1
+            fi
+          fi
           if [ "$resuming" != true ] && { [ "$prior_candidate" != "$old" ] \
             || [ "$prior_destination" != archlinux/thegn-bin ] \
             || [ "$prior_ref" != "refs/heads/$branch" ] \
@@ -2063,7 +2110,8 @@ jobs:
             }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged AUR remote branch."
               exit 1
@@ -2081,11 +2129,26 @@ jobs:
               if ! GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
                 push --force-with-lease="refs/heads/$branch:$approved_old" origin \
                 "$candidate_oid:refs/heads/$branch"; then
+                if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+                  ls-remote origin "refs/heads/$branch" \
+                  | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                  outcome_oid="$remote"
+                  printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+                else
+                  outcome_oid=unknown
+                  printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                fi
                 echo "::error::Resumed AUR push failed; approved candidate remains available for reconciliation."
                 exit 1
               fi
-              remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"
+              if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                outcome_oid=unknown
+                printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                echo "::error::Could not verify the resumed AUR registry branch."
+                exit 1
+              fi
               outcome_oid="$remote"
               printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               [ "$remote" = "$candidate_oid" ] || {
@@ -2138,7 +2201,8 @@ jobs:
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
                 outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
@@ -2148,7 +2212,8 @@ jobs:
               exit 1
             fi
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the AUR remote branch after push."
               exit 1
@@ -2291,6 +2356,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/publication-saga/homebrew" "$RUNNER_TEMP/publication-saga/aur"
+      - name: Reconcile both registry tips and durable receipts
+        id: reconcile
+        env:
+          TAG: ${{ inputs.tag }}
+          LEDGER_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          HOMEBREW_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          ledger_remote="https://x-access-token:${LEDGER_TOKEN}@${SERVER_URL#https://}/${REPOSITORY}.git"
+          if python3 packaging/release.py publication-reconcile \
+            --remote "$ledger_remote" --tag "$TAG" \
+            --homebrew-remote "https://github.com/$HOMEBREW_REPOSITORY.git" \
+            --aur-remote "https://aur.archlinux.org/thegn-bin.git" \
+            > "$RUNNER_TEMP/publication-saga/reconciliation.json"; then
+            :
+          else
+            status=$?
+            [ "$status" -eq 1 ] || exit "$status"
+          fi
       - name: Download Homebrew receipt by immutable artifact ID
         if: needs.publish-homebrew.outputs.receipt_artifact_id != ''
         continue-on-error: true
@@ -2310,6 +2396,7 @@ jobs:
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/publication-saga/aur
       - name: Write read-only cross-target saga ledger
+        if: always()
         env:
           TAG: ${{ inputs.tag }}
           REPOSITORY: ${{ github.repository }}
@@ -2359,7 +2446,12 @@ jobs:
         run: |
           set -euo pipefail
           state="$(jq -r '.state' "$LEDGER")"
-          [ "$state" = complete ] || {
+          reconciliation="$RUNNER_TEMP/publication-saga/reconciliation.json"
+          reconciled=partial
+          if [ -f "$reconciliation" ]; then
+            reconciled="$(jq -r '.state // "partial"' "$reconciliation")"
+          fi
+          [ "$state" = complete ] && [ "$reconciled" = complete ] || {
             echo "::error::External publication state is $state; inspect the saga ledger and reconcile both targets."
             exit 1
           }

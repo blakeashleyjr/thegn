@@ -10,5 +10,5 @@
 - [ ] Configure and verify the active `release-publication-ledger/*` ruleset,
       writer token and actor identity, and restrict that writer from other
       source refs before enabling external publication.
-- [ ] Add automatic cross-target reconciliation and roll-forward after a
-      partial publication.
+- [ ] Add operator-invoked cross-target reconciliation and roll-forward after
+      a partial publication.

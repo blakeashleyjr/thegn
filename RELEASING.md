@@ -298,6 +298,9 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
      --aur-remote "ssh://aur@aur.archlinux.org/thegn-bin.git"
    ```
 
+   The command prints JSON. It exits with status 0 when both targets are
+   complete and status 1 when publication remains partial.
+
    Run it with read access to both registries and write access to the
    publication ledger. It verifies exact registry tips and metadata before
    recording receipts; a pending target remains eligible for a later

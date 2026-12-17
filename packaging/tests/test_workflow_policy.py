@@ -53,7 +53,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertEqual("read", job["permissions"]["contents"])
                 self.assertNotIn("id-token", job["permissions"])
-                self.assertNotIn("attestations", job["permissions"])
+                self.assertEqual("read", job["permissions"]["attestations"])
                 steps_text = "\n".join(
                     json.dumps(step, sort_keys=True) for step in job["steps"]
                 )
@@ -75,11 +75,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         )
         self.assertIn("needs.publish-homebrew.result", str(writer["env"]))
         self.assertIn("needs.publish-aur.result", str(writer["env"]))
+        reconcile = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Reconcile both registry tips and durable receipts"
+        )
+        self.assertIn("publication-reconcile", reconcile["run"])
+        self.assertIn("$HOMEBREW_REPOSITORY", reconcile["run"])
         fail_closed = next(
             step for step in saga["steps"]
             if step.get("name") == "Fail on incomplete or ambiguous publication state"
         )
         self.assertIn('[ "$state" = complete ]', fail_closed["run"])
+        self.assertIn('[ "$reconciled" = complete ]', fail_closed["run"])
         self.assertIn("inspect the saga ledger and reconcile both targets", fail_closed["run"])
 
     def test_release_reads_retry_transient_github_failures_only(self) -> None:
@@ -2118,6 +2125,82 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             return completed, values, json.loads(readback.stdout)
 
+        def replace_approved_digest(ledger: Path, target: str, work: Path) -> None:
+            clone = work / "ledger-edit"
+            ref = "refs/heads/release-publication-ledger/" + hashlib.sha256(
+                b"v1.2.3"
+            ).hexdigest()
+            subprocess.run(
+                [real_git, "init", str(clone)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "remote", "add", "origin", str(ledger)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "fetch", "origin", ref],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "checkout", "-b", "ledger", "FETCH_HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "config", "user.name", "Fixture"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "config", "user.email", "fixture@example.invalid"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            ledger_file = clone / "ledger.json"
+            value = json.loads(ledger_file.read_text(encoding="utf-8"))
+            for blob in value["targets"][target]["approved_blobs"]:
+                value["targets"][target]["approved_blobs"][blob] = "0" * 64
+            ledger_file.write_text(
+                json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "add", "ledger.json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    real_git,
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-C",
+                    str(clone),
+                    "commit",
+                    "-m",
+                    "corrupt approved digest",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "push", "origin", f"HEAD:{ref}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
         for job_name, step_name, branch in publishers:
             url = (
                 "git@github.com:o/homebrew-thegn.git"
@@ -2250,6 +2333,38 @@ class WorkflowPolicyTests(unittest.TestCase):
                                 "committed",
                                 resumed_ledger["targets"][own_target]["outcome"],
                             )
+
+                    mismatch_root = parent / "approved-digest-mismatch"
+                    mismatch_root.mkdir()
+                    mismatch_bare, mismatch_old = make_remote(mismatch_root, branch)
+                    mismatch_ledger = mismatch_root / "ledger.git"
+                    mismatch_failed, _, _ = run_publisher(
+                        mismatch_root,
+                        step["run"],
+                        url,
+                        mismatch_bare,
+                        content="mismatched approval candidate\n",
+                        ledger_path=mismatch_ledger,
+                        push_failure="before",
+                    )
+                    self.assertNotEqual(0, mismatch_failed.returncode)
+                    replace_approved_digest(mismatch_ledger, own_target, mismatch_root)
+                    mismatch_retry, _, _ = run_publisher(
+                        mismatch_root,
+                        step["run"],
+                        url,
+                        mismatch_bare,
+                        content="mismatched approval candidate\n",
+                        ledger_path=mismatch_ledger,
+                    )
+                    self.assertNotEqual(0, mismatch_retry.returncode)
+                    self.assertIn(
+                        "stored metadata digest", mismatch_retry.stderr + mismatch_retry.stdout
+                    )
+                    self.assertEqual(
+                        mismatch_old,
+                        git("--git-dir", str(mismatch_bare), "rev-parse", f"refs/heads/{branch}"),
+                    )
 
     def test_sandbox_publication_is_serialized(self) -> None:
         workflow = read_workflow("sandbox-image.yml")
