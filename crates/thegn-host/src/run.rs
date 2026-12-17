@@ -6958,6 +6958,68 @@ fn test_task_for_run(
     let selected = tests
         .selected_node()
         .filter(|n| n.kind == TestNodeKind::Test);
+    if matches!(base.matcher.as_str(), "dart" | "flutter") && kind != TestRun::All {
+        let mut task = base;
+        let suite_for = |id: &str| {
+            let suite = id.rsplit_once("::").map_or(id, |(suite, _)| suite);
+            (!suite.starts_with("package:"))
+                .then(|| crate::testkit::json::dart_path(suite))
+                .flatten()
+        };
+        let selector = match kind {
+            TestRun::Selected => selected.and_then(|node| {
+                suite_for(&node.id).map(|suite| (vec![suite.to_string()], Some(node.label.clone())))
+            }),
+            TestRun::Failed => {
+                let ids = tests.failing_ids();
+                if ids.is_empty() {
+                    selected.and_then(|node| {
+                        suite_for(&node.id)
+                            .map(|suite| (vec![suite.to_string()], Some(node.label.clone())))
+                    })
+                } else if ids.len() > 64 {
+                    task.name = format!("{} ({} failed: whole suite)", task.name, ids.len());
+                    return task;
+                } else {
+                    let mut suites = ids
+                        .iter()
+                        .filter_map(|id| suite_for(id).map(str::to_string))
+                        .collect::<Vec<_>>();
+                    suites.sort();
+                    suites.dedup();
+                    let name = (ids.len() == 1)
+                        .then(|| {
+                            tests
+                                .nodes
+                                .iter()
+                                .find(|node| node.id == ids[0])
+                                .map(|node| node.label.clone())
+                        })
+                        .flatten();
+                    (!suites.is_empty()).then_some((suites, name))
+                }
+            }
+            TestRun::Package | TestRun::File => tests
+                .selected_group()
+                .and_then(|group| suite_for(&group.id))
+                .map(|suite| (vec![suite], None)),
+            TestRun::All => None,
+        };
+        if let Some((suites, name)) = selector {
+            let paths = suites
+                .iter()
+                .map(|suite| test_shell_quote(suite))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let name_arg = name
+                .as_ref()
+                .map(|name| format!(" --plain-name {}", test_shell_quote(name)))
+                .unwrap_or_default();
+            task.command = format!("{}{name_arg} {paths}", task.command);
+            task.name = format!("{} ({})", task.name, name.unwrap_or_else(|| paths.clone()));
+        }
+        return task;
+    }
     // Path-native runners take a file path directly; everything else filters by
     // a test/group id substring, so File on those falls back to the module.
     let path_native = matches!(
@@ -7096,6 +7158,117 @@ fn go_test_id_pattern(id: &str) -> String {
         .map(|component| format!("^{}$", regex::escape(component)))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod dart_test_selector_tests {
+    use super::{TestRun, test_task_for_run};
+    use crate::panel::{Ingestion, TestNodeKind, TestPanelState, TestTask};
+
+    fn task() -> TestTask {
+        TestTask::new("dart test", "dart test --reporter json", "dart")
+            .with_ingestion(Ingestion::Json)
+    }
+
+    #[test]
+    fn selected_dart_test_uses_suite_path_and_name_selector() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+        tests.cursor = tests
+            .nodes
+            .iter()
+            .position(|node| node.id == "test/a_test.dart::works")
+            .unwrap();
+
+        let selected = test_task_for_run(&tests, TestRun::Selected, task());
+        assert_eq!(
+            selected.command,
+            "dart test --reporter json --plain-name works test/a_test.dart"
+        );
+        assert!(!selected.command.contains("test/a_test.dart::works"));
+    }
+
+    #[test]
+    fn failed_dart_tests_use_suite_paths_without_qualified_ids() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"suite","suite":{"id":20,"path":"test/b_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"error","testID":1,"error":"failed"}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"failure","hidden":false}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":2,"name":"works","suiteID":20}}"#,
+                "\n",
+                r#"{"type":"error","testID":2,"error":"failed"}"#,
+                "\n",
+                r#"{"type":"testDone","testID":2,"result":"failure","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+
+        let mut one_failed = TestPanelState::default();
+        one_failed.merge_results(&[parsed
+            .iter()
+            .find(|node| node.id == "test/a_test.dart::works")
+            .unwrap()
+            .clone()]);
+        let single = test_task_for_run(&one_failed, TestRun::Failed, task());
+        assert!(
+            single
+                .command
+                .contains("--plain-name works test/a_test.dart")
+        );
+        assert!(!single.command.contains("::works"));
+
+        let failed = test_task_for_run(&tests, TestRun::Failed, task());
+        assert!(failed.command.contains("test/a_test.dart"));
+        assert!(failed.command.contains("test/b_test.dart"));
+        assert!(!failed.command.contains("::works"));
+    }
+
+    #[test]
+    fn package_and_file_dart_runs_use_the_selected_suite_path() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+        tests.cursor = tests
+            .nodes
+            .iter()
+            .position(|node| node.kind == TestNodeKind::Group)
+            .unwrap();
+
+        for kind in [TestRun::Package, TestRun::File] {
+            let command = test_task_for_run(&tests, kind, task()).command;
+            assert!(command.ends_with(" test/a_test.dart"));
+            assert!(!command.contains("::"));
+        }
+    }
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,

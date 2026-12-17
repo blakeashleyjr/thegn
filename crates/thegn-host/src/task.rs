@@ -1419,28 +1419,44 @@ fn run_task_in(
     } else {
         RunEnd::Exited
     };
-    let report_nodes = match (&task.ingestion, &task.report_glob) {
-        (crate::panel::Ingestion::Report, Some(glob)) => Some(
-            crate::testkit::report::parse_glob_since(&worktree, glob, started_at),
-        ),
-        _ => None,
+    let exit_code = if out.timed_out {
+        Some(124)
+    } else {
+        out.exit_code
     };
+    let report_nodes = report_nodes_for_outcome(&task, &worktree, exit_code, started_at);
     TaskOutcome {
         worktree: worktree.to_string_lossy().into_owned(),
         generation,
         task,
         // A timeout kill is a failure, not a clean exit.
-        exit_code: if out.timed_out {
-            Some(124)
-        } else {
-            out.exit_code
-        },
+        exit_code,
         duration_ms: started.elapsed().as_millis(),
         truncated: out.truncated,
         stdout_stderr: out.text,
         stdout: out.stdout,
         report_nodes,
         end,
+    }
+}
+
+/// Report-file results for a finished run, read on the blocking worker so the
+/// event loop never touches report files. `None` when the task does not ingest
+/// report files; empty when the run has no exit status (it never finished), and
+/// otherwise only reports written since the run started.
+fn report_nodes_for_outcome(
+    task: &TestTask,
+    worktree: &Path,
+    exit_code: Option<i32>,
+    started_at: SystemTime,
+) -> Option<Vec<TestNode>> {
+    match (&task.ingestion, &task.report_glob) {
+        (panel::Ingestion::Report, Some(glob)) => Some(if exit_code.is_none() {
+            Vec::new()
+        } else {
+            crate::testkit::report::parse_glob_since(worktree, glob, started_at)
+        }),
+        _ => None,
     }
 }
 
@@ -2622,7 +2638,12 @@ mod tests {
                </testsuite>"#,
         )
         .unwrap();
-        let task = TestTask::new("maven", "mvn -q test", "junit")
+        let command = if cfg!(windows) {
+            "cmd /C exit 0"
+        } else {
+            "true"
+        };
+        let task = TestTask::new("maven", command, "junit")
             .with_ingestion(crate::panel::Ingestion::Report)
             .with_report_glob("target/surefire-reports/*.xml");
         let outcome = TaskOutcome {
@@ -2698,6 +2719,35 @@ mod tests {
         assert!(!nodes.iter().any(|node| node.id.contains("OldTests")));
         assert!(nodes.iter().any(|node| node.id == "During::fresh"));
         let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn report_ingestion_skips_outcomes_without_an_exit_status() {
+        let wt = temp_dir("report-no-exit");
+        let reports = wt.join("target/surefire-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("TEST-MathTests.xml"),
+            r#"<testsuite><testcase name="works" classname="Math"/></testsuite>"#,
+        )
+        .unwrap();
+        let task = TestTask::new("maven", "mvn test", "junit")
+            .with_ingestion(crate::panel::Ingestion::Report)
+            .with_report_glob("target/surefire-reports/*.xml");
+
+        assert!(
+            report_nodes_for_outcome(&task, &wt, None, SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            report_nodes_for_outcome(&task, &wt, Some(1), SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .iter()
+                .any(|node| node.id == "Math::works")
+        );
+
+        let _ = std::fs::remove_dir_all(wt); // best-effort test cleanup
     }
 
     #[test]
