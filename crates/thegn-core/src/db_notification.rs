@@ -1169,7 +1169,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, false, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, false)
     }
 
     /// List bounded dispatch status rows without reading report or note bodies.
@@ -1182,7 +1182,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, true)
     }
 
     /// `list_roster_dispatches_with_status`, newest first: the bounded roster
@@ -1196,16 +1196,90 @@ impl Db {
         self.dispatches_with_status_ordered(statuses, limit, true, true, false)
     }
 
-    /// List bounded reaper candidates with the report prefix needed for
-    /// classification. Reports accepted by the write path are capped at
-    /// `REPORT_MAX_CHARS`; applying the same cap in SQL also bounds legacy or
-    /// manually-written rows. Notes are never read by the reaper.
+    /// List bounded reaper candidates with the daemon-park note and report
+    /// prefix needed for classification. Reports accepted by the write path
+    /// are capped at `REPORT_MAX_CHARS`; applying the same cap in SQL also
+    /// bounds legacy or manually-written rows.
     pub fn reap_dispatches_with_status(
         &self,
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false, true, true)
+        let (snapshots, truncated) = self.reap_dispatch_snapshots_with_status(statuses, limit)?;
+        Ok((
+            snapshots
+                .into_iter()
+                .map(|(dispatch, _, _)| dispatch)
+                .collect(),
+            truncated,
+        ))
+    }
+
+    /// Read each reap candidate, its run identity, and the latest daemon park
+    /// note id in one SQLite statement. A parked row qualifies only when its
+    /// newest note is the daemon's park note; older daemon notes cannot make a
+    /// later human or worker note look daemon-owned.
+    pub fn reap_dispatch_snapshots_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(
+        Vec<(
+            crate::issue::AgentDispatch,
+            crate::issue::DispatchRunRef,
+            Option<i64>,
+        )>,
+        bool,
+    )> {
+        if statuses.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let status_params = statuses
+            .iter()
+            .map(|status| status.as_str())
+            .collect::<Vec<_>>();
+        let placeholders = (1..=statuses.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_placeholder = statuses.len() + 1;
+        let sql = format!(
+            "SELECT d.id, d.issue_id, d.worktree_path, d.agent_name, d.dispatched_at_ms, d.status, \
+             d.stage, d.parent_id, d.session_id, d.artifact_path, \
+             CASE WHEN d.status='waiting_human' THEN latest.text ELSE d.note END, \
+             d.chunk_path, substr(d.report, 1, {}), d.exit_code, d.exited_at_ms, d.run_gen, \
+             CASE WHEN d.status='waiting_human' THEN latest.id ELSE NULL END \
+             FROM agent_dispatches d LEFT JOIN agent_dispatch_notes latest \
+             ON latest.id=(SELECT id FROM agent_dispatch_notes \
+             WHERE dispatch_id=d.id ORDER BY id DESC LIMIT 1) \
+             WHERE d.status IN ({placeholders}) \
+             AND (d.status <> 'waiting_human' OR latest.text LIKE 'reaped (daemon): %') \
+             ORDER BY d.dispatched_at_ms ASC, d.id ASC LIMIT ?{limit_placeholder}",
+            crate::pipeline_report::REPORT_MAX_CHARS
+        );
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut values = status_params
+            .iter()
+            .map(|status| status as &dyn rusqlite::ToSql)
+            .collect::<Vec<_>>();
+        values.push(&fetch_limit);
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params_from_iter(values), |row| {
+                let dispatch = map_reap_dispatch(row)?;
+                let run = crate::issue::DispatchRunRef {
+                    id: dispatch.id,
+                    issue_id: dispatch.issue_id.clone(),
+                    session_id: dispatch.session_id.clone().unwrap_or_default(),
+                    run_gen: row.get(15)?,
+                };
+                Ok((dispatch, run, row.get(16)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
@@ -1256,7 +1330,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true, false, false)
+        self.dispatches_with_status_ordered(statuses, limit, true, false)
     }
 
     fn dispatches_with_status_ordered(
@@ -1265,7 +1339,6 @@ impl Db {
         limit: usize,
         newest_first: bool,
         roster_projection: bool,
-        reap_projection: bool,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
@@ -1285,22 +1358,13 @@ impl Db {
         } else {
             "dispatched_at_ms ASC, id ASC"
         };
-        let columns = if reap_projection {
-            format!(
-                "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
-                 stage, parent_id, session_id, artifact_path, chunk_path, \
-                 substr(report, 1, {}), exit_code, exited_at_ms",
-                crate::pipeline_report::REPORT_MAX_CHARS
-            )
-        } else if roster_projection {
+        let columns = if roster_projection {
             ROSTER_DISPATCH_COLS.to_owned()
         } else {
             DISPATCH_COLS.to_owned()
         };
         let mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> =
-            if reap_projection {
-                map_reap_dispatch
-            } else if roster_projection {
+            if roster_projection {
                 map_roster_dispatch
             } else {
                 map_dispatch
@@ -1561,10 +1625,11 @@ fn map_roster_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::
 
 fn map_reap_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> {
     let mut dispatch = map_dispatch_base(r)?;
-    dispatch.chunk_path = r.get(10)?;
-    dispatch.report = r.get(11)?;
-    dispatch.exit_code = r.get(12)?;
-    dispatch.exited_at_ms = r.get(13)?;
+    dispatch.note = r.get(10)?;
+    dispatch.chunk_path = r.get(11)?;
+    dispatch.report = r.get(12)?;
+    dispatch.exit_code = r.get(13)?;
+    dispatch.exited_at_ms = r.get(14)?;
     Ok(dispatch)
 }
 
@@ -2277,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn reaper_status_projection_caps_legacy_report_and_omits_note() {
+    fn reaper_status_projection_caps_legacy_report_and_includes_note() {
         use crate::issue::{AgentDispatchStatus as S, NewDispatch};
 
         let db = Db::open_memory().unwrap();
@@ -2310,7 +2375,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
         assert_eq!(rows[0].status, S::Running);
-        assert!(rows[0].note.is_none());
+        assert_eq!(rows[0].note.as_deref(), Some("unneeded note"));
         let report = rows[0].report.as_deref().unwrap();
         assert_eq!(
             report.chars().count(),
@@ -2319,6 +2384,56 @@ mod tests {
         assert_eq!(
             crate::pipeline_report::verdict_of(Some(report)),
             crate::pipeline_report::Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn reaper_query_does_not_spend_its_limit_on_ordinary_human_parked_rows() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let insert_parked = |issue_id, worktree_path, note| {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    issue_id,
+                    worktree_path,
+                    agent_name: "codex",
+                    stage: Some("code"),
+                    parent_id: None,
+                    session_id: Some(worktree_path),
+                    artifact_path: Some("handoff.md"),
+                    chunk_path: None,
+                })
+                .unwrap();
+            db.update_dispatch_status(id, S::WaitingHuman).unwrap();
+            db.append_dispatch_note(id, note).unwrap();
+            id
+        };
+        let _ordinary = insert_parked("linear:THE-3688-a", "/wt/ordinary", "waiting for approval");
+        let daemon_parked = insert_parked(
+            "linear:THE-3688-b",
+            "/wt/daemon-parked",
+            "reaped (daemon): worker exited; parked for a supervisor",
+        );
+        let old_daemon_park = insert_parked(
+            "linear:THE-3688-c",
+            "/wt-old-park",
+            "reaped (daemon): an earlier run parked for a supervisor",
+        );
+        db.append_dispatch_note(old_daemon_park, "operator kept the replacement parked")
+            .unwrap();
+
+        let (rows, truncated) = db
+            .reap_dispatches_with_status(&[S::WaitingHuman], 1)
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, daemon_parked);
+        assert!(
+            rows[0]
+                .note
+                .as_deref()
+                .is_some_and(|note| note.starts_with("reaped (daemon): "))
         );
     }
 

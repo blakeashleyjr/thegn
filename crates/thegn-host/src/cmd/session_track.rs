@@ -157,8 +157,8 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
     {
         return Err(crate::public_refusal(format!(
-            "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session",
-            row.id
+            "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session (if its worker session is gone, run `thegn dispatch reap --apply`; if reap leaves this row open, and you confirmed the session is gone, run `thegn dispatch set-status {} abandoned --why 'worker session is gone'`)",
+            row.id, row.id
         )));
     }
     if truncated {
@@ -704,7 +704,39 @@ mod tests {
             shown.contains("issue linear:THE-1976 already has an active dispatch row"),
             "{shown}"
         );
+        assert!(shown.contains("thegn dispatch reap --apply"), "{shown}");
+        assert!(
+            shown.contains(&format!(
+                "thegn dispatch set-status {row_id} abandoned --why 'worker session is gone'"
+            )),
+            "{shown}"
+        );
         assert!(shown.contains(&format!("row {row_id}")), "{shown}");
+    }
+
+    #[test]
+    fn duplicate_track_refusal_names_manual_recovery_for_a_non_daemon_park() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let row_id = insert_and_start(&db, "linear:THE-3688", path, "coder", "session-1")
+            .expect("tracked row");
+        db.update_dispatch_status_with_note(
+            row_id,
+            AgentDispatchStatus::WaitingHuman,
+            "unknown worker exit category; final screen is untrusted; human review required",
+        )
+        .expect("park row outside automatic reap policy");
+
+        let error = super::refuse_duplicate_track(&db, "LINEAR:THE-3688", path)
+            .expect_err("non-daemon parks still block a duplicate");
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("thegn dispatch set-status"), "{shown}");
+        assert!(
+            shown.contains(&format!("set-status {row_id} abandoned")),
+            "{shown}"
+        );
     }
 
     #[test]

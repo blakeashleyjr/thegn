@@ -225,6 +225,16 @@ Linked worktrees share repository authority and distinct repositories do not.
 During upgrade, acquisition fails closed while a live legacy-key lease remains;
 existing dispatch rows retain their prior lease binding.
 
+If the daemon reaper parked an interrupted worker in `waiting_human`,
+`thegn dispatch reap --apply` closes that row as failed only after the daemon
+confirms its recorded session is gone. It uses the latest dispatch note as the
+park evidence and fences apply against the observed run and note, so a later
+parked replacement is left alone. Review the dry run first. Ordinary
+human-parked rows and rows whose session liveness is unknown remain open. If
+reap leaves a row open and you have confirmed its worker session is gone, close
+that specific row with
+`thegn dispatch set-status <id> abandoned --why 'worker session is gone'`.
+
 Progress notes are limited to 2,000 notes and 2 MiB of text per dispatch row.
 Further `thegn dispatch note` requests are refused with a pointer to
 `thegn dispatch report`, and status JSON marks a truncated note list. Terminal

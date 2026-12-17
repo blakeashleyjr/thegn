@@ -211,6 +211,28 @@ supervisor closes it — exiting is not the same as being reconciled.
 - **AND** the row continues occupying its stage slot until a later reap pass
   can establish the artifact state or a supervisor reconciles it
 
+#### Scenario: A daemon-parked worker can be closed after a host restart
+
+- **GIVEN** the daemon reaper parked a dispatch in `waiting_human` with its
+  `reaped (daemon):` note
+- **WHEN** `thegn dispatch reap --apply` can reach the daemon and the recorded
+  session is absent from its live-session snapshot
+- **THEN** the CLI marks the row `failed` and records why in its note
+- **AND** ordinary human-parked rows, live sessions, and unavailable liveness
+  remain unchanged
+- **AND** the park reason is taken from the latest dispatch note and apply is
+  fenced on the observed run and that note, so an older park cannot close a
+  replacement run
+
+#### Scenario: A park outside automatic reap policy names manual recovery
+
+- **WHEN** a duplicate tracking attempt is blocked by an active row that reap
+  cannot safely close, such as an unknown worker exit or a stale spawning row
+  without a session id
+- **THEN** the refusal names `thegn dispatch set-status <id> abandoned --why
+'worker session is gone'` for an operator who has confirmed the session is
+  gone
+
 ### Requirement: Creating a dispatch is one atomic, checkable step
 
 thegn SHALL offer a claim operation that decides whether a dispatch may be
