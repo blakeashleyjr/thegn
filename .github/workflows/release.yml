@@ -1511,7 +1511,9 @@ jobs:
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$old" \
               --target-repository "$TAP_REPOSITORY" --target-ref "refs/heads/$branch" \
-              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
+              --approved-blob "Formula/thegn.rb=$(sha256sum "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
+                | awk '{print $1}')"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
@@ -1554,7 +1556,9 @@ jobs:
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$new" \
               --target-repository "$TAP_REPOSITORY" --target-ref "refs/heads/$branch" \
-              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
+              --approved-blob "Formula/thegn.rb=$(sha256sum "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
+                | awk '{print $1}')"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
@@ -1983,7 +1987,10 @@ jobs:
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$old" \
               --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
-              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
+              --approved-blob "PKGBUILD=$(jq -er '.files.PKGBUILD' "$RUNNER_TEMP/aur-metadata/metadata-digests.json")" \
+              --approved-blob ".SRCINFO=$(jq -er '.files[\".SRCINFO\"]' \
+                "$RUNNER_TEMP/aur-metadata/metadata-digests.json")"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
@@ -2031,7 +2038,10 @@ jobs:
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$new" \
               --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
-              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
+              --approved-blob "PKGBUILD=$(jq -er '.files.PKGBUILD' "$RUNNER_TEMP/aur-metadata/metadata-digests.json")" \
+              --approved-blob ".SRCINFO=$(jq -er '.files[\".SRCINFO\"]' \
+                "$RUNNER_TEMP/aur-metadata/metadata-digests.json")"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"

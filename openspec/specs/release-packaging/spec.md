@@ -157,3 +157,38 @@ from the complete log.
 - **WHEN** a test fails and more than 60 lines follow its failure output
 - **THEN** the hook keeps the complete log and reports the failed test name and
   the path to that log while returning failure
+
+### Requirement: Publication reconciliation recovers verified registry receipts
+
+The publication reconciliation operation SHALL load the approved release
+generation from the durable publication ledger and read each configured
+registry ref without pushing to either registry. Each approved intent SHALL
+retain the metadata digests validated against the signed release manifest and,
+for AUR, the verified metadata sidecar. Reconciliation SHALL bind each readback
+endpoint to the intent's exact target repository and full ref, then recover a
+missing ledger receipt through compare-and-swap only when the observed tip is
+the approved candidate and its metadata matches both the candidate bundle and
+the retained digests. A registry still at its approved old tip, including an
+approved absent ref, SHALL be reported as pending. A divergent tip, invalid
+candidate metadata, unreadable registry, or failed receipt write SHALL be
+reported as a distinct machine-readable per-target state, preserving the
+observed OID when one was read.
+
+#### Scenario: Candidate was pushed but its receipt was lost
+
+- **WHEN** reconciliation reads a registry at the approved candidate tip with
+  valid target metadata
+- **THEN** it records the verified outcome in the publication ledger and
+  reports that target as verified
+
+#### Scenario: Registry remains at the approved old tip
+
+- **WHEN** reconciliation reads a registry at its approved old tip
+- **THEN** it reports the target as pending and does not push to the registry
+
+#### Scenario: Registry has a maintainer update or cannot be read
+
+- **WHEN** reconciliation reads a tip outside the approved old and candidate
+  OIDs, or cannot read the configured registry
+- **THEN** it reports divergent or unreadable respectively and does not replace
+  the registry tip
