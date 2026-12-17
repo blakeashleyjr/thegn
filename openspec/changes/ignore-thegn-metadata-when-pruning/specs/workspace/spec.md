@@ -8,9 +8,13 @@ modified/staged file SHALL keep the worktree, and the refusal SHALL identify a
 dirty path.
 
 Prune SHALL read bounded `git status --porcelain=v1 -z --untracked-files=all`
-output without trimming path whitespace. Rename and copy records SHALL identify
-the destination path and consume their separate source path. Unreadable or
-malformed status output SHALL prevent removal.
+output without trimming path whitespace. Local status reads SHALL disable
+recursive submodule inspection and worktree rename detection, and SHALL disable
+Git hooks and fsmonitor. Staged rename reporting SHALL be derived from the
+index without applying worktree conversion filters. Rename and copy records
+SHALL identify the destination path and consume their separate source path.
+Unterminated or malformed status output SHALL prevent planning or removal,
+including WIP staging.
 
 #### Scenario: Only Thegn metadata is untracked
 

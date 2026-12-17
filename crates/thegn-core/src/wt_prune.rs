@@ -74,15 +74,17 @@ pub fn status_dirty_path(status: &str, ignore_thegn_metadata: bool) -> Option<St
         return Some("[malformed Git status]".to_string());
     };
     entries.into_iter().find_map(|(code, path)| {
-        if ignore_thegn_metadata
-            && code == "??"
-            && (path.starts_with(".thegn/") || path.starts_with("\".thegn/"))
-        {
+        if ignore_thegn_metadata && code == "??" && path.starts_with(".thegn/") {
             None
         } else {
             Some(path)
         }
     })
+}
+
+/// Whether a raw porcelain v1 `-z` status stream is structurally valid.
+pub fn status_is_well_formed(status: &str) -> bool {
+    parse_status(status).is_some()
 }
 
 /// Whether the status output contains dirt and every changed path is under
@@ -101,7 +103,7 @@ pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
         if code != "??" {
             return false;
         }
-        if !(path.starts_with(".thegn/") || path.starts_with("\".thegn/")) {
+        if !path.starts_with(".thegn/") {
             return false;
         }
     }
@@ -111,22 +113,16 @@ pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
 /// Parse porcelain status records, preserving path whitespace. In `-z` mode
 /// rename and copy records carry a second source path.
 fn parse_status(status: &str) -> Option<Vec<(&str, String)>> {
-    let nul_terminated = status.contains('\0');
-    let mut records = Vec::new();
-    let mut fields = if nul_terminated {
-        let mut fields = status.split('\0').collect::<Vec<_>>();
-        if fields.last() == Some(&"") {
-            fields.pop();
-        }
-        fields
+    let content = if status.is_empty() {
+        ""
     } else {
-        if status.is_empty() {
-            Vec::new()
-        } else {
-            status.lines().collect::<Vec<_>>()
-        }
+        status.strip_suffix('\0')?
+    };
+    let mut records = Vec::new();
+    let mut fields = content.split('\0');
+    if content.is_empty() {
+        return Some(records);
     }
-    .into_iter();
     while let Some(record) = fields.next() {
         if record.is_empty() {
             return None;
@@ -136,15 +132,18 @@ fn parse_status(status: &str) -> Option<Vec<(&str, String)>> {
             return None;
         }
         let code = record.get(..2)?;
-        if !code.bytes().all(|byte| b" MADRCU?!".contains(&byte)) {
+        if !code.bytes().all(|byte| b" MADRCTU?!".contains(&byte)) {
             return None;
         }
         let path = record.get(3..)?.to_string();
         if path.is_empty() {
             return None;
         }
-        if nul_terminated && matches!(code, "R " | " R" | "C " | " C" | "RC" | "CR") {
-            fields.next()?;
+        if code.bytes().any(|byte| matches!(byte, b'R' | b'C')) {
+            let source = fields.next()?;
+            if source.is_empty() {
+                return None;
+            }
         }
         records.push((code, path));
     }
@@ -343,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn status_dirty_path_names_trimmed_first_worktree_change() {
+    fn status_dirty_path_preserves_blank_index_column_and_path_start() {
         // A blank status column must not be confused with a leading path byte.
         assert_eq!(
             status_dirty_path(" M src/lib.rs\0?? notes.txt\0", true).as_deref(),
@@ -363,21 +362,21 @@ mod tests {
             Some("staged.rs")
         );
         assert_eq!(
-            status_dirty_path("MM both.rs", true).as_deref(),
+            status_dirty_path("MM both.rs\0", true).as_deref(),
             Some("both.rs")
         );
     }
 
     #[test]
-    fn status_dirty_path_ignores_quoted_untracked_thegn_metadata() {
-        // Git C-quotes non-ASCII and control bytes in porcelain v1 paths.
-        let status = "?? \".thegn/caf\\303\\251.json\"\0?? \".thegn/a\\tb\"\0";
+    fn status_dirty_path_ignores_raw_untracked_thegn_metadata() {
+        let status = "?? .thegn/café.json\0?? .thegn/a\tb\0";
         assert_eq!(status_dirty_path(status, true), None);
-        // A quoted user file outside `.thegn/` is still dirty.
+        // `-z` leaves quotes in filenames literal, so this is another root path.
         assert_eq!(
-            status_dirty_path("?? \"caf\\303\\251.txt\"\0", true).as_deref(),
-            Some("\"caf\\303\\251.txt\"")
+            status_dirty_path("?? \".thegn/user-data\0", true).as_deref(),
+            Some("\".thegn/user-data")
         );
+        assert!(!only_thegn_dirt("?? \".thegn/user-data\0", true));
     }
 
     #[test]
@@ -474,6 +473,25 @@ mod tests {
             status_dirty_path("C  copied file\0source file\0", true).as_deref(),
             Some("copied file")
         );
+        assert!(status_is_well_formed(
+            "R  new name\0old name\0?? next record\0"
+        ));
+        assert!(status_is_well_formed(
+            "C  copied file\0source file\0?? next record\0"
+        ));
+        assert!(status_is_well_formed("RC new\0old\0?? next record\0"));
+        assert_eq!(
+            status_dirty_path("RM new\0old\0?? next\0", true).as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            status_dirty_path(" T link\0", true).as_deref(),
+            Some("link")
+        );
+        assert_eq!(
+            status_dirty_path(" C copy\0source\0", true).as_deref(),
+            Some("copy")
+        );
     }
 
     #[test]
@@ -491,6 +509,20 @@ mod tests {
             Some("[malformed Git status]")
         );
         assert!(!only_thegn_dirt("R  .thegn/new\0", true));
+    }
+
+    #[test]
+    fn nul_porcelain_rejects_unterminated_metadata_and_empty_rename_sources() {
+        assert_eq!(
+            status_dirty_path("?? .thegn/a\0?? .thegn/b", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert!(!only_thegn_dirt("?? .thegn/a\0?? .thegn/b", true));
+        assert_eq!(
+            status_dirty_path("R  new\0\0", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert!(!status_is_well_formed("R  new\0\0"));
     }
 
     /// Test-only closure that mutates a baseline fact set to trigger one reason.
