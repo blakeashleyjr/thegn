@@ -2893,7 +2893,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "THE-3141 at d5508b40bc is the shared storage prerequisite, canonically integrated in trial schema v131; pair-list work remains separate and remote verification remains open."
+      "summary": "THE-3141 storage is integrated as schema v136 through THE-3142; the THE-3141 pair-list device column and JSON fields are implemented; remote verification remains open."
     },
     {
       "change": "pane-memory-watch",

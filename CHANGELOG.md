@@ -7,6 +7,11 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `thegn pair list` shows a device column (`phone`, or `-` for an ordinary token), and `--json` includes each
+  pairing's device kind, device policy and bound peer.
+
 ## [0.1.0-alpha.178] — 2026-12-17
 
 ### Fixed
@@ -247,7 +252,6 @@ batch of security and reliability fixes.
   and the publication ledger).
 - The release workflow records external publications in a ledger and supports break-glass release retirement.
 
-||||||| 09075e465b
 ## [0.1.0-alpha.164] — 2026-12-14
 
 A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core

@@ -456,7 +456,9 @@ machine (or another window) can attach.
    The code is printed **once**; only its hash is stored.
 3. The client redeems the URL for a token.
 
-`thegn pair list` shows every pairing and its state; `thegn pair revoke
+`thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
+an ordinary token) and its state; `--json` also reports the device policy and
+the peer a device token is bound to. `thegn pair revoke
 <id>` revokes one, closes WebSocket event and attach streams with a policy
 close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
