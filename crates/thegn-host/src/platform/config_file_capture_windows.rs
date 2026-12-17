@@ -67,10 +67,19 @@ fn read_path(
     limit: usize,
     after_read: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Option<Vec<u8>>, Error> {
+    read_path_with_open(path, limit, crate::platform::open_nofollow, after_read)
+}
+
+fn read_path_with_open(
+    path: &Path,
+    limit: usize,
+    open_file: impl FnOnce(&Path) -> std::io::Result<File>,
+    after_read: impl FnOnce() -> Result<(), Error>,
+) -> Result<Option<Vec<u8>>, Error> {
     if limit > thegn_core::config_budget::MAX_SOURCE_BYTES {
         return Err(Error::TooLarge);
     }
-    let Some(mut file) = open(path)? else {
+    let Some(mut file) = open_with(path, open_file)? else {
         return Ok(None);
     };
     let expected = identity(&file)?;
@@ -130,10 +139,15 @@ mod tests {
         let path = dir.path().join("managed-config");
         fs::write(&path, b"config").unwrap();
         assert!(matches!(
-            open_with(&path, |path| {
-                fs::remove_file(path)?;
-                crate::platform::open_nofollow(path)
-            }),
+            read_path_with_open(
+                &path,
+                64,
+                |path| {
+                    fs::remove_file(path)?;
+                    crate::platform::open_nofollow(path)
+                },
+                || Ok(()),
+            ),
             Ok(None)
         ));
     }
@@ -144,12 +158,17 @@ mod tests {
         let path = dir.path().join("managed-config");
         fs::write(&path, b"config").unwrap();
         assert!(matches!(
-            open_with(&path, |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "injected permission denial",
-                ))
-            }),
+            read_path_with_open(
+                &path,
+                64,
+                |_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected permission denial",
+                    ))
+                },
+                || Ok(()),
+            ),
             Err(Error::Unavailable)
         ));
     }
@@ -161,7 +180,7 @@ mod tests {
         fs::write(&path, b"config").unwrap();
         assert_eq!(
             read_path(&path, 64, || {
-                fs::remove_file(&path).unwrap();
+                fs::rename(&path, dir.path().join("renamed-config")).unwrap();
                 Ok(())
             }),
             Err(Error::Changed)
