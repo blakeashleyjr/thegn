@@ -317,10 +317,6 @@ fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: 
 }
 
 /// Default program for a `split` with no argv: the daemon's login shell.
-fn default_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
-}
-
 fn scopes_csv(ctx: &AuthCtx) -> String {
     ctx.scopes.to_csv()
 }
@@ -831,16 +827,12 @@ impl Control for GrpcControl {
             .ok_or_else(|| {
                 Status::from(ControlError::NotFound(format!("session {}", r.session)))
             })?;
-        let argv = if r.argv.is_empty() {
-            vec![default_shell()]
-        } else {
-            r.argv
-        };
+        let argv = r.argv;
         let rows = r.rows.min(u16::MAX as u32) as u16;
         let cols = r.cols.min(u16::MAX as u32) as u16;
         let spec = OpenSpec {
             argv,
-            cwd: nonempty(&r.cwd).map(str::to_string).or(target.cwd),
+            cwd: nonempty(&r.cwd).map(str::to_string),
             env: r.env.into_iter().map(|e| (e.key, e.value)).collect(),
             rows: if rows == 0 { target.rows } else { rows },
             cols: if cols == 0 { target.cols } else { cols },
