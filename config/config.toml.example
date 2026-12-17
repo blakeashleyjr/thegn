@@ -274,6 +274,10 @@ sidebar_finished_pipeline_days = 7
 # Detected harness-owned worktrees: group them under one collapsed row,
 # hide them, or show them inline. Group is the default.
 harness_worktrees = "group"
+# Worktree-name emphasis: "ready" highlights unread finished turns and input
+# requests; "attention" includes blocked and failed work; "activity" marks
+# unread activity; "off" disables emphasis. Default: ready.
+emphasize = "ready"
 
 # Visual tuning. The focus accent recolors every thegn surface (plugins,
 # pickers, dashboard). `focus_border` frames whatever owns focus — the focused

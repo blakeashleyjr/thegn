@@ -2497,11 +2497,11 @@ pub struct GitCommand {
     pub prompts: Vec<GitPrompt>,
 }
 
-// UI/presentation (`[ui]`) settings live in the `config_ui` sibling module;
-// re-exported so `config::UiConfig` keeps working.
+// UI and sidebar presentation settings live in the `config_ui` sibling module;
+// re-exported so the canonical `config::UiConfig` path keeps working.
 pub use crate::config_ui::{
     DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
-    TerminalsSection, UiConfig, WorkspaceSort,
+    SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]

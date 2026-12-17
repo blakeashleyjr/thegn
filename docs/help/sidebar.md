@@ -72,6 +72,13 @@ above each header, which cost a screen row per repo; the tint says the same
 thing for nothing, so unlike the gap it also applies in the rail and while a `/`
 filter is active.
 
+Worktree names are bold by default when an unread agent has finished its turn
+or is waiting for your input. Gate and merge-queue states keep their own status
+indicators without bolding the name. Set `[sidebar] emphasize = "attention"`
+for the previous blocked/failed emphasis, `activity` for any unread work, or
+`off` to disable name emphasis. The selected row shows a short reason beside
+the name when it is bold.
+
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a
 red blocked, amber working, or dim populated marker. Landed-only and empty

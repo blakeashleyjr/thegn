@@ -22,6 +22,7 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# sidebar.emphasize — a per-user visual preference, not an ambient launcher override.
 # mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
 # run; a reviewed file choice, never an ambient launcher switch.
 # mcp.terminal_search — terminal output can contain private text; enabling
@@ -584,6 +585,7 @@ ui.sidebar_detail_fields
 ui.sidebar_detail_pr
 ui.sidebar_detail_when
 ui.sidebar_dividers
+sidebar.emphasize
 ui.sidebar_external_worktrees
 # Structured pattern list is config-only; no scalar env overlay.
 sidebar.harness_worktrees

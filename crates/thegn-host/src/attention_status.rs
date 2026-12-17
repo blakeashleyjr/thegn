@@ -125,14 +125,30 @@ fn route_attention_edges(edges: Vec<thegn_core::osc_attention::SessionAttention>
         };
         // This is live state, not an inbox event: route transient channels only
         // and never insert a duplicate notification row.
+        let kind = if is_turn_end_message(&message) {
+            NotificationKind::AgentDone
+        } else {
+            NotificationKind::AgentAttention
+        };
         crate::notify::route(
             &notify,
-            NotificationKind::AgentAttention.as_str(),
+            kind.as_str(),
             &row.session,
             &message,
             &row.worktree_path,
         );
     }
+}
+
+/// The agent's ordinary turn-end notification is phrased like a request, but
+/// it means the agent is idle and ready for another prompt. Explicit permission
+/// and question wording remains a live input request.
+fn is_turn_end_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("claude is waiting for your input")
+        && !message.contains("permission")
+        && !message.contains("approve")
+        && !message.contains("question")
 }
 
 /// CI config + worktree locations the scorer needs to check a cached run's provider context.
@@ -423,8 +439,14 @@ fn collect_attention_inner(
         {
             continue;
         }
+        let kind = if n.kind == NotificationKind::AgentAttention && is_turn_end_message(&n.message)
+        {
+            NotificationKind::AgentDone
+        } else {
+            n.kind
+        };
         unread.entry(n.worktree_path).or_default().push(UnreadNote {
-            kind: n.kind,
+            kind,
             at: n.created_at_ms, // unix seconds despite the legacy name
         });
     }
@@ -521,10 +543,17 @@ fn collect_attention_inner(
     route_attention_edges(attention_edges);
     let mut raised: BTreeMap<String, i64> = BTreeMap::new();
     for a in attention_rows {
-        raised
-            .entry(a.worktree_path)
-            .and_modify(|since| *since = (*since).min(a.since))
-            .or_insert(a.since);
+        if is_turn_end_message(&format!("{} {}", a.title, a.body)) {
+            unread.entry(a.worktree_path).or_default().push(UnreadNote {
+                kind: NotificationKind::AgentDone,
+                at: a.since,
+            });
+        } else {
+            raised
+                .entry(a.worktree_path)
+                .and_modify(|since| *since = (*since).min(a.since))
+                .or_insert(a.since);
+        }
     }
 
     // Score every worktree.
@@ -1195,6 +1224,87 @@ mod tests {
         let mut status2 = crate::sidebar::SidebarStatus::default();
         collect_attention(&session, &db, &mut status2);
         assert_eq!(status2.attention_ranks, ranks_before);
+    }
+
+    #[test]
+    fn turn_end_notifications_score_as_finished_and_live_hands_are_classified() {
+        use thegn_core::attention::{AttentionReason as R, AttentionTier as T};
+        use thegn_core::osc_attention::SessionAttention;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree("app/end", "/repo", "/wt/end", "end", None, None)
+            .unwrap();
+        db.put_worktree("app/osc", "/repo", "/wt/osc", "osc", None, None)
+            .unwrap();
+        db.put_worktree("app/ask", "/repo", "/wt/ask", "ask", None, None)
+            .unwrap();
+        db.put_worktree("app/exit", "/repo", "/wt/exit", "exit", None, None)
+            .unwrap();
+        db.put_notification(
+            "agent_attention",
+            "inbox",
+            "Claude is waiting for your input",
+            "/wt/end",
+        )
+        .unwrap();
+        db.put_notification(
+            "process_exited",
+            "pty-drain",
+            "agent process exited",
+            "/wt/exit",
+        )
+        .unwrap();
+        db.put_notification(
+            "agent_attention",
+            "permission",
+            "Claude is waiting for your input to approve this permission request",
+            "/wt/ask",
+        )
+        .unwrap();
+        db.put_session_attention(&SessionAttention {
+            session: "session-osc".into(),
+            worktree_path: "/wt/osc".into(),
+            title: "Claude is waiting for your input".into(),
+            body: "Claude is waiting for your input".into(),
+            since: 1_800_000_000,
+        })
+        .unwrap();
+
+        let session = session_with(&[
+            ("app/end", "/wt/end"),
+            ("app/osc", "/wt/osc"),
+            ("app/ask", "/wt/ask"),
+            ("app/exit", "/wt/exit"),
+        ]);
+        let mut status = crate::sidebar::SidebarStatus::default();
+        order_memo().lock().unwrap().clear();
+        collect_attention(&session, &db, &mut status);
+
+        for path in ["/wt/end", "/wt/osc"] {
+            assert_eq!(
+                (status.attention[path].tier, status.attention[path].reason),
+                (T::Waiting, R::AgentDone),
+                "turn-end traffic on {path} is finished work, not a request"
+            );
+        }
+        assert_eq!(
+            (
+                status.attention["/wt/ask"].tier,
+                status.attention["/wt/ask"].reason
+            ),
+            (T::Blocked, R::AgentNeedsInput),
+            "a permission request remains an input signal"
+        );
+        assert_ne!(
+            status.attention["/wt/exit"].reason,
+            R::AgentDone,
+            "a process exit is not an agent turn-end prompt"
+        );
+        assert!(is_turn_end_message("Claude is waiting for your input"));
+        assert!(!is_turn_end_message("Claude needs permission to run this"));
+        assert!(!is_turn_end_message(
+            "Claude has a question about the change"
+        ));
     }
 
     /// THE-68 wiring: a `session_attention` row — with NO notification row

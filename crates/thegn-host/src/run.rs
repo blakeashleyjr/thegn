@@ -8331,7 +8331,7 @@ async fn event_loop<T: Terminal>(
     sb.view.lead_setup_row = !sb.view.lead_enabled;
     sb.view.lead_disabled_reason = crate::lead::disabled_reason(keymap.config());
     sb.freeze_sort = keymap.config().ui.sidebar_freeze_sort;
-    sb.view.display = crate::sidebar_view::SidebarDisplay::from_ui(&keymap.config().ui);
+    sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(keymap.config());
     let mut panel_ui = crate::panel::PanelUi::default();
     // The drag-set Normal width, restored below; takes precedence over the
     // `[panel] width` config value.

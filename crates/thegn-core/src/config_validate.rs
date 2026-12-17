@@ -2772,9 +2772,11 @@ mod tests {
         // failover trigger, cooldown, and recovery enums.
         // 126 -> 127 (THE-3447): JiraApiVersion validates the two supported
         // REST API versions on both legacy and named Jira account surfaces.
+        // 127 -> 128 (READY-HIGHLIGHT): `[sidebar] emphasize` (SidebarEmphasis)
+        // - which unread worktree signals receive bold emphasis.
         assert_eq!(
             defs.len(),
-            127,
+            128,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -2816,6 +2818,7 @@ mod tests {
         has("issues.provider", "IssueProviderKind");
         has("ui.sidebar_focus_detail", "FocusDetail");
         has("ui.sidebar_detail_when", "DetailWhen");
+        has("sidebar.emphasize", "SidebarEmphasis");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
         has("sandbox.git.credential", "GitCredential");

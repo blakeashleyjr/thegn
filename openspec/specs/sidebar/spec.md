@@ -9,6 +9,31 @@ tab switch within the single session, never a session teleport.
 
 ## Requirements
 
+### Requirement: Worktree name emphasis explains unread agent state
+
+Worktree-name bolding SHALL default to unread agent turns that have finished
+and are waiting for the next prompt, or requests for user input. Merge-queue
+and gate states SHALL NOT bold a worktree name in the default mode. The
+`[sidebar] emphasize` setting SHALL accept `ready`, `attention`, `activity`,
+and `off`, with `ready` as the default. The cursor row SHALL display a short
+reason beside the worktree name when it is emphasized.
+
+#### Scenario: Finished unread agent turn is emphasized
+
+- **WHEN** an agent finishes and the user has not visited its worktree since
+- **THEN** the worktree name is bold and its row says `agent ready`
+
+#### Scenario: Gate state does not look like agent readiness
+
+- **WHEN** a merge gate errors without an unread agent turn
+- **THEN** the worktree name is not bold in the default mode and its queue
+  status remains visible
+
+#### Scenario: Emphasis mode can be changed
+
+- **WHEN** `[sidebar] emphasize` is `off`
+- **THEN** no worktree name is bold because of activity or attention
+
 ### Requirement: Workspace/worktree tree model
 
 The sidebar SHALL render workspaces and, under each, their worktrees from a

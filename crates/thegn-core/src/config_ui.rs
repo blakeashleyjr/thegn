@@ -21,6 +21,17 @@ config_enum! {
 pub struct SidebarConfig {
     /// Group detected harness worktrees, hide them, or show them inline.
     pub harness_worktrees: HarnessWorktrees,
+    /// What unread worktree-name bolding represents.
+    pub emphasize: SidebarEmphasis,
+}
+
+config_enum! {
+    /// When worktree names are bold in the sidebar. `ready` marks unread
+    /// finished turns and requests for input; `attention` preserves the prior
+    /// blocked/failure behavior; `activity` marks any unread work; `off` disables it.
+    pub enum SidebarEmphasis: "sidebar emphasis" {
+        Ready = "ready", Attention = "attention", Activity = "activity", Off = "off",
+    } default = Ready;
 }
 
 config_enum! {
@@ -597,6 +608,23 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_emphasis_config_defaults_and_parses_all_modes() {
+        use crate::config::Config;
+
+        assert_eq!(Config::default().sidebar.emphasize, SidebarEmphasis::Ready);
+        for (value, expected) in [
+            ("ready", SidebarEmphasis::Ready),
+            ("attention", SidebarEmphasis::Attention),
+            ("activity", SidebarEmphasis::Activity),
+            ("off", SidebarEmphasis::Off),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[sidebar]\nemphasize = \"{value}\"")).unwrap();
+            assert_eq!(config.sidebar.emphasize, expected, "{value}");
+        }
+    }
+
+    #[test]
     fn ui_config_toml_roundtrip_with_new_key() {
         let cfg: UiConfig = toml::from_str("sidebar_workspace_sort = \"attention\"").unwrap();
         assert_eq!(cfg.sidebar_workspace_sort, WorkspaceSort::Attention);
@@ -900,7 +928,10 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
     fn sidebar_harness_worktrees_defaults_and_loads_each_mode() {
         use crate::config::{Config, HarnessWorktrees};
 
-        assert_eq!(Config::default().sidebar.harness_worktrees, HarnessWorktrees::Group);
+        assert_eq!(
+            Config::default().sidebar.harness_worktrees,
+            HarnessWorktrees::Group
+        );
         for (raw, expected) in [
             ("group", HarnessWorktrees::Group),
             ("hide", HarnessWorktrees::Hide),

@@ -52,7 +52,10 @@ pub(crate) enum SidebarOutcome {
     },
     /// Remove stale local registry rows after Git and the filesystem both
     /// confirm that their checkout is gone. This never removes files or refs.
-    ForgetGoneRows { repo_path: String, paths: Vec<String> },
+    ForgetGoneRows {
+        repo_path: String,
+        paths: Vec<String>,
+    },
     /// Copy this text (a worktree path) to the system clipboard via OSC-52.
     CopyText(String),
     /// Hand the selected worktree row to the configured IDE without activating
@@ -152,10 +155,7 @@ fn worktree_mq_entries(
     }
 }
 
-fn gone_paths_for_repo(
-    worktrees: &[crate::sidebar::DbWorktree],
-    repo_path: &str,
-) -> Vec<String> {
+fn gone_paths_for_repo(worktrees: &[crate::sidebar::DbWorktree], repo_path: &str) -> Vec<String> {
     worktrees
         .iter()
         .filter(|worktree| worktree.repo_path == repo_path && worktree.folder_gone)
@@ -240,10 +240,10 @@ impl SidebarState {
                         ) {
                             ModelRepoRoot::Git(root) => Some(root.to_string_lossy().into_owned()),
                             ModelRepoRoot::NotGit => None,
-                            ModelRepoRoot::Unknown => thegn_core::repo::main_worktree(
-                                std::path::Path::new(p),
-                            )
-                            .map(|p| p.to_string_lossy().into_owned()),
+                            ModelRepoRoot::Unknown => {
+                                thegn_core::repo::main_worktree(std::path::Path::new(p))
+                                    .map(|p| p.to_string_lossy().into_owned())
+                            }
                         }
                     })
                 })
@@ -325,7 +325,9 @@ impl SidebarState {
                 if model
                     .sidebar_workspaces
                     .iter()
-                    .any(|(_, _, kind, workspace_path)| workspace_path == &root && kind == "dir") =>
+                    .any(|(_, _, kind, workspace_path)| {
+                        workspace_path == &root && kind == "dir"
+                    }) =>
             {
                 NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL)
             }
@@ -616,9 +618,10 @@ impl SidebarState {
                     );
                 }
                 if let Some(repo_path) = row.worktree_path.as_deref()
-                    && model.sidebar_db_worktrees.iter().any(|worktree| {
-                        worktree.repo_path == repo_path && worktree.folder_gone
-                    })
+                    && model
+                        .sidebar_db_worktrees
+                        .iter()
+                        .any(|worktree| worktree.repo_path == repo_path && worktree.folder_gone)
                 {
                     entries.push(sep());
                     entries.push(e("forget-gone-rows", "Forget all gone worktrees", None));
@@ -815,13 +818,14 @@ impl SidebarState {
                         // (hydration prune, re-file re-keying it), bail —
                         // falling through would fire the entry (possibly
                         // Delete) at whatever row the cursor happens to be on.
-                        let Some(idx) = model
-                            .sidebar_rows
-                            .iter()
-                            .filter(|r| r.visible)
-                            .position(|r| {
-                                r.pin_key == target_pin_key && r.workspace_slug == target_slug
-                            })
+                        let Some(idx) =
+                            model
+                                .sidebar_rows
+                                .iter()
+                                .filter(|r| r.visible)
+                                .position(|r| {
+                                    r.pin_key == target_pin_key && r.workspace_slug == target_slug
+                                })
                         else {
                             model.status = "That row is gone — menu closed".into();
                             self.sync(model);
@@ -1258,9 +1262,8 @@ impl SidebarState {
             (0, 0) => {}
             (projects, 0) => {
                 let noun = if projects == 1 { "project" } else { "projects" };
-                model.status = format!(
-                    "{projects} {noun} skipped — select worktrees to close/delete"
-                );
+                model.status =
+                    format!("{projects} {noun} skipped — select worktrees to close/delete");
             }
             (0, dormant_worktrees) => {
                 let noun = if dormant_worktrees == 1 {
@@ -1273,9 +1276,7 @@ impl SidebarState {
                 } else {
                     "open their projects first"
                 };
-                model.status = format!(
-                    "{dormant_worktrees} {noun} skipped — {open_hint}"
-                );
+                model.status = format!("{dormant_worktrees} {noun} skipped — {open_hint}");
             }
             (projects, dormant_worktrees) => {
                 let project_noun = if projects == 1 { "project" } else { "projects" };
@@ -1558,8 +1559,8 @@ impl SidebarState {
     /// This is the runtime toggle for `[ui] sidebar_focus_detail`, which was
     /// previously reachable only by editing config. The choice is held as an
     /// *override* rather than written into `self.view.display`, because a
-    /// config reload rebuilds `view.display` wholesale from `[ui]`
-    /// (`SidebarDisplay::from_ui`) and would silently discard it.
+    /// config reload rebuilds `view.display` wholesale from config
+    /// (`SidebarDisplay::from_config`) and would silently discard it.
     pub(crate) fn cycle_focus_detail(&mut self, model: &mut FrameModel) -> SidebarOutcome {
         use thegn_core::config::FocusDetail;
         let next = match self.focus_detail() {
@@ -1932,7 +1933,9 @@ mod tests {
             ..FrameModel::default()
         };
         let mut state = SidebarState::default();
-        state.marked.extend(["app/dormant".into(), "app/live".into()]);
+        state
+            .marked
+            .extend(["app/dormant".into(), "app/live".into()]);
 
         assert_eq!(state.action_targets(&model), vec![0]);
         state.hint_skipped_workspace_marks(&mut model);
@@ -1944,12 +1947,8 @@ mod tests {
 
     #[test]
     fn marked_workspace_and_dormant_worktree_are_counted_separately() {
-        let mut workspace = crate::sidebar::SidebarRow::base(
-            crate::sidebar::RowKind::Workspace,
-            0,
-            "app",
-            "app",
-        );
+        let mut workspace =
+            crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Workspace, 0, "app", "app");
         workspace.pin_key = "app".into();
         let dormant = worktree_row(
             crate::sidebar::RowKind::Worktree,
@@ -2157,12 +2156,7 @@ mod tests {
             ..SidebarRow::base(RowKind::Worktree, 1, "topic", "alpha")
         };
         let model = FrameModel {
-            sidebar_workspaces: vec![(
-                "alpha".into(),
-                "alpha".into(),
-                "git".into(),
-                String::new(),
-            )],
+            sidebar_workspaces: vec![("alpha".into(), "alpha".into(), "git".into(), String::new())],
             sidebar_db_worktrees: vec![DbWorktree {
                 slug: "beta".into(),
                 branch: "topic".into(),

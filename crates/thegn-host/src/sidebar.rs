@@ -279,6 +279,8 @@ pub struct SidebarRow {
     pub tab_target: Option<RowTarget>,
     /// Whether this row is (in) the session's active worktree/tab.
     pub active: bool,
+    /// Whether this worktree has a live, non-shell coding agent bound to it.
+    pub has_agent: bool,
     /// For Worktree rows: the worktree path — the key for git/activity/disk
     /// lookups, and for row actions like "copy path". For Workspace rows: the
     /// repo path (the remove-workspace target), or `None` for a live fallback
@@ -402,6 +404,7 @@ impl SidebarRow {
             workspace_slug: workspace_slug.into(),
             tab_target: None,
             active: false,
+            has_agent: false,
             worktree_path: None,
             pin_key: String::new(),
             branch: None,
@@ -2296,6 +2299,10 @@ fn worktree_row(
     SidebarRow {
         tab_target: Some(gr.target.clone()),
         active: gr.active,
+        has_agent: wt_path
+            .as_deref()
+            .and_then(|path| status.agent.get(path))
+            .is_some_and(|agent| thegn_core::activity::is_real_agent(agent)),
         worktree_path: wt_path,
         pin_key,
         branch: Some(live_branch.unwrap_or_else(|| gr.label.clone())),

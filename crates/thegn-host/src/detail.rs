@@ -3119,10 +3119,42 @@ fn needs_you_leaves(
     model: &FrameModel,
     now: i64,
 ) -> (Vec<notif_tree::Leaf>, std::collections::HashSet<String>) {
+    use crate::sidebar::ActivityState;
     use notif_tree::{AckTarget, Leaf, NKind};
-    use thegn_core::attention::AttentionTier;
+    use thegn_core::attention::{AttentionReason, AttentionScore, AttentionTier};
     let mut paths = std::collections::HashSet::new();
-    let leaves = crate::handlers::attention::needs_user_ordered(model)
+    let mut scored = crate::handlers::attention::needs_user_ordered(model);
+    for row in &model.sidebar_rows {
+        let Some(path) = row.worktree_path.as_deref() else {
+            continue;
+        };
+        if !row.kind.is_worktree() || scored.iter().any(|(known, _)| known == path) {
+            continue;
+        }
+        let (tier, reason) = match row.activity {
+            ActivityState::Active => (AttentionTier::Working, AttentionReason::AgentWorking),
+            ActivityState::Loading => (AttentionTier::Working, AttentionReason::Building),
+            ActivityState::Failed => (AttentionTier::Failure, AttentionReason::AgentFailed),
+            _ => continue,
+        };
+        if model
+            .sidebar_status
+            .attention
+            .get(path)
+            .is_some_and(|score| score.needs_user() || score.tier == AttentionTier::Failure)
+        {
+            continue;
+        }
+        scored.push((
+            path.to_string(),
+            AttentionScore {
+                tier,
+                reason,
+                ..AttentionScore::default()
+            },
+        ));
+    }
+    let leaves = scored
         .into_iter()
         .map(|(path, score)| {
             paths.insert(path.clone());
