@@ -17,8 +17,18 @@
       namespace modes, device requests, and device cgroup rules as explicit
       privilege requests; keep this contract scoped to the parser until host
       provider wiring is implemented.
-- [ ] Capture pinned `@devcontainers/cli` transcripts and check the parsers
-      against them.
+- [ ] Capture sanitized, versioned `@devcontainers/cli` 0.70.0 transcripts for
+      `read-configuration --include-merged-configuration` and `up`, then check
+      parser and result handling against them.
+- [x] Pin the supported CLI version to 0.70.0 and reject other or empty
+      `--version` output before provider startup.
+- [x] Run bounded merged-configuration preflight on the approved snapshot and
+      selected local endpoint; refuse invalid, incomplete, oversized, failed,
+      or disallowed privilege results before `up`.
+- [x] Admit eligible image and feature configs to startup preflight while
+      retaining the repo trust, sandbox, mount, and endpoint checks.
+- [ ] Pin reported image and feature digests in the snapshot passed to `up`
+      wherever the pinned CLI exposes a digest reference.
 - [ ] Host wiring: merged pre-check before `up`, `--docker-path`, digest
       pinning, bounded `up` stdout capture, post-`up` inspect, `rm -f` on
       mismatch, native OCI fallback; document under "CLI provider checks".

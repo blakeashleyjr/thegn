@@ -53,6 +53,8 @@ pub enum PrivilegeVerdict {
 pub enum PrivilegeParseError {
     /// `read-configuration` output has no `mergedConfiguration` object.
     MissingMergedConfiguration,
+    /// A privilege-bearing field in `mergedConfiguration` has the wrong JSON type.
+    InvalidMergedConfiguration,
     /// `inspect` output is not exactly one object with a `HostConfig` object.
     MissingHostConfig,
 }
@@ -68,6 +70,25 @@ pub fn requests_from_merged(
         .get("mergedConfiguration")
         .filter(|value| value.is_object())
         .ok_or(PrivilegeParseError::MissingMergedConfiguration)?;
+    for key in ["privileged", "init"] {
+        if config.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(PrivilegeParseError::InvalidMergedConfiguration);
+        }
+    }
+    for key in [
+        "capAdd",
+        "securityOpt",
+        "entrypoint",
+        "entrypoints",
+        "runArgs",
+        "mounts",
+    ] {
+        if let Some(value) = config.get(key)
+            && !valid_merged_field(key, value)
+        {
+            return Err(PrivilegeParseError::InvalidMergedConfiguration);
+        }
+    }
     let repo = merged.get("configuration").and_then(Value::as_object);
     // RepoFile only when the repo file itself declares this exact value;
     // anything else came from feature or image-label metadata.
@@ -161,6 +182,19 @@ pub fn requests_from_merged(
     Ok(requests)
 }
 
+fn valid_merged_field(key: &str, value: &Value) -> bool {
+    if matches!(key, "capAdd" | "securityOpt" | "entrypoint" | "entrypoints") && value.is_string() {
+        return true;
+    }
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    items.iter().all(|item| match key {
+        "mounts" => item.is_string() || item.is_object(),
+        _ => item.is_string(),
+    })
+}
+
 /// Extract privilege requests from Docker-compatible `inspect` JSON. Accepts
 /// the engine's one-element array or the bare object.
 pub fn requests_from_inspect(
@@ -216,9 +250,9 @@ pub fn requests_from_inspect(
     }
     if let Some(device_requests) = host.get("DeviceRequests").and_then(Value::as_array) {
         for device_request in device_requests {
-            requests.push(PrivilegeRequest::DeviceRequest(
-                inspect_gpu_request(device_request),
-            ));
+            requests.push(PrivilegeRequest::DeviceRequest(inspect_gpu_request(
+                device_request,
+            )));
         }
     }
     push_strings(host.get("DeviceCgroupRules"), |rule| {
@@ -550,12 +584,55 @@ mod tests {
     }
 
     #[test]
+    fn malformed_privilege_field_fails_closed() {
+        let merged = json!({ "mergedConfiguration": { "capAdd": 123 } });
+        assert_eq!(
+            requests_from_merged(&merged, &[]),
+            Err(PrivilegeParseError::InvalidMergedConfiguration)
+        );
+    }
+
+    #[test]
     fn merged_entrypoints_from_features_are_requests() {
         let merged = json!({ "mergedConfiguration": { "entrypoints": ["/feature/start.sh"] } });
         let requests = requests_from_merged(&merged, &[]).unwrap();
         assert_eq!(
             requests[0].0,
             PrivilegeRequest::Entrypoint("/feature/start.sh".into())
+        );
+    }
+
+    #[test]
+    fn pinned_cli_070_read_configuration_golden_refuses_feature_privileges() {
+        let merged: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/devcontainer/cli/0.70.0/read-configuration.json"
+        ))
+        .unwrap();
+        let requests = requests_from_merged(&merged, &[]).unwrap();
+        assert!(requests.contains(&(
+            PrivilegeRequest::Privileged,
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::CapAdd("SYS_PTRACE".into()),
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::Init,
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::RunArg("--unsupported-option".into()),
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect();
+        assert_eq!(compare(&requests, &[]), PrivilegeVerdict::Refused);
+        assert_eq!(
+            compare(&[PrivilegeRequest::Init], &[]),
+            PrivilegeVerdict::Allowed
         );
     }
 
@@ -643,7 +720,10 @@ mod tests {
         };
         let exact_grant = merged_grant("--gpus=driver=nvidia,\"device=GPU-0,GPU-1\"");
         assert_eq!(requests, vec![exact_grant.clone()]);
-        assert_eq!(compare(&requests, &[exact_grant]), PrivilegeVerdict::Allowed);
+        assert_eq!(
+            compare(&requests, &[exact_grant]),
+            PrivilegeVerdict::Allowed
+        );
 
         let automatic_driver = json!({"HostConfig": {"DeviceRequests": [{
             "Driver": "",
@@ -653,10 +733,16 @@ mod tests {
             "Options": {}
         }]}});
         let changed_driver = requests_from_inspect(&automatic_driver, &[]).unwrap();
-        assert_eq!(compare(&changed_driver, &requests), PrivilegeVerdict::Refused);
+        assert_eq!(
+            compare(&changed_driver, &requests),
+            PrivilegeVerdict::Refused
+        );
 
         let changed_devices = merged_grant("--gpus=driver=nvidia,\"device=GPU-0,GPU-2\"");
-        assert_eq!(compare(&requests, &[changed_devices]), PrivilegeVerdict::Refused);
+        assert_eq!(
+            compare(&requests, &[changed_devices]),
+            PrivilegeVerdict::Refused
+        );
     }
 
     #[test]

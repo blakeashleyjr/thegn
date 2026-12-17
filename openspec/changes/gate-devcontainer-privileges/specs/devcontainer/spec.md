@@ -1,5 +1,35 @@
 ## ADDED Requirements
 
+### Requirement: CLI startup checks the pinned merged configuration
+
+Before `up`, thegn SHALL run `read-configuration --include-merged-configuration`
+with the same immutable configuration snapshot, workspace, selected endpoint,
+and cleared, allowlisted environment as `up`. The provider SHALL accept only
+`@devcontainers/cli` version 0.70.0. It SHALL retain at most 1 MiB of stdout,
+fail on overflow, retain at most 16 KiB of stderr, and use `START_TIMEOUT`.
+Failed commands, invalid JSON, a missing or invalid `mergedConfiguration`, and
+any disallowed merged privilege request SHALL refuse provider startup before
+`up`, allowing native OCI fallback. `init: true` alone is allowed. The check
+SHALL include image-label and feature metadata merged by the pinned CLI.
+
+#### Scenario: Merged privilege request refuses before up
+
+- **WHEN** the merged configuration requests a privilege from a feature, image
+  label, or repo config
+- **THEN** the provider refuses before spawning `up` and native OCI fallback
+  remains available
+
+#### Scenario: Init-only merged configuration reaches up
+
+- **WHEN** `init: true` is the only privilege request in the merged config
+- **THEN** the provider admits `up`
+
+#### Scenario: Incomplete or oversized output refuses before up
+
+- **WHEN** merged configuration inspection fails, is unsupported, malformed,
+  incomplete, or exceeds the stdout bound
+- **THEN** the provider refuses before spawning `up`
+
 ### Requirement: CLI startup is bound to one supported OCI endpoint
 
 Before using the devcontainer CLI, thegn SHALL resolve one unambiguous,
@@ -45,7 +75,7 @@ SHALL keep startup on the native OCI path.
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes
 
-thegn MUST refuse `privileged`, `capAdd`, `securityOpt`, `runArgs`, and `init`
+thegn MUST refuse `privileged`, `capAdd`, `securityOpt`, and `runArgs`
 without creating an approval path or passing them to the CLI provider. It MUST
 also refuse bind mounts whose resolved source equals or is an ancestor of a
 container-engine socket, or equals, contains, or lies beneath a thegn
@@ -68,9 +98,9 @@ report any other unknown top-level key as unknown and reserved. This inventory
 SHALL describe the fields known to this thegn version and MUST NOT promise
 automatic parity with the complete or future containers.dev reference.
 
-Image-label `devcontainer.metadata` inspection and merging SHALL remain
-reserved. Because selection and doctor do not inspect images, thegn MUST NOT
-claim to detect that label.
+Startup SHALL inspect image-label `devcontainer.metadata` through the pinned
+CLI's merged configuration. Read-only selection and doctor surfaces do not run
+that startup preflight and MUST NOT claim to have inspected the image label.
 
 #### Scenario: Privileged cannot be approved
 
