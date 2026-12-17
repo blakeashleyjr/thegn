@@ -466,6 +466,8 @@ jobs:
     # silicon; covers the aarch64-darwin build + unit tests. What a headless job CANNOT prove — a
     # real terminal, panes, the `apple` container backend — is the on-device
     # checklist in CONTRIBUTING.md ("macOS notes" → "On-device checklist").
+    # This is also the Darwin half of the required pre-tag candidate gate in
+    # RELEASING.md. Its release build compiles thegn-host for aarch64-apple-darwin.
     # The OOM that got this job disabled is fixed: its first real run (4c3fe2bc)
     # died building `openspec` with exit 137 on the 7 GB runner — a tool this job
     # never invokes — and it now runs on `devShells.ci`, a lean shell carrying
@@ -479,8 +481,8 @@ jobs:
     #
     #     gh workflow run ci.yml --ref <branch> -f extras=true
     #
-    # Make it unconditional only once darwin is a supported target rather than a
-    # best-effort one, and once the lean remote CI set is established.
+    # Keep it opt-in for routine development; release operators must enable it
+    # for the pre-tag candidate run described in RELEASING.md.
     if: ${{ inputs.extras }}
     runs-on: macos-15
     timeout-minutes: 40

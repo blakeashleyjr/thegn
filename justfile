@@ -146,11 +146,12 @@ check-cross:
     set -euo pipefail
     rustlib="$(rustc --print sysroot)/lib/rustlib"
     # The C-dep-free leaves: no build script compiles C for the target, so these
-    # typecheck against any target with rust-std, no cross cc required. They also
-    # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host are NOT here — ring and bundled
+    # typecheck against any target with rust-std, no cross cc required. In
+    # particular, -jobs and -lease are omitted because rusqlite bundles sqlite.
+    # They also carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/
+    # AppleScript media). thegn-core/-svc/-host are NOT here — ring and bundled
     # sqlite make them need a real cross cc.
-    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit"
+    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-guest-proto thegn-sandbox-proto tg-kit"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
