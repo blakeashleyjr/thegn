@@ -1832,8 +1832,11 @@ mod tests {
         assert!(super::super::http::valid_internal_request_id(request_id));
         let logged = super::super::http::internal_error_log_line(
             request_id,
-            &anyhow::Error::new(serde_json::to_string(&f64::NAN).unwrap_err())
-                .context("could not encode the control response"),
+            &anyhow::Error::new(
+                serde_json::to_string(&std::collections::BTreeMap::from([((1, 2), 3)]))
+                    .unwrap_err(),
+            )
+            .context("could not encode the control response"),
         );
         assert!(logged.contains(&format!("request_id={request_id}")));
         assert!(logged.contains("could not encode the control response"));
