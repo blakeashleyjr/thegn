@@ -4468,9 +4468,9 @@ async fn device_pair_reply_reports_unapproved_and_policy_summary() {
     use thegn_core::store::ControlStore;
 
     let r = rig(false);
-    let policy = DevicePolicy::phone_default(["/work/a", "/work/b"])
-        .to_json()
-        .unwrap();
+    let mut policy = DevicePolicy::phone_default(["/work/a", "/work/b"]);
+    policy.capabilities.remove("sessions.wait");
+    let policy = policy.to_json().unwrap();
     let device_code = auth::mint(
         TokenKind::PairingCode,
         ScopeSet::parse("read"),
@@ -4506,18 +4506,20 @@ async fn device_pair_reply_reports_unapproved_and_policy_summary() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(reply["device_kind"], "phone");
-    assert_eq!(reply["device_policy"]["capability_ids"], serde_json::json!([
-        "me",
-        "overview.get",
-        "sessions.input",
-        "sessions.list",
-        "sessions.snapshot",
-        "sessions.wait"
-    ]));
+    assert_eq!(
+        reply["device_policy"]["capability_ids"],
+        serde_json::json!([
+            "me",
+            "overview.get",
+            "sessions.input",
+            "sessions.list",
+            "sessions.snapshot"
+        ])
+    );
     assert_eq!(reply["device_policy"]["worktree_count"], 2);
     assert_eq!(reply["approved"], false);
     let pairing_id = reply["pairing_id"].as_str().unwrap();
-    let requested = events.recv().await.unwrap();
+    let requested = events.try_recv().unwrap();
     assert!(matches!(
         requested.as_ref(),
         EventFrame::Pairing {
@@ -4555,6 +4557,53 @@ async fn device_pair_reply_reports_unapproved_and_policy_summary() {
     assert_eq!(reply["approved"], true);
     assert!(reply.get("device_kind").is_none());
     assert!(reply.get("device_policy").is_none());
+}
+
+#[tokio::test]
+async fn pair_rejects_phone_codes_with_missing_or_malformed_policy_before_consuming() {
+    use thegn_core::store::ControlStore;
+
+    for policy in [None, Some("not-json".to_string())] {
+        let r = rig(false);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let mut row = code.row.clone();
+        row.device_kind = Some("phone".into());
+        row.device_policy = policy;
+        r.db.lock().unwrap().put_pairing(&row).unwrap();
+
+        let mut events = r.api.subscribe();
+        let mut request = pair_request(&code.token, "phone");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test-iroh".into(),
+                peer: crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into()),
+            }));
+        let response = router(r.state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(reply.get("token").is_none());
+
+        let stored_code = thegn_core::control::parse_token(&code.token).unwrap().1.id;
+        let db = r.db.lock().unwrap();
+        let stored = db.pairing_by_id(&stored_code).unwrap().unwrap();
+        assert_eq!(stored.redeemed_at, None);
+        assert_eq!(db.pairings().unwrap().len(), 1);
+        drop(db);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(r.api.calls().is_empty());
+    }
 }
 
 /// The pairing lifecycle must be visible on the event feed: redeem announces

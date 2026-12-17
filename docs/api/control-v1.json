@@ -2657,7 +2657,8 @@
         "pairing_id",
         "scopes",
         "approved"
-      ]
+      ],
+      "description": "Reply returned when a pairing code is redeemed."
     },
     "DevicePolicySummary": {
       "type": "object",
@@ -2677,7 +2678,8 @@
       "required": [
         "capability_ids",
         "worktree_count"
-      ]
+      ],
+      "description": "The inherited device policy details safe for a pairing response."
     },
     "IssueBody": {
       "type": "object",

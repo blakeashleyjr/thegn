@@ -30,7 +30,7 @@ const OPEN_NOTES: &[(&str, &str, &str, &str, &str)] = &[
         "/v1/pair",
         "PairBody",
         "PairReply",
-        "redeem a pairing code (unauthenticated; possession of the single-use code is the credential)",
+        "redeem a pairing code (unauthenticated; device replies also include kind and policy summary)",
     ),
 ];
 

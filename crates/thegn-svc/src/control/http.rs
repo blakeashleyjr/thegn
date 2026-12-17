@@ -1001,28 +1001,11 @@ pub(super) async fn pair(
     match minted {
         Ok(Some(m)) => {
             let approved = m.row.approved_at.is_some();
-            let (device_kind, device_policy) = match m.row.device_kind {
-                Some(kind) => {
-                    let policy = match m.row.device_policy {
-                        Some(json) => match thegn_core::device_policy::DevicePolicy::from_json(&json)
-                        {
-                            Ok(policy) => Some(DevicePolicySummary {
-                                capability_ids: policy.capabilities.into_iter().collect(),
-                                worktree_count: policy.worktrees.len(),
-                            }),
-                            Err(error) => {
-                                return ControlError::Internal(anyhow::anyhow!(
-                                    "invalid stored device policy: {error}"
-                                ))
-                                .into_response();
-                            }
-                        },
-                        None => None,
-                    };
-                    (Some(kind), policy)
-                }
-                None => (None, None),
-            };
+            let device_policy = m.device_policy.map(|policy| DevicePolicySummary {
+                capability_ids: policy.capabilities.into_iter().collect(),
+                worktree_count: policy.worktrees.len(),
+            });
+            let device_kind = m.row.device_kind;
             axum::Json(PairReply {
                 token: m.token,
                 pairing_id: m.row.pairing_id,
