@@ -20,7 +20,6 @@ use thegn_core::remote::SshTarget;
 use thegn_svc::provider::Provider;
 use thegn_svc::selected_job::{SelectedJobResult, SelectedRunner};
 use thegn_svc::sprites::job as sprites_job;
-use thegn_svc::sprites::job::Reconciled;
 use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
 use thegn_svc::vercel::job as vercel_job;
 
@@ -204,11 +203,11 @@ impl Runner {
 
     /// Settle what a crash left behind. Async: call it on a runtime, never from
     /// the thread that blocks inside `submit`.
-    pub(crate) async fn reconcile_pending(&self) -> anyhow::Result<Vec<Reconciled>> {
+    pub(crate) async fn reconcile_pending(&self) -> anyhow::Result<usize> {
         match self {
-            Self::Sprites(runner) => runner.reconcile_pending().await,
-            Self::Vercel(runner) => runner.reconcile_pending().await,
-            Self::Ssh(_) => Ok(Vec::new()),
+            Self::Sprites(runner) => runner.reconcile_pending().await.map(|rows| rows.len()),
+            Self::Vercel(runner) => runner.reconcile_pending().await.map(|rows| rows.len()),
+            Self::Ssh(runner) => runner.reconcile_pending(),
         }
     }
 
@@ -497,8 +496,14 @@ fn classify_provider_error(env: &str, why: String) -> RunnerError {
 }
 
 /// The ledger directories that exist for `kind`, one per project.
-fn ledger_projects(kind: EnvProviderKind) -> Vec<String> {
-    let probe = match kind {
+fn ledger_projects(kind: EnvProviderKind, ssh: bool) -> Vec<String> {
+    let probe = if ssh {
+        thegn_core::util::xdg_state_home()
+            .join("thegn")
+            .join("ssh-jobs")
+            .join("x")
+    } else {
+        match kind {
         EnvProviderKind::Sprites => sprites_job::AttemptStore::for_project("x")
             .dir()
             .to_path_buf(),
@@ -506,6 +511,7 @@ fn ledger_projects(kind: EnvProviderKind) -> Vec<String> {
             .dir()
             .to_path_buf(),
         _ => return Vec::new(),
+        }
     };
     let Some(root) = probe.parent().map(PathBuf::from) else {
         return Vec::new();
@@ -525,8 +531,30 @@ fn ledger_projects(kind: EnvProviderKind) -> Vec<String> {
 /// True when `project`'s ledger holds an unsettled attempt: a non-terminal row,
 /// or a terminal one whose cleanup is still pending. A cheap local file scan, so
 /// the daemon resolves no secret and opens no connection for an idle ledger.
-fn has_pending_work(kind: EnvProviderKind, project: &str) -> bool {
+fn has_pending_work(kind: EnvProviderKind, project: &str, ssh: bool) -> bool {
     use sprites_job::Cleanup;
+    if ssh {
+        let dir = thegn_core::util::xdg_state_home()
+            .join("thegn")
+            .join("ssh-jobs")
+            .join(project);
+        return std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .any(|entry| {
+                std::fs::read(entry.path())
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|value| {
+                        value
+                            .get("outcome")
+                            .map_or(true, serde_json::Value::is_null)
+                    })
+            });
+    }
     match kind {
         EnvProviderKind::Sprites => sprites_job::AttemptStore::for_project(project)
             .records()
@@ -546,11 +574,9 @@ fn has_pending_work(kind: EnvProviderKind, project: &str) -> bool {
     }
 }
 
-/// The envs a startup pass reconciles for, as `(name, provider table)`: the
-/// configured `[jobs] runner` first (it wins a ledger both it and another env
-/// could settle), then every other Sprites or Vercel env by name. An env of any
-/// other provider kind never owns a job ledger and is left out.
-fn reconcile_targets(cfg: &Config) -> Vec<(String, EnvProviderConfig)> {
+/// The envs a startup pass reconciles: the configured `[jobs] runner` first,
+/// then every other SSH placement or Sprites/Vercel env by name.
+fn reconcile_targets(cfg: &Config) -> Vec<String> {
     let configured = cfg.jobs.runner.trim();
     if !configured.is_empty() && !cfg.env.contains_key(configured) {
         tracing::warn!(
@@ -568,61 +594,72 @@ fn reconcile_targets(cfg: &Config) -> Vec<(String, EnvProviderConfig)> {
     }
     names
         .into_iter()
-        .filter_map(|name| {
-            let provider = &cfg.env.get(name)?.provider;
-            matches!(
-                EnvProviderKind::of(&provider.provider),
-                EnvProviderKind::Sprites | EnvProviderKind::Vercel
-            )
-            .then(|| (name.clone(), provider.clone()))
+        .filter(|name| {
+            let Some(env) = cfg.env.get(*name) else {
+                return false;
+            };
+            env.placement == thegn_core::config::PlacementMode::Ssh
+                || matches!(
+                    EnvProviderKind::of(&env.provider.provider),
+                    EnvProviderKind::Sprites | EnvProviderKind::Vercel
+                )
         })
+        .cloned()
         .collect()
 }
 
-/// Start one background reconcile pass over the job ledgers of every Sprites or
-/// Vercel env (the configured `[jobs] runner` first): for each project ledger
+/// Start one background reconcile pass over SSH, Sprites and Vercel job ledgers
+/// (the configured `[jobs] runner` first): for each project ledger
 /// with unsettled attempts, build the runner and run `reconcile_pending`,
 /// logging what it settled. Ledgers left by an env whose runner changed, or by
 /// another project's runner, are covered too. Inert (no thread, no I/O) when no
-/// such env exists. Sprites and Vercel runners are stable-channel (every other
-/// provider env was already removed by the channel clamp). Must be called inside
-/// the daemon's runtime; the work runs on the blocking pool, never on the event
-/// loop.
+/// such env exists. Must be called inside the daemon's runtime; the work runs
+/// on the blocking pool, never on the event loop.
 pub(crate) fn spawn_startup_reconcile(cfg: &Config) {
     let targets = reconcile_targets(cfg);
     if targets.is_empty() {
         return;
     }
+    let cfg = cfg.clone();
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || reconcile_all(&targets, &handle));
+    tokio::task::spawn_blocking(move || reconcile_all(&cfg, &targets, &handle));
 }
 
 /// One pass over every target env's ledgers. A ledger (kind, project) is
 /// settled once, by the first env that can build a runner for it; an env whose
 /// provider config or credentials no longer resolve is skipped with a log and
 /// never fails the pass.
-fn reconcile_all(targets: &[(String, EnvProviderConfig)], handle: &tokio::runtime::Handle) {
+fn reconcile_all(cfg: &Config, targets: &[String], handle: &tokio::runtime::Handle) {
     let mut done: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    for (env_name, pc) in targets {
-        reconcile_configured(env_name, pc, handle, &mut done);
+    for env_name in targets {
+        reconcile_configured(cfg, env_name, handle, &mut done);
     }
 }
 
 /// One pass over the ledgers of one env's provider kind, skipping ledgers in
 /// `done` and adding each one it settles.
 fn reconcile_configured(
+    cfg: &Config,
     env_name: &str,
-    pc: &EnvProviderConfig,
     handle: &tokio::runtime::Handle,
     done: &mut std::collections::HashSet<(String, String)>,
 ) {
-    let kind = EnvProviderKind::of(&pc.provider);
-    for project in ledger_projects(kind) {
-        let ledger = (pc.provider.trim().to_ascii_lowercase(), project.clone());
-        if done.contains(&ledger) || !has_pending_work(kind, &project) {
+    let Some(env) = cfg.env.get(env_name) else {
+        return;
+    };
+    let ssh = env.placement == thegn_core::config::PlacementMode::Ssh;
+    let kind = EnvProviderKind::of(&env.provider.provider);
+    for project in ledger_projects(kind, ssh) {
+        let ledger_kind = if ssh {
+            format!("ssh:{env_name}")
+        } else {
+            env.provider.provider.trim().to_ascii_lowercase()
+        };
+        let ledger = (ledger_kind, project.clone());
+        if done.contains(&ledger) || !has_pending_work(kind, &project, ssh) {
             continue;
         }
-        let runner = match build_from(env_name, pc, &project, Path::new("."), handle.clone()) {
+        let runner = match build(cfg, env_name, &project, Path::new("."), handle.clone()) {
             Ok(runner) => runner,
             Err(error) => {
                 tracing::warn!(
@@ -653,7 +690,7 @@ fn reconcile_configured(
                 target: "thegn::jobs",
                 project = project.as_str(),
                 alias = runner.alias(),
-                settled = settled.len(),
+                settled,
                 "reconciled pending selected-job attempts"
             ),
             Err(error) => tracing::warn!(
