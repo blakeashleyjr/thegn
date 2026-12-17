@@ -1881,6 +1881,13 @@ pub fn resolve_placed_exact(
     resolve_placed_with(cfg, loc, name, profile, placement, Fallthrough::Exact)
 }
 
+fn passthrough_key_allowed_for_placement(placement: &Placement, key: &str) -> bool {
+    placement.is_local()
+        || !crate::account::providers()
+            .iter()
+            .any(|provider| provider.home_env == key)
+}
+
 /// Warn once per path when a USER-authored `[sandbox] mounts` entry is dropped.
 /// Built-in defaults are listed by `thegn doctor` instead.
 fn warn_dropped_mount_once(raw: &str, host: &str, reason: &str) {
@@ -3052,6 +3059,10 @@ fn resolve_placed_with(
         .env_passthrough
         .iter()
         .filter(|k| firewall.admits(k))
+        // A provider home belongs to this host's filesystem. Remote SSH/K8s
+        // containers must use their own home or a separately generated account
+        // export, never this host path.
+        .filter(|k| passthrough_key_allowed_for_placement(&placement, k))
         // No GitHub token unless `[sandbox.git]` grants one (owner default:
         // credentials stay with thegn).
         .filter(|k| cfg.git.admits_env(k))

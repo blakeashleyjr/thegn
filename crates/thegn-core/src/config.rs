@@ -4883,15 +4883,20 @@ impl SandboxConfig {
 
     /// Like [`passthrough_env`](Self::passthrough_env) but for a **remote**
     /// placement (provider sprite / ssh exec into a different host): drops
-    /// host-local socket/path vars that would dangle remotely (an SSH_AUTH_SOCK
-    /// or GPG socket path only valid on the host). Those need forwarding (a
-    /// reverse bridge), not raw passthrough.
+    /// host-local socket/path vars and provider credential-home paths that
+    /// would dangle remotely. Those need a remote-side account/home setup, not
+    /// raw passthrough.
     pub fn passthrough_env_remote(&self) -> Vec<(String, String)> {
         const HOST_LOCAL: &[&str] = &["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME", "GPG_TTY"];
         let mut env: Vec<(String, String)> = self
             .passthrough_env()
             .into_iter()
-            .filter(|(k, _)| !HOST_LOCAL.contains(&k.as_str()))
+            .filter(|(k, _)| {
+                !HOST_LOCAL.contains(&k.as_str())
+                    && !crate::account::providers()
+                        .iter()
+                        .any(|provider| provider.home_env == k.as_str())
+            })
             // Normalize an exotic host TERM (xterm-ghostty/kitty/alacritty) to a
             // type the remote's terminfo DB actually has — otherwise `clear`/`tput`/
             // curses fail "unknown terminal type" in a fresh sandbox.

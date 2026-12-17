@@ -3287,7 +3287,7 @@ fn native_exec_for(
     let credentials = match prepare_native_pane_credentials(
         || grant,
         model_grant,
-        environment.sandbox.passthrough_env_remote(),
+        remote_provider_exec_env(environment.sandbox.passthrough_env_remote()),
         || {
             crate::agent_configs::account_exports_or_refuse(
                 crate::agent_configs::account_pane_env_exports(cfg, worktree),
@@ -3352,6 +3352,19 @@ fn native_exec_for(
         workdir,
         env,
     }))
+}
+
+/// Provider credential homes are host paths and cannot be inherited by a
+/// remote exec target. Keep other explicitly admitted passthrough values.
+fn remote_provider_exec_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.into_iter()
+        .filter(|(key, _)| !homes.contains(&key.as_str()))
+        .collect()
 }
 
 /// Whether `worktree`'s provider env still needs its one-time provisioning: a
@@ -8568,15 +8581,7 @@ fn launch_spec_full_with_db_impl(
             )?,
         }
     }
-    let mut resolved = (!loc.is_remote())
-        .then_some(db)
-        .flatten()
-        .map(|db| {
-            let slug = repo_slug(db, &repo_root);
-            // At launch (off the event loop) so secret resolvers may run.
-            bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
-        })
-        .unwrap_or_default();
+    let mut resolved = compose_launch_bundle(cfg, db, &loc, worktree, &repo_root, choice);
     if !loc.is_remote()
         && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
     {
@@ -8995,6 +9000,25 @@ fn ensure_handoff_tree_has_no_symlinks(root: &Path) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("issue handoff path has no state root"))?;
     }
     walk(root)
+}
+
+/// Resolve the active bundle for a pane launch. Recorded remote locations still
+/// compose bundles: ordinary values belong in the remote environment, while
+/// `ResolvedEnv::merge_into_spec` removes host provider homes and their mounts.
+fn compose_launch_bundle(
+    cfg: &Config,
+    db: Option<&Db>,
+    _loc: &GitLoc,
+    worktree: &str,
+    repo_root: &Path,
+    choice: &str,
+) -> bundle::ResolvedEnv {
+    db.map(|db| {
+        let slug = repo_slug(db, repo_root);
+        // At launch (off the event loop) so secret resolvers may run.
+        bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
+    })
+    .unwrap_or_default()
 }
 
 fn apply_activation_sandbox(

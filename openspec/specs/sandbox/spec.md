@@ -2061,6 +2061,16 @@ connect or probe cause.
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
 
+#### Scenario: A remote placement never receives a host provider home path
+
+- **WHEN** an agent launches on a non-local placement (a Sprite, a provider
+  VM, an ssh host) and the active bundle or account selection names a
+  provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …)
+- **THEN** that host path and the mounts carved for it are not exported into
+  the target; native provider exec uses the selected remote account path when
+  one exists, otherwise the agent uses the target's default home, where an
+  uploaded login lands
+
 #### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
 
 - **WHEN** a host-backed sandbox uses the host-parity shell strategy with
