@@ -1,10 +1,10 @@
 //! Bounded, local-only access to Atuin's public search CLI.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
-use std::{io::Read, thread};
 use thegn_svc::lsp::CancelToken;
 
 pub(crate) const LIMIT: usize = 50;
@@ -204,7 +204,8 @@ fn output_with_deadline(
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (reader_tx, reader_rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
+    let reader = thegn_core::thread_name::spawn_named("thegn-atuin-out", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let mut output = Vec::new();
         let result = stdout
             .take(MAX_OUTPUT_BYTES + 1)
@@ -221,7 +222,8 @@ fn output_with_deadline(
         let _sent = reader_tx.send(result);
     });
     let (stderr_tx, stderr_rx) = mpsc::channel();
-    let stderr_reader = thread::spawn(move || {
+    let stderr_reader = thegn_core::thread_name::spawn_named("thegn-atuin-err", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let stderr = stderr;
         let mut output = Vec::new();
         let result = stderr

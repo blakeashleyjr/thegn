@@ -207,8 +207,9 @@ class Ctx:
                 raise Refusal(
                     f"download of {name} failed after {elapsed}s ({size} received): {error}; "
                     "save the complete archive and checksum sidecar, then retry the same update "
-                    "target with `--from-file /path/to/"
-                    f"{name if name.endswith('.tar.gz') else asset_names(tag)[0]}`"
+                    # --from-file takes this tag's release archive, whichever
+                    # file (archive or sidecar) failed to download.
+                    f"target with `--from-file /path/to/{asset_names(tag)[0]}`"
                 ) from error
 
 

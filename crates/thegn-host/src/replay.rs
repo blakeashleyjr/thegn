@@ -1969,8 +1969,16 @@ mod tests {
         let store = ReplayStore::new(temp.path());
         let session = ReplayKey::new("session").unwrap();
         let pane = ReplayKey::new("pane").unwrap();
+        // Let the store create its private directory chain (a plain
+        // `create_dir_all` leaves group/other bits, which the store refuses).
+        let mut recording = Recording::from_config(&cfg(), 24, 80);
+        let epoch = recording.epoch();
+        recording.push_bytes(b"x", epoch);
+        let snapshot = ReplaySnapshot::capture(&recording, SystemTime::now()).unwrap();
+        store
+            .save(&session, &ReplayKey::new("other").unwrap(), &snapshot)
+            .unwrap();
         let session_dir = temp.path().join("thegn/replay/session");
-        std::fs::create_dir_all(&session_dir).unwrap();
         // This is deliberately not JSON. A generic decode error would prove
         // parsing ran; the derived 128-byte-budget read cap rejects it first.
         std::fs::write(session_dir.join("pane.tgr"), vec![b'{'; 4_096]).unwrap();

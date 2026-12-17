@@ -1918,8 +1918,10 @@ impl SpritesProvider {
 
     /// The typed `thegn fleet` inventory (the same paged, bounded listing).
     pub async fn sandbox_inventory(&self) -> Result<InventoryReport> {
-        let (inventory, _, auth_error) = self.list_infos_detail().await;
-        if let Some(error) = auth_error {
+        let (inventory, _, typed_error) = self.list_infos_detail().await;
+        if let Some(error) =
+            typed_error.filter(|error| error.downcast_ref::<ProviderAuthExpired>().is_some())
+        {
             return Err(error);
         }
         InventoryReport::from_inventory(inventory)
@@ -1983,10 +1985,13 @@ impl SpritesProvider {
                 let page = match page {
                     Ok(page) => page,
                     Err(error) => {
-                        let is_auth_error = error.downcast_ref::<ProviderAuthExpired>().is_some();
+                        // Typed errors a caller acts on ride along: expired
+                        // auth, and a Sprites 2 rate limit with its Retry-After.
+                        let keep = error.downcast_ref::<ProviderAuthExpired>().is_some()
+                            || error.downcast_ref::<SpritesRateLimitError>().is_some();
                         let message = format!("{error:#}");
-                        let auth_error = if is_auth_error { Some(error) } else { None };
-                        return (Inventory::Unknown(message), None, auth_error);
+                        let typed_error = if keep { Some(error) } else { None };
+                        return (Inventory::Unknown(message), None, typed_error);
                     }
                 };
                 if names.len().saturating_add(page.rows.len()) > crate::vps::MAX_INVENTORY_ROWS {
@@ -8509,7 +8514,10 @@ mod tests {
 
         let requests = server.await.unwrap();
         assert_eq!(
-            requests,
+            requests
+                .iter()
+                .map(|request| request.lines().next().unwrap_or_default())
+                .collect::<Vec<_>>(),
             vec![
                 "DELETE /sprites/sprite HTTP/1.1",
                 "GET /sprites/sprite HTTP/1.1",
@@ -10754,6 +10762,10 @@ mod tests {
                     sprites_v2_exec_response("4 /tmp/data\n", 0),
                 ),
                 ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("4 /tmp/data\n", 0),
+                ),
             ],
             None,
         )
@@ -10764,10 +10776,11 @@ mod tests {
             .expect("binary file read over exec");
         assert_eq!(bytes, [0x00, 0xff, 0x41, 0x0a]);
         let requests = server.await.unwrap();
-        assert_eq!(requests.len(), 2);
+        // Size probe, one chunk, then the final size check.
+        assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|request| {
-            request.starts_with("POST /v1/sprites/sprite/exec HTTP/1.1\r\n")
-                && request.contains("Sprites-Api-Version: 2026-12-01\r\n")
+            request.starts_with("POST /sprites/sprite/exec HTTP/1.1\r\n")
+                && request.contains("sprites-api-version: 2026-12-01\r\n")
         }));
         let probe: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
         let fetch: serde_json::Value = serde_json::from_str(request_body(&requests[1])).unwrap();
@@ -10781,11 +10794,12 @@ mod tests {
                 .contains("exec /usr/bin/wc -c --")
         );
         assert_eq!(fetch["argv"][0], "/bin/bash");
+        // `sh_quote` leaves a plain path bare.
         assert!(
             fetch["argv"][4]
                 .as_str()
                 .unwrap()
-                .contains("dd if='/tmp/data'")
+                .contains("dd if=/tmp/data ")
         );
     }
 
@@ -10812,7 +10826,7 @@ mod tests {
         );
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("Sprites-Api-Version: 2026-12-01\r\n"));
+        assert!(requests[0].contains("sprites-api-version: 2026-12-01\r\n"));
     }
 
     #[tokio::test]
@@ -10964,8 +10978,8 @@ mod tests {
         );
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].starts_with("POST /v1/sprites/sprite/exec HTTP/1.1\r\n"));
-        assert!(requests[0].contains("Sprites-Api-Version: 2026-12-01\r\n"));
+        assert!(requests[0].starts_with("POST /sprites/sprite/exec HTTP/1.1\r\n"));
+        assert!(requests[0].contains("sprites-api-version: 2026-12-01\r\n"));
         let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
         assert_eq!(body["argv"][0], "/bin/bash");
         assert!(
@@ -11039,7 +11053,7 @@ mod tests {
     async fn sprites_v2_listing_accepts_output_over_the_generic_exec_cap() {
         let mut raw = Vec::new();
         for index in 0..4_500 {
-            raw.extend_from_slice(b"f\0 0\0");
+            raw.extend_from_slice(b"f\00\0");
             raw.resize(raw.len() + 190, b'x');
             raw.extend_from_slice(index.to_string().as_bytes());
             raw.push(0);

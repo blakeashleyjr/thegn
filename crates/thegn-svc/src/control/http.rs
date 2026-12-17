@@ -684,6 +684,21 @@ async fn authed_with(
         audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(e.into_response());
     }
+    // THE-111: the semantic session model carries pane content, so it needs a
+    // real read (or write/admin) grant; the read that git and exec scopes
+    // imply for their own routes does not extend to it.
+    if matches!(verb, Verb::SessionModel | Verb::SubscribeLayout)
+        && ![Scope::Read, Scope::Write, Scope::Admin]
+            .into_iter()
+            .any(|scope| ctx.scopes.contains(scope))
+    {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            "the session model needs read scope",
+        ));
+    }
     if ctx.device.is_some() {
         audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(error_json(

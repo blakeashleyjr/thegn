@@ -103,6 +103,10 @@ class PrePushGuardTest(unittest.TestCase):
         hooks.mkdir(exist_ok=True)
         (self.work / "nix").mkdir()
         shutil.copy2(GUARD, self.work / "nix/pre-push-merge-base-guard.py")
+        # Keep the guard untracked so `add -A` never commits it to one
+        # branch and a later checkout of another branch removes it.
+        with (self.work / ".git/info/exclude").open("a") as exclude:
+            exclude.write("/nix/\n")
         hook = hooks / "pre-push"
         hook.write_text(
             "#!/bin/sh\n"
@@ -189,7 +193,13 @@ class PrePushGuardTest(unittest.TestCase):
         git("tag", "orphan-tag", orphan_sha, cwd=self.work, env=self.env)
         run("git", "push", "origin", "orphan-tag", cwd=self.work, env=self.env)
         git("checkout", "-b", "good", "main", cwd=self.work, env=self.env)
-        run("git", "push", "origin", "good", cwd=self.work, env=self.env)
+        # Without origin/main even a related branch cannot be verified, so
+        # it needs the override too; deleting it afterwards stays exempt.
+        refused = run("git", "push", "origin", "good", cwd=self.work, env=self.env, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(self.push_remote_ref_exists("refs/heads/good"))
+        override = dict(self.env, THEGN_ALLOW_UNRELATED_PUSH="1")
+        run("git", "push", "origin", "good", cwd=self.work, env=override)
         run("git", "push", "origin", ":refs/heads/good", cwd=self.work, env=self.env)
         result = run("git", "push", "origin", "old", cwd=self.work, env=self.env, check=False)
         self.assertNotEqual(result.returncode, 0)

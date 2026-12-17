@@ -1947,6 +1947,9 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "--target-ref", ("refs/heads/master" if companion == "aur" else "refs/heads/main"),
                 "--candidate-bundle", str(companion_bundle),
             ]
+            # THE-423-S2-S1: an intent binds the approved metadata digests.
+            for blob in (("PKGBUILD", ".SRCINFO") if companion == "aur" else ("Formula/thegn.rb",)):
+                companion_args += ["--approved-blob", f"{blob}={'f' * 64}"]
             subprocess.run(companion_args, check=True, capture_output=True, text=True)
             (publish_root / "metadata" / "thegn-v1.2.3-homebrew.rb").write_text(
                 content, encoding="utf-8"
@@ -1956,6 +1959,20 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             (runner_temp / "aur-metadata" / ".SRCINFO").write_text(
                 f"pkgname = thegn-bin\ncontent = {content}", encoding="utf-8"
+            )
+            # The AUR publish job reads its approved digests from this sidecar.
+            subprocess.run(
+                [
+                    "python3", str(ROOT / "packaging/release.py"), "write-aur-metadata-digests",
+                    "--files-dir", str(runner_temp / "aur-metadata"),
+                    "--output", str(runner_temp / "aur-metadata" / "metadata-digests.json"),
+                    "--tag", "v1.2.3", "--repository", "fixture/thegn",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--source-sha", manifest["commit"],
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             output = root / "github-output"
             output.parent.mkdir(parents=True, exist_ok=True)

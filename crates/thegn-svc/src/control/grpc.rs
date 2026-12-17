@@ -1812,7 +1812,10 @@ mod tests {
 
     #[test]
     fn grpc_response_encoding_status_is_safe() {
-        let cause = serde_json::to_string(&f64::NAN).unwrap_err();
+        // serde_json writes a non-finite float as `null`; a non-string map key
+        // is a real encoding failure.
+        let cause =
+            serde_json::to_string(&std::collections::BTreeMap::from([((1, 2), 3)])).unwrap_err();
         let status = response_encoding_error(cause);
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(

@@ -2332,6 +2332,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-b\n");
 
         std::fs::remove_file(&marker).unwrap();
+        let target_mode_before = std::fs::metadata("/etc/passwd").map(|m| m.permissions());
         let substituted = run_marker_script(&marker_publish_script_with_interrupt(
             home_path,
             "generation-c",
@@ -2346,10 +2347,12 @@ mod tests {
         );
         #[cfg(unix)]
         {
+            // The planted link is left in place and never followed: its
+            // target keeps the mode it had before publication ran.
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
-                0o600
+                target_mode_before.unwrap().mode() & 0o777
             );
         }
 

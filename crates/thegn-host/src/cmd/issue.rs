@@ -132,26 +132,10 @@ pub(crate) fn issue_handoff_dir_at(
     state_home: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
     let issue = normalize_handoff_issue(issue)?;
-    let root = std::fs::canonicalize(root)?;
-    #[cfg(unix)]
-    let root_bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        root.as_os_str().as_bytes().to_vec()
-    };
-    #[cfg(windows)]
-    let root = {
-        let canonical = root.to_string_lossy();
-        if let Some(ordinary) = canonical.strip_prefix(r"\\?\UNC\") {
-            std::path::PathBuf::from(format!(r"\\{ordinary}"))
-        } else if let Some(ordinary) = canonical.strip_prefix(r"\\?\") {
-            std::path::PathBuf::from(ordinary)
-        } else {
-            root.clone()
-        }
-    };
-    #[cfg(not(unix))]
-    let root_bytes = root.to_string_lossy().into_owned().into_bytes();
-    let worktree_id = thegn_core::util::hex_lower(sha2::Sha256::digest(root_bytes));
+    let root = crate::platform::without_verbatim_prefix(std::fs::canonicalize(root)?);
+    let worktree_id = thegn_core::util::hex_lower(sha2::Sha256::digest(
+        crate::platform::os_str_hash_bytes(root.as_os_str()),
+    ));
 
     Ok(state_home
         .join("thegn/worktrees")

@@ -2537,7 +2537,8 @@ mod tests {
 
     #[test]
     fn history_prefix_reset_clears_both_characters() {
-        let mut session = PaletteSession::new(Vec::new());
+        // `h:` is a main-palette prefix; a scoped palette keeps it as text.
+        let mut session = PaletteSession::new_main(Vec::new());
         session.push_char('h');
         let (mode, query) = session.push_char(':');
         assert_eq!(mode, PaletteMode::History);

@@ -476,7 +476,7 @@ pub(crate) fn drive_queue(
                 if let thegn_core::remote::GitLoc::Local(worktree) = location {
                     let key = worktree.to_string_lossy().into_owned();
                     #[cfg(test)]
-                    typed_read_tests::run_drain_land_test_hook();
+                    typed_read_tests::run_drain_fold_test_hook();
                     let candidate = db.merge_candidate(&key)?;
                     let recorded_identity = db.merge_enqueue_identity(&key)?;
                     if let Some(recorded) = recorded_identity.as_ref() {
@@ -484,6 +484,13 @@ pub(crate) fn drive_queue(
                         {
                             return Err(anyhow::Error::new(CandidateDrift { reason }));
                         }
+                    } else if candidate.is_some() {
+                        // A pinned candidate without an identity was written by
+                        // a thegn that predates identity capture (docs/help/merge-queue.md).
+                        return Err(anyhow::Error::new(CandidateDrift {
+                            reason: "queued before its worktree identity was recorded (enqueued by an older thegn)"
+                                .into(),
+                        }));
                     } else {
                         return Err(anyhow::Error::new(CandidateDrift {
                             reason: "queued worktree identity unavailable; re-enqueue to capture the checkout"
@@ -557,6 +564,8 @@ pub(crate) fn drive_queue(
                             .into(),
                     }));
                 }
+                #[cfg(test)]
+                typed_read_tests::run_drain_land_test_hook();
                 land_verified(cfg, repo_root, branch, location, verified_tip.as_deref())
             },
             floor: |worktree: &str| {
@@ -845,7 +854,7 @@ fn verify_fixer_result(
     branch: &str,
     recorded: &MergeEnqueueIdentity,
     expected_oid: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     recorded_identity_drift(recorded, Path::new(worktree), repo_root)?;
     verify_fixer_checkout(repo_root, worktree, branch, None)?;
     let head = classify_oid(local_git_text(Path::new(worktree), &["rev-parse", "HEAD"]))?
@@ -861,10 +870,13 @@ fn verify_fixer_result(
             "worktree HEAD {head} differs from branch tip {tip}"
         ));
     }
+    // A fixer that left the claimed tip in place produced no result to adopt:
+    // the pin stays, and the next attempt (or the bounded retry budget)
+    // decides the row.
     if tip == expected_oid {
-        return Err("fixer did not advance the claimed branch tip".into());
+        return Ok(None);
     }
-    Ok(tip)
+    Ok(Some(tip))
 }
 
 /// Private injection points exercise the actual loop without launching Git or
@@ -1749,7 +1761,12 @@ fn drive_queue_with(
                             sandbox,
                             &|| claim.borrow().as_ref().is_none_or(|claim| !claim.lost()),
                         );
-                        if matches!(&verdict, crate::agent_run::AgentRunVerdict::Interrupted(_)) {
+                        // A fixer stopped by a drain cancel is not a drift: it
+                        // falls through to the cancel hold below, which returns
+                        // the row to the queue.
+                        if matches!(&verdict, crate::agent_run::AgentRunVerdict::Interrupted(_))
+                            && !crate::fold_cancel::requested()
+                        {
                             let detail = thegn_core::merge_identity_drift::worktree_drift_detail(
                                 "fixer did not settle or its result changed after exit; re-enqueue to adopt the branch tip",
                             );
@@ -1791,7 +1808,9 @@ fn drive_queue_with(
                                 Err(reason) => {
                                     let detail =
                                         thegn_core::merge_identity_drift::worktree_drift_detail(
-                                            &format!("fixer result rejected: {reason}"),
+                                            &format!(
+                                                "fixer result rejected: {reason}; re-enqueue to adopt the branch tip"
+                                            ),
                                         );
                                     let fields =
                                         set(db, MqStatus::AgentBlocked, None, Some(&detail));
@@ -1807,9 +1826,13 @@ fn drive_queue_with(
                                     break 'attempt;
                                 }
                             };
-                            let recorded = claim.borrow().as_ref().map(|row_claim| {
-                                row_claim.record_candidate(db, candidate, &result_oid)
-                            });
+                            // No result (the tip did not move): nothing to record.
+                            let recorded = match result_oid.as_ref() {
+                                None => Some(Ok(true)),
+                                Some(result_oid) => claim.borrow().as_ref().map(|row_claim| {
+                                    row_claim.record_candidate(db, candidate, result_oid)
+                                }),
+                            };
                             match recorded {
                                 Some(Ok(true)) => {}
                                 Some(Ok(false)) | Some(Err(_))
@@ -3154,7 +3177,7 @@ mod tests {
         }
 
         #[test]
-        fn missing_queued_branch_is_a_gate_error_not_a_branch_failure() {
+        fn missing_queued_branch_is_held_not_a_branch_failure() {
             let (_fixture, root, feat_wt) = conflicting_repo("missing-branch");
             let db = Db::open_memory().unwrap();
             let queued = item(&db, &feat_wt);
@@ -3169,13 +3192,16 @@ mod tests {
                 |_| {},
             );
 
-            assert_eq!(outcome.gate_error, ["feat"]);
-            assert_eq!(outcome.gate_verdicts.len(), 1);
-            assert_eq!(outcome.gate_verdicts[0].branch, "feat");
-            assert_eq!(outcome.gate_verdicts[0].verdict, "error");
-            assert!(!outcome.gate_verdicts[0].class.is_empty());
+            // Every row now carries its candidate pin (THE-230-S2), so a
+            // deleted branch is a candidate drift: held before any fold or
+            // gate, never a branch failure and never an attempt.
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            assert!(outcome.gate_verdicts.is_empty());
             assert!(outcome.needs_human.is_empty());
-            assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 0);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.agent_attempts, 0);
+            let detail = row.error_detail.unwrap();
+            assert!(detail.contains("branch deleted since enqueue"), "{detail}");
         }
 
         /// A cleanly foldable linked branch, used to reach commit signing
@@ -3742,7 +3768,8 @@ mod tests {
                         "--force",
                         "-q",
                         worktree_for_hook.to_str().unwrap(),
-                        "refs/heads/feat",
+                        // A branch name checks the branch out; a full ref would detach.
+                        "feat",
                     ],
                 );
             });
@@ -4259,7 +4286,7 @@ mod tests {
                 let sentinel = feat_wt.join("checkout-sentinel");
                 std::fs::write(&sentinel, "untouched\n").unwrap();
                 let worktree = feat_wt.clone();
-                super::typed_read_tests::set_drain_land_test_hook(move || {
+                super::typed_read_tests::set_drain_fold_test_hook(move || {
                     if detached {
                         git(&worktree, &["checkout", "-q", "--detach"]);
                     } else {
@@ -4359,7 +4386,8 @@ mod tests {
                         "--force",
                         "-q",
                         worktree.to_str().unwrap(),
-                        "refs/heads/feat",
+                        // A branch name checks the branch out; a full ref would detach.
+                        "feat",
                     ],
                 );
             });
@@ -5010,6 +5038,7 @@ mod typed_read_tests {
 
     thread_local! {
         static DRAIN_LAND_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static DRAIN_FOLD_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static FIXER_DISPATCH_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static FIXER_EXIT_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     }
@@ -5042,6 +5071,19 @@ mod typed_read_tests {
 
     pub(super) fn run_drain_land_test_hook() {
         let hook = DRAIN_LAND_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Runs before the drain verifies the queued checkout for a fold (the
+    /// land hook runs after that verification, just before landing).
+    pub(super) fn set_drain_fold_test_hook(hook: impl FnOnce() + 'static) {
+        DRAIN_FOLD_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_drain_fold_test_hook() {
+        let hook = DRAIN_FOLD_TEST_HOOK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }

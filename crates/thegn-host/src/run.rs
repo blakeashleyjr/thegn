@@ -6999,9 +6999,10 @@ fn test_task_for_run(
                     (!suites.is_empty()).then_some((suites, name))
                 }
             }
+            // Explorer groups carry a `group:` id prefix over the suite path.
             TestRun::Package | TestRun::File => tests
                 .selected_group()
-                .and_then(|group| suite_for(&group.id))
+                .and_then(|group| suite_for(group.id.strip_prefix("group:").unwrap_or(&group.id)))
                 .map(|suite| (vec![suite], None)),
             TestRun::All => None,
         };
@@ -7193,7 +7194,7 @@ mod dart_test_selector_tests {
         let selected = test_task_for_run(&tests, TestRun::Selected, task());
         assert_eq!(
             selected.command,
-            "dart test --reporter json --plain-name works test/a_test.dart"
+            "dart test --reporter json --plain-name 'works' 'test/a_test.dart'"
         );
         assert!(!selected.command.contains("test/a_test.dart::works"));
     }
@@ -7233,7 +7234,7 @@ mod dart_test_selector_tests {
         assert!(
             single
                 .command
-                .contains("--plain-name works test/a_test.dart")
+                .contains("--plain-name 'works' 'test/a_test.dart'")
         );
         assert!(!single.command.contains("::works"));
 
@@ -7265,7 +7266,7 @@ mod dart_test_selector_tests {
 
         for kind in [TestRun::Package, TestRun::File] {
             let command = test_task_for_run(&tests, kind, task()).command;
-            assert!(command.ends_with(" test/a_test.dart"));
+            assert!(command.ends_with(" 'test/a_test.dart'"));
             assert!(!command.contains("::"));
         }
     }

@@ -10005,7 +10005,7 @@ mod tests {
         assert_eq!(report["sprites"]["sprites_api_reachability"], "reachable");
         assert_eq!(
             observed.lock().unwrap().as_deref(),
-            Some("Sprites-Api-Version: 2026-12-01")
+            Some("sprites-api-version: 2026-12-01")
         );
         assert!(!report.to_string().contains("secret-test-token"));
     }

@@ -777,13 +777,9 @@ impl DevcontainerProvider for CliProvider {
             );
         }
         let executable = self.executable()?.to_path_buf();
-        let mut version_command = Command::new(&executable);
-        version_command.arg("--version");
-        let version = probe_command(&executable, version_command, PROBE_TIMEOUT);
-        anyhow::ensure!(
-            version.ready() && version.version.as_deref() == Some(SUPPORTED_CLI_VERSION),
-            "unsupported `{CLI_NAME}` version; expected {SUPPORTED_CLI_VERSION}"
-        );
+        // Local config checks first, so a stale or swapped config is named as
+        // such whatever CLI is installed; the CLI pin still precedes every
+        // provider command (preflight and `up`).
         ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
@@ -792,6 +788,13 @@ impl DevcontainerProvider for CliProvider {
         cli_path_string(&executable)?;
         cli_path_string(workspace_folder)?;
         cli_path_string(&provider_config_path)?;
+        let mut version_command = Command::new(&executable);
+        version_command.arg("--version");
+        let version = probe_command(&executable, version_command, PROBE_TIMEOUT);
+        anyhow::ensure!(
+            version.ready() && version.version.as_deref() == Some(SUPPORTED_CLI_VERSION),
+            "unsupported `{CLI_NAME}` version; expected {SUPPORTED_CLI_VERSION}"
+        );
         let allowlisted_env = env.to_vec();
         let provider_env = provider_env(env);
         preflight_merged_configuration(
@@ -1640,17 +1643,26 @@ mod tests {
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
         let config_identity = identity(&ws, &config_path);
+        // A pinned fake CLI: preparation probes `--version` and runs the
+        // merged-configuration preflight before building the `up` command.
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("devcontainer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"approved\"},\"mergedConfiguration\":{\"image\":\"approved\"}}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let prepared =
-            CliProvider::with_executable("/bin/devcontainer").prepare_start(ProviderStartInput {
-                endpoint: &endpoint(),
-                workspace_folder: &ws,
-                config_path: &config_path,
-                config_identity: &config_identity,
-                config_digest: &digest,
-                config_content: content,
-                env: &[],
-            });
+        let prepared = CliProvider::with_executable(&script).prepare_start(ProviderStartInput {
+            endpoint: &endpoint(),
+            workspace_folder: &ws,
+            config_path: &config_path,
+            config_identity: &config_identity,
+            config_digest: &digest,
+            config_content: content,
+            env: &[],
+        });
         let prepared = prepared.expect("an unchanged in-workspace config prepares");
         let args: Vec<String> = prepared
             .command
@@ -1793,7 +1805,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
                  while [ $# -gt 1 ]; do [ \"$1\" = --config ] && cat \"$2\" > '{}'; shift; done\n",
                 config_path.display(),
                 report.display()
@@ -1899,7 +1911,10 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\n/usr/bin/env > '{}'\n", report.display()),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\n/usr/bin/env > '{}'\n",
+                report.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1952,7 +1967,7 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'provider broke\\n' >&2\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"repo\"},\"mergedConfiguration\":{\"image\":\"repo\"}}'; exit 0; fi\nprintf 'provider broke\\n' >&2\nexit 23\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();

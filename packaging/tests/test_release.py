@@ -2580,8 +2580,10 @@ class PublicationReconcileTests(unittest.TestCase):
 
         result = self.reconcile()
 
+        # Only the exact approved ref counts: it still holds the old tip, not
+        # the candidate pushed under the suffix-matching ref.
         self.assertEqual("pending", result["targets"]["homebrew"]["state"])
-        self.assertIsNone(result["targets"]["homebrew"]["observed_oid"])
+        self.assertEqual(self.old_oid, result["targets"]["homebrew"]["observed_oid"])
 
     def test_deleted_approved_ref_with_suffix_match_is_divergent(self) -> None:
         self.approve()

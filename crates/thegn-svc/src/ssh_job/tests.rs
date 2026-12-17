@@ -12,6 +12,14 @@ use tempfile::TempDir;
 use super::*;
 use crate::sprites::job::SnapshotSource;
 
+/// Shell prelude for fake `ssh` wrappers: `$all` is the argv plus the remote
+/// script decoded from `ssh_remote_command`'s base64 payload, so a wrapper can
+/// match on the script text it would otherwise only see encoded.
+const DECODE_ARGS: &str = r#"all="$*"
+payload=$(printf '%s\n' "$all" | sed -n 's/.*printf %s \([A-Za-z0-9+\/=]*\) | base64 -d.*/\1/p')
+if [ -n "$payload" ]; then all="$all $(printf '%s' "$payload" | base64 -d 2>/dev/null)"; fi
+"#;
+
 struct Rig {
     _dir: TempDir,
     /// The builder's `$HOME`.
@@ -101,7 +109,7 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in \\
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in \\
                  *'STARTED '*) found=0; for f in '{attempts}'/*.json; do [ -f \"$f\" ] && found=1; done; [ \"$found\" = 1 ] || exit 97;; \\
                  *'echo cleaned'*) found=0; for f in '{attempts}'/*.json; do grep -q '\"outcome\": \"exited:0\"' \"$f\" && found=1; done; [ \"$found\" = 1 ] || exit 98;; esac\n\\
                  exec '{real}' \"$@\"\n",
@@ -137,7 +145,7 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *'STATE '*) \\
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'STATE '*) \\
                  printf 'STATE exited\\nEXIT invalid\\n---\\n'; exit 0;; esac\n\\
                  exec '{real}' \"$@\"\n",
                 real = real.display(),
@@ -155,10 +163,10 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *'kill -TERM'*|*'STATE '*) matched=1 ;; esac\n\\
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'kill -TERM'*|*'STATE '*) matched=1 ;; esac\n\\
                  if [ \"$matched\" != 1 ]; then exec '{real}' \"$@\"; fi\n\\
                  output=$('{real}' \"$@\"); code=$?\n\\
-                 case \"$*\" in *'kill -TERM'*) exit 255;; *'STATE '*) exit 255;; esac\n\\
+                 case \"$all\" in *'kill -TERM'*) exit 255;; *'STATE '*) exit 255;; esac\n\\
                  printf '%s\\n' \"$output\"; exit \"$code\"\n",
                 real = real.display(),
             ),
@@ -171,7 +179,7 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *'STARTED '*) \\
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'STARTED '*) \\
                  for attempt in '{attempts}'/*.json; do [ -f \"$attempt\" ] || continue; \\
                  mv \"$attempt\" \"$attempt.saved\" || exit 91; mkdir \"$attempt\" || exit 92; \\
                  printf 'launch-failed: injected\\n'; exit 125; done;; esac\n\\
@@ -195,7 +203,7 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *'{trigger}'*) matched=1 ;; esac\n\
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'{trigger}'*) matched=1 ;; esac\n\
                  if [ \"$matched\" != 1 ]; then exec '{real}' \"$@\"; fi\n\
                  output=$('{real}' \"$@\")\ncode=$?\n\
                  if [ \"$matched\" = 1 ] && [ -e '{marker_path}' ]; then {remove}exit 255; fi\n\
@@ -545,6 +553,9 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
     git(&["init", "-q"]);
     git(&["config", "core.hooksPath", "/dev/null"]);
     git(&["config", "commit.gpgsign", "false"]);
+    // The claimed commit's bytes, distinct from the moved branch and the
+    // dirty work tree below.
+    std::fs::write(rig.work.join("src/main.rs"), "committed bytes\n").unwrap();
     git(&["add", "Cargo.toml", "src/main.rs"]);
     git(&[
         "-c",
@@ -674,7 +685,7 @@ fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
     let rig = Rig::new("#!/bin/sh\nsleep 5\nexit 0\n");
     let ssh_text = std::fs::read_to_string(&rig.ssh).unwrap();
     let dropped = format!(
-        "cd '{}' || exit 1\nHOME='{}' sh -c \"$*\"\nstatus=$?\ncase \"$*\" in *'echo \"STARTED'*) exit 255 ;; esac\nexit \"$status\"",
+        "cd '{}' || exit 1\nHOME='{}' sh -c \"$*\"\nstatus=$?\n{DECODE_ARGS}case \"$all\" in *'echo \"STARTED'*) exit 255 ;; esac\nexit \"$status\"",
         rig.home.display(),
         rig.home.display()
     );
@@ -707,12 +718,15 @@ fn a_failed_stop_keeps_the_queue_slot_while_the_recipe_runs() {
     if cfg!(windows) {
         return;
     }
-    let rig = Rig::new("#!/bin/sh\nsleep 2\nexit 0\n");
+    // Outlive the retried, failing stop so the recipe is still running.
+    let rig = Rig::new("#!/bin/sh\nsleep 10\nexit 0\n");
     let ssh_text = std::fs::read_to_string(&rig.ssh).unwrap();
     let insert_at = "while [ $# -gt 0 ]; do";
     let guarded = ssh_text.replace(
         insert_at,
-        "case \"$*\" in *'kill -TERM'*) exit 255 ;; esac\nwhile [ $# -gt 0 ]; do",
+        &format!(
+            "{DECODE_ARGS}case \"$all\" in *'kill -TERM'*) exit 255 ;; esac\nwhile [ $# -gt 0 ]; do"
+        ),
     );
     write_exec(&rig.ssh, &guarded);
     let result = submit(
@@ -722,7 +736,9 @@ fn a_failed_stop_keeps_the_queue_slot_while_the_recipe_runs() {
         &SelectedCancel::new(),
     )
     .unwrap();
-    assert_eq!(result.completion, SelectedCompletion::TimedOut);
+    // An unconfirmed deadline stop is not a proven timeout (THE-2762): the
+    // attempt stays indeterminate for recovery and keeps its builder slot.
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
     assert_eq!(
         std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
         1,

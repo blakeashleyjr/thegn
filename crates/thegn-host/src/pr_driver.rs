@@ -1424,10 +1424,12 @@ fn reattest_hold(
     let (status, needs_human) = match refusal {
         ReattestRefusal::HeadMoved => (PrqStatus::Watching, false),
         ReattestRefusal::LeaseLive { .. } => (PrqStatus::AgentRunning, false),
-        ReattestRefusal::Held { status, .. } => (
-            PrqStatus::parse(status).unwrap_or(PrqStatus::NeedsHuman),
-            false,
-        ),
+        // The settler's status is reported as-is: a `needs_human` hold is
+        // counted as needing a human, like `report_current_hold` does.
+        ReattestRefusal::Held { status, .. } => {
+            let held = PrqStatus::parse(status).unwrap_or(PrqStatus::NeedsHuman);
+            (held, held == PrqStatus::NeedsHuman)
+        }
         ReattestRefusal::Other(_) => (PrqStatus::NeedsHuman, true),
     };
     // A live lease is the running agent's row and a settled row is whoever

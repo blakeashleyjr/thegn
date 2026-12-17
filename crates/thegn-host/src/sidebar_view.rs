@@ -5750,9 +5750,11 @@ mod tests {
         use thegn_core::attention::{AttentionReason, AttentionScore, AttentionTier};
 
         for with_detail in [false, true] {
+            // Unread: the default `ready` emphasis drops a request the user
+            // has already read, so the reason only shows for a waiting agent.
             let row = SidebarRow {
                 folder_gone: false,
-                activity: ActivityState::Read,
+                activity: ActivityState::Waiting,
                 has_agent: true,
                 branch: with_detail.then(|| "topic".to_string()),
                 branch_meta: with_detail.then_some(thegn_svc::git::BranchMeta {

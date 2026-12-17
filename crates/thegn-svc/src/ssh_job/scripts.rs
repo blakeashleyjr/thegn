@@ -272,7 +272,9 @@ if [ -n "$group" ]; then
 fi
 group=$(members) || exit 4
 [ -z "$group" ] || exit 3
-if [ -e "$run/running" ] && [ ! -s "$run/exit" ]; then exit 3; fi
+# A TERM/KILL ends the leader before it can clear its own `running` marker,
+# so the marker cannot prove liveness; the leader process itself can.
+if [ -e "$run/running" ] && [ ! -s "$run/exit" ] && kill -0 "$pid" 2>/dev/null; then exit 3; fi
 rm -f "$base/queue/$2" "$run/running"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
 : >"$run/cancelled"

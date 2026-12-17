@@ -533,9 +533,13 @@ pub(crate) fn atuin_data_dir(
     home: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = env("ATUIN_DATA_DIR") {
-        let path = PathBuf::from(raw);
-        return path.is_absolute().then_some(path);
+    // A relative override is ignored, like a relative ATUIN_HOME below: it
+    // would resolve against whatever directory the launch happens to use.
+    if let Some(path) = env("ATUIN_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
     }
     if let Some(path) = atuin_config_data_dir(home, env) {
         return Some(path);
@@ -1918,12 +1922,19 @@ pub(crate) fn sealed_mount_covers_deny_for(
 }
 
 fn verified_private_atuin_mount(m: &Mount, home: &Path, worktree: &Path) -> bool {
-    let expected = crate::util::xdg_state_home()
-        .join("thegn/atuin")
-        .join(crate::util::short_hash(
-            worktree.to_string_lossy().as_ref(),
-            12,
-        ));
+    verified_private_atuin_mount_at(&crate::util::xdg_state_home(), m, home, worktree)
+}
+
+fn verified_private_atuin_mount_at(
+    state_home: &Path,
+    m: &Mount,
+    home: &Path,
+    worktree: &Path,
+) -> bool {
+    let expected = state_home.join("thegn/atuin").join(crate::util::short_hash(
+        worktree.to_string_lossy().as_ref(),
+        12,
+    ));
     let source = Path::new(&m.host);
     !m.ro
         && !m.cache
@@ -2525,6 +2536,9 @@ mod tests {
         let home = base.join("home");
         let state = base.join("state");
         let data = base.join("data");
+        // The Atuin carve-out checks its source against the canonical home,
+        // so the home must exist, as a real one does.
+        std::fs::create_dir_all(&home).unwrap();
         for path in [
             state.join("bash"),
             state.join("zsh"),
@@ -2771,8 +2785,11 @@ mod tests {
             std::fs::read_to_string(Path::new(&mount.host).join("config.toml")).unwrap(),
             "auto_sync = false\nupdate_check = false\n"
         );
-        assert!(verified_private_atuin_mount(&mount, &home, &worktree));
-        assert!(!verified_private_atuin_mount(
+        assert!(verified_private_atuin_mount_at(
+            &state, &mount, &home, &worktree
+        ));
+        assert!(!verified_private_atuin_mount_at(
+            &state,
             &mount,
             &home,
             &base.join("repo/other")

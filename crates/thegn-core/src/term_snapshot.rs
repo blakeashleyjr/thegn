@@ -339,11 +339,13 @@ mod tests {
 
     #[test]
     fn omitted_input_modes_decode_to_legacy_defaults() {
+        // Each piece ends before its closing `"#`, so a key's opening quote
+        // starts the next piece.
         let fixture = concat!(
             r#"{"rows":1,"cols":1,"cursor":[0,0],"cursor_visible":true,"alt_screen":false,"#,
             r#""app_cursor":false,"bracketed_paste":false,"history_tail":"","cells":[{"#,
-            r#"text":"","fg":"Default","bg":"Default","bold":false,"italic":false,"#,
-            r#"underline":false,"inverse":false,"wide":false}],"seq":0}"#
+            r#""text":"","fg":"Default","bg":"Default","bold":false,"italic":false,"#,
+            r#""underline":false,"inverse":false,"wide":false}],"seq":0}"#
         );
         let snapshot: ScreenSnapshot = serde_json::from_str(fixture).unwrap();
         assert!(!snapshot.focus_reporting);

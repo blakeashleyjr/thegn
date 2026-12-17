@@ -3201,6 +3201,11 @@ def publication_reconcile(
                     "ls-remote", "origin", intent["target_ref"], cwd=repository
                 )
                 observed_oid = _listed_ref_oid(listed, intent["target_ref"])
+                if observed_oid is None and intent["old_oid"]:
+                    # The approved ref existed when the intent was recorded;
+                    # its deletion is a divergence, not a publication to wait for.
+                    states[target] = {"state": "divergent", "observed_oid": None}
+                    continue
                 if observed_oid is None or (
                     observed_oid == intent["old_oid"]
                     and observed_oid != intent["candidate_oid"]

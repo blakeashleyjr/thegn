@@ -1165,12 +1165,12 @@ fn resolved_entries(
     provider_id: &str,
 ) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let mut refused = HashSet::new();
+    // Every configured name, including one whose adopted home is refused.
+    let mut configured = HashSet::new();
     let home = util::home();
     let config_dir = util::thegn_config_dir();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
-        seen.insert(account.name.clone());
+        configured.insert(account.name.clone());
         let dir = match &account.dir {
             Some(d) => match adopted_dir(d, &home, &config_dir) {
                 Some(dir) => dir,
@@ -1179,7 +1179,6 @@ fn resolved_entries(
                         "account '{}' has an empty or non-absolute adopted credential home; refusing to use it",
                         account.name
                     ));
-                    refused.insert(account.name.clone());
                     continue;
                 }
             },
@@ -1193,23 +1192,14 @@ fn resolved_entries(
         }
     }
     for (name, dir, managed) in db.list_accounts(provider_id)? {
-        // A configured name whose adopted home was refused still shadows the
-        // stored row of the same name.
-        if refused.contains(&name) {
+        // Configuration is the authority for its names: a stored row with a
+        // configured name is shadowed, even when the configured home was
+        // refused. Conflicting declarations inside the configuration are
+        // what `conflicting_names` refuses (THE-509).
+        if configured.contains(&name) {
             continue;
         }
-        let dir = PathBuf::from(dir);
-        // A stored home that differs from the configured one for the same
-        // name is kept, so `conflicting_names` refuses the name (THE-509).
-        if seen.insert(name.clone())
-            || !entries
-                .iter()
-                .any(|(existing_name, existing_dir, existing_managed)| {
-                    existing_name == &name && existing_dir == &dir && *existing_managed == managed
-                })
-        {
-            entries.push((name, dir, managed));
-        }
+        entries.push((name, PathBuf::from(dir), managed));
     }
     Ok(entries)
 }

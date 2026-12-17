@@ -3442,14 +3442,11 @@ mod tests {
             Some(running_but_unattested),
             &spec
         ));
-        assert!(matches!(
-            runtime_attestation(
-                Some("old".into()),
-                Some(running_but_unattested.into()),
-                &ComposeGuard::default()
-            ),
-            RuntimeAttestation::Unverified(_)
-        ));
+        // `runtime_attestation` only attests IDs and liveness (a running,
+        // listed container is Clean there); the policy evidence that strict
+        // launches need is `runtime_policy_matches`, which this lacks.
+        let running: serde_json::Value = serde_json::from_str(running_but_unattested).unwrap();
+        assert!(runtime_policy_matches(&running[0], &spec, None).is_err());
     }
 
     #[test]

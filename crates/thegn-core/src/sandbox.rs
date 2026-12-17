@@ -1505,13 +1505,16 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
         "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \
          host or disabled networking, network filters, egress policy, oci_runtime, \
-         per-pane and aggregate CPU/memory/high-water/swap limits, capability additions, \
+         per-pane CPU/memory/high-water/swap limits, capability additions, \
          port mappings, GPU access, sandbox volumes, and VPN. \
          Remove the conflicting restriction or Compose config."
             .to_string()
     })
 }
 
+// Aggregate ceilings (`cpu_total`, `memory_total`, `memory_swap_total`) are
+// not listed: they live on thegn's shared host slice, which no OCI container
+// joins, Compose or not, and the automatic CPU ceiling is on by default.
 fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
     spec.read_only_root
         || spec.no_new_privileges
@@ -1529,11 +1532,8 @@ fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
         || spec.oci_runtime.is_some()
         || spec.limits.cpu.is_some()
         || spec.limits.memory.is_some()
-        || spec.limits.cpu_total.is_some()
-        || spec.limits.memory_total.is_some()
         || crate::sandbox_cpucap::resolve_memory_high(&spec.limits).is_some()
         || crate::sandbox_cpucap::resolve_memory_swap(&spec.limits).is_some()
-        || spec.limits.memory_swap_total.is_some()
         || !spec.ports.is_empty()
         || spec.gpu.is_some()
         || !spec.volumes.is_empty()

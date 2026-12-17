@@ -389,7 +389,13 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
         return Err("must not be empty or padded");
     }
     if !raw.contains("://") {
-        return Err("must use the https://host[:port] form");
+        return Err("is not a valid URL");
+    }
+    if !raw
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err("must use https");
     }
     let authority = raw
         .split_once("://")
@@ -403,7 +409,10 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
         .map(|(_, suffix)| suffix)
         .unwrap_or_default();
     let after_authority = suffix.strip_prefix(authority).unwrap_or_default();
-    if after_authority != "/" && after_authority.starts_with('/') {
+    // Only the path part counts here: `/?q` and `/#f` are a bare root path
+    // with a query or fragment, which the parsed checks below name.
+    let path = after_authority.split(['?', '#']).next().unwrap_or_default();
+    if !path.is_empty() && path != "/" {
         return Err("must not have a path");
     }
     let url = url::Url::parse(raw).map_err(|_| "is not a valid URL")?;

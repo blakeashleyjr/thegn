@@ -297,12 +297,6 @@ struct SshAttempt {
     outcome: Option<String>,
 }
 
-impl SshAttempt {
-    fn path(&self, dir: &std::path::Path) -> PathBuf {
-        dir.join(format!("{}.json", self.attempt_id))
-    }
-}
-
 impl SshSelectedRunner {
     /// Build the runner, refusing a spec whose host, jump host, project or
     /// capacity cannot be used.
@@ -526,7 +520,9 @@ impl SshSelectedRunner {
             }
         }
         let bytes = serde_json::to_vec_pretty(attempt)?;
-        thegn_core::fsperm::write_owner_only_atomic(&attempt.path(&self.attempt_dir), &bytes)?;
+        // Through the directory handle (THE-523), not a re-resolved path.
+        thegn_core::fsperm::open_private_dir(&self.attempt_dir)?
+            .write_owner_only_atomic(&format!("{}.json", attempt.attempt_id), &bytes)?;
         Ok(())
     }
 

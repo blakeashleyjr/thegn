@@ -1486,7 +1486,13 @@ mod tests {
         PtyProcessOwner::new(child, None)
     }
 
-    fn live_grouped_test_owner() -> (PtyProcessOwner, u32) {
+    /// The master is returned so the caller keeps it open: closing it hangs
+    /// up the PTY and SIGHUPs the shell before the test can signal it.
+    fn live_grouped_test_owner() -> (
+        PtyProcessOwner,
+        u32,
+        Box<dyn portable_pty::MasterPty + Send>,
+    ) {
         let pty = portable_pty::native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -1502,8 +1508,7 @@ mod tests {
         let pid = child.process_id().expect("test child pid");
         let group = crate::platform::pty_group(&*child);
         drop(pair.slave);
-        drop(pair.master);
-        (PtyProcessOwner::new(child, group), pid)
+        (PtyProcessOwner::new(child, group), pid, pair.master)
     }
 
     #[test]
@@ -1511,7 +1516,7 @@ mod tests {
         if !cfg!(target_os = "linux") {
             return;
         }
-        let (owner, pid) = live_grouped_test_owner();
+        let (owner, pid, _master) = live_grouped_test_owner();
         owner.set_suspended(pid, true).expect("suspend owned group");
         assert!(owner.0.lock().unwrap().suspended);
         owner
@@ -1541,7 +1546,7 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        let (owner, pid) = live_grouped_test_owner();
+        let (owner, pid, _master) = live_grouped_test_owner();
         assert_eq!(
             owner.set_suspended(pid.saturating_add(1), true),
             Err(PtyProcessRefusal::StaleIdentity)
@@ -1625,7 +1630,8 @@ mod tests {
         let pid = child.process_id().expect("test shell pid");
         let group = crate::platform::pty_group(&*child);
         drop(pair.slave);
-        drop(pair.master);
+        // Keep the master open: a hangup would end the shell first.
+        let _master = pair.master;
         let owner = PtyProcessOwner::new(child, group);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(
@@ -1640,7 +1646,7 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        let (owner, pid) = live_grouped_test_owner();
+        let (owner, pid, _master) = live_grouped_test_owner();
         owner.terminate_and_reap();
         assert_eq!(
             owner.set_suspended(pid, true),

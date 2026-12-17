@@ -2777,8 +2777,12 @@ fn reap_plan_limited(
         })
         .collect();
     let rows: Vec<_> = snapshots.iter().map(|(row, _, _)| row.clone()).collect();
+    // A spawning row's run identity is not settled yet: an exit stamp it
+    // carries belongs to an earlier run, so it gets no fence and is never
+    // auto-reaped (THE-242).
     let run_refs: HashMap<i64, thegn_core::issue::DispatchRunRef> = snapshots
         .iter()
+        .filter(|(row, _, _)| row.status != AgentDispatchStatus::Spawning)
         .map(|(_, run, _)| (run.id, run.clone()))
         .collect();
     let mut evidence = reap_row_evidence(db, &rows);

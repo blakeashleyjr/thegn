@@ -169,7 +169,8 @@ endpoint to the intent's exact target repository and full ref, then recover a
 missing ledger receipt through compare-and-swap only when the observed tip is
 the approved candidate and its metadata matches both the candidate bundle and
 the retained digests. A registry still at its approved old tip, including an
-approved absent ref, SHALL be reported as pending. A divergent tip, invalid
+approved absent ref, SHALL be reported as pending; an approved ref deleted
+since the intent was recorded SHALL be reported as divergent. A divergent tip, invalid
 candidate metadata, unreadable registry, or failed receipt write SHALL be
 reported as a distinct machine-readable per-target state, preserving the
 observed OID when one was read.

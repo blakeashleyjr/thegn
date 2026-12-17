@@ -40,11 +40,17 @@ fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
         ));
         return;
     }
+    // The profile directory (`target/debug`) holds the CLI. Cargo places the
+    // test executable in `deps/` or, with a separate build dir, deeper under
+    // `build/<pkg>/<hash>/out/`, so walk up instead of assuming a depth.
     let cli = std::env::current_exe()
         .ok()
         .and_then(|test_exe| {
-            let candidate = test_exe.parent()?.parent()?.join("thegn");
-            candidate.is_file().then_some(candidate)
+            test_exe
+                .ancestors()
+                .skip(1)
+                .map(|dir| dir.join("thegn"))
+                .find(|candidate| candidate.is_file())
         })
         .map(|path| path.to_string_lossy().into_owned())
         .or_else(|| thegn_core::util::which_path("thegn"))
@@ -54,25 +60,61 @@ fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
     let first = tempfile::tempdir().expect("first worktree");
     let second = tempfile::tempdir().expect("second worktree");
     let agent_home = tempfile::tempdir().expect("agent home");
-    assert!(
-        thegn_core::util::git_cmd(first.path())
-            .args(["init", "-q"])
-            .status()
-            .expect("initialize first worktree")
-            .success()
+    // Stage workers commit, so readiness holds a main checkout whose git
+    // object store stays read-only; both fixtures are linked worktrees of
+    // one repository, as pipeline lanes are.
+    let repo = tempfile::tempdir().expect("main checkout");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(
+            thegn_core::util::git_cmd(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status()
+                .expect("run git fixture command")
+                .success(),
+            "git {args:?}"
+        );
+    };
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Thegn Test",
+            "-c",
+            "user.email=thegn-test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
     );
-    assert!(
-        thegn_core::util::git_cmd(second.path())
-            .args(["init", "-q"])
-            .status()
-            .expect("initialize second worktree")
-            .success()
-    );
+    // Nested branch names: commit-only git refuses a top-level branch and
+    // keeps its object store read-only.
+    for (dir, branch) in [(first.path(), "lane/first"), (second.path(), "lane/second")] {
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                &dir.to_string_lossy(),
+            ],
+        );
+    }
     let state_home = state.state_home();
     let shared_db = state_home.join("thegn/thegn.db");
     std::fs::create_dir_all(shared_db.parent().expect("database parent"))
         .expect("database directory");
-    std::fs::write(&shared_db, "shared database").expect("database fixture");
+    // A real state database: the launch reads this worktree's isolation
+    // setting from it before the sandbox starts.
+    drop(thegn_core::db::Db::open_at(&shared_db).expect("database fixture"));
     let cli_destination = first.path().join(".thegn-test-cli");
     std::fs::copy(&cli, &cli_destination).expect("copy CLI into test worktree");
     let first_handoff =
@@ -124,6 +166,7 @@ fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
         },
     )
     .expect("resolve staged local bwrap launch");
+    let db_before = std::fs::read(&shared_db).expect("shared database");
     let output = std::process::Command::new(&launch.argv[0])
         .args(&launch.argv[1..])
         .envs(launch.env.clone())
@@ -148,8 +191,9 @@ fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
     assert!(!stdout.contains("DB_WRITABLE"));
     assert!(!other_handoff.join("must-not-exist").exists());
     assert_eq!(
-        std::fs::read_to_string(shared_db).expect("shared database"),
-        "shared database"
+        std::fs::read(&shared_db).expect("shared database"),
+        db_before,
+        "the sandboxed agent must not change the shared database"
     );
 }
 

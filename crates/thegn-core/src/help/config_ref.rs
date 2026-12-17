@@ -670,22 +670,40 @@ name = \"worker\"
         value: &Value,
         out: &mut BTreeSet<String>,
     ) {
+        schema_leaf_names_on_path(defs, value, out, &mut Vec::new());
+    }
+
+    /// `path` holds the definitions being walked, so a self-referential
+    /// config type (a definition reachable from itself) ends the walk
+    /// instead of recursing until the stack overflows.
+    fn schema_leaf_names_on_path<'a>(
+        defs: &'a serde_json::Map<String, Value>,
+        value: &'a Value,
+        out: &mut BTreeSet<String>,
+        path: &mut Vec<*const Value>,
+    ) {
         let value = resolve(defs, value);
+        let id: *const Value = value;
+        if path.contains(&id) {
+            return;
+        }
+        path.push(id);
         if let Some(properties) = value.get("properties").and_then(Value::as_object) {
             for (name, child) in properties {
                 if table_like(defs, child) {
-                    schema_leaf_names(defs, child, out);
+                    schema_leaf_names_on_path(defs, child, out, path);
                 } else {
                     out.insert(name.clone());
                 }
             }
         }
         if let Some(additional) = value.get("additionalProperties") {
-            schema_leaf_names(defs, additional, out);
+            schema_leaf_names_on_path(defs, additional, out, path);
         }
         if let Some(items) = value.get("items") {
-            schema_leaf_names(defs, items, out);
+            schema_leaf_names_on_path(defs, items, out, path);
         }
+        path.pop();
     }
 
     fn generated_key_names(source: &str) -> BTreeSet<String> {

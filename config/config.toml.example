@@ -1948,7 +1948,7 @@ command = "git diff"
 #                stage's own, or one swapped in via `harness`) holds the
 #                dispatch before a roster row exists. thegn does not
 #                interpret them — they are the harness's own vocabulary.
-#                Empty = the entry's list, if any.
+#                Empty means the entry's list, if any.
 #   validate     [[tasks]] entry NAMES (not shell commands) to run against this
 #                stage's lane once its worker exits — the compile/test/lint pass
 #                the worker could not run itself, because the pipeline sandbox

@@ -544,6 +544,12 @@ where
     let transfer_result = worker
         .join()
         .unwrap_or_else(|_| Err(ClassifiedErr::permanent("transfer: I/O worker panicked")));
+    // The child can exit before the loop sees the last bytes the worker sent;
+    // report them so progress ends at the bytes actually written.
+    let current = sent.load(Ordering::Relaxed);
+    if current != last_sent {
+        progress(current, Some(total));
+    }
     let err = stderr.finish_by(Instant::now() + Duration::from_secs(2));
     if timed_out {
         return Err(ClassifiedErr::transient(format!(
@@ -1411,7 +1417,7 @@ mod tests {
     #[test]
     fn transfer_supervisor_keeps_the_final_diagnostic_after_noisy_stderr() {
         let mut command = fake_command(
-            "i=0; while [ $i -lt 20000 ]; do printf x >&2; i=$((i + 1)); done; \
+            "i=0; while [ $i -lt 20000 ]; do printf 'x\\n' >&2; i=$((i + 1)); done; \
              printf 'Permission denied\\n' >&2; exit 255",
         );
         let result = supervise_transfer_command(

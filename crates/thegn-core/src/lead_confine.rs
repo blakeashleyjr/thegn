@@ -176,7 +176,6 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProjectRename
         | Verb::ProjectRemove
         | Verb::ProjectAssign
-        | Verb::ApplyLayout
         | Verb::DispatchesSetStatus
         | Verb::DispatchesReport
         | Verb::DispatchesNote
@@ -225,7 +224,9 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
-        Verb::LayoutWrite => Rule::Refuse(NO_LAYOUT_WRITE),
+        // THE-111: applying a layout rewrites the operator's panes, like
+        // layout.write, so the Lead is refused it.
+        Verb::LayoutWrite | Verb::ApplyLayout => Rule::Refuse(NO_LAYOUT_WRITE),
         Verb::OpenWorktree | Verb::OpenEditor => Rule::Refuse(NO_HOST_UI),
         Verb::GitStage | Verb::GitCommit | Verb::WorktreeCreate => Rule::Refuse(NO_HOST_GIT),
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {

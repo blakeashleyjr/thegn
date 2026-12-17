@@ -438,7 +438,14 @@ mod tests {
             let nodes = parse_glob(&dir, "*.xml");
             assert!(nodes.iter().any(|n| n.id == "alias-target"));
             assert_eq!(nodes.iter().filter(|n| n.id == "alias-target").count(), 1);
-            assert!(parse_glob(&dir, "*.txt").is_empty());
+            // The alias's own name decides the match, so the `.txt` alias is
+            // found by `*.txt`, and a glob neither name matches finds nothing.
+            assert!(
+                parse_glob(&dir, "*.txt")
+                    .iter()
+                    .any(|n| n.id == "alias-target")
+            );
+            assert!(parse_glob(&dir, "*.json").is_empty());
             assert!(
                 parse_glob(&dir, "*.data")
                     .iter()

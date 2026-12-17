@@ -268,6 +268,26 @@ pub(crate) fn os_str_hash_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_,
     }
 }
 
+/// A canonical path without the Windows verbatim prefix (`\\?\`, `\\?\UNC\`),
+/// so it hashes like the spelling a shell prints; unchanged elsewhere.
+pub(crate) fn without_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let canonical = path.to_string_lossy();
+        if let Some(ordinary) = canonical.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{ordinary}"))
+        } else if let Some(ordinary) = canonical.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(ordinary)
+        } else {
+            path.clone()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 /// The full permission bits (`mode & 0o7777`, including setuid/setgid/sticky)
 /// that an archive of the file would preserve, or `None` where the OS has none.
 pub(crate) fn archived_mode_bits(metadata: &std::fs::Metadata) -> Option<u32> {

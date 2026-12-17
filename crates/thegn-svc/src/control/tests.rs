@@ -8387,7 +8387,7 @@ async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
 /// unknown or finished session is NOT_FOUND, as on HTTP.
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
-async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
+async fn grpc_split_inherits_the_live_targets_worktree_and_geometry() {
     use super::grpc::proto;
     use proto::control_server::Control;
 
@@ -8419,7 +8419,9 @@ async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
         .unwrap();
     let spec = r.api.split_specs.lock().unwrap()[0].clone();
     assert_eq!(spec.worktree.as_deref(), Some("/w"));
-    assert_eq!(spec.cwd.as_deref(), Some("/w/sub"));
+    // THE-3691: an empty cwd is passed through; the daemon resolves the
+    // target's live cwd itself, so the edge no longer copies a stale one.
+    assert_eq!(spec.cwd, None);
     assert_eq!((spec.rows, spec.cols), (40, 120));
 
     for missing in ["nope", "dead"] {

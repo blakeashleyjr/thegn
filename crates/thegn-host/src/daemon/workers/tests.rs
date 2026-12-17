@@ -372,6 +372,8 @@ async fn provider_billing_overrides_and_daily_ceiling_are_enforced() {
         "{mismatch}"
     );
     body.as_object_mut().unwrap().remove("billing");
+    // A metered spawn must carry a budget (worker_budget::MissingBudget).
+    body["budget_usd"] = json!(5.0);
     call(&allowed, Verb::WorkersSpawn, body.clone())
         .await
         .unwrap();

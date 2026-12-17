@@ -2100,10 +2100,26 @@ mod tests {
         program: &str,
         cfg: Config,
     ) -> BuiltActor {
+        build_actor_argv(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            sub_cap,
+            program,
+            cfg,
+        )
+    }
+
+    /// Like `build_actor_cfg`, but the PTY runs `argv` directly, so a test can
+    /// launch a non-shell transport.
+    fn build_actor_argv(
+        argv: &[String],
+        sub_cap: Option<usize>,
+        program: &str,
+        cfg: Config,
+    ) -> BuiltActor {
         let (pane_tx, pane_rx) = mpsc::channel(256);
         let pty = crate::pane_pty::open_pty(
             0,
-            &["/bin/sh".into(), "-c".into(), script.into()],
+            argv,
             None,
             &[],
             24,
@@ -2266,7 +2282,14 @@ mod tests {
 
     #[tokio::test]
     async fn actor_mailbox_refuses_unsupported_transport_without_signaling_live_pid() {
-        let mut built = build_actor_cfg("sleep 10", None, "sleep", Config::default());
+        // `sleep` launched directly is not a local shell, so its PTY carries no
+        // owned process group: a wrapper-like transport (hibernation spec).
+        let mut built = build_actor_argv(
+            &["sleep".into(), "10".into()],
+            None,
+            "sleep",
+            Config::default(),
+        );
         let pid = built.actor.pty.pid.expect("test launcher pid");
         built.actor.meta.pid = Some(pid);
         let process = built.actor.pty.process.clone();
@@ -3320,8 +3343,10 @@ mod tests {
         } = build_actor_cfg("cat", None, "sh", Config::default());
         source.on_output(
             concat!(
+                // 1005 last: the emulator keeps UTF-8 and SGR mouse encodings
+                // mutually exclusive, so the later one is the live encoding.
                 "older-line\n\x1b[?1h\x1b[?2004h\x1b[?1002h",
-                "\x1b[?1005h\x1b[?1006h\x1b[?1004h\x1b[?1007h",
+                "\x1b[?1006h\x1b[?1005h\x1b[?1004h\x1b[?1007h",
                 "\x1b=\x1b[>4;2m\x1b[>5u"
             )
             .as_bytes(),
@@ -3337,7 +3362,7 @@ mod tests {
             modes.track_modes(bytes.as_bytes());
             assert!(restored.application_cursor());
             assert!(restored.bracketed_paste());
-            assert_eq!(restored.mouse_mode(), (MouseMode::ButtonMotion, true));
+            assert_eq!(restored.mouse_mode(), (MouseMode::ButtonMotion, false));
             assert!(restored.utf8_mouse());
             assert!(restored.focus_reporting());
             assert!(restored.application_keypad());

@@ -3111,8 +3111,11 @@ mod tests {
     fn successful_ssh_agent_output_ending_in_refusal_text_stays_successful() {
         use thegn_core::placement::dtach_missing_warning;
 
+        // The cli spec makes a refusal that is the last line of output a
+        // failed run even at exit 0; an agent that quotes the text inside its
+        // own line has not refused, even when that line ends its output.
         let warning = dtach_missing_warning();
-        let quoted = format!("Agent completed successfully.\n{warning}");
+        let quoted = format!("Agent completed successfully.\nquoted: {warning}");
         let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(0)), &quoted, true);
         assert_eq!(status, WaitStatus::Exited(Some(0)));
         assert_eq!(refusal, None);

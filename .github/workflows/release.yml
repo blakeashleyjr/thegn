@@ -1989,7 +1989,7 @@ jobs:
               --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
               --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
               --approved-blob "PKGBUILD=$(jq -er '.files.PKGBUILD' "$RUNNER_TEMP/aur-metadata/metadata-digests.json")" \
-              --approved-blob ".SRCINFO=$(jq -er '.files[\".SRCINFO\"]' \
+              --approved-blob ".SRCINFO=$(jq -er '.files[".SRCINFO"]' \
                 "$RUNNER_TEMP/aur-metadata/metadata-digests.json")"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
@@ -2040,7 +2040,7 @@ jobs:
               --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
               --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
               --approved-blob "PKGBUILD=$(jq -er '.files.PKGBUILD' "$RUNNER_TEMP/aur-metadata/metadata-digests.json")" \
-              --approved-blob ".SRCINFO=$(jq -er '.files[\".SRCINFO\"]' \
+              --approved-blob ".SRCINFO=$(jq -er '.files[".SRCINFO"]' \
                 "$RUNNER_TEMP/aur-metadata/metadata-digests.json")"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \

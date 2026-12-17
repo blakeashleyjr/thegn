@@ -597,6 +597,8 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "timeout", SourceKind::Structural),
     slot("fleet lanes add", "brief_file", SourceKind::Structural),
     slot("fleet lanes add", "issue", SourceKind::Structural),
+    // THE-3117: `issue handoff` takes a free-form issue key.
+    slot("issue handoff", "issue", SourceKind::Structural),
     slot("fleet lanes show", "id", SourceKind::Structural),
     slot("fleet lanes status", "queue", SourceKind::Structural),
     slot("issue tracker close", "account", SourceKind::Structural),
@@ -728,6 +730,8 @@ pub const CATALOG: &[Slot] = &[
     slot("attach", "session", SourceKind::Session),
     slot("dispatch put", "session", SourceKind::Session),
     slot("events tail", "session", SourceKind::Session),
+    // THE-111: `events layout` streams one live session's semantic layout.
+    slot("events layout", "session", SourceKind::Session),
     slot("session attach", "session", SourceKind::Session),
     slot("session attach", "session_pos", SourceKind::Session),
     slot("session fork", "session", SourceKind::Session),
