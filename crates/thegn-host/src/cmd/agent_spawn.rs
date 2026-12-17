@@ -2037,6 +2037,7 @@ mod tests {
     #[test]
     fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
         let provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
@@ -2089,6 +2090,7 @@ mod tests {
     #[test]
     fn agent_run_credentials_refusal_preserves_explicit_and_other_choices() {
         let mut provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
@@ -2174,6 +2176,7 @@ mod tests {
     fn agent_run_remembered_forward_lifts_sprites_refusal() {
         use thegn_core::model_credential_consent::Consent;
         let provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };

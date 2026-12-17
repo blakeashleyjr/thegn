@@ -5928,6 +5928,11 @@ fn provider_cache_report(cfg: &Config) {
             outln!("               {warning}");
         }
         if is_sprites(p) {
+            outln!(
+                "               API: Sprites {} · reachability: {}",
+                p.api_version.unwrap_or(1),
+                sprites_api_reachability(p)
+            );
             let ledger = sprites_ledger_counts(&thegn_svc::vps::registry::list());
             for line in sprites_report_lines(p, bridge.is_some(), ledger) {
                 outln!("               {line}");
@@ -5983,6 +5988,41 @@ fn is_sprites(pc: &thegn_core::config::EnvProviderConfig) -> bool {
         EnvProviderKind::of(pc.provider.trim()),
         EnvProviderKind::Sprites
     )
+}
+
+fn sprites_api_reachability(pc: &thegn_core::config::EnvProviderConfig) -> &'static str {
+    let provider = match crate::provider_factory::provider_for_inventory(pc) {
+        Ok(provider) => provider,
+        Err(error) if error.contains("could not be resolved") => return "token unresolved",
+        Err(_) => return "configuration unavailable",
+    };
+    match crate::agent::block_on_provider(|| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), provider.list())
+            .await
+            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))?
+    }) {
+        Ok(Ok(_)) => "reachable",
+        Ok(Err(error)) => {
+            if error
+                .downcast_ref::<thegn_svc::provider::SpritesRateLimitError>()
+                .is_some()
+            {
+                return "reachable (rate limited)";
+            }
+            let error = format!("{error:#}").to_ascii_lowercase();
+            if error.contains("401")
+                || error.contains("403")
+                || error.contains("authentication expired")
+            {
+                "token rejected"
+            } else if error.contains("409") || error.contains("400") {
+                "API version rejected"
+            } else {
+                "network failure"
+            }
+        }
+        Err(_) => "network failure",
+    }
 }
 
 /// `(recorded, creating)` over the local ledger (no network): sprites records.
@@ -6370,6 +6410,8 @@ fn provider_cache_json_with(
             });
             entry["sprites_memory_limit_mb"] = serde_json::json!(sprites_memory_limit_mb(p));
             entry["sprites_hold_ceiling_secs"] = serde_json::json!(sprites_hold_ceiling_secs(p));
+            entry["sprites_api_version"] = serde_json::json!(p.api_version.unwrap_or(1));
+            entry["sprites_api_reachability"] = serde_json::json!(sprites_api_reachability(p));
         }
         map.insert(name.clone(), entry);
     }
@@ -9862,6 +9904,7 @@ mod tests {
     #[test]
     fn sprites_doctor_json_keys_only_for_sprites_envs() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["SPRITES_TOKEN"]);
         let mut cfg = Config::default();
         cfg.env.insert(
             "sprites".into(),
@@ -9887,9 +9930,73 @@ mod tests {
         let v = provider_cache_json(&cfg);
         assert_eq!(v["sprites"]["sprites_memory_limit_mb"], 2048);
         assert_eq!(v["sprites"]["sprites_hold_ceiling_secs"], 4 * 3600);
+        assert_eq!(v["sprites"]["sprites_api_version"], 1);
+        assert_eq!(v["sprites"]["sprites_api_reachability"], "token unresolved");
         assert!(v["sprites"]["sprites_ledger"]["recorded"].is_u64());
         assert!(v["vps"].get("sprites_ledger").is_none());
         assert!(v["vps"].get("sprites_hold_ceiling_secs").is_none());
+    }
+
+    #[test]
+    fn sprites_doctor_probes_the_selected_version_without_exposing_the_token() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::config::{EnvConfig, EnvProviderConfig};
+
+        let _state =
+            crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "secret-test-token")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let server_observed = Arc::clone(&observed);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sprites-api-version:")
+                {
+                    *server_observed.lock().unwrap() = Some(line.trim().to_string());
+                }
+            }
+            let body = r#"{"sprites":[],"has_more":false,"next_continuation_token":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                provider: EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: format!("http://{address}/v1"),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = provider_cache_json(&cfg);
+        assert_eq!(report["sprites"]["sprites_api_version"], 2);
+        assert_eq!(report["sprites"]["sprites_api_reachability"], "reachable");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some("Sprites-Api-Version: 2026-12-01")
+        );
+        assert!(!report.to_string().contains("secret-test-token"));
     }
 
     #[test]

@@ -365,6 +365,7 @@ mod tests {
         let envc = EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "hetzner".into(),
                 ..Default::default()
             },
@@ -437,6 +438,7 @@ mod tests {
         EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: kind.into(),
                 ..Default::default()
             },
@@ -522,6 +524,7 @@ mod tests {
         let env = EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "claude-managed".into(),
                 ..Default::default()
             },

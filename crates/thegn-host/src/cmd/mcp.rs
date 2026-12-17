@@ -2441,6 +2441,7 @@ mod tests {
             thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                     provider: "fake-worker".into(),
                     ..Default::default()
                 },

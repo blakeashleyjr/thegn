@@ -67,6 +67,12 @@ id = "my-sprite"
 api_key_env = "env:SPRITES_TOKEN"
 ```
 
+The default is Sprites 1. Select Sprites 2 for an environment with
+`api_version = 2` under `[env.<name>.provider]`; `api_version = 1` selects
+Sprites 1 explicitly. Sprites 2 requires a token for the organization that owns
+the Sprites 2 environment. Use that organization's token reference in
+`api_key_env`; Sprites 1 sprites and tokens are not migrated automatically.
+
 Literal provider IDs up to 50 bytes keep their configured name. Longer
 token-free IDs resolve to one shared, DNS-safe name derived from the literal.
 

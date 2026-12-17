@@ -1663,6 +1663,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     id: "s-123".into(),
                     ..Default::default()
@@ -1688,6 +1689,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },

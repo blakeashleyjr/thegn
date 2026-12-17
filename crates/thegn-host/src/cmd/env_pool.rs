@@ -245,6 +245,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                     provider: "vercel".into(),
                     ..Default::default()
                 },

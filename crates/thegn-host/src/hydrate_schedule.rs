@@ -629,6 +629,7 @@ mod tests {
     fn fly_env() -> thegn_core::config::EnvConfig {
         thegn_core::config::EnvConfig {
             provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                 provider: "fly".into(),
                 ..Default::default()
             },
@@ -657,6 +658,7 @@ mod tests {
             thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                     provider: "claude-managed".into(),
                     ..Default::default()
                 },

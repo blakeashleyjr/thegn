@@ -107,6 +107,7 @@ fn agent_only_runner_admission_returns_the_transport_refusal() {
         EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "claude-cloud".into(),
                 ..Default::default()
             },
@@ -251,6 +252,7 @@ fn the_route_report_reads_project_then_global_then_local() {
         "sp".into(),
         EnvConfig {
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "sprites".into(),
                 ..Default::default()
             },

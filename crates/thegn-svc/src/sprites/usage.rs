@@ -184,6 +184,7 @@ impl crate::provider::SpritesProvider {
             .client
             .get(url)
             .bearer_auth(http.token)
+            .headers(sprites_headers(http.api_version))
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
@@ -209,6 +210,7 @@ impl crate::provider::SpritesProvider {
             .client
             .get(url)
             .bearer_auth(http.token)
+            .headers(sprites_headers(http.api_version))
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
@@ -235,6 +237,17 @@ impl crate::provider::SpritesProvider {
             .await
             .map(|reading| reading.map(|reading| reading.usage))
     }
+}
+
+fn sprites_headers(api_version: u8) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if api_version == 2 {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("sprites-api-version"),
+            reqwest::header::HeaderValue::from_static("2026-12-01"),
+        );
+    }
+    headers
 }
 
 #[cfg(test)]

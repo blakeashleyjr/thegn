@@ -125,6 +125,7 @@ fn is_definitive_provider_cap_refusal(error: &anyhow::Error) -> bool {
 /// lane carries everything the VPS driver needs).
 fn lane_provider_config(t: &ManagedTemplate) -> EnvProviderConfig {
     EnvProviderConfig {
+            api_version: None,
         provider: t.provider.clone(),
         region: t.region.clone(),
         size: t.size.clone(),

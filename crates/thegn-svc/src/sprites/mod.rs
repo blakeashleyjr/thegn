@@ -32,4 +32,5 @@ pub(crate) struct SpritesHttp<'a> {
     pub base: &'a str,
     pub token: &'a str,
     pub name: &'a str,
+    pub api_version: u8,
 }

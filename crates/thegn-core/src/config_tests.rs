@@ -4014,6 +4014,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4024,6 +4025,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4075,6 +4077,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4085,6 +4088,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4118,6 +4122,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "claude-cloud".into(),
                         ..Default::default()
                     },
@@ -4129,6 +4134,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "claude-managed".into(),
                         ..Default::default()
                     },
@@ -4152,6 +4158,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "claude-cloud".into(),
                         ..Default::default()
                     },
@@ -4163,6 +4170,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: "claude-managed".into(),
                         ..Default::default()
                     },
