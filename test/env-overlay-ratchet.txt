@@ -67,6 +67,7 @@
 # process environment that a repository shell/direnv could inherit and widen.
 # browser_bundle_dir is an explicit packaging override: it only selects the
 # public static files mounted by `thegn serve`, so it has its own env knob.
+# serve.iroh.* — serve authority is global user config only.
 # tools.drawer_* — structured per-entry drawer metadata; list entries have no
 # stable index-addressable THEGN_* environment override.
 # Voice is an explicit, structured consent surface. In particular, argv
@@ -504,6 +505,8 @@ serve.advertise_host
 serve.advertise_port
 serve.bind
 serve.cors_origins
+serve.iroh.relay
+serve.iroh.relay_urls
 serve.local_admin
 serve.require_approval
 serve.topology

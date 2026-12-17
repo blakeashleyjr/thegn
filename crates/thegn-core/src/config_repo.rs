@@ -754,6 +754,22 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_cannot_set_serve_iroh() {
+        // `[serve]` (and so `[serve.iroh]`) is global user config only.
+        for (format, body) in [
+            (OverlayFormat::Toml, "[serve.iroh]\nrelay = \"n0\"\n"),
+            (OverlayFormat::Yaml, "serve:\n  iroh:\n    relay: n0\n"),
+            (OverlayFormat::Json, r#"{"serve":{"iroh":{"relay":"n0"}}}"#),
+        ] {
+            let errors = validate_repo_overlay(body, format);
+            assert!(
+                errors.iter().any(|e| e.path == "serve"),
+                "{format}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_typos_include_a_nearest_key_hint() {
         for (format, body) in [
             (OverlayFormat::Toml, "[sandbox]\nenabld = true\n"),
