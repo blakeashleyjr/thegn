@@ -36,6 +36,13 @@ fn identity(file: &File) -> Result<(u32, u32, u32, u64, std::time::SystemTime), 
 }
 
 fn open(path: &Path) -> Result<Option<File>, Error> {
+    open_with(path, crate::platform::open_nofollow)
+}
+
+fn open_with(
+    path: &Path,
+    open_file: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<Option<File>, Error> {
     let present = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(Error::FinalLinkUnsupported);
@@ -48,9 +55,11 @@ fn open(path: &Path) -> Result<Option<File>, Error> {
     if !present {
         return Ok(None);
     }
-    crate::platform::open_nofollow(path)
-        .map(Some)
-        .map_err(|_| Error::Unavailable)
+    match open_file(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::Unavailable),
+    }
 }
 
 fn read_path(
@@ -109,6 +118,50 @@ mod tests {
             read_path(&original, 64, || {
                 fs::rename(&original, dir.path().join("old")).unwrap();
                 fs::rename(&replacement, &original).unwrap();
+                Ok(())
+            }),
+            Err(Error::Changed)
+        );
+    }
+
+    #[test]
+    fn disappearing_during_initial_open_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-config");
+        fs::write(&path, b"config").unwrap();
+        assert!(matches!(
+            open_with(&path, |path| {
+                fs::remove_file(path)?;
+                crate::platform::open_nofollow(path)
+            }),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn permission_denied_during_initial_open_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-config");
+        fs::write(&path, b"config").unwrap();
+        assert!(matches!(
+            open_with(&path, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected permission denial",
+                ))
+            }),
+            Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn disappearance_after_read_is_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-config");
+        fs::write(&path, b"config").unwrap();
+        assert_eq!(
+            read_path(&path, 64, || {
+                fs::remove_file(&path).unwrap();
                 Ok(())
             }),
             Err(Error::Changed)
