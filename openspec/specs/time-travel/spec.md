@@ -56,9 +56,10 @@ that history has expired. A zero duration continues to disable age eviction.
 Replay snapshots SHALL use a versioned representation with wall-clock capture
 and recording-epoch timestamps and relative event times, and SHALL preserve
 resize events and the history-truncated indicator. The replay store SHALL
-accept only validated single-component session and pane keys, read only bounded
-owner-owned regular files, and publish snapshots with atomic owner-only writes
-beneath the active profile's replay root. A snapshot that exceeds the active
+accept only validated single-component session and pane keys using a
+case-collision-free lowercase ASCII alphabet, read only bounded owner-owned
+regular files, and publish snapshots with atomic owner-only writes beneath the
+active profile's state directory. A snapshot that exceeds the active
 replay budget, has an unsupported version, malformed data, or unsafe geometry
 SHALL be rejected.
 

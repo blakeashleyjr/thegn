@@ -43,7 +43,7 @@ const REPLAY_ENTRY_OVERHEAD_BYTES: u64 = 64;
 /// Maximum live terminal geometry allocated by one replay search, including
 /// scrollback columns. Recorded pane geometry must not make the search worker
 /// allocate an unbounded emulator grid.
-const SEARCH_MAX_GRID_CELLS: usize = 2_000_000;
+const SEARCH_MAX_GRID_CELLS: usize = 4_000_000;
 /// Deterministic worker-side cell ceiling. This covers a default-sized retained
 /// ring at ordinary pane geometries while still bounding resize floods.
 const SEARCH_SCAN_MAX_CELLS: usize = 2_000_000_000;
@@ -93,6 +93,7 @@ enum EventKind {
 }
 
 /// A bounded, versioned copy of a pane's retained replay window.
+#[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaySnapshot {
     version: u32,
@@ -125,28 +126,31 @@ struct SnapshotKeyframe {
     event_index: usize,
 }
 
-/// Owner-only persistent replay data under `<profile replay root>/<session>/<pane>.tgr`.
-/// The root is supplied by the active-profile owner so roots never mix profiles.
+/// Owner-only persistent replay data under `<profile state root>/thegn/replay`.
+/// The root is the active profile's state directory, so roots never mix profiles.
+#[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
 #[derive(Debug, Clone)]
 pub struct ReplayStore {
     root: PathBuf,
 }
 
 /// A validated single-component key used for durable replay paths.
+#[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayKey(String);
 
 impl ReplayKey {
     /// Validate a durable session or pane path component.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn new(value: impl Into<String>) -> io::Result<Self> {
         let value = value.into();
         if value.is_empty()
             || value.len() > 128
             || value == "."
             || value == ".."
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            || !value.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -159,7 +163,12 @@ impl ReplayKey {
 
 impl ReplaySnapshot {
     /// Copy the retained recording into a portable snapshot.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn capture(recording: &Recording, captured_at: SystemTime) -> io::Result<Self> {
+        Self::capture_at(recording, captured_at)
+    }
+
+    fn capture_at(recording: &Recording, captured_at: SystemTime) -> io::Result<Self> {
         if replay_snapshot_size_bound(
             recording.payload_bytes_used,
             recording.events.len(),
@@ -171,14 +180,24 @@ impl ReplaySnapshot {
                 "replay snapshot exceeds file bound",
             ));
         }
-        let captured_at_unix_ms = captured_at
+        if !replay_geometry_valid(recording.base_rows, recording.base_cols)
+            || recording.events.iter().any(|event| match &event.kind {
+                EventKind::Resize { rows, cols } => !replay_geometry_valid(*rows, *cols),
+                EventKind::Bytes(_) => false,
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid replay geometry",
+            ));
+        }
+        let captured_at_unix_ms: u64 = captured_at
             .duration_since(UNIX_EPOCH)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
             .as_millis()
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "timestamp is too large"))?;
-        let started_at_unix_ms =
-            captured_at_unix_ms.saturating_sub(recording.elapsed_ms(Instant::now()));
+        let started_at_unix_ms = recording.started_at_unix_ms;
         let events: Vec<_> = recording
             .events
             .iter()
@@ -228,9 +247,7 @@ impl ReplaySnapshot {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid replay snapshot");
         if self.version != REPLAY_SNAPSHOT_VERSION
             || self.started_at_unix_ms > self.captured_at_unix_ms
-            || self.base_rows == 0
-            || self.base_cols == 0
-            || replay_grid_cells(self.base_rows, self.base_cols) > SEARCH_MAX_GRID_CELLS
+            || !replay_geometry_valid(self.base_rows, self.base_cols)
         {
             return Err(invalid());
         }
@@ -252,8 +269,8 @@ impl ReplaySnapshot {
                     logical_bytes = logical_bytes.saturating_add(bytes.len() as u64);
                 }
                 SnapshotEventKind::Bytes(_) => return Err(invalid()),
-                SnapshotEventKind::Resize { rows, cols }
-                    if replay_grid_cells(*rows, *cols) <= SEARCH_MAX_GRID_CELLS => {}
+                SnapshotEventKind::Resize { rows, cols } if replay_geometry_valid(*rows, *cols) => {
+                }
                 SnapshotEventKind::Resize { .. } => return Err(invalid()),
             }
         }
@@ -292,7 +309,16 @@ impl ReplaySnapshot {
     }
 
     /// Rebuild an in-memory recording after validating it against the active budget.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn into_recording(self, cfg: &ReplayConfig) -> io::Result<Recording> {
+        self.into_recording_at(cfg, Instant::now())
+    }
+
+    fn into_recording_at(
+        self,
+        cfg: &ReplayConfig,
+        monotonic_now: Instant,
+    ) -> io::Result<Recording> {
         self.validate(cfg)?;
         let events: VecDeque<_> = self
             .events
@@ -316,7 +342,7 @@ impl ReplaySnapshot {
             })
             .collect();
         let last_keyframe_ms = keyframes.last().map_or(0, |frame| frame.at_ms);
-        let payload_bytes_used = events
+        let payload_bytes_used: u64 = events
             .iter()
             .map(|event| match &event.kind {
                 EventKind::Bytes(bytes) => bytes.len() as u64,
@@ -342,7 +368,12 @@ impl ReplaySnapshot {
         Ok(Recording {
             identity: NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
-            epoch: Instant::now(),
+            started_at_unix_ms: self.started_at_unix_ms,
+            epoch: monotonic_now
+                .checked_sub(Duration::from_millis(
+                    events.back().map_or(0, |event| event.at_ms),
+                ))
+                .unwrap_or(monotonic_now),
             next_seq: events.len() as u64,
             evicted: 0,
             events,
@@ -366,24 +397,41 @@ impl ReplaySnapshot {
 
 impl ReplayStore {
     /// Resolve the replay directory beneath the active profile's state root.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn for_active_profile() -> Self {
-        Self::new(thegn_core::util::xdg_state_home().join("thegn/replay"))
+        Self::for_profile(&thegn_core::profile::active())
     }
 
-    /// Use the replay directory belonging to one active profile.
-    pub fn new(profile_replay_root: impl Into<PathBuf>) -> Self {
+    fn for_profile(profile: &thegn_core::profile::ProfilePaths) -> Self {
+        let state_root = if profile.is_default() {
+            thegn_core::util::xdg_state_home()
+        } else {
+            profile.root.join("state")
+        };
+        Self::new(state_root)
+    }
+
+    /// Use the active profile's state directory as the replay store anchor.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
+    pub fn new(profile_state_root: impl Into<PathBuf>) -> Self {
         Self {
-            root: profile_replay_root.into(),
+            root: profile_state_root.into(),
         }
     }
 
     /// Persist a snapshot with an atomic owner-only write.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn save(
         &self,
         session: &ReplayKey,
         pane: &ReplayKey,
         snapshot: &ReplaySnapshot,
     ) -> io::Result<()> {
+        snapshot.validate(&ReplayConfig {
+            max_bytes_per_pane: REPLAY_STORE_MAX_FILE_BYTES,
+            max_duration_secs: 0,
+            ..ReplayConfig::default()
+        })?;
         let payload_bytes = snapshot
             .events
             .iter()
@@ -391,7 +439,7 @@ impl ReplayStore {
                 SnapshotEventKind::Bytes(bytes) => bytes.len() as u64,
                 SnapshotEventKind::Resize { .. } => 0,
             })
-            .sum();
+            .sum::<u64>();
         if replay_snapshot_size_bound(
             payload_bytes,
             snapshot.events.len(),
@@ -412,29 +460,43 @@ impl ReplayStore {
             ));
         }
         thegn_core::fsperm::ensure_private_dir(&self.root)?;
-        let root = thegn_core::fsperm::open_private_dir(&self.root)?;
-        let session_dir = root.ensure_private_child_dir(&session.0)?;
+        let state = thegn_core::fsperm::open_private_dir(&self.root)?;
+        let thegn = state.ensure_private_child_dir("thegn")?;
+        let replay = thegn.ensure_private_child_dir("replay")?;
+        let session_dir = replay.ensure_private_child_dir(&session.0)?;
         session_dir.write_owner_only_atomic(&format!("{}.tgr", pane.0), &bytes)?;
         Ok(())
     }
 
     /// Load a bounded owner-owned snapshot, returning `None` when no file exists.
+    #[allow(dead_code)] // Persistence callers are wired in THE-2248-S2-S2.
     pub fn load(
         &self,
         session: &ReplayKey,
         pane: &ReplayKey,
         cfg: &ReplayConfig,
     ) -> io::Result<Option<ReplaySnapshot>> {
-        let root = match thegn_core::fsperm::open_private_dir(&self.root) {
+        let state = match thegn_core::fsperm::open_private_dir(&self.root) {
             Ok(root) => root,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(session_dir) = root.open_child_nofollow(&session.0)? else {
+        let Some(thegn) = state.open_child_nofollow("thegn")? else {
+            return Ok(None);
+        };
+        let Some(replay) = thegn.open_child_nofollow("replay")? else {
+            return Ok(None);
+        };
+        let Some(session_dir) = replay.open_child_nofollow(&session.0)? else {
             return Ok(None);
         };
         let file_name = format!("{}.tgr", pane.0);
-        let Some(bytes) = session_dir.read_regular(&file_name, REPLAY_STORE_MAX_FILE_BYTES)? else {
+        let max_entries = usize::try_from(cfg.max_bytes_per_pane / REPLAY_ENTRY_OVERHEAD_BYTES)
+            .unwrap_or(usize::MAX);
+        let read_limit =
+            replay_snapshot_size_bound(cfg.max_bytes_per_pane, max_entries, max_entries)
+                .min(REPLAY_STORE_MAX_FILE_BYTES);
+        let Some(bytes) = session_dir.read_regular(&file_name, read_limit)? else {
             return Ok(None);
         };
         let snapshot: ReplaySnapshot = serde_json::from_slice(&bytes)
@@ -442,6 +504,10 @@ impl ReplayStore {
         snapshot.validate(cfg)?;
         Ok(Some(snapshot))
     }
+}
+
+fn replay_geometry_valid(rows: u16, cols: u16) -> bool {
+    rows > 0 && cols > 0 && replay_grid_cells(rows, cols) <= SEARCH_MAX_GRID_CELLS
 }
 
 /// A byte-log marker (not a grid dump): "at `at_ms`, the ring was at `event_seq`".
@@ -461,6 +527,8 @@ struct Keyframe {
 pub struct Recording {
     identity: u64,
     revision: u64,
+    /// Wall-clock origin sampled alongside `epoch`, preserved across restores.
+    started_at_unix_ms: u64,
     epoch: Instant,
     events: VecDeque<Event>,
     keyframes: Vec<Keyframe>,
@@ -623,10 +691,27 @@ impl SearchSnapshot {
 impl Recording {
     /// A recording sized from `[replay]` config, starting at the given geometry.
     pub fn from_config(cfg: &ReplayConfig, rows: u16, cols: u16) -> Self {
+        let wall_now = SystemTime::now();
+        let epoch = Instant::now();
+        let started_at_unix_ms = wall_now
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        Self::from_config_at(cfg, rows, cols, started_at_unix_ms, epoch)
+    }
+
+    fn from_config_at(
+        cfg: &ReplayConfig,
+        rows: u16,
+        cols: u16,
+        started_at_unix_ms: u64,
+        epoch: Instant,
+    ) -> Self {
         Self {
             identity: NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
-            epoch: Instant::now(),
+            started_at_unix_ms,
+            epoch,
             events: VecDeque::new(),
             keyframes: Vec::new(),
             budget: Budget {
@@ -1684,23 +1769,26 @@ mod tests {
     #[test]
     fn replay_store_round_trips_output_resize_timestamps_and_truncation() {
         let temp = tempfile::tempdir().unwrap();
-        let store = ReplayStore::new(temp.path().join("replay"));
+        let store = ReplayStore::new(temp.path());
         let session = ReplayKey::new("session-1").unwrap();
         let pane = ReplayKey::new("42").unwrap();
-        let mut recording = Recording::from_config(&cfg(), 24, 80);
-        let epoch = recording.epoch();
+        let epoch = Instant::now();
+        let mut recording = Recording::from_config_at(&cfg(), 24, 80, 1_799_999_999_950, epoch);
         recording.push_bytes(b"before\r\n", epoch + Duration::from_millis(10));
         recording.record_resize(10, 40, epoch + Duration::from_millis(20));
         recording.push_bytes(b"after\r\n", epoch + Duration::from_millis(35));
-        let snapshot = ReplaySnapshot::capture(
+        let snapshot = ReplaySnapshot::capture_at(
             &recording,
             UNIX_EPOCH + Duration::from_millis(1_800_000_000_000),
         )
         .unwrap();
         assert_eq!(snapshot.captured_at_unix_ms, 1_800_000_000_000);
+        assert_eq!(snapshot.started_at_unix_ms, 1_799_999_999_950);
         store.save(&session, &pane, &snapshot).unwrap();
 
         let loaded = store.load(&session, &pane, &cfg()).unwrap().unwrap();
+        assert_eq!(loaded.captured_at_unix_ms, 1_800_000_000_000);
+        assert_eq!(loaded.started_at_unix_ms, 1_799_999_999_950);
         let restored = loaded.into_recording(&cfg()).unwrap();
         assert_eq!(restored.start_ms(), 10);
         assert_eq!(restored.end_ms(), 35);
@@ -1709,8 +1797,9 @@ mod tests {
         assert!(grid.contains("before"));
         assert!(grid.contains("after"));
 
-        let mut truncated = Recording::from_config(&replay_cfg(140), 24, 80);
-        let truncated_epoch = truncated.epoch();
+        let truncated_epoch = Instant::now();
+        let mut truncated =
+            Recording::from_config_at(&replay_cfg(140), 24, 80, 1_800_000_000_000, truncated_epoch);
         truncated.push_bytes(b"discarded", truncated_epoch);
         truncated.push_bytes(b"retained", truncated_epoch + Duration::from_millis(1));
         let truncated_snapshot = ReplaySnapshot::capture(
@@ -1741,19 +1830,21 @@ mod tests {
     #[test]
     fn replay_store_rejects_bad_keys_oversized_and_malformed_files() {
         let temp = tempfile::tempdir().unwrap();
-        let store = ReplayStore::new(temp.path().join("replay"));
+        let store = ReplayStore::new(temp.path());
         assert!(ReplayKey::new("../escape").is_err());
         assert!(ReplayKey::new(".").is_err());
 
         let session = ReplayKey::new("session").unwrap();
         let pane = ReplayKey::new("1").unwrap();
-        let mut recording = Recording::from_config(
+        let mut recording = Recording::from_config_at(
             &ReplayConfig {
                 max_bytes_per_pane: 128,
                 ..ReplayConfig::default()
             },
             24,
             80,
+            0,
+            Instant::now(),
         );
         let epoch = recording.epoch();
         recording.push_bytes(b"x", epoch);
@@ -1776,7 +1867,7 @@ mod tests {
                 .is_err()
         );
 
-        let session_dir = temp.path().join("replay/session");
+        let session_dir = temp.path().join("thegn/replay/session");
         std::fs::write(session_dir.join("2.tgr"), b"not-json").unwrap();
         assert!(
             store
@@ -1794,15 +1885,15 @@ mod tests {
         let mut recording = Recording::from_config(&cfg(), 24, 80);
         let epoch = recording.epoch();
         recording.push_bytes(b"first profile", epoch);
-        let snapshot = ReplaySnapshot::capture(&recording, UNIX_EPOCH).unwrap();
+        let snapshot = ReplaySnapshot::capture(&recording, SystemTime::now()).unwrap();
 
-        let first_store = ReplayStore::new(first.path().join("replay"));
-        let second_store = ReplayStore::new(second.path().join("replay"));
+        let first_store = ReplayStore::new(first.path());
+        let second_store = ReplayStore::new(second.path());
         first_store.save(&key, &pane, &snapshot).unwrap();
         let mut other_recording = Recording::from_config(&cfg(), 24, 80);
         let other_epoch = other_recording.epoch();
         other_recording.push_bytes(b"second profile", other_epoch);
-        let other_snapshot = ReplaySnapshot::capture(&other_recording, UNIX_EPOCH).unwrap();
+        let other_snapshot = ReplaySnapshot::capture(&other_recording, SystemTime::now()).unwrap();
         second_store.save(&key, &pane, &other_snapshot).unwrap();
         let first_loaded = first_store
             .load(&key, &pane, &cfg())
@@ -1824,14 +1915,144 @@ mod tests {
                 .contains("second profile")
         );
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let file = first.path().join("replay/same-session/1.tgr");
-            assert_eq!(
-                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+        let file = first.path().join("thegn/replay/same-session/1.tgr");
+        crate::platform::test_assert_owner_only_permissions(
+            &file,
+            &first.path().join("thegn/replay/same-session"),
+        );
+    }
+
+    #[test]
+    fn replay_store_rejects_case_colliding_keys_and_zero_geometry() {
+        assert!(ReplayKey::new("PaneA").is_err());
+        assert!(ReplayKey::new("sessionA").is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = ReplayStore::new(temp.path());
+        let session = ReplayKey::new("session").unwrap();
+        let pane = ReplayKey::new("pane").unwrap();
+        let valid = ReplaySnapshot::capture(
+            &Recording::from_config_at(&cfg(), 24, 80, 0, Instant::now()),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        store.save(&session, &pane, &valid).unwrap();
+        let mut invalid = valid.clone();
+        invalid.events.push(SnapshotEvent {
+            at_ms: 0,
+            kind: SnapshotEventKind::Resize { rows: 0, cols: 80 },
+        });
+        assert!(store.save(&session, &pane, &invalid).is_err());
+        assert!(store.load(&session, &pane, &cfg()).unwrap().is_some());
+
+        let mut recording = Recording::from_config(&cfg(), 24, 80);
+        let epoch = recording.epoch();
+        recording.record_resize(0, 80, epoch);
+        let snapshot = ReplaySnapshot::capture(&recording, UNIX_EPOCH);
+        assert!(snapshot.is_err());
+
+        for (rows, cols) in [(0, 80), (24, 0)] {
+            let mut snapshot =
+                ReplaySnapshot::capture(&Recording::from_config(&cfg(), 24, 80), UNIX_EPOCH)
+                    .unwrap();
+            snapshot.events.push(SnapshotEvent {
+                at_ms: 0,
+                kind: SnapshotEventKind::Resize { rows, cols },
+            });
+            assert!(snapshot.validate(&cfg()).is_err());
         }
+    }
+
+    #[test]
+    fn replay_store_bounds_file_read_before_json_decode() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ReplayStore::new(temp.path());
+        let session = ReplayKey::new("session").unwrap();
+        let pane = ReplayKey::new("pane").unwrap();
+        let session_dir = temp.path().join("thegn/replay/session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        // This is deliberately not JSON. A generic decode error would prove
+        // parsing ran; the derived 128-byte-budget read cap rejects it first.
+        std::fs::write(session_dir.join("pane.tgr"), vec![b'{'; 4_096]).unwrap();
+        let error = store
+            .load(
+                &session,
+                &pane,
+                &ReplayConfig {
+                    max_bytes_per_pane: 128,
+                    ..ReplayConfig::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn replay_store_rejects_symlinked_profile_intermediate_for_reads_and_writes() {
+        let profile = tempfile::tempdir().unwrap();
+        let other_profile = tempfile::tempdir().unwrap();
+        let session = ReplayKey::new("same-session").unwrap();
+        let pane = ReplayKey::new("pane").unwrap();
+        let store = ReplayStore::new(profile.path());
+        let other_store = ReplayStore::new(other_profile.path());
+        let mut recording = Recording::from_config(&cfg(), 24, 80);
+        recording.push_bytes(b"other profile secret", recording.epoch());
+        let snapshot = ReplaySnapshot::capture(&recording, SystemTime::now()).unwrap();
+        other_store.save(&session, &pane, &snapshot).unwrap();
+
+        std::fs::create_dir(profile.path().join("thegn")).unwrap();
+        std::fs::remove_dir(profile.path().join("thegn")).unwrap();
+        crate::platform::symlink_dir_for_test(
+            &other_profile.path().join("thegn"),
+            &profile.path().join("thegn"),
+        )
+        .unwrap();
+        assert!(store.load(&session, &pane, &cfg()).is_err());
+        assert!(store.save(&session, &pane, &snapshot).is_err());
+        let loaded = other_store.load(&session, &pane, &cfg()).unwrap().unwrap();
+        assert!(
+            grid_text(&loaded.into_recording(&cfg()).unwrap().reconstruct(0))
+                .contains("other profile secret")
+        );
+    }
+
+    #[test]
+    fn named_profile_store_roots_are_distinct_on_every_host_os() {
+        let base = PathBuf::from("profiles-base");
+        let first = thegn_core::profile::ProfilePaths {
+            name: "work".to_string(),
+            root: base.join("profiles/work"),
+        };
+        let second = thegn_core::profile::ProfilePaths {
+            name: "personal".to_string(),
+            root: base.join("profiles/personal"),
+        };
+        let first_store = ReplayStore::for_profile(&first);
+        let second_store = ReplayStore::for_profile(&second);
+        assert_ne!(first_store.root, second_store.root);
+        assert_eq!(first_store.root, base.join("profiles/work/state"));
+        assert_eq!(second_store.root, base.join("profiles/personal/state"));
+    }
+
+    #[test]
+    fn restored_recording_appends_after_retained_tail() {
+        let source_epoch = Instant::now();
+        let mut source = Recording::from_config_at(&cfg(), 24, 80, 970, source_epoch);
+        source.push_bytes(b"tail\r\n", source_epoch + Duration::from_millis(20));
+        let snapshot =
+            ReplaySnapshot::capture_at(&source, UNIX_EPOCH + Duration::from_millis(1_000)).unwrap();
+        let mut restored = snapshot
+            .into_recording_at(&cfg(), source_epoch + Duration::from_secs(10))
+            .unwrap();
+        let restore_now = source_epoch + Duration::from_secs(10);
+        restored.push_bytes(b" appended", restore_now);
+        assert!(restored.end_ms() >= 20);
+        let appended =
+            ReplaySnapshot::capture_at(&restored, UNIX_EPOCH + Duration::from_millis(1_010))
+                .unwrap();
+        assert_eq!(appended.started_at_unix_ms, 970);
+        assert_eq!(appended.captured_at_unix_ms, 1_010);
+        assert!(appended.validate(&cfg()).is_ok());
     }
 }
