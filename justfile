@@ -1646,7 +1646,8 @@ live-plan level="info" size_mb="20" files="5" *flags:
 # schema can migrate. `just update dev [release[=VERSION]|main|checkout|<branch>]` installs via
 # scripts/dev_live.py --prebuilt; source targets build on the remote Mac first
 # (THEGN_REMOTE_BUILD) and compile locally only after an explicit yes. Extra
-# args (--level debug ...) pass through to dev_live.py --install-only.
+# args (--level debug ...) pass through to dev_live.py --install-only. Release
+# updates reuse verified archives; --from-file accepts an archive with its sidecar.
 # See docs/just-recipes.md.
 [positional-arguments]
 update target="" *args:

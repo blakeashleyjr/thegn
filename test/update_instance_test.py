@@ -175,7 +175,71 @@ class TagResolutionTests(Base):
         self.assertTrue(any(c[0] == "fetch" for c in ctx.calls))
 
 
+class DownloadTests(Base):
+    def test_download_failure_reports_received_bytes_and_from_file_recovery(self):
+        class Response:
+            headers = {"Content-Length": "100"}
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size):
+                chunk = next(self.chunks)
+                if isinstance(chunk, Exception):
+                    raise chunk
+                return chunk
+
+        ctx = self.ctx()
+        responses = [Response([]), Response([b"abc", TimeoutError("slow link")])]
+        timeouts = []
+
+        def open_url(_url, timeout):
+            timeouts.append(timeout)
+            return responses.pop(0)
+
+        ctx.open_url = open_url
+        dest = self.root / "download"
+        dest.mkdir()
+
+        with self.assertRaisesRegex(upd.Refusal, r"3/100 bytes received.*--from-file"):
+            ctx.download("v0.1.0-alpha.130", ["release.tar.gz"], dest)
+
+        self.assertEqual(timeouts, [600, 600])
+
+
 class StableTests(Base):
+    def test_verified_release_cache_is_reused_by_stable_then_dev(self):
+        self.stable("0.1.0-alpha.100")
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+
+        self.assertEqual(upd.cmd_stable(ctx, "latest", False, False, True, False), 0)
+        self.assertEqual(upd.cmd_dev(ctx, ["release", "--no-attest"]), 0)
+
+        downloads = [call for call in ctx.calls if call[0] == "download"]
+        self.assertEqual(len(downloads), 1)
+        self.assertIn("reusing cached verified release", ctx.out.getvalue())
+
+    def test_from_file_uses_local_archive_and_matching_checksum(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+        workdir = self.root / "from-file-work"
+        workdir.mkdir()
+
+        binary = upd.fetch_release_binary(
+            ctx, "v0.1.0-alpha.130", workdir, True,
+            release / "thegn-v0.1.0-alpha.130-x86_64-unknown-linux-gnu.tar.gz",
+        )
+
+        self.assertEqual(upd.binary_version(ctx, binary), "0.1.0-alpha.130")
+        self.assertFalse([call for call in ctx.calls if call[0] == "download"])
+
     def test_installs_keeps_prev_and_signals_nothing_without_a_stale_daemon(self):
         self.stable("0.1.0-alpha.100")
         release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")

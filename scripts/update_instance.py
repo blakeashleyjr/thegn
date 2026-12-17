@@ -29,6 +29,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -97,6 +99,7 @@ class Ctx:
         self.run = self._run
         self.run_inherit = self._run_inherit
         self.download = self._download
+        self.open_url = urllib.request.urlopen
         self.which = shutil.which
         self.isatty = lambda: sys.stdin.isatty() and sys.stdout.isatty()
         self.ask = input
@@ -163,17 +166,34 @@ class Ctx:
         return subprocess.run(argv, check=False, **kwargs)
 
     def _download(self, tag: str, names: list[str], dest: Path) -> None:
-        if self.which("gh"):
-            args = ["gh", "release", "download", tag, "-R", REPO, "-D", str(dest), "--clobber"]
-            for name in names:
-                args += ["-p", name]
-            result = self.run(args, text=True)
-            if result.returncode == 0 and all((dest / n).is_file() for n in names):
-                return
-            self.warn(f"gh release download failed; falling back to https:\n{(result.stdout or '')[-400:]}")
         for name in names:
-            data = self.fetch(f"https://github.com/{REPO}/releases/download/{tag}/{name}")
-            (dest / name).write_bytes(data)
+            url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+            received = 0
+            total = None
+            started = time.monotonic()
+            try:
+                head = urllib.request.Request(url, method="HEAD")
+                with self.open_url(head, timeout=600) as response:
+                    length_header = response.headers.get("Content-Length")
+                    total = (
+                        int(length_header) if length_header and length_header.isdigit() else None
+                    )
+                # Keep a minimum transfer rate, with a generous multiplier for slow links.
+                timeout = max(600, int(total / 65536 * 2) if total else 600)
+                with self.open_url(url, timeout=timeout) as response, (
+                    dest / name
+                ).open("wb") as handle:
+                    while chunk := response.read(1 << 20):
+                        handle.write(chunk)
+                        received += len(chunk)
+            except (OSError, TimeoutError, urllib.error.URLError) as error:
+                size = f"{received}/{total} bytes" if total else f"{received} bytes"
+                elapsed = int(time.monotonic() - started)
+                raise Refusal(
+                    f"download of {name} failed after {elapsed}s ({size} received): {error}; "
+                    "save the complete archive and checksum sidecar, then retry the same update "
+                    f"target with `--from-file /path/to/{name}`"
+                ) from error
 
 
 # ---------------------------------------------------------------- releases
@@ -282,15 +302,62 @@ def binary_version(ctx: Ctx, binary: Path) -> str | None:
     return match.group(1) if match else None
 
 
-def fetch_release_binary(ctx: Ctx, tag: str, workdir: Path, no_attest: bool) -> Path:
+def fetch_release_binary(
+    ctx: Ctx, tag: str, workdir: Path, no_attest: bool, from_file: Path | None = None
+) -> Path:
     """Download, verify and sanity-run a release binary inside `workdir`; return its path."""
     archive_name, sha_name = asset_names(tag)
-    ctx.say(f"downloading {archive_name} + .sha256 into {workdir}")
-    ctx.download(tag, [archive_name, sha_name], workdir)
     archive = workdir / archive_name
-    verify_sha256(archive, workdir / sha_name)
+    sha_file = workdir / sha_name
+    cache = ctx.home / ".cache" / "thegn" / "update-artifacts" / tag
+    cached = None
+    if from_file is not None:
+        from_file = Path(from_file).expanduser()
+        if from_file.name != archive_name:
+            raise Refusal(f"--from-file must name {archive_name}, got {from_file.name}")
+        source_sha = from_file.with_name(sha_name)
+        if not source_sha.is_file():
+            raise Refusal(f"--from-file needs the matching checksum sidecar {source_sha}")
+        shutil.copyfile(from_file, archive)
+        shutil.copyfile(source_sha, sha_file)
+    elif cache.is_dir():
+        for candidate in sorted(cache.iterdir()):
+            cached_archive, cached_sha = candidate / archive_name, candidate / sha_name
+            if not candidate.is_dir() or not cached_archive.is_file() or not cached_sha.is_file():
+                continue
+            try:
+                verify_sha256(cached_archive, cached_sha)
+                digest = sha_file_digest(cached_sha)
+            except (OSError, Refusal):
+                continue
+            if digest == candidate.name:
+                cached = (cached_archive, cached_sha)
+                break
+    if from_file is not None:
+        ctx.say(f"using release archive from {from_file}")
+    elif cached is not None:
+        ctx.say(f"reusing cached verified release {tag} ({cached[0].stat().st_size} bytes)")
+        shutil.copyfile(cached[0], archive)
+        shutil.copyfile(cached[1], sha_file)
+    elif from_file is None:
+        ctx.say(f"downloading {archive_name} + .sha256 into {workdir}")
+        ctx.download(tag, [archive_name, sha_name], workdir)
+    verify_sha256(archive, sha_file)
     ctx.say("sha256: ok")
     verify_attestation(ctx, archive, no_attest)
+    if cached is None:
+        digest = sha_file_digest(sha_file)
+        cache.mkdir(parents=True, exist_ok=True)
+        entry = cache / digest
+        if not entry.exists():
+            staging = Path(tempfile.mkdtemp(prefix=".download-", dir=cache))
+            try:
+                shutil.copyfile(archive, staging / archive_name)
+                shutil.copyfile(sha_file, staging / sha_name)
+                os.replace(staging, entry)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
     extracted = workdir / "extracted"
     extracted.mkdir()
     binary = extract_binary(archive, extracted)
@@ -300,6 +367,13 @@ def fetch_release_binary(ctx: Ctx, tag: str, workdir: Path, no_attest: bool) -> 
         raise Refusal(f"the extracted binary reports version {found!r}, expected {want!r}; refusing to install")
     ctx.say(f"binary: reports thegn {found}")
     return binary
+
+
+def sha_file_digest(path: Path) -> str:
+    fields = path.read_text(errors="replace").split()
+    if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+        raise Refusal(f"{path.name} does not hold a sha256 digest; refusing to install")
+    return fields[0].lower()
 
 
 # ---------------------------------------------------------------- restart
@@ -449,7 +523,7 @@ def _keep_previous(current: Path, prev: Path) -> None:
 
 
 def cmd_stable(ctx: Ctx, version: str | None, dry_run: bool, force: bool, no_attest: bool, rollback: bool,
-               yes: bool = False, no_launch: bool = False) -> int:
+               yes: bool = False, no_launch: bool = False, from_file: Path | None = None) -> int:
     current = ctx.stable_bin
     prev = current.with_name("thegn.prev")
     current_version = binary_version(ctx, current)
@@ -499,7 +573,7 @@ def cmd_stable(ctx: Ctx, version: str | None, dry_run: bool, force: bool, no_att
         ctx.say("dry-run: nothing downloaded or changed")
         return 0
     with tempfile.TemporaryDirectory(prefix="thegn-update-") as scratch:
-        binary = fetch_release_binary(ctx, tag, Path(scratch), no_attest)
+        binary = fetch_release_binary(ctx, tag, Path(scratch), no_attest, from_file)
         current.parent.mkdir(parents=True, exist_ok=True)
         if current.exists():
             _keep_previous(current, prev)
@@ -574,6 +648,13 @@ def confirm_local_build(ctx: Ctx, reason: str) -> bool:
 
 def cmd_dev(ctx: Ctx, args: list[str]) -> int:
     args = list(args)
+    from_file = None
+    if "--from-file" in args:
+        index = args.index("--from-file")
+        if index + 1 >= len(args):
+            raise Refusal("--from-file requires a release archive path")
+        from_file = Path(args[index + 1])
+        del args[index:index + 2]
     yes, no_launch, force = False, False, False
     for flag in ("--yes", "-y", "--no-launch", "--restart-daemon", "--force"):
         while flag in args:
@@ -585,14 +666,14 @@ def cmd_dev(ctx: Ctx, args: list[str]) -> int:
         args.remove("--here")
         ctx.warn("--here is ignored: just update dev relaunches the dev instance in its own window")
     target, dry_run, no_attest, passthrough = split_dev_args(args)
-    code = _install_dev(ctx, target, dry_run, no_attest, passthrough, force)
+    code = _install_dev(ctx, target, dry_run, no_attest, passthrough, force, from_file)
     if code != 0 or dry_run:
         return code
     return restart_after_update(ctx, "dev", yes, no_launch)
 
 
 def _install_dev(ctx: Ctx, target: str, dry_run: bool, no_attest: bool, passthrough: list[str],
-                 force: bool = False) -> int:
+                 force: bool = False, from_file: Path | None = None) -> int:
     if target == "release" or target.startswith("release="):
         want = target.partition("=")[2] or None
         tag = resolve_tag(ctx, want)
@@ -614,7 +695,7 @@ def _install_dev(ctx: Ctx, target: str, dry_run: bool, no_attest: bool, passthro
             ctx.say("dry-run: " + " ".join(dev_live_argv(ctx, Path("<verified-binary>"), passthrough)))
             return 0
         with tempfile.TemporaryDirectory(prefix="thegn-update-") as scratch:
-            binary = fetch_release_binary(ctx, tag, Path(scratch), no_attest)
+            binary = fetch_release_binary(ctx, tag, Path(scratch), no_attest, from_file)
             return ctx.run_inherit(dev_live_argv(ctx, binary, passthrough), cwd=str(ctx.root)).returncode
 
     current_branch = git_out(ctx, "rev-parse", "--abbrev-ref", "HEAD")
@@ -702,9 +783,13 @@ def main(argv: list[str] | None = None, ctx: Ctx | None = None) -> int:
         parser.add_argument("--rollback", action="store_true", help="swap thegn.prev back in")
         parser.add_argument("--yes", "-y", action="store_true", help="restart the stable daemon without asking")
         parser.add_argument("--no-launch", action="store_true", help="do not open thegn again after the restart")
+        parser.add_argument(
+            "--from-file", type=Path,
+            help="use a local release archive and matching .sha256 sidecar",
+        )
         options = parser.parse_args(rest)
         return cmd_stable(ctx, options.version, options.dry_run, options.force, options.no_attest, options.rollback,
-                          options.yes, options.no_launch)
+                          options.yes, options.no_launch, options.from_file)
     if command == "dev":
         return cmd_dev(ctx, rest)
     raise Refusal(f"unknown target {command!r}: use `just update` (status), `just update stable` or `just update dev`")

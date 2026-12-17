@@ -63,6 +63,28 @@ requested verification fails.
 - **THEN** the commands stop before extraction and leave the existing install
   untouched
 
+### Requirement: Instance updates reuse verified release artifacts
+
+The stable and dev instance updater SHALL cache release archives only after
+checksum and requested provenance verification succeeds. Cache entries SHALL
+be keyed by release tag and SHA-256, and later updates SHALL verify and reuse a
+matching cached artifact without downloading the archive again. Download
+timeouts SHALL scale with the advertised asset size, and failures SHALL report
+the bytes received and explain how to retry with a local archive and its
+checksum sidecar. Both update targets SHALL accept `--from-file` for that
+archive.
+
+#### Scenario: Stable and dev use one verified download
+
+- **WHEN** the updater installs one release into stable and then dev
+- **THEN** the second update reuses the checksum-matching cached archive
+
+#### Scenario: A release download fails
+
+- **WHEN** an asset download fails before completion
+- **THEN** the error reports the received byte count and explains how to retry
+  with `--from-file` and the matching checksum sidecar
+
 ### Requirement: Release validation covers first-run startup
 
 Release validation SHALL launch the native release binary on Linux and macOS

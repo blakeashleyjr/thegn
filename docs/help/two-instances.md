@@ -59,6 +59,14 @@ commands. Re-running it also repairs an instance whose daemon still runs a
 replaced binary, and `just update` (status) lists such daemons. Only processes of
 that instance (same state dir and binary) are stopped. See `docs/just-recipes.md`.
 
+Release archives that pass checksum and provenance verification are cached in
+`~/.cache/thegn/update-artifacts` by release tag and SHA-256. Updating stable
+and dev to the same release reuses the cached archive. If a download fails, save
+the complete archive and its `.sha256` sidecar, then pass the archive path with
+`--from-file` to `just update stable TAG` or `just update dev release=TAG`.
+Downloads use a timeout scaled to the advertised file size and report the bytes
+received when they fail.
+
 ## Launching the dev instance from a desktop entry
 
 `just devel-desktop` prints a `.desktop` entry to stdout and writes nothing. Install it yourself:

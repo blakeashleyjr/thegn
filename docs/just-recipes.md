@@ -46,7 +46,10 @@ by `test/update_instance_test.py`, wired into `just test` as `test-update-instan
   binary to `thegn.prev`. It refuses a downgrade without `--force` and does nothing
   when already current. `--rollback` swaps `thegn.prev` back in (and keeps the
   replaced binary as the new `thegn.prev`). `--dry-run` prints the plan and downloads
-  nothing.
+  nothing. Verified artifacts are cached under `~/.cache/thegn/update-artifacts`
+  by tag and SHA-256, so stable and dev can share one download. `--from-file PATH`
+  uses a local archive with its matching `.sha256` sidecar. Download timeouts scale
+  with the asset size, and failures report the number of bytes received.
 - **After an install the instance is restarted**, because a newer database schema
   refuses to migrate while a daemon (or client) of the old binary still uses the old
   schema. The recipe finds the instance's processes (`/proc/<pid>/environ`
