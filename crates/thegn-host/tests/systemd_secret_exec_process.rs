@@ -4,11 +4,21 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 const SECRET_FD: i32 = 64;
 
-fn helper(payload: Option<&[u8]>, command: &str, terminal: bool) -> Output {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture waits for its helper child outside the host event loop"
+)]
+fn helper(
+    payload: Option<&[u8]>,
+    command: &str,
+    terminal: bool,
+    state_home: Option<&Path>,
+) -> Output {
     let secret_fd = if payload.is_some() {
         SECRET_FD
     } else {
@@ -40,6 +50,14 @@ fn helper(payload: Option<&[u8]>, command: &str, terminal: bool) -> Output {
             },
             0
         );
+        for fd in [master_fd, slave_fd] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+                0
+            );
+        }
         // SAFETY: openpty returned two owned, open descriptors.
         (
             Some(unsafe { File::from_raw_fd(master_fd) }),
@@ -56,6 +74,11 @@ fn helper(payload: Option<&[u8]>, command: &str, terminal: bool) -> Output {
         .arg("/bin/sh")
         .arg("-c")
         .arg(command);
+    if let Some(state_home) = state_home {
+        process
+            .env("XDG_STATE_HOME", state_home)
+            .env("THEGN_LOG", "1");
+    }
     if let Some(slave) = slave.as_ref() {
         process
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -89,6 +112,7 @@ fn helper(payload: Option<&[u8]>, command: &str, terminal: bool) -> Output {
         }
     }
     let mut child = process.spawn().unwrap();
+    drop(process);
     drop(slave.take());
     if terminal {
         let status = child.wait().unwrap();
@@ -126,6 +150,7 @@ fn valid_secret_payload_reaches_exec_with_stdio_and_descriptor_closed() {
         Some(b"THEGN_LANE_SECRET=harmless-sentinel\n"),
         "test -t 0 && test -t 1 && test -t 2 && test ! -e /proc/self/fd/64 && printf '%s' \"$THEGN_LANE_SECRET\"",
         true,
+        None,
     );
     assert!(
         output.status.success(),
@@ -139,26 +164,75 @@ fn valid_secret_payload_reaches_exec_with_stdio_and_descriptor_closed() {
 #[test]
 fn missing_secret_descriptor_refuses_before_payload_side_effect() {
     let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("thegn/logs")).unwrap();
     let marker = root.path().join("payload-ran");
-    let output = helper(None, &format!("touch '{}'", marker.display()), false);
+    let output = helper(
+        None,
+        &format!("touch '{}'", marker.display()),
+        false,
+        Some(root.path()),
+    );
     assert!(!output.status.success());
     assert!(!marker.exists());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("harmless-sentinel"));
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostics.contains("secret descriptor is unavailable"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("harmless-sentinel"));
 }
 
 #[test]
 fn malformed_and_oversized_payloads_refuse_before_payload_side_effect() {
     let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("thegn/logs")).unwrap();
     let marker = root.path().join("payload-ran");
     let command = format!("touch '{}'", marker.display());
 
-    for payload in [
-        b"INVALID-NAME=harmless-sentinel\n".to_vec(),
-        vec![b'x'; 64 * 1024 + 1],
+    let malformed = b"INVALID-NAME=harmless-sentinel\n";
+    let mut oversized = b"THEGN_OVERSIZED=".to_vec();
+    oversized.resize(65_536, b'x');
+    oversized.push(b'\n');
+    assert_eq!(oversized.len(), 65_537);
+
+    for (payload, reason) in [
+        (malformed.as_slice(), "malformed secret payload"),
+        (
+            oversized.as_slice(),
+            "secret payload exceeds the byte limit",
+        ),
     ] {
-        let output = helper(Some(&payload), &command, false);
+        let output = helper(Some(payload), &command, false, Some(root.path()));
         assert!(!output.status.success());
         assert!(!marker.exists());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("harmless-sentinel"));
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostics.contains(reason), "{diagnostics}");
+        assert!(!diagnostics.contains("harmless-sentinel"));
     }
+}
+
+#[test]
+fn too_many_valid_secret_variables_refuse_before_payload_side_effect() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("thegn/logs")).unwrap();
+    let marker = root.path().join("payload-ran");
+    let payload = (0..129)
+        .map(|index| format!("THEGN_LANE_VAR_{index}=harmless-sentinel\n"))
+        .collect::<String>();
+    assert!(payload.len() < 65_536);
+
+    let output = helper(
+        Some(payload.as_bytes()),
+        &format!("touch '{}'", marker.display()),
+        false,
+        Some(root.path()),
+    );
+    assert!(!output.status.success());
+    assert!(!marker.exists());
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostics.contains("malformed secret payload"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("harmless-sentinel"));
 }

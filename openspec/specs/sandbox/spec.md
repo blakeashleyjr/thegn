@@ -3131,6 +3131,12 @@ diagnostics. The helper SHALL close the descriptor before replacing itself
 with the target command, preserving the command's standard input, output, and
 error streams.
 
+The producer SHALL pass the payload on an open file descriptor above 2, with
+EOF marking completion. The payload SHALL be UTF-8 `NAME=value\n` records, one
+per variable, with unique shell-identifier names and a final LF. The producer
+SHALL keep the payload descriptor separate from the command's standard input,
+output, and error descriptors.
+
 #### Scenario: Systemd env-file preserves a quoted, backslashed secret
 
 - **WHEN** a local systemd pane inherits a host secret `TOKEN='ab\cd'`
