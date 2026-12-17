@@ -3742,6 +3742,30 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
 }
 
 #[test]
+fn remote_agent_pane_does_not_receive_a_host_provider_home() {
+    let env = vec![
+        (
+            "CODEX_HOME".to_string(),
+            "/home/u/.thegn/codex-pipeline".to_string(),
+        ),
+        ("RUST_LOG".to_string(), "debug".to_string()),
+    ];
+
+    assert!(
+        provider_home_env_for_placement(false, &env).is_empty(),
+        "remote panes use the sandbox default or their separately staged login home"
+    );
+    assert_eq!(
+        provider_home_env_for_placement(true, &env),
+        vec![(
+            "CODEX_HOME".to_string(),
+            "/home/u/.thegn/codex-pipeline".to_string(),
+        )],
+        "local panes keep the configured provider home"
+    );
+}
+
+#[test]
 fn provider_home_mounts_ignores_relative_and_absent_entries() {
     assert!(provider_home_mounts(None).is_empty());
 

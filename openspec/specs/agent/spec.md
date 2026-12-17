@@ -148,6 +148,26 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** its managed home component is a bounded hashed name and the home
   can be created
 
+### Requirement: Remote panes do not inherit host provider-home paths
+
+An agent entry's provider-home env override (such as `CODEX_HOME`) SHALL be
+applied only to local panes, where the host path can be mounted read-write.
+Remote panes SHALL omit that host-expanded override and use the agent's
+sandbox default or a separately staged remote account home.
+
+#### Scenario: A remote Codex pane uses a sandbox-local home
+
+- **WHEN** a remote pane launches an agent entry whose `CODEX_HOME` expands to
+  a host path
+- **THEN** the remote pane does not receive that host path as `CODEX_HOME`
+- **AND** the pane can use Codex's sandbox default or a staged account home
+
+#### Scenario: A local pane keeps its configured provider home
+
+- **WHEN** a local pane launches an agent entry with an absolute provider-home
+  override
+- **THEN** the pane receives that override and its path is mounted read-write
+
 ### Requirement: Legacy managed account homes migrate only with unambiguous ownership
 
 Before moving a legacy slug-based credential home, the account resolver SHALL
