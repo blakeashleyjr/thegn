@@ -265,7 +265,7 @@ where
         None => {
             return Err(streaming_start_error(
                 StreamingStartStage::StdoutReader,
-                io::Error::new(io::ErrorKind::Other, "stdout pipe was not created"),
+                io::Error::other("stdout pipe was not created"),
                 Some(spawned.owner),
                 None,
                 None,
@@ -317,7 +317,7 @@ where
         None => {
             return Err(streaming_start_error(
                 StreamingStartStage::StderrReader,
-                io::Error::new(io::ErrorKind::Other, "stderr pipe was not created"),
+                io::Error::other("stderr pipe was not created"),
                 Some(spawned.owner),
                 Some(stdout_reader),
                 None,
@@ -402,7 +402,7 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
         std::thread::sleep(Duration::from_millis(1));
     }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    if thread::Builder::new()
+    if std::thread::Builder::new()
         .name("thegn-reader-reaper".to_owned())
         .spawn(move || {
             let _ = done_tx.send(reader.join().is_ok());
@@ -468,7 +468,9 @@ mod streaming_start_tests {
         time::Duration,
     };
 
-    fn consume_stdout(reader: std::process::ChildStdout) -> thread::JoinHandle<()> {
+    fn consume_stdout(
+        reader: super::BoundedOutputReader<std::process::ChildStdout>,
+    ) -> thread::JoinHandle<()> {
         thread::Builder::new()
             .name("thegn-out-rd".to_owned())
             .spawn(move || {
@@ -479,7 +481,9 @@ mod streaming_start_tests {
             .expect("stdout reader thread starts")
     }
 
-    fn consume_stderr(reader: std::process::ChildStderr) -> thread::JoinHandle<()> {
+    fn consume_stderr(
+        reader: super::BoundedOutputReader<std::process::ChildStderr>,
+    ) -> thread::JoinHandle<()> {
         thread::Builder::new()
             .name("thegn-err-rd".to_owned())
             .spawn(move || {
@@ -536,7 +540,7 @@ mod streaming_start_tests {
                 drop(reader);
                 Err(io::Error::other("injected stdout reader startup failure"))
             },
-            consume_stderr,
+            |reader| Ok(consume_stderr(reader)),
         ));
         assert_eq!(error.stage, StreamingStartStage::StdoutReader);
         assert!(
@@ -585,7 +589,7 @@ mod streaming_start_tests {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
                 Ok(handle)
             },
-            consume_stderr,
+            |reader| Ok(consume_stderr(reader)),
         ));
         assert_eq!(error.stage, StreamingStartStage::Cancelled);
         assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
