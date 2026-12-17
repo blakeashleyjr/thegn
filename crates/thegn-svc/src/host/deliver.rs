@@ -651,7 +651,6 @@ fn rsync_append(
     total: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
-    use std::io::BufRead;
     use std::process::{Command, Stdio};
     let Placement::Ssh(p) = runner.placement() else {
         return Err("rsync delivery needs an ssh reach".into());
@@ -664,7 +663,8 @@ fn rsync_append(
     // The remote path is under $HOME — rsync expands it remotely when
     // unquoted relative; strip the $HOME/ prefix into a relative path.
     let remote_rel = remote_partial.replace("$HOME/", "");
-    let mut child = Command::new("rsync")
+    let mut command = Command::new("rsync");
+    command
         .arg("--partial")
         .arg("--inplace")
         .arg("--info=progress2")
@@ -674,36 +674,107 @@ fn rsync_append(
         .arg(rsync_remote(p, &remote_rel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    supervise_rsync_command(&mut command, total, progress, STALL_LIMIT)
+}
+
+fn parse_rsync_progress(line: &[u8]) -> Option<u64> {
+    let line = String::from_utf8_lossy(line);
+    let bytes: String = line
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    bytes.parse().ok()
+}
+
+fn supervise_rsync_command(
+    command: &mut std::process::Command,
+    total: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    stall_limit: Duration,
+) -> Result<(), ClassifiedErr> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::plugin::proc::set_process_group(command);
+    let mut child = command
         .spawn()
-        .map_err(|e| ClassifiedErr::permanent(format!("rsync: spawn: {e}")))?;
-    if let Some(out) = child.stdout.take() {
-        // progress2 lines: "  123,456,789  42%  ..." (\r-separated).
-        let reader = std::io::BufReader::new(out);
-        for chunk in reader.split(b'\r') {
-            let Ok(chunk) = chunk else { break };
-            let line = String::from_utf8_lossy(&chunk);
-            let bytes: String = line
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == ',')
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(done) = bytes.parse::<u64>()
-                && done > 0
-            {
-                progress(done, Some(total));
+        .map_err(|error| ClassifiedErr::permanent(format!("rsync: spawn: {error}")))?;
+    let stderr = TransferStderr::spawn(child.stderr.take());
+    let observed = Arc::new(AtomicU64::new(0));
+    let reader_observed = Arc::clone(&observed);
+    let reader = child.stdout.take().map(|stdout| {
+        thegn_core::thread_name::spawn_named("thegn-dlv-prog", move || {
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.split(b'\r') {
+                let Ok(line) = line else { break };
+                let Some(bytes) = parse_rsync_progress(&line) else {
+                    continue;
+                };
+                let _ = reader_observed.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |current| (bytes > current).then_some(bytes),
+                );
             }
+        })
+    });
+
+    let mut reported = 0;
+    let mut last_progress = Instant::now();
+    let mut status = None;
+    let mut timed_out = false;
+    loop {
+        let current = observed.load(Ordering::Relaxed);
+        if current > reported {
+            reported = current;
+            last_progress = Instant::now();
+            progress(current, Some(total));
+        }
+        if status.is_none() {
+            status = child
+                .try_wait()
+                .map_err(|error| ClassifiedErr::permanent(format!("rsync: wait: {error}")))?;
+        }
+        let output_finished = reader.as_ref().is_none_or(|reader| reader.is_finished());
+        if status.is_some() && output_finished {
+            break;
+        }
+        if last_progress.elapsed() >= stall_limit {
+            timed_out = true;
+            crate::plugin::proc::kill_group(child.id());
+            let _ = child.kill();
+            if status.is_none() {
+                status = Some(child.wait().map_err(|error| {
+                    ClassifiedErr::permanent(format!("rsync: wait: {error}"))
+                })?);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    if timed_out {
+        return Err(ClassifiedErr::transient(format!(
+            "rsync stalled: no progress for {}s at {reported}/{total} bytes",
+            stall_limit.as_secs_f64()
+        )));
+    }
+    if let Some(reader) = reader {
+        let settle_by = Instant::now() + Duration::from_millis(100);
+        while !reader.is_finished() && Instant::now() < settle_by {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| ClassifiedErr::permanent(format!("rsync: wait: {e}")))?;
+    let err = stderr.finish_by(Instant::now() + Duration::from_millis(100));
+    let status = status.ok_or_else(|| ClassifiedErr::permanent("rsync: missing exit status"))?;
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut r) = child.stderr.take() {
-            let _ = r.read_to_string(&mut err); // best-effort: read error just truncates captured output
-        }
         return Err(ClassifiedErr {
             class: rsync_class(status.code(), &err),
             msg: describe_exec_failure("rsync", status.code(), false, &err),
@@ -799,6 +870,76 @@ mod tests {
             rsync_remote(&placement, ".cache/thegn/image.partial"),
             "me@[2001:db8::7]:.cache/thegn/image.partial"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_times_out_after_increasing_progress_and_ignores_repeats() {
+        let mut command = fake_command(
+            "printf '100 10%%\\r'; sleep 0.08; printf '100 10%%\\r'; \\
+             sleep 0.08; printf '200 20%%\\r'; sleep 0.08; \\
+             printf '200 20%%\\r'; sleep 0.08; printf '200 20%%\\r'; sleep 5",
+        );
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        let result = supervise_rsync_command(
+            &mut command,
+            1000,
+            &mut |done, _| seen.push(done),
+            Duration::from_millis(180),
+        );
+        assert!(result.as_ref().is_err_and(|error| error.is_transient()));
+        assert_eq!(seen, vec![100, 200]);
+        assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_times_out_when_descendant_keeps_stdout_open() {
+        let mut command = fake_command("sleep 5 & exit 0");
+        let start = Instant::now();
+        let result = supervise_rsync_command(
+            &mut command,
+            100,
+            &mut |_, _| {},
+            Duration::from_millis(100),
+        );
+        assert!(result.as_ref().is_err_and(|error| error.is_transient()));
+        assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_drains_stderr_and_preserves_transport_classification() {
+        let mut command = fake_command(
+            "printf '1 1%%\\r'; i=0; while [ $i -lt 20000 ]; do \\
+             printf 'noise\\n' >&2; \\
+             i=$((i + 1)); done; printf 'Permission denied\\n' >&2; exit 30",
+        );
+        let error = supervise_rsync_command(
+            &mut command,
+            0,
+            &mut |_, _| {},
+            Duration::from_secs(30),
+        )
+        .expect_err("fake rsync exits with a transport error");
+        assert_eq!(error.class, thegn_core::transport_error::ErrorClass::Transient);
+        assert!(error.msg.contains("Permission denied"), "{}", error.msg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_reports_total_after_success() {
+        let mut command = fake_command("printf '40 40%%\\r'");
+        let mut seen = Vec::new();
+        supervise_rsync_command(
+            &mut command,
+            100,
+            &mut |done, total| seen.push((done, total)),
+            Duration::from_secs(1),
+        )
+        .expect("fake rsync succeeds");
+        assert_eq!(seen.last(), Some(&(100, Some(100))));
     }
 
     #[test]

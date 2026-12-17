@@ -1720,6 +1720,14 @@ with a fresh probe MUST perform zero transfers and zero installs.
   the remote partial so the next provisioning attempt resumes at its byte
   offset
 
+#### Scenario: A stalled rsync transfer retains its partial
+
+- **WHEN** rsync stops increasing its parsed progress2 byte count, including
+  when an exited child has a descendant retaining stdout
+- **THEN** the transfer returns a transient error within the stall deadline,
+  reaps rsync, and drains stderr independently while keeping `--partial --inplace`
+  resume behavior
+
 ### Requirement: Concurrent provisioning of one host is single-flight
 
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)
