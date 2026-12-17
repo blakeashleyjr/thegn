@@ -214,18 +214,30 @@ the failure detail.
 - **WHEN** the label action receives `-` or `- `
 - **THEN** it reports that the label is empty without calling the provider
 
-### Requirement: Daemon issue list continuation is explicit
+### Requirement: Daemon issue list continuation composes account pages
 
-The daemon's merged multi-account `issues.list` route SHALL reject a nonempty
-cursor until it can preserve continuation state for every account. It SHALL
-report provider or aggregate truncation through `complete: false` and
-`incomplete`. Omitting a cursor SHALL retain first-page behavior.
+The daemon's merged multi-account `issues.list` route SHALL return bounded
+pages in stable configured account order. Its opaque continuation SHALL bind
+the repo workspace, resolved account identities and order, and normalized
+filters. Changing any bound scope SHALL return a typed invalid-argument error.
+The daemon SHALL preserve each account's provider continuation when the
+aggregate limit is reached, including when providers finish at different times.
+Provider failures and partial reads SHALL be reported through `complete: false`
+and `incomplete`; a page with more work SHALL always have `complete: false`.
+Legacy complete-list providers SHALL retain rows beyond the aggregate page
+limit through their account-page continuation.
 
-#### Scenario: A caller requests unsupported continuation
+#### Scenario: A caller continues a bounded multi-account listing
 
-- **WHEN** a caller supplies a nonempty cursor to the daemon `issues.list`
-- **THEN** the request returns a typed invalid-argument error explaining that
-  continuation is unsupported
+- **WHEN** a caller supplies the cursor from a nonterminal daemon `issues.list`
+- **THEN** the next page resumes each account at its unconsumed provider row
+- **AND** provider completion order does not change the configured traversal
+  order
+
+#### Scenario: A continuation is reused under a changed scope
+
+- **WHEN** a caller changes the workspace, resolved accounts, or filters
+- **THEN** the daemon returns a typed invalid-argument error
 
 #### Scenario: An explicitly empty cursor is rejected
 
