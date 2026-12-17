@@ -1,6 +1,6 @@
 # Remote worktree command snapshots
 
-Linear: THE-2966
+Linear: THE-2966, THE-2967-S2-S1
 
 ## Why
 
@@ -27,6 +27,9 @@ modes while refusing paths or inputs that cannot safely be replayed elsewhere.
   captures only that commit's files, independent of branch, index, or working
   tree state. Unknown ids and ids that do not resolve exactly are refused
   before runner admission.
+- Exact-commit capture includes the reviewed project workflow files
+  `.claude/settings.json` and `.envrc`; all other protected credential and
+  agent-state paths remain excluded.
 
 ## Slice status
 

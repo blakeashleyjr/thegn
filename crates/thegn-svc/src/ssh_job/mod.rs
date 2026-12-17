@@ -43,8 +43,8 @@ use thegn_core::util::sh_join;
 use thegn_job_spec::MAX_SELECTED_LOG_BYTES;
 
 use crate::selected_job::{
-    Digest, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedJobResult,
-    SelectedRunner,
+    Digest, ExactCommitSource, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion,
+    SelectedJobResult, SelectedRunner,
 };
 use crate::sprites::job::{DirSnapshot, SnapshotSource};
 use exec::ExecOut;
@@ -229,6 +229,7 @@ pub struct SshSelectedRunner {
     timing: Timing,
     limits: BuilderLimits,
     builder_config: Option<EnvBuilderConfig>,
+    exact_source: Option<ExactCommitSource>,
 }
 
 /// The job-spec alias of an SSH env: `ssh-<env>` with the env name reduced to
@@ -316,6 +317,7 @@ impl SshSelectedRunner {
             timing: Timing::default(),
             limits: BuilderLimits::default(),
             builder_config: None,
+            exact_source: None,
         })
     }
 
@@ -330,6 +332,13 @@ impl SshSelectedRunner {
     #[must_use]
     pub fn with_stage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.stage_dir = dir.into();
+        self
+    }
+
+    /// Bind admission and staging to one committed tree instead of the current worktree.
+    #[must_use]
+    pub fn with_exact_commit_source(mut self, source: ExactCommitSource) -> Self {
+        self.exact_source = Some(source);
         self
     }
 
@@ -798,6 +807,10 @@ impl Polled {
 }
 
 impl SelectedRunner for SshSelectedRunner {
+    fn exact_commit_identity(&self) -> Option<&str> {
+        self.exact_source.as_ref().map(ExactCommitSource::commit)
+    }
+
     fn submit(
         &self,
         runner_alias: &str,
@@ -809,8 +822,10 @@ impl SelectedRunner for SshSelectedRunner {
         if runner_alias != self.alias {
             return Err(RunnerRefusal::WrongRunner);
         }
-        let content = DirSnapshot::new(&self.root)
-            .capture()
+        let content = match &self.exact_source {
+            Some(source) => source.capture(),
+            None => DirSnapshot::new(&self.root).capture(),
+        }
             .map_err(|error| not_started(format!("cannot snapshot the worktree: {error:#}")))?;
         let observed = content
             .digest()

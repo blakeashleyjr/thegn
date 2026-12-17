@@ -189,6 +189,12 @@ impl SelectedCancel {
 /// which asserts nothing was dispatched. A cancel before or
 /// during dispatch must come back as `Ok` with [`SelectedCompletion::Cancelled`].
 pub trait SelectedRunner: Send + Sync {
+    /// Commit id the runner is configured to materialize for exact-commit jobs.
+    /// General worktree runners return `None`.
+    fn exact_commit_identity(&self) -> Option<&str> {
+        None
+    }
+
     fn submit(
         &self,
         runner_alias: &str,

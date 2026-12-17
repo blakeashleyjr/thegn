@@ -69,6 +69,10 @@ impl ExactCommitSource {
             commit: commit.into(),
         }
     }
+
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
 }
 
 impl SnapshotSource for ExactCommitSource {
@@ -78,7 +82,7 @@ impl SnapshotSource for ExactCommitSource {
         let mut content = SnapshotContent::new();
         for entry in manifest.entries {
             if let Some(bytes) = entry.contents {
-                content.insert_file(&entry.path, bytes, entry.mode == 0o100755)?;
+                content.insert_exact_commit_file(&entry.path, bytes, entry.mode == 0o100755)?;
             }
         }
         Ok(content)
@@ -86,20 +90,22 @@ impl SnapshotSource for ExactCommitSource {
 }
 
 /// Capture the exact committed tree and submit its digest through the selected
-/// runner admission path. The supplied runner must be constructed with an
-/// [`ExactCommitSource`] for the same `root` and `commit`, so its admission
-/// recapture verifies these exact bytes before execution.
+/// runner admission path. The runner must be configured with the same exact
+/// source; both its commit identity and recaptured bytes are checked before
+/// execution.
 pub fn run_selected_commit(
     runner: &dyn SelectedRunner,
     alias: &str,
     recipe: Recipe,
-    root: &Path,
-    commit: &str,
+    exact_source: &ExactCommitSource,
     deadline: Duration,
     cancel: &SelectedCancel,
     admission: Duration,
 ) -> Result<Result<SelectedJobResult, SelectedFailure>> {
-    let content = ExactCommitSource::new(root, commit).capture()?;
+    if runner.exact_commit_identity() != Some(exact_source.commit()) {
+        anyhow::bail!("selected runner is not bound to the claimed commit");
+    }
+    let content = exact_source.capture()?;
     let source = content
         .digest()
         .context("cannot compute the claimed commit source digest")?;
@@ -238,9 +244,14 @@ mod tests {
         alias: String,
         seen: Mutex<Vec<(Recipe, Digest, Duration)>>,
         completion: SelectedCompletion,
+        exact_commit: Option<String>,
     }
 
     impl SelectedRunner for Recording {
+        fn exact_commit_identity(&self) -> Option<&str> {
+            self.exact_commit.as_deref()
+        }
+
         fn submit(
             &self,
             runner_alias: &str,
@@ -269,6 +280,7 @@ mod tests {
             alias: alias.to_owned(),
             seen: Mutex::new(Vec::new()),
             completion,
+            exact_commit: None,
         }
     }
 
@@ -298,6 +310,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
         git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/main.rs"), "committed bytes\n").unwrap();
         git(dir.path(), &["add", "src/main.rs"]);
@@ -397,13 +410,13 @@ mod tests {
         assert_eq!(content.len(), 1);
 
         let expected = content.digest().unwrap();
-        let runner = recording("sprites-ci", SelectedCompletion::Exited(0));
+        let mut runner = recording("sprites-ci", SelectedCompletion::Exited(0));
+        runner.exact_commit = Some(commit.clone());
         let result = run_selected_commit(
             &runner,
             &runner.alias,
             Recipe::CargoBuild,
-            dir.path(),
-            &commit,
+            &ExactCommitSource::new(dir.path(), &commit),
             Duration::from_secs(5),
             &SelectedCancel::new(),
             Duration::ZERO,
@@ -422,14 +435,102 @@ mod tests {
             &runner,
             &runner.alias,
             Recipe::CargoBuild,
-            dir.path(),
-            &"0".repeat(40),
+            &ExactCommitSource::new(dir.path(), "0".repeat(40)),
             Duration::from_secs(5),
             &SelectedCancel::new(),
             Duration::ZERO,
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("claimed commit"));
+        assert!(runner.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_source_materializes_project_files_and_refuses_protected_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        std::fs::write(
+            dir.path().join(".claude/settings.json"),
+            "project config\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".envrc"), "use flake\n").unwrap();
+        git(dir.path(), &["add", ".claude/settings.json", ".envrc"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "project files",
+            ],
+        );
+        let commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        let content = ExactCommitSource::new(dir.path(), &commit).capture().unwrap();
+        assert_eq!(
+            content.get(".claude/settings.json"),
+            Some(&b"project config\n"[..])
+        );
+        assert_eq!(content.get(".envrc"), Some(&b"use flake\n"[..]));
+
+        std::fs::create_dir(dir.path().join(".ssh")).unwrap();
+        std::fs::write(dir.path().join(".ssh/id_ed25519"), "credential\n").unwrap();
+        git(dir.path(), &["add", ".ssh/id_ed25519"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "credential",
+            ],
+        );
+        let credential_commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        assert!(ExactCommitSource::new(dir.path(), credential_commit)
+            .capture()
+            .is_err());
+    }
+
+    #[test]
+    fn a_known_wrong_head_with_the_same_tree_is_refused_before_execution() {
+        let (dir, claimed) = committed_tree();
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "same tree, different commit",
+            ],
+        );
+        let wrong_head = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_ne!(claimed, wrong_head);
+        let mut runner = recording("sprites-ci", SelectedCompletion::Exited(0));
+        runner.exact_commit = Some(wrong_head);
+        let error = run_selected_commit(
+            &runner,
+            &runner.alias,
+            Recipe::CargoBuild,
+            &ExactCommitSource::new(dir.path(), &claimed),
+            Duration::from_secs(5),
+            &SelectedCancel::new(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("not bound to the claimed commit"));
         assert!(runner.seen.lock().unwrap().is_empty());
     }
 
