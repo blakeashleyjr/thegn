@@ -341,10 +341,39 @@ fn sync_host_exec(
     step: &str,
     command: &str,
     timeout: Duration,
+    retry_class: &mut thegn_svc::sync_journal::SshRetryClass,
 ) -> Result<(bool, String, String), String> {
     runner
         .host_exec_classified(command, timeout)
-        .map_err(|error| remote_sync_pipe_error(placement, step, "retry the remote sync", error))
+        .map_err(|error| {
+            *retry_class = ssh_retry_class_for_pipe_error(&error);
+            remote_sync_pipe_error(placement, step, "retry the remote sync", error)
+        })
+}
+
+fn ssh_retry_class_for_pipe_error(error: &PipeError) -> thegn_svc::sync_journal::SshRetryClass {
+    use thegn_core::transport_error::ErrorClass;
+    match error {
+        PipeError::Timeout { .. } | PipeError::SshTimeout { .. } => {
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        }
+        PipeError::ExecFailure {
+            class: ErrorClass::Transient,
+            ..
+        } => thegn_svc::sync_journal::SshRetryClass::Retryable,
+        _ => thegn_svc::sync_journal::SshRetryClass::Fatal,
+    }
+}
+
+fn remote_sync_pipe_error_classified(
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    fix: &str,
+    error: PipeError,
+    retry_class: &mut thegn_svc::sync_journal::SshRetryClass,
+) -> String {
+    *retry_class = ssh_retry_class_for_pipe_error(&error);
+    remote_sync_pipe_error(placement, step, fix, error)
 }
 
 fn remote_sync_pipe_error(
@@ -789,28 +818,130 @@ pub(crate) fn sync_worktree(
         .ok_or_else(|| "could not determine local HEAD for remote sync".to_string())?;
     let key = sync_key(canonical, authority, slug, &head);
     let identity = attempt_identity(canonical, authority, slug, &head);
+    let is_ssh = matches!(runner.placement(), thegn_core::placement::Placement::Ssh(_));
+    let target = ssh_staging_target(runner.placement(), slug);
     sync_once(&SYNCED, &key, || {
-        sync_worktree_uncached(
+        let journal_dir = thegn_svc::sync_journal::dir();
+        let mut entry = thegn_svc::sync_journal::SshStagingEntry {
+            version: thegn_svc::sync_journal::SSH_STAGING_VERSION,
+            transfer_kind: thegn_svc::sync_journal::SshTransferKind::SshStaging,
+            worktree: canonical.to_owned(),
+            target: target.clone(),
+            staging_identity: identity.clone(),
+            retry_class: thegn_svc::sync_journal::SshRetryClass::Fatal,
+            updated_at_ms: thegn_core::util::now_ms(),
+        };
+        if is_ssh {
+            thegn_svc::sync_journal::claim_ssh_staging_at(&journal_dir, &entry)
+                .map_err(|error| format!("could not persist SSH staging attempt: {error}"))?;
+        }
+
+        let claim_entry = entry.clone();
+        let claim_journal_dir = journal_dir.clone();
+        let result = sync_worktree_uncached(
             runner,
-            worktree,
-            slug,
-            &identity,
-            &head,
-            recursive_submodules,
-            warnings,
-        )
+            UncachedSync {
+                worktree,
+                slug,
+                identity: &identity,
+                generation: &head,
+                recursive_submodules,
+                warnings,
+                on_claim: Box::new(move || {
+                    if is_ssh {
+                        thegn_svc::sync_journal::record_ssh_staging_after_claim_at(
+                            &claim_journal_dir,
+                            &claim_entry,
+                        )
+                        .map_err(|error| {
+                            format!("could not persist claimed SSH staging attempt: {error}")
+                        })?;
+                    }
+                    Ok(())
+                }),
+                retry_class: &mut entry.retry_class,
+            },
+        );
+        match &result {
+            Ok(_) => {
+                if is_ssh
+                    && let Err(error) = thegn_svc::sync_journal::remove_ssh_staging_owned_at(
+                        &journal_dir,
+                        canonical,
+                        &target,
+                        &identity,
+                    )
+                {
+                    warnings.push(format!(
+                        "could not clear completed SSH staging record: {error}"
+                    ));
+                }
+            }
+            Err(error) => {
+                entry.updated_at_ms = thegn_core::util::now_ms();
+                if is_ssh {
+                    thegn_svc::sync_journal::update_ssh_staging_owned_at(&journal_dir, &entry)
+                        .map_err(|journal_error| {
+                            format!(
+                                "{error}; could not persist SSH staging classification: {journal_error}"
+                            )
+                        })?;
+                }
+            }
+        }
+        result
     })
 }
 
-fn sync_worktree_uncached(
-    runner: &OciRunner,
-    worktree: &str,
-    slug: &str,
-    identity: &str,
-    generation: &str,
+fn ssh_staging_target(placement: &thegn_core::placement::Placement, slug: &str) -> String {
+    match placement {
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let mut hash = Sha256::new();
+            for value in [
+                ssh.host.as_str(),
+                ssh.ssh_config.as_deref().unwrap_or(""),
+                ssh.jump_host.as_deref().unwrap_or(""),
+                ssh.identity.as_deref().unwrap_or(""),
+            ] {
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+            hash.update(ssh.port.to_be_bytes());
+            hash.update([u8::from(ssh.forward_agent)]);
+            hash.update(format!("{:?}", ssh.kind).as_bytes());
+            let id = hash
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            format!("ssh:{id}|{slug}")
+        }
+        _ => format!("non-ssh|{slug}"),
+    }
+}
+
+struct UncachedSync<'a> {
+    worktree: &'a str,
+    slug: &'a str,
+    identity: &'a str,
+    generation: &'a str,
     recursive_submodules: bool,
-    warnings: &mut Vec<String>,
-) -> Result<String, String> {
+    warnings: &'a mut Vec<String>,
+    on_claim: Box<dyn FnOnce() -> Result<(), String>>,
+    retry_class: &'a mut thegn_svc::sync_journal::SshRetryClass,
+}
+
+fn sync_worktree_uncached(runner: &OciRunner, attempt: UncachedSync<'_>) -> Result<String, String> {
+    let UncachedSync {
+        worktree,
+        slug,
+        identity,
+        generation,
+        recursive_submodules,
+        warnings,
+        on_claim,
+        retry_class,
+    } = attempt;
     // 0. Refuse an oversized untracked set before touching the remote host.
     untracked_budget(untracked_size(worktree)?)?;
 
@@ -818,7 +949,14 @@ fn sync_worktree_uncached(
     //    attempt after its prior transfer has stopped; mismatches are retained.
     let prep = claim_command(slug, identity);
     let placement = runner.placement();
-    let (ok, path, err) = sync_host_exec(runner, placement, "destination claim", &prep, secs(60))?;
+    let (ok, path, err) = sync_host_exec(
+        runner,
+        placement,
+        "destination claim",
+        &prep,
+        secs(60),
+        retry_class,
+    )?;
     let claim = path.trim();
     if !ok || claim.is_empty() {
         return Err(format!(
@@ -836,6 +974,7 @@ fn sync_worktree_uncached(
     } else {
         return Err("remote destination claim returned an invalid response".to_string());
     };
+    on_claim()?;
     let staging = format!("{dir}.thegn-staging");
     let _claim_lock = SyncClaimLock {
         runner,
@@ -867,11 +1006,12 @@ fn sync_worktree_uncached(
             u64::MAX,
         )
         .map_err(|error| {
-            remote_sync_pipe_error(
+            remote_sync_pipe_error_classified(
                 placement,
                 "git bundle",
                 "check the local Git worktree and retry",
                 error,
+                retry_class,
             )
         })?;
     if !reused {
@@ -885,6 +1025,7 @@ fn sync_worktree_uncached(
                 staging = q(&staging),
             ),
             secs(600),
+            retry_class,
         )?;
         if !ok {
             // Retain the bundle as part of this interrupted attempt; the incomplete
@@ -911,6 +1052,7 @@ fn sync_worktree_uncached(
             )
         },
         secs(600),
+        retry_class,
     )?;
     if !ok {
         return Err(format!(
@@ -929,11 +1071,12 @@ fn sync_worktree_uncached(
                 MAX_SYNC_BYTES,
             )
             .map_err(|e| {
-                remote_sync_pipe_error(
+                remote_sync_pipe_error_classified(
                     placement,
                     "tracked diff",
                     "commit or revert large tracked changes, then retry",
                     e,
+                    retry_class,
                 )
             })?;
     }
@@ -954,11 +1097,12 @@ fn sync_worktree_uncached(
             UNTRACKED_STREAM_LIMIT,
         )
         .map_err(|e| {
-            remote_sync_pipe_error(
+            remote_sync_pipe_error_classified(
                 placement,
                 "untracked files",
                 "add build outputs and other large untracked paths to .gitignore, then retry",
                 e,
+                retry_class,
             )
         })?;
     if !reused {
@@ -971,6 +1115,7 @@ fn sync_worktree_uncached(
             "remote worktree promotion",
             &promote_command(&staging, &dir),
             secs(60),
+            retry_class,
         )?;
         if !ok {
             return Err(format!("remote worktree promotion failed: {}", err.trim()));
@@ -979,11 +1124,12 @@ fn sync_worktree_uncached(
     runner
         .host_exec_classified(&record_command(&dir), secs(30))
         .map_err(|error| {
-            remote_sync_pipe_error(
+            remote_sync_pipe_error_classified(
                 placement,
                 "remote state record",
                 "retry the remote sync",
                 error,
+                retry_class,
             )
         })
         .and_then(|(ok, _out, err)| {
@@ -999,11 +1145,12 @@ fn sync_worktree_uncached(
     runner
         .host_exec_classified(&cleanup_attempt_command(&dir, identity), secs(30))
         .map_err(|error| {
-            remote_sync_pipe_error(
+            remote_sync_pipe_error_classified(
                 placement,
                 "completion marker cleanup",
                 "retry the remote sync",
                 error,
+                retry_class,
             )
         })
         .and_then(|(ok, _out, err)| {
@@ -1027,7 +1174,7 @@ mod tests {
         degrade_oci_runtime_with, pipe_step_error, plan_spec_before_ensure,
         plan_spec_before_ensure_with_host, probes_apply, promote_command, record_command,
         refresh_command, restore_command, should_apply_tracked_diff, ssh_none_guard, sync_key,
-        sync_once, sync_worktree_uncached, untracked_budget, untracked_size,
+        sync_once, untracked_budget, untracked_size,
     };
     use std::process::Command;
     use std::sync::{
@@ -1056,9 +1203,12 @@ mod tests {
         let thegn_dir = dir.path().join("thegn-home");
         std::fs::create_dir_all(thegn_dir.join("run")).expect("create isolated SSH control dir");
         let thegn_dir = thegn_dir.to_str().expect("UTF-8 test home");
+        let state_home = dir.path().join("state");
+        let state_home = state_home.to_str().expect("UTF-8 test state home");
         let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
             ("PATH", Some(&path)),
             ("THEGN_DIR", Some(thegn_dir)),
+            ("XDG_STATE_HOME", Some(state_home)),
         ]);
         let ssh = thegn_core::placement::SshPlacement::plain(
             "build-host-1".into(),
@@ -1201,13 +1351,11 @@ mod tests {
         let source = local_sync_source();
         let (runner, fake_dir, env) = fake_ssh_runner(script);
         let worktree = source.path().to_str().expect("UTF-8 source path");
-        let head = super::local_git(worktree, &["rev-parse", "HEAD"]).expect("source HEAD");
-        let error = sync_worktree_uncached(
+        let error = super::sync_worktree(
             &runner,
             worktree,
+            "fake-authority",
             "fake-sandbox",
-            "fake-attempt",
-            &head,
             false,
             &mut Vec::new(),
         )
@@ -1285,44 +1433,69 @@ mod tests {
         run_git(&source, &["config", "user.email", "agent@example.invalid"]);
         run_git(&source, &["config", "user.name", "agent"]);
         std::fs::write(source.join("tracked.txt"), "committed\n").unwrap();
+        std::fs::write(source.join("payload"), "streamed contents\n").unwrap();
         run_git(&source, &["add", "tracked.txt"]);
+        run_git(&source, &["add", "payload"]);
         run_git(
             &source,
             &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
         );
-        std::fs::write(source.join("payload"), "streamed contents\n").unwrap();
-
         let ssh = bin.join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\nremote=\nfor arg do remote=$arg; done\nexec /bin/sh -lc \"$remote\"\n",
+            "#!/bin/sh\nremote=\nfor arg do remote=$arg; done\nexec /bin/sh -c \"$remote\"\n",
         )
         .unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let path_dirs = std::env::split_paths(&old_path).collect::<Vec<_>>();
+        let real_head = path_dirs
+            .iter()
+            .map(|dir| dir.join("head"))
+            .find(|path| path.is_file())
+            .expect("resolve real head before installing fake PATH");
+        let real_cat = path_dirs
+            .iter()
+            .map(|dir| dir.join("cat"))
+            .find(|path| path.is_file())
+            .expect("resolve real cat before installing fake PATH");
         let cat = bin.join("cat");
         std::fs::write(
             &cat,
-            "#!/bin/sh\nif [ $# -eq 0 ] && [ ! -e \"$HOME/.drop-first-bundle\" ]; then\n  : > \"$HOME/.drop-first-bundle\"\n  /usr/bin/head -c 256\n  exit 255\nfi\nexec /bin/cat \"$@\"\n",
+            format!(
+                "#!/bin/sh\nif [ $# -eq 0 ] && [ ! -e \"$HOME/.drop-first-bundle\" ]; then\n  : > \"$HOME/.drop-first-bundle\"\n  {} -c 256\n  exit 255\nfi\nexec {} \"$@\"\n",
+                q(&real_head.to_string_lossy()),
+                q(&real_cat.to_string_lossy()),
+            ),
         )
         .unwrap();
         for shim in [&ssh, &cat] {
             std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let old_path = std::env::var("PATH").unwrap_or_default();
         let path = format!("{}:{old_path}", bin.display());
         let home_string = home.to_string_lossy().into_owned();
-        let _env = crate::testenv::EnvVarGuard::set(&[("HOME", &home_string), ("PATH", &path)]);
-        let runner = thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(
-            thegn_core::placement::SshPlacement::plain(
-                "build-host-1".into(),
-                22,
-                false,
-                thegn_core::placement::TransportKind::Ssh,
-            ),
-        ));
+        let state_home = home.join("state");
+        let state_home_string = state_home.to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[
+            ("HOME", &home_string),
+            ("PATH", &path),
+            ("XDG_STATE_HOME", &state_home_string),
+        ]);
+        let mut ssh_placement = thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        ssh_placement
+            .extra_args
+            .push("sentinel-proxy-credential".into());
+        let runner =
+            thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(ssh_placement));
         let canonical = std::fs::canonicalize(&source).unwrap();
         let head = run_git_output(&source, &["rev-parse", "HEAD"]);
         let slug = "resume-transfer-test";
+        let target = super::ssh_staging_target(runner.placement(), slug);
         let identity = attempt_identity(
             canonical.to_str().unwrap(),
             "fake-ssh-authority",
@@ -1351,6 +1524,63 @@ mod tests {
         assert_eq!(std::fs::read(&marker).unwrap(), identity.as_bytes());
         assert!(!destination.exists());
         assert!(!synced.exists());
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged.staging_identity, identity);
+        assert_eq!(staged.target, target);
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        );
+
+        let journal_bytes = std::fs::read_dir(thegn_svc::sync_journal::dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|file| std::fs::read(file.path()).ok())
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(!String::from_utf8_lossy(&journal_bytes).contains("sentinel-proxy-credential"));
+
+        run_git(&source, &["config", "user.name", "agent-b"]);
+        std::fs::write(source.join("tracked.txt"), "generation b\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "generation b",
+            ],
+        );
+        let generation_b = super::sync_worktree(
+            &runner,
+            source.to_str().unwrap(),
+            "fake-ssh-authority",
+            slug,
+            false,
+            &mut warnings,
+        );
+        assert!(generation_b.is_err());
+        let still_owned = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(still_owned.staging_identity, identity);
+        assert_eq!(
+            still_owned.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        );
+        run_git(&source, &["reset", "--hard", &head]);
 
         let second = super::sync_worktree(
             &runner,
@@ -2045,11 +2275,36 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        let (error, _runner, _source, _dir, _env) =
+        let (error, _runner, source, _dir, _env) =
             sync_error_with_fake_ssh("printf 'Permission denied: sentinel-auth-ssh' >&2; exit 255");
         assert!(error.contains("authentication rejected"), "{error}");
         assert!(error.contains("not retryable"), "{error}");
         assert!(!error.contains("sentinel-auth-ssh"), "{error}");
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &super::ssh_staging_target(_runner.placement(), "fake-sandbox"),
+        )
+        .unwrap()
+        .unwrap();
+        let head =
+            super::local_git(source.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let expected_identity = super::attempt_identity(
+            canonical.to_str().unwrap(),
+            "fake-authority",
+            "fake-sandbox",
+            &head,
+        );
+        assert_eq!(staged.staging_identity, expected_identity);
+        assert_eq!(
+            staged.target,
+            super::ssh_staging_target(_runner.placement(), "fake-sandbox")
+        );
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Fatal
+        );
     }
 
     #[test]
@@ -2057,11 +2312,76 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        let (error, _runner, _source, _dir, _env) =
-            sync_error_with_fake_ssh("printf 'destination-already-claimed' >&2; exit 1");
+        let (error, _runner, _source, _dir, _env) = sync_error_with_fake_ssh(
+            "printf 'destination-already-claimed (retryable)' >&2; exit 1",
+        );
         assert!(error.contains("already exists"), "{error}");
         assert!(error.contains("destination-already-claimed"), "{error}");
         assert!(!error.contains("environment degraded"), "{error}");
+        let canonical = std::fs::canonicalize(_source.path()).unwrap();
+        let target = super::ssh_staging_target(_runner.placement(), "fake-sandbox");
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Fatal
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_non_ssh_materialization_leaves_no_ssh_journal_row() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let state_home = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", &state_home)]);
+        let source = local_sync_source();
+        let kubectl = state.path().join("kubectl");
+        std::fs::write(
+            &kubectl,
+            "#!/bin/sh\nprintf 'failed k8s exec' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::K8s(
+            thegn_core::placement::K8sPlacement {
+                kubectl: kubectl.to_string_lossy().into_owned(),
+                context: None,
+                namespace: None,
+                pod: "build-pod".into(),
+                container: None,
+                pod_template: None,
+                image: None,
+            },
+        ));
+        let worktree = source.path().to_str().unwrap();
+        assert!(
+            super::sync_worktree(
+                &runner,
+                worktree,
+                "k8s-authority",
+                "k8s-sandbox",
+                false,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        assert_eq!(
+            thegn_svc::sync_journal::load_ssh_staging_at(
+                &thegn_svc::sync_journal::dir(),
+                canonical.to_str().unwrap(),
+                &super::ssh_staging_target(runner.placement(), "k8s-sandbox"),
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

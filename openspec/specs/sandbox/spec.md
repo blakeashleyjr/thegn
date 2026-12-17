@@ -3106,6 +3106,30 @@ record the environment as unreachable until its normal refresh interval expires.
 - **THEN** the warning reports authentication rejection as a non-retryable
   failure without exposing raw SSH stderr
 
+### Requirement: SSH staging attempts have an isolated durable journal record
+
+Each SSH worktree staging attempt SHALL be persisted as a versioned transfer
+record with its owning worktree, remote authority and destination, staging
+identity, and typed retry classification. SSH staging records SHALL use a
+separate journal identity from provider pull-back records, and reading an
+existing provider record SHALL remain compatible with its original format.
+Interrupted attempts SHALL retain their staging identity and retryable class;
+authentication failures SHALL retain their staging identity and fatal class.
+
+#### Scenario: Interrupted SSH staging resumes the owned identity
+
+- **WHEN** an SSH staging transfer is interrupted
+- **THEN** its durable record contains the same staging identity used by the
+  remote marker, identifies the owning SSH target, and remains retryable after
+  reload without changing provider progress
+
+#### Scenario: Authentication failure remains fatal after reload
+
+- **WHEN** SSH rejects authentication during staging
+- **THEN** the durable SSH record retains the owning target and staging
+  identity with a fatal retry class, while any provider journal row remains
+  readable and unchanged
+
 ### Requirement: Host-sourced secrets never ride a command line
 
 thegn SHALL treat an env pair whose value equals the launcher's own environment
