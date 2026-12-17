@@ -367,11 +367,15 @@ an explicitly selected backend is refused with the unsupported controls.
 
 Writable carve-outs (non-sealed): the worktree and its git dir, build
 caches, `/tmp`, and a narrow set of shell-state paths (`~/tmp`,
-`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide,atuin}`,
-`~/.zsh_history`, `~/.bash_history`). The XDG roots default to
-`~/.local/state` and `~/.local/share`; configured absolute roots outside
-`$HOME` work too. Only those application leaves are mounted. Missing,
-relative, symlinked, non-UTF-8, or overlapping roots are omitted. In agent
+`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide}`, the selected
+Atuin data directory, `~/.zsh_history`, and `~/.bash_history`). Atuin's
+`~/.atuin/data` layout, legacy XDG fallback, and configured data directory are
+supported. Standard panes hide Atuin's key, session, and metadata database
+while leaving its history directory writable; syncing therefore remains a
+host or trusted-environment action. The XDG roots default to `~/.local/state`
+and `~/.local/share`; configured absolute roots outside `$HOME` work too. Only
+those application leaves are mounted. Missing, relative, symlinked, non-UTF-8,
+or overlapping roots are omitted. In agent
 config dirs (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, or the `~/.claude` / `~/.codex`
 defaults) only the runtime state is writable for a non-sealed pane: sessions,
 project state, todos, session env, logs, the prompt history and the login file.

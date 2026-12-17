@@ -560,7 +560,7 @@ const SEALED_SCRUB_STEP: &str = "sealed_scrub";
 
 /// One-time marker (inside the container home) written only after a fully
 /// verified scrub, so the scrub runs once per container.
-const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v1";
+const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v2";
 
 /// Always single-quote: the script and its tests agree on one exact form.
 fn sh_single(value: &str) -> String {
@@ -695,7 +695,14 @@ fn sealed_scrub_script_with(home: &str, dotfiles: &[(String, String)], mountinfo
         "  scrub \"$1\" \"$2\"".into(),
         "}".into(),
     ];
-    for rel in [".local/share/atuin/key", ".local/share/atuin/session"] {
+    for rel in [
+        ".atuin/data/key",
+        ".atuin/data/session",
+        ".atuin/data/meta.db",
+        ".local/share/atuin/key",
+        ".local/share/atuin/session",
+        ".local/share/atuin/meta.db",
+    ] {
         lines.push(format!("scrub {}", sh_single(rel)));
     }
     for (rel, digest) in named {
@@ -761,7 +768,9 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
         if step.id == SEALED_SCRUB_STEP {
             // A constant tag, not the script: editing `[sandbox.home] dotfiles`
             // (never applied when sealed) must not reprovision every container.
-            hash.update(b"sealed_scrub:v2");
+            hash.update(b"sealed_scrub:v3");
+        } else if matches!(&step.kind, StepKind::AtuinSync) {
+            hash.update(b"atuin_sync:v2");
         } else {
             hash.update(format!("{:?}", step.kind).as_bytes());
         }
@@ -927,30 +936,53 @@ fn fill_atuin_staging(
     staging: &std::path::Path,
     host_home: &std::path::Path,
 ) -> Result<(), String> {
-    // Atuin runs on defaults without config.toml; its encryption key is required.
-    let config = safe_relative_path(".config/atuin/config.toml")?;
-    let config_source = host_home.join(&config);
+    // Keep both supported config layouts available; neither block transfers a
+    // history database. Prefer the 18.26 home/data layout when it is installed.
+    let modern_home =
+        env_path_beneath_home("ATUIN_HOME", host_home).unwrap_or_else(|| host_home.join(".atuin"));
+    let modern_data = modern_home.join("data");
+    let legacy_data = env_path_beneath_home("XDG_DATA_HOME", host_home)
+        .unwrap_or_else(|| host_home.join(".local/share"))
+        .join("atuin");
+    let modern_key = modern_data.join("key");
+    let (data_dir, target_data_dir) = if modern_key.is_file() {
+        (modern_data, safe_relative_path(".atuin/data")?)
+    } else {
+        (legacy_data, safe_relative_path(".local/share/atuin")?)
+    };
+
+    let modern_config = modern_home.join("config.toml");
+    let legacy_config = host_home.join(".config/atuin/config.toml");
+    let (config_source, config_target) = if modern_config.is_file() {
+        (modern_config, safe_relative_path(".atuin/config.toml")?)
+    } else {
+        (
+            legacy_config,
+            safe_relative_path(".config/atuin/config.toml")?,
+        )
+    };
     match discover_optional_source(&config_source, &[host_home]) {
         Ok(Some(resolved)) => {
-            stage_selected_file(staging, &resolved, &staging.join(config), false)?
+            stage_selected_file(staging, &resolved, &staging.join(config_target), false)?
         }
         Ok(None) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
     }
 
-    let key = safe_relative_path(".local/share/atuin/key")?;
-    let key_source = host_home.join(&key);
+    let key = data_dir.join("key");
+    let target_key = target_data_dir.join("key");
+    let key_source = key;
     let resolved_key = resolve_source_beneath(&key_source, &[host_home])
         .map_err(|error| format!("resolve {}: {error}", key_source.display()))?;
-    stage_selected_file(staging, &resolved_key, &staging.join(key), false)?;
+    stage_selected_file(staging, &resolved_key, &staging.join(target_key), false)?;
 
     // Session exists only while logged in.
-    let session = safe_relative_path(".local/share/atuin/session")?;
-    let session_source = host_home.join(&session);
+    let session_source = data_dir.join("session");
+    let session_target = target_data_dir.join("session");
     match discover_optional_source(&session_source, &[host_home]) {
         Ok(Some(resolved)) => {
-            stage_selected_file(staging, &resolved, &staging.join(session), false)
+            stage_selected_file(staging, &resolved, &staging.join(session_target), false)
         }
         Ok(None) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -978,6 +1010,17 @@ fn discover_optional_source(
                 }
             }),
     }
+}
+
+fn env_path_beneath_home(name: &str, host_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = std::path::PathBuf::from(value);
+    (path.is_absolute()
+        && std::fs::canonicalize(&path)
+            .ok()
+            .zip(std::fs::canonicalize(host_home).ok())
+            .is_some_and(|(resolved, home)| resolved.starts_with(home)))
+    .then_some(path)
 }
 
 fn resolve_source_beneath(
@@ -1316,6 +1359,9 @@ mod tests {
         );
         for want in [
             "H='/home/u'",
+            "scrub '.atuin/data/key'",
+            "scrub '.atuin/data/session'",
+            "scrub '.atuin/data/meta.db'",
             "scrub '.local/share/atuin/key'",
             "scrub '.local/share/atuin/session'",
             "rm -f -- \"$p\"",
@@ -1354,6 +1400,31 @@ mod tests {
         with_sealed_scrub(&mut q, false, Ok("/home/u"), &[entry(".zshrc", "z")]);
         let ids = |plan: &EnvPlan| plan.steps.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&q), ids(&base));
+    }
+
+    #[test]
+    fn sealed_scrub_ignores_old_completion_marker_and_uses_new_generation() {
+        let script = sealed_scrub_script("/home/u", &[]);
+        assert!(script.contains(".thegn-sealed-scrub-v2"));
+        assert!(!script.contains(".thegn-sealed-scrub-v1"));
+        let old = personal_plan(vec![], false);
+        let mut current = old.clone();
+        with_sealed_scrub(&mut current, true, Ok("/home/u"), &[]);
+        assert_ne!(
+            provision_generation(&old, None),
+            provision_generation(&current, None)
+        );
+        let atuin = personal_plan(vec![], true);
+        assert!(
+            atuin
+                .steps
+                .iter()
+                .any(|step| matches!(&step.kind, StepKind::AtuinSync))
+        );
+        assert_ne!(
+            provision_generation(&old, None),
+            provision_generation(&atuin, None)
+        );
     }
 
     #[test]
@@ -1467,8 +1538,12 @@ mod tests {
         let (_mi, mountinfo) = mountinfo_fixture("");
         let home = dir.path().to_str().unwrap();
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
+            ".local/share/atuin/meta.db",
             ".config/atuin/config.toml",
             ".zshrc",
             "keep.txt",
@@ -1479,6 +1554,9 @@ mod tests {
         let script = sealed_scrub_script_with(home, &[entry(".zshrc", "x")], &mountinfo);
         assert!(run_scrub(&script, dir.path()).success());
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
             ".zshrc",
@@ -2482,6 +2560,29 @@ mod tests {
                 .join(".local/share/atuin/key")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn atuin_modern_staging_copies_auth_files_but_never_history_databases() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".atuin/data")).unwrap();
+        std::fs::write(home.path().join(".atuin/data/key"), "key\n").unwrap();
+        std::fs::write(home.path().join(".atuin/data/session"), "session\n").unwrap();
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            std::fs::write(home.path().join(".atuin/data").join(db), "history").unwrap();
+        }
+
+        fill_atuin_staging(staging.path(), home.path()).unwrap();
+
+        assert!(staging.path().join(".atuin/data/key").is_file());
+        assert!(staging.path().join(".atuin/data/session").is_file());
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            assert!(
+                !staging.path().join(".atuin/data").join(db).exists(),
+                "provisioning copied {db}"
+            );
+        }
     }
 
     #[test]

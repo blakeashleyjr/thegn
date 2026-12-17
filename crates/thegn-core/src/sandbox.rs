@@ -1142,7 +1142,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home);
+        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home, &spec.worktree);
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
                 &m.host,
@@ -1155,7 +1155,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     if spec
         .mounts
         .iter()
-        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home))
+        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home, &spec.worktree))
     {
         return std::borrow::Cow::Borrowed(spec);
     }
@@ -2961,6 +2961,22 @@ fn resolve_placed_with(
         ));
     }
 
+    let private_atuin_home = if let Some(home) = seal_home.as_deref()
+        && placement.is_local()
+        && matches!(
+            cfg.file_access,
+            FileAccess::Worktree | FileAccess::WorktreePlusCaches
+        ) {
+        crate::sandbox_mounts::sealed_atuin_store(std::path::Path::new(home), &worktree).map(
+            |mount| {
+                mounts.push(mount);
+                format!("{home}/.atuin")
+            },
+        )
+    } else {
+        None
+    };
+
     for m in &cfg.mounts {
         let parsed = match parse_mount_checked(m) {
             Ok(parsed) => parsed,
@@ -3124,7 +3140,7 @@ fn resolve_placed_with(
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
         let home = std::env::var_os("HOME").unwrap_or_default();
-        crate::sandbox_hidden::standard_hidden_paths(
+        crate::sandbox_hidden::standard_hidden_paths_with_env(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),
             &worktree,
@@ -3133,10 +3149,30 @@ fn resolve_placed_with(
             std::env::var_os("CLAUDE_CONFIG_DIR")
                 .as_deref()
                 .map(std::path::Path::new),
+            &|key| std::env::var_os(key),
         )
     } else {
         Vec::new()
     };
+
+    let mut env_overrides = std::collections::HashMap::new();
+    let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(atuin_home) = private_atuin_home {
+        env_overrides.insert("ATUIN_HOME".into(), atuin_home.clone());
+        env_overrides.insert("ATUIN_CONFIG_DIR".into(), atuin_home);
+        env_overrides.insert("ATUIN_AUTO_SYNC".into(), "false".into());
+        env_block.extend([
+            "ATUIN_DATA_DIR".into(),
+            "ATUIN_DB_PATH".into(),
+            "ATUIN_RECORD_STORE_PATH".into(),
+            "ATUIN_KEY_PATH".into(),
+            "ATUIN_META__DB_PATH".into(),
+            "ATUIN_DAEMON__ADDRESS".into(),
+        ]);
+    }
 
     let mut spec = SandboxSpec {
         backend,
@@ -3145,15 +3181,12 @@ fn resolve_placed_with(
         worktree,
         mounts,
         env,
-        env_overrides: std::collections::HashMap::new(),
+        env_overrides,
         // Strip the repo-targeting git env inside the sandbox: bwrap/systemd
         // inherit the host env, so an `unset GIT_DIR …` at the top of the wrapped
         // script ensures a sandboxed shell/agent can't be misdirected at the
         // shared `.git` (defense in depth atop the read-only `.git/config` mount).
-        env_block: crate::util::GIT_ENV_VARS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+        env_block,
         // A profile with a no-network floor (sealed) overrides the configured
         // network mode; otherwise the worktree's `[sandbox] network` stands.
         network: lower_universal_deny(
@@ -5301,7 +5334,7 @@ fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
     spec.mounts
         .iter()
         .find(|mount| {
-            crate::sandbox_mounts::sealed_mount_covers_deny(mount, home)
+            crate::sandbox_mounts::sealed_mount_covers_deny_for(mount, home, Some(&spec.worktree))
                 || (spec.backend.profile().family == BackendFamily::Systemd
                     && std::path::Path::new(&mount.dest).starts_with(home)
                     && (crate::sandbox_mounts::systemd_path_refusal(&mount.host).is_some()

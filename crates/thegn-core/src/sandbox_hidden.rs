@@ -121,7 +121,7 @@ fn is_repository(dir: &Path) -> bool {
 ///
 /// - each [`STANDARD_CREDENTIAL_PATHS`] entry that exists under `home`;
 /// - sibling Thegn and Claude profiles, leaving the active profiles visible;
-/// - on macOS, each [`MACOS_CREDENTIAL_PATHS`] entry and matching 1Password
+/// - on macOS, each `MACOS_CREDENTIAL_PATHS` entry and matching 1Password
 ///   group containers;
 /// - each non-public entry of `~/.ssh` ([`ssh_entry_is_public`]);
 /// - each git repository (not dot-named) in the parent directory of the
@@ -137,6 +137,28 @@ pub fn standard_hidden_paths(
     git_common: Option<&Path>,
     active_profile: Option<&str>,
     claude_config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    standard_hidden_paths_with_env(
+        home,
+        os,
+        worktree,
+        git_common,
+        active_profile,
+        claude_config_dir,
+        &|key| std::env::var_os(key),
+    )
+}
+
+/// Like `standard_hidden_paths`, with an injectable environment lookup for
+/// Atuin's configurable data roots.
+pub fn standard_hidden_paths_with_env(
+    home: &Path,
+    os: HostOs,
+    worktree: &Path,
+    git_common: Option<&Path>,
+    active_profile: Option<&str>,
+    claude_config_dir: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
     if !home.is_absolute() {
         return Vec::new();
@@ -155,6 +177,75 @@ pub fn standard_hidden_paths(
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
             push(target);
         }
+    }
+
+    let mut atuin_roots = vec![home.join(".atuin"), home.join(".atuin/data")];
+    if let Some(data) = crate::sandbox_mounts::atuin_data_dir(home, env) {
+        atuin_roots.push(data);
+    }
+    for (variable, child) in [
+        ("ATUIN_HOME", Some("data")),
+        ("ATUIN_DATA_DIR", None),
+        ("XDG_DATA_HOME", Some("atuin")),
+    ] {
+        if let Some(raw) = env(variable) {
+            let root = PathBuf::from(raw);
+            if root.is_absolute() {
+                atuin_roots.push(child.map_or(root.clone(), |child| root.join(child)));
+                if variable == "ATUIN_HOME" {
+                    atuin_roots.push(root);
+                }
+            }
+        }
+    }
+    atuin_roots.push(home.join(".local/share/atuin"));
+    for root in atuin_roots {
+        for name in ["key", "session", "meta.db"] {
+            push_sqlite_credential(&mut push, &root.join(name), &home_canon);
+        }
+    }
+    let config_path = crate::sandbox_mounts::atuin_config_path(home, env);
+    let config = config_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok());
+    let config_base = config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(home);
+    let configured_key = config
+        .as_ref()
+        .and_then(|value| value.get("key_path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    for path in [env("ATUIN_KEY_PATH").map(PathBuf::from), configured_key]
+        .into_iter()
+        .flatten()
+    {
+        push_sqlite_credential(
+            &mut push,
+            &resolve_atuin_path(path, config_base, home),
+            &home_canon,
+        );
+    }
+    let configured_meta = config
+        .as_ref()
+        .and_then(|value| value.get("meta"))
+        .and_then(|meta| meta.get("db_path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    for path in [
+        env("ATUIN_META__DB_PATH").map(PathBuf::from),
+        configured_meta,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_sqlite_credential(
+            &mut push,
+            &resolve_atuin_path(path, config_base, home),
+            &home_canon,
+        );
     }
 
     let active_profile = active_profile.map(crate::profile::normalize_name);
@@ -270,6 +361,31 @@ pub fn standard_hidden_paths(
     }
 
     hidden
+}
+
+fn resolve_atuin_path(path: PathBuf, base: &Path, home: &Path) -> PathBuf {
+    if path == Path::new("~") {
+        home.to_path_buf()
+    } else if let Ok(relative) = path.strip_prefix("~/") {
+        home.join(relative)
+    } else if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+fn push_sqlite_credential(push: &mut impl FnMut(PathBuf), path: &Path, home_canon: &Path) {
+    for candidate in [
+        path.to_path_buf(),
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+        PathBuf::from(format!("{}-journal", path.display())),
+    ] {
+        if let Some(target) = hide_target(&candidate, home_canon) {
+            push(target);
+        }
+    }
 }
 
 fn hide_profile_siblings(
@@ -407,7 +523,8 @@ pub(crate) fn systemd_hidden_props(
 mod tests {
     use super::{
         HostOs, MACOS_CREDENTIAL_PATHS, MAX_SCAN, STANDARD_CREDENTIAL_PATHS, host_hidden_masks,
-        ssh_entry_is_public, standard_hidden_paths, systemd_hidden_props,
+        ssh_entry_is_public, standard_hidden_paths, standard_hidden_paths_with_env,
+        systemd_hidden_props,
     };
     use crate::sandbox_runtime_escape::EscapeMask;
     use std::path::{Path, PathBuf};
@@ -669,6 +786,73 @@ mod tests {
         }
         assert!(!h.contains(&group));
         assert!(h.contains(&f.home.join(".aws")));
+    }
+
+    #[test]
+    fn standard_hides_atuin_credentials_in_modern_legacy_and_env_selected_data() {
+        let f = fixture();
+        let modern = f.home.join(".atuin/data");
+        let legacy = f.home.join(".local/share/atuin");
+        let custom = f.home.join("custom-atuin");
+        for root in [&modern, &legacy, &custom] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("key"), "secret").unwrap();
+            std::fs::write(root.join("session"), "token").unwrap();
+        }
+        let configured_key = f.home.join("configured-key.bin");
+        let configured_meta = f.home.join("configured-meta.sqlite");
+        let env_key = f.home.join("env-key.bin");
+        let env_meta = f.home.join("env-meta.sqlite");
+        std::fs::write(&configured_key, "private-key").unwrap();
+        std::fs::write(&configured_meta, "private-meta").unwrap();
+        std::fs::write(&env_key, "env-private-key").unwrap();
+        std::fs::write(&env_meta, "env-private-meta").unwrap();
+        std::fs::write(format!("{}-wal", configured_meta.display()), "sidecar").unwrap();
+        std::fs::write(
+            f.home.join(".atuin/config.toml"),
+            "key_path = \"~/configured-key.bin\"\n[meta]\ndb_path = \"~/configured-meta.sqlite\"\n",
+        )
+        .unwrap();
+        let env = |key: &str| match key {
+            "ATUIN_DATA_DIR" => Some(custom.as_os_str().to_owned()),
+            "ATUIN_KEY_PATH" => Some(env_key.as_os_str().to_owned()),
+            "ATUIN_META__DB_PATH" => Some(env_meta.as_os_str().to_owned()),
+            _ => None,
+        };
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        for path in [
+            modern.join("key"),
+            modern.join("session"),
+            legacy.join("key"),
+            legacy.join("session"),
+            custom.join("key"),
+            custom.join("session"),
+            configured_key.clone(),
+            configured_meta.clone(),
+            env_key.clone(),
+            env_meta.clone(),
+            f.home.join("configured-meta.sqlite-wal"),
+        ] {
+            assert!(hidden.contains(&s(path.clone())), "{path:?} not hidden");
+        }
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&hidden, &[(home, home)], &[]);
+        assert!(masks.contains(&EscapeMask::NullBind(modern.join("key"))));
+        assert!(masks.contains(&EscapeMask::NullBind(legacy.join("session"))));
+        assert!(masks.contains(&EscapeMask::NullBind(configured_key)));
+        assert!(masks.contains(&EscapeMask::NullBind(configured_meta)));
+        assert!(
+            !hidden.contains(&s(modern)),
+            "history directory must remain accessible"
+        );
     }
 
     #[test]

@@ -94,6 +94,52 @@ include directive whose arguments it cannot safely parse.
 - **THEN** thegn does not create a generated SSH config and warns that the
   config could not be safely flattened
 
+### Requirement: Atuin history is isolated from pane credentials
+
+A local standard pane MAY write to the host Atuin history directory, but it
+MUST NOT read Atuin key, session, or metadata files. The writable directory SHALL follow
+Atuin's selected data layout, including `ATUIN_HOME`, `data_dir` in its
+configuration, `~/.atuin/data`, and the legacy XDG fallback, and SHALL respect
+explicit Atuin data-root environment overrides.
+Symlinked data leaves SHALL be followed only when their resolved target stays
+inside the host home. A sealed local worktree file-access pane SHALL receive a
+private writable Atuin home per worktree with automatic sync disabled and no
+host history mounted. Other sealed placements SHALL not receive a host Atuin
+store.
+Provisioning SHALL copy only Atuin configuration and authentication files and
+MUST NOT copy history databases.
+
+#### Scenario: Standard can append without using host Atuin credentials
+
+- **WHEN** an Atuin-enabled standard pane writes history
+- **THEN** the selected host history store is writable while the key and session
+  files are hidden
+
+#### Scenario: Atuin legacy and current layouts work
+
+- **WHEN** the current `~/.atuin/data` layout exists, or only the legacy XDG
+  Atuin directory exists
+- **THEN** the existing selected data directory is mounted writable
+
+#### Scenario: Symlinked Atuin data leaf stays in the home
+
+- **WHEN** the selected Atuin data leaf is a symlink to a directory inside the
+  host home
+- **THEN** the resolved directory is writable at the selected namespace path
+  and the report does not create or modify host directories
+
+#### Scenario: Sealed Atuin state is private
+
+- **WHEN** a sealed pane starts Atuin
+- **THEN** it writes to a per-worktree private store with automatic sync disabled
+  and cannot read the host's history or credentials
+
+#### Scenario: Provisioning omits history databases
+
+- **WHEN** Atuin authentication is provisioned
+- **THEN** authentication files may be copied but history databases are absent
+  from the staged payload
+
 ### Requirement: Escape hatches are owner-controlled and visible
 
 Sandbox weakening settings SHALL be controlled by trusted owner configuration
