@@ -142,6 +142,19 @@ pub struct ApplyLayoutRequest {
     pub operations: Vec<serde_json::Value>,
 }
 
+/// Outcome of a revision-fenced semantic layout batch.
+///
+/// `Ack` confirms an accepted operation without carrying a change, `Delta`
+/// carries the structural change, and `NeedsSnapshot` asks the caller to read
+/// a fresh `SessionModel` before retrying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutApplyReply {
+    Ack { operation_id: String },
+    Delta { delta: LayoutDelta },
+    NeedsSnapshot { current_revision: u64 },
+}
+
 /// A client-local focus notification. It is intentionally separate from
 /// structural layout deltas and is never part of the shared model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1011,6 +1024,54 @@ mod tests {
             code: None,
         });
         roundtrip(EventFrame::Lagged { missed: 17 });
+    }
+
+    #[test]
+    fn layout_apply_reply_covers_all_public_outcomes() {
+        let replies = [
+            LayoutApplyReply::Ack {
+                operation_id: "op-1".into(),
+            },
+            LayoutApplyReply::Delta {
+                delta: LayoutDelta {
+                    session_id: "sess-1".into(),
+                    base_revision: 7,
+                    revision: 8,
+                    operations: vec![],
+                },
+            },
+            LayoutApplyReply::NeedsSnapshot {
+                current_revision: 8,
+            },
+        ];
+        for reply in replies {
+            let value = serde_json::to_value(&reply).unwrap();
+            let decoded: LayoutApplyReply = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, reply);
+        }
+    }
+
+    #[test]
+    fn oversized_semantic_frames_are_refused_by_fallible_encoder() {
+        let oversized = "x".repeat(MAX_WIRE_PAYLOAD);
+        for frame in [
+            EventFrame::SessionModel(SessionModel {
+                session_id: "sess-1".into(),
+                revision: 1,
+                model: serde_json::Value::String(oversized.clone()),
+            }),
+            EventFrame::LayoutDelta(LayoutDelta {
+                session_id: "sess-1".into(),
+                base_revision: 1,
+                revision: 2,
+                operations: vec![serde_json::Value::String(oversized)],
+            }),
+        ] {
+            assert!(matches!(
+                frame.try_encode(),
+                Err(WireError::PayloadTooLarge(size)) if size > MAX_WIRE_PAYLOAD
+            ));
+        }
     }
 
     #[test]

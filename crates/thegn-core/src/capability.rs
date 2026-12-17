@@ -181,6 +181,20 @@ const fn deprecated_cap(
     }
 }
 
+/// A routed operation reserved in the public catalog while daemon behavior is deferred.
+const fn stub_cap(
+    id: &'static str,
+    verb: Verb,
+    surfaces: SurfaceSet,
+    summary: &'static str,
+    reason: &'static str,
+) -> HostCapability {
+    HostCapability {
+        stub: Some(reason),
+        ..cap(id, verb, surfaces, summary)
+    }
+}
+
 /// The catalog. One non-deprecated canonical row per [`Verb`], plus any
 /// deprecated compatibility aliases for that row.
 pub const CATALOG: &[HostCapability] = &[
@@ -269,23 +283,26 @@ pub const CATALOG: &[HostCapability] = &[
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Apply an epoch- and sequence-fenced pane layout update",
     ),
-    cap(
+    stub_cap(
         "session.model",
         Verb::SessionModel,
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Read a semantic session model snapshot",
+        "daemon session-model projection is deferred to a later THE-111 lane",
     ),
-    cap(
+    stub_cap(
         "session.apply_layout",
         Verb::ApplyLayout,
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Apply ordered semantic layout operations",
+        "daemon layout reducer and operation deduplication are deferred to a later THE-111 lane",
     ),
-    cap(
+    stub_cap(
         "session.subscribe_layout",
         Verb::SubscribeLayout,
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
-        "Subscribe to one session's semantic layout changes",
+        "Subscribe to one session's semantic layout stream (HTTP WebSocket; CLI events layout)",
+        "daemon session-model projection and mutation are deferred to a later THE-111 lane",
     ),
     cap(
         "sessions.kill",
@@ -2173,25 +2190,35 @@ mod tests {
     }
 
     #[test]
-    fn advertised_supported_operations_have_no_universal_stubs() {
+    fn deferred_semantic_session_operations_are_explicit_stubs() {
         let stubbed: Vec<(&str, &str)> = stubs()
             .map(|capability| (capability.id.0, capability.stub.unwrap_or_default()))
             .collect();
         assert!(
-            stubbed.is_empty(),
-            "advertised operations must have a success path; remove or implement universal stubs: {stubbed:?}"
+            stubbed.iter().map(|(id, _)| *id).eq([
+                "session.model",
+                "session.apply_layout",
+                "session.subscribe_layout",
+            ]),
+            "only the deferred THE-111 semantic operations may remain stubs: {stubbed:?}"
         );
     }
 
     #[test]
     fn ledger_counts_stub_apart_from_working() {
-        let http_impl = ["sessions.list", "sessions.search"];
+        let http_impl = [
+            "sessions.list",
+            "sessions.search",
+            "session.model",
+            "session.apply_layout",
+            "session.subscribe_layout",
+        ];
         let l = ledger(Surface::Http, &http_impl);
         assert_eq!(
             l.implemented, 2,
             "sessions.list and sessions.search are working"
         );
-        assert_eq!(l.stub, 0, "no universally inert row is advertised");
+        assert_eq!(l.stub, 3, "deferred semantic operations stay visible as stubs");
         // HTTP is no longer excuse-free: the CLI-first operator families
         // (`secret.*`, `project.*`) declare an HTTP surface
         // whose route is still owed.

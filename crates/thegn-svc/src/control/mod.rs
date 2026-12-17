@@ -20,7 +20,9 @@ pub use thegn_core::control_error::ControlErrorCode;
 use thegn_core::control_wire::{EventFrame, PairingState};
 pub use thegn_core::plugin_status::PluginStatusRow;
 pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
-pub use thegn_core::control_wire::{ApplyLayoutRequest, LayoutDelta, SessionModel};
+pub use thegn_core::control_wire::{
+    ApplyLayoutRequest, LayoutApplyReply, LayoutDelta, SessionModel,
+};
 use thegn_core::store::LeaseRow;
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -1400,7 +1402,7 @@ pub trait ControlApi: Send + Sync + 'static {
         &'a self,
         _ctx: &'a auth::AuthCtx,
         _request: ApplyLayoutRequest,
-    ) -> BoxFuture<'a, ControlResult<LayoutDelta>> {
+    ) -> BoxFuture<'a, ControlResult<LayoutApplyReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("semantic layout write")) })
     }
 

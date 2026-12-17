@@ -22,7 +22,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use thegn_core::control_wire::{
-    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutDelta, SessionModel,
+    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutApplyReply,
+    LayoutDelta, SessionModel,
     MAX_WIRE_FRAME, PROTO_VERSION,
 };
 use thegn_core::store::ControlStore;
@@ -476,6 +477,7 @@ pub enum StreamEnd {
     Protocol(String),
     IdentityMismatch { expected: String, got: String },
     SequenceGap { expected: u64, got: u64 },
+    RevisionGap { expected: u64, got: u64 },
     ConsumerGone,
 }
 
@@ -483,7 +485,10 @@ impl StreamEnd {
     pub fn reconnects(&self) -> bool {
         matches!(
             self,
-            Self::TransportLost(_) | Self::LivenessTimeout | Self::SequenceGap { .. }
+            Self::TransportLost(_)
+                | Self::LivenessTimeout
+                | Self::SequenceGap { .. }
+                | Self::RevisionGap { .. }
         )
     }
 }
@@ -498,6 +503,7 @@ enum StreamMode {
 struct StreamGuard {
     mode: StreamMode,
     last_seq: Option<u64>,
+    layout_revision: Option<u64>,
 }
 
 impl StreamGuard {
@@ -505,6 +511,7 @@ impl StreamGuard {
         Self {
             mode,
             last_seq: None,
+            layout_revision: None,
         }
     }
 
@@ -539,13 +546,37 @@ impl StreamGuard {
                 Ok(())
             }
             (StreamMode::Layout { session }, EventFrame::SessionModel(model)) => {
-                self.check_identity_for(session, &model.session_id)
+                self.check_identity_for(session, &model.session_id)?;
+                self.layout_revision = Some(model.revision);
+                Ok(())
             }
             (StreamMode::Layout { session }, EventFrame::LayoutDelta(delta)) => {
-                self.check_identity_for(session, &delta.session_id)
+                self.check_identity_for(session, &delta.session_id)?;
+                let Some(revision) = self.layout_revision else {
+                    return Err(StreamEnd::Protocol(
+                        "layout delta before model snapshot".into(),
+                    ));
+                };
+                if delta.base_revision != revision {
+                    return Err(StreamEnd::RevisionGap {
+                        expected: revision,
+                        got: delta.base_revision,
+                    });
+                }
+                if delta.revision <= delta.base_revision {
+                    return Err(StreamEnd::Protocol(
+                        "layout delta revision must advance its base".into(),
+                    ));
+                }
+                self.layout_revision = Some(delta.revision);
+                Ok(())
             }
             (StreamMode::Layout { session }, EventFrame::FocusChanged(focus)) => {
-                self.check_identity_for(session, &focus.session_id)
+                self.check_identity_for(session, &focus.session_id)?;
+                if self.layout_revision.is_none() {
+                    return Err(StreamEnd::Protocol("focus before model snapshot".into()));
+                }
+                Ok(())
             }
             (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
                 "frame outside semantic layout stream vocabulary".into(),
@@ -924,7 +955,7 @@ impl ControlClient {
     }
 
     /// Apply an ordered semantic layout operation batch.
-    pub async fn apply_layout(&self, request: &ApplyLayoutRequest) -> Result<LayoutDelta> {
+    pub async fn apply_layout(&self, request: &ApplyLayoutRequest) -> Result<LayoutApplyReply> {
         let path = session_path(&request.session_id, "/layout/apply")?;
         let v = self
             .request("POST", &path, Some(serde_json::to_value(request)?))
@@ -3227,6 +3258,47 @@ mod tests {
         assert!(matches!(
             stream.admit(&EventFrame::Sessions),
             Err(StreamEnd::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn layout_stream_requires_a_snapshot_and_contiguous_delta_revisions() {
+        let delta = EventFrame::LayoutDelta(LayoutDelta {
+            session_id: "s1".into(),
+            base_revision: 3,
+            revision: 4,
+            operations: vec![],
+        });
+        let mut stream = StreamGuard::new(StreamMode::Layout {
+            session: "s1".into(),
+        });
+        assert!(matches!(
+            stream.admit(&delta),
+            Err(StreamEnd::Protocol(message)) if message == "layout delta before model snapshot"
+        ));
+        stream
+            .admit(&EventFrame::SessionModel(SessionModel {
+                session_id: "s1".into(),
+                revision: 2,
+                model: serde_json::json!({}),
+            }))
+            .unwrap();
+        assert!(matches!(
+            stream.admit(&delta),
+            Err(StreamEnd::RevisionGap {
+                expected: 2,
+                got: 3
+            })
+        ));
+        assert!(matches!(
+            stream.admit(&EventFrame::LayoutDelta(LayoutDelta {
+                session_id: "s1".into(),
+                base_revision: 2,
+                revision: 2,
+                operations: vec![],
+            })),
+            Err(StreamEnd::Protocol(message))
+                if message == "layout delta revision must advance its base"
         ));
     }
 

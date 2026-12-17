@@ -12,7 +12,7 @@
 //! THE-103 is that decision for the former browser-driving stub.
 
 use thegn_core::control_wire::{
-    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutDelta, SessionModel,
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
 };
 use thegn_core::worker_api::{
     WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
@@ -85,6 +85,7 @@ fn wire_schema() -> serde_json::Value {
         LayoutDelta,
         FocusChanged,
         ApplyLayoutRequest,
+        LayoutApplyReply,
         LayoutSnapshot,
         LayoutUpdate,
     );
@@ -115,7 +116,6 @@ fn wire_schema() -> serde_json::Value {
         EventsQuery,
         AttachQuery,
         SessionSearchQuery,
-        ApplyLayoutRequest,
         PluginsStatusReply,
         PluginStatusRow,
     );

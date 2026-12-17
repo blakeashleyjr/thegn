@@ -383,6 +383,12 @@ frame when the bounded feed has dropped events. JSON mode emits one canonical
 frame per line, with the non-filterable daemon `hello` frame first on every
 transport.
 
+`thegn events layout <session>` opens the session-scoped semantic layout
+WebSocket and prints the initial model followed by revision-ordered structural
+deltas. `FocusChanged` is client-local and is not broadcast to other
+subscribers. The transport is present before daemon model projection and layout
+mutation land, so an authorized call can currently return `unimplemented`.
+
 The feed has no replay. Bootstrap by listing the resources you need, subscribe,
 then re-list after `sessions`, opted-in `lagged`, or reconnect signals. Listing
 and subscribing are not atomic, so clients must idempotently reconcile by

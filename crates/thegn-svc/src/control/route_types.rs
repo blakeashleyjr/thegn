@@ -30,7 +30,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("sessions.layout", "—", "LayoutSnapshot"),
     ("sessions.layout_update", "LayoutUpdate", "LayoutSnapshot"),
     ("session.model", "—", "SessionModel"),
-    ("session.apply_layout", "ApplyLayoutRequest", "LayoutDelta"),
+    ("session.apply_layout", "ApplyLayoutRequest", "LayoutApplyReply"),
     ("session.subscribe_layout", "—", "{stream}"),
     ("sessions.input", "InputBody", "{sent}"),
     ("sessions.resize", "ResizeBody", "{resized}"),

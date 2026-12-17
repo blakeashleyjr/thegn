@@ -1,5 +1,5 @@
 {
-  "$comment": "thegn control API v1 wire contract \u2014 generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
+  "$comment": "thegn control API v1 wire contract — generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
   "version": "1",
   "routes": [
     {
@@ -696,6 +696,9 @@
     "LayoutDelta": {
       "$ref": "#/definitions/LayoutDelta"
     },
+    "LayoutApplyReply": {
+      "$ref": "#/definitions/LayoutApplyReply"
+    },
     "FocusChanged": {
       "$ref": "#/definitions/FocusChanged"
     },
@@ -944,7 +947,7 @@
             "null"
           ],
           "format": "int64",
-          "description": "Set when this row is a session that has **finished** and is still being\nheld readable (see the daemon's tombstones). `None` means live.\n\nA supervisor polling its fleet needs \"which of my workers are done\" to\nbe answerable in one call, and a worker that exited thirty seconds ago\nmust not simply vanish from the roster \u2014 that is the same lost-result\nrace the tombstones exist to close, one level up."
+          "description": "Set when this row is a session that has **finished** and is still being\nheld readable (see the daemon's tombstones). `None` means live.\n\nA supervisor polling its fleet needs \"which of my workers are done\" to\nbe answerable in one call, and a worker that exited thirty seconds ago\nmust not simply vanish from the roster — that is the same lost-result\nrace the tombstones exist to close, one level up."
         },
         "exit_code": {
           "type": [
@@ -959,14 +962,14 @@
             "string",
             "null"
           ],
-          "description": "The agent state this session held at the moment it finished\n(`blocked` \u00b7 `working` \u00b7 `done` \u00b7 `idle`). `None` for a live session \u2014\nread `state`, ask `wait`, or read the `Activity` feed."
+          "description": "The agent state this session held at the moment it finished\n(`blocked` · `working` · `done` · `idle`). `None` for a live session —\nread `state`, ask `wait`, or read the `Activity` feed."
         },
         "state": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Live agent state (`blocked` \u00b7 `working` \u00b7 `done` \u00b7 `idle`) for a live\nagent session. `None` for a finished session (see `final_state`) and\nfor a pane that does not run an agent program."
+          "description": "Live agent state (`blocked` · `working` · `done` · `idle`) for a live\nagent session. `None` for a finished session (see `final_state`) and\nfor a pane that does not run an agent program."
         },
         "agent": {
           "type": "boolean",
@@ -977,7 +980,7 @@
             "string",
             "null"
           ],
-          "description": "Set while (or just after) this session is being recorded as an\nasciicast: the on-disk path of the `.cast` file. The API returns the\npath so a client can audit and locate the recording \u2014 never its\ncontents. `None` when nothing is being recorded."
+          "description": "Set while (or just after) this session is being recorded as an\nasciicast: the on-disk path of the `.cast` file. The API returns the\npath so a client can audit and locate the recording — never its\ncontents. `None` when nothing is being recorded."
         },
         "forked_from": {
           "type": [
@@ -1017,7 +1020,7 @@
         "created_at_ms",
         "attached_clients"
       ],
-      "description": "One daemon-owned session (= one PTY + emulator). The compositor's tab/pane\nlayout stays client-side; the daemon's registry is flat.\n\n`Default` is for construction sites (mostly tests) that care about a few\nfields \u2014 see the note on [`OpenSpec`]."
+      "description": "One daemon-owned session (= one PTY + emulator). The compositor's tab/pane\nlayout stays client-side; the daemon's registry is flat.\n\n`Default` is for construction sites (mostly tests) that care about a few\nfields — see the note on [`OpenSpec`]."
     },
     "SessionSearchHit": {
       "type": "object",
@@ -1144,7 +1147,7 @@
               "type": "null"
             }
           ],
-          "description": "Launch a configured agent instead of a raw `argv`.\n\nWith this set the daemon resolves the command, the sandbox and the\nenvironment itself \u2014 the same composition an interactive pane gets \u2014 so\na caller does not have to know how to build any of it. `argv` is then\nignored and may be empty.",
+          "description": "Launch a configured agent instead of a raw `argv`.\n\nWith this set the daemon resolves the command, the sandbox and the\nenvironment itself — the same composition an interactive pane gets — so\na caller does not have to know how to build any of it. `argv` is then\nignored and may be empty.",
           "default": null
         },
         "adopt": {
@@ -1183,14 +1186,14 @@
         "rows",
         "cols"
       ],
-      "description": "What to run when opening a fresh session.\n\n`Default` exists so callers can spread `..Default::default()` and pick up\nnew optional fields without a construction-site sweep \u2014 the three added for\nagent launch cost exactly that sweep, and there will be more."
+      "description": "What to run when opening a fresh session.\n\n`Default` exists so callers can spread `..Default::default()` and pick up\nnew optional fields without a construction-site sweep — the three added for\nagent launch cost exactly that sweep, and there will be more."
     },
     "AgentLaunch": {
       "type": "object",
       "properties": {
         "agent": {
           "type": "string",
-          "description": "An `[[agents]]`/`[[tools]]` name, or \u2014 when no entry is named that \u2014 a\nprovider id from thegn's provider registry (`claude`, `codex`), so a\nsupervisor need not know the operator's entry names. Anything else is\nan error rather than a guess."
+          "description": "An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a\nprovider id from thegn's provider registry (`claude`, `codex`), so a\nsupervisor need not know the operator's entry names. Anything else is\nan error rather than a guess."
         },
         "backend": {
           "type": [
@@ -1201,7 +1204,7 @@
         },
         "prompt": {
           "type": "string",
-          "description": "The task to seed the first turn with. Empty \u21d2 launch interactively.",
+          "description": "The task to seed the first turn with. Empty ⇒ launch interactively.",
           "default": ""
         },
         "headless": {
@@ -1209,7 +1212,7 @@
             "boolean",
             "null"
           ],
-          "description": "Run headlessly (`claude -p \u2026`) rather than as an interactive TUI.\nDefaults to headless exactly when a prompt is given.",
+          "description": "Run headlessly (`claude -p …`) rather than as an interactive TUI.\nDefaults to headless exactly when a prompt is given.",
           "default": null
         },
         "bind_worktree": {
@@ -1226,7 +1229,7 @@
         },
         "continue_last": {
           "type": "boolean",
-          "description": "Continue the harness's own most recent session in the worktree \u2014 the\nid-free relaunch form the transport-retry observer uses (THE-86).\nResolved through [`thegn_core::harness::Harness::continue_command`]; a\nharness without a continue form refuses, exactly like an unsupported\n`resume`. Wire-additive with a `false` default: older clients are\nunaffected.",
+          "description": "Continue the harness's own most recent session in the worktree — the\nid-free relaunch form the transport-retry observer uses (THE-86).\nResolved through [`thegn_core::harness::Harness::continue_command`]; a\nharness without a continue form refuses, exactly like an unsupported\n`resume`. Wire-additive with a `false` default: older clients are\nunaffected.",
           "default": false
         },
         "stage": {
@@ -1234,7 +1237,7 @@
             "string",
             "null"
           ],
-          "description": "A `[[pipeline.stages]]` name whose `model` / `env` / `permissions`\noverrides are layered over the agent entry for this launch \u2014 how one\nentry runs a cheap tier for coders and a strong one for reviewers.\nUnknown stage \u21d2 error. See `thegn_core::agent_task::effective_agent`."
+          "description": "A `[[pipeline.stages]]` name whose `model` / `env` / `permissions`\noverrides are layered over the agent entry for this launch — how one\nentry runs a cheap tier for coders and a strong one for reviewers.\nUnknown stage ⇒ error. See `thegn_core::agent_task::effective_agent`."
         },
         "permissions": {
           "type": "array",
@@ -1264,7 +1267,7 @@
       "required": [
         "agent"
       ],
-      "description": "Launch a configured agent in a worktree.\n\nThe point of this type is that a supervisor should say *what it wants*, not\nreconstruct how thegn launches things. Given an `[[agents]]` name it gets the\nworktree's sandbox, the bundle/identity environment, the provider credential\ndirectory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the\n`worktrees.agent` binding \u2014 all the machinery an interactive pane already\ngoes through, none of which a raw `argv` can reach."
+      "description": "Launch a configured agent in a worktree.\n\nThe point of this type is that a supervisor should say *what it wants*, not\nreconstruct how thegn launches things. Given an `[[agents]]` name it gets the\nworktree's sandbox, the bundle/identity environment, the provider credential\ndirectory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the\n`worktrees.agent` binding — all the machinery an interactive pane already\ngoes through, none of which a raw `argv` can reach."
     },
     "AutomationOrigin": {
       "type": "object",
@@ -1348,7 +1351,7 @@
         "interactive",
         "observer"
       ],
-      "description": "How a client attaches. `Observer` never resizes the PTY and never holds the\nrelay lease open (read-mostly thin clients); `Interactive` is the\ncompositor/CLI case \u2014 last interactive writer wins resizes."
+      "description": "How a client attaches. `Observer` never resizes the PTY and never holds the\nrelay lease open (read-mostly thin clients); `Interactive` is the\ncompositor/CLI case — last interactive writer wins resizes."
     },
     "PreviewFetchRequest": {
       "type": "object",
@@ -1496,7 +1499,7 @@
           "description": "The session's output matched this regex."
         }
       ],
-      "description": "A condition for the agent-driving `wait` verb: block until a session reaches\na state instead of polling it.\n\nThe activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane\ndaemon's per-session observer of the activity FSM, projected through\n`thegn_core::attention::pane_agent_state`; `OutputMatches` scans the\nsession's ANSI-stripped scrollback. **A session that has exited resolves\nevery condition** as `exited` with its code rather than hanging or 404ing \u2014\nnothing ever waits on a corpse (see the daemon's tombstones)."
+      "description": "A condition for the agent-driving `wait` verb: block until a session reaches\na state instead of polling it.\n\nThe activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane\ndaemon's per-session observer of the activity FSM, projected through\n`thegn_core::attention::pane_agent_state`; `OutputMatches` scans the\nsession's ANSI-stripped scrollback. **A session that has exited resolves\nevery condition** as `exited` with its code rather than hanging or 404ing —\nnothing ever waits on a corpse (see the daemon's tombstones)."
     },
     "WaitOutcome": {
       "type": "object",
@@ -1594,7 +1597,7 @@
             "string",
             "null"
           ],
-          "description": "The on-disk path of the (active or just-finalized) `.cast` file, if any.\nA path is a locator for audit \u2014 the contents are never returned."
+          "description": "The on-disk path of the (active or just-finalized) `.cast` file, if any.\nA path is a locator for audit — the contents are never returned."
         },
         "bytes": {
           "type": "integer",
@@ -1611,7 +1614,7 @@
             "string",
             "null"
           ],
-          "description": "`Some(reason)` when the recording could NOT be finalized cleanly (the\nfinal write or flush failed \u2014 a full disk, a quota). The `.cast` at\n`path` is short of the session's last output, so a client must report it\nas truncated rather than saved. `None` on every healthy path."
+          "description": "`Some(reason)` when the recording could NOT be finalized cleanly (the\nfinal write or flush failed — a full disk, a quota). The `.cast` at\n`path` is short of the session's last output, so a client must report it\nas truncated rather than saved. `None` on every healthy path."
         },
         "dropped_bytes": {
           "type": "integer",
@@ -1641,7 +1644,7 @@
         },
         "code": {
           "type": "string",
-          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, \u2026)."
+          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, …)."
         }
       },
       "required": [
@@ -1695,7 +1698,7 @@
         "url",
         "fetched_at"
       ],
-      "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the\ndaemon's `pr_cache` table \u2014 a TTL'd read-through cache of the forge's\nanswer, so `fetched_at` tells the client how stale the row is (the forge\nitself stays the source of truth)."
+      "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the\ndaemon's `pr_cache` table — a TTL'd read-through cache of the forge's\nanswer, so `fetched_at` tells the client how stale the row is (the forge\nitself stays the source of truth)."
     },
     "CiRunsReply": {
       "type": "object",
@@ -1834,7 +1837,7 @@
       "required": [
         "title"
       ],
-      "description": "The `notify.push` verb payload \u2014 a desktop-notification-shaped note pushed\ninto the tray over the API (the wire mirror of `thegn notify push`)."
+      "description": "The `notify.push` verb payload — a desktop-notification-shaped note pushed\ninto the tray over the API (the wire mirror of `thegn notify push`)."
     },
     "AutomationRuleInfo": {
       "type": "object",
@@ -1952,7 +1955,7 @@
             "string",
             "null"
           ],
-          "description": "A path inside the repo to anchor to (any worktree of it). Empty \u21d2 the\ndaemon resolves the repo from its own cwd.",
+          "description": "A path inside the repo to anchor to (any worktree of it). Empty ⇒ the\ndaemon resolves the repo from its own cwd.",
           "default": null
         },
         "issue": {
@@ -1980,7 +1983,7 @@
           "default": null
         }
       },
-      "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally\nfrom a tracker issue \u2014 deriving the branch from the issue's provider hint and\nlinking the issue to the new worktree \u2014 the headless twin of the `D` key's\ndispatch pipeline, sharing the same branch-derivation rule so the two cannot\ndrift."
+      "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally\nfrom a tracker issue — deriving the branch from the issue's provider hint and\nlinking the issue to the new worktree — the headless twin of the `D` key's\ndispatch pipeline, sharing the same branch-derivation rule so the two cannot\ndrift."
     },
     "FolderAssignReq": {
       "type": "object",
@@ -2182,7 +2185,7 @@
             "null"
           ],
           "format": "int64",
-          "description": "The roster row this one was chunked out of (architect \u2192 coder fan-out).",
+          "description": "The roster row this one was chunked out of (architect → coder fan-out).",
           "default": null
         },
         "session_id": {
@@ -2190,7 +2193,7 @@
             "string",
             "null"
           ],
-          "description": "The daemon session running this dispatch \u2014 the row's identity for\npane-exit attribution when several stages share one worktree.",
+          "description": "The daemon session running this dispatch — the row's identity for\npane-exit attribution when several stages share one worktree.",
           "default": null
         },
         "artifact_path": {
@@ -2217,7 +2220,7 @@
         "worktree_path",
         "agent_name"
       ],
-      "description": "The `dispatches.put` verb payload (THE-57): one row appended to the roster.\n\nThe four pipeline fields (v56) are optional and default-absent, so a caller\nwritten against the three-string version keeps working unchanged. `put`\ncarries them all: the roster gains columns, not verbs \u2014 there is deliberately\nno `dispatches.update`, because a mutable stage field invites thegn to become\nthe thing that advances it."
+      "description": "The `dispatches.put` verb payload (THE-57): one row appended to the roster.\n\nThe four pipeline fields (v56) are optional and default-absent, so a caller\nwritten against the three-string version keeps working unchanged. `put`\ncarries them all: the roster gains columns, not verbs — there is deliberately\nno `dispatches.update`, because a mutable stage field invites thegn to become\nthe thing that advances it."
     },
     "DispatchLeadReq": {
       "type": "object",
@@ -2266,7 +2269,7 @@
         },
         "summary": {
           "type": "string",
-          "description": "A truncated one-line summary \u2014 never transcript bodies or credentials."
+          "description": "A truncated one-line summary — never transcript bodies or credentials."
         },
         "unlinked": {
           "type": "boolean",
@@ -2452,7 +2455,7 @@
             "null"
           ],
           "format": "int64",
-          "description": "Code lifetime; `None` \u21d2 15 minutes."
+          "description": "Code lifetime; `None` ⇒ 15 minutes."
         }
       }
     },
@@ -2679,7 +2682,7 @@
           "default": null
         }
       },
-      "description": "Query params for `issues.list` \u2014 a subset of `IssueFilter` a supervisor\nfilters a batch by, plus optional repo context. Statuses is a\ncomma-separated list of the snake_case status ids (`todo,in_progress`), or\n`open` for backlog, todo, and in-progress issues; `state` aliases `status`.\nUnknown query parameters and status names are rejected. `repo`, when\npresent, applies that repository's `[issues]` overlay (a filesystem path on\nthe daemon host).\n`team` selects a Linear team key or ID within the configured team pin;\n`label` accepts comma-separated Linear label names and matches any supplied\nname. Cursor continuation is currently unsupported by the daemon route."
+      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor\nfilters a batch by, plus optional repo context. Statuses is a\ncomma-separated list of the snake_case status ids (`todo,in_progress`), or\n`open` for backlog, todo, and in-progress issues; `state` aliases `status`.\nUnknown query parameters and status names are rejected. `repo`, when\npresent, applies that repository's `[issues]` overlay (a filesystem path on\nthe daemon host).\n`team` selects a Linear team key or ID within the configured team pin;\n`label` accepts comma-separated Linear label names and matches any supplied\nname. Cursor continuation is currently unsupported by the daemon route."
     },
     "IssueRepoQuery": {
       "type": "object",
@@ -2702,7 +2705,7 @@
           "default": null
         }
       },
-      "description": "Repo and account context, for `issues.get` / `update` / `comment` \u2014 they take no\nstatus/limit/project/query/cursor filters, so those must not even parse."
+      "description": "Repo and account context, for `issues.get` / `update` / `comment` — they take no\nstatus/limit/project/query/cursor filters, so those must not even parse."
     },
     "CommentBody": {
       "type": "object",
@@ -2815,7 +2818,7 @@
       "required": [
         "worktree"
       ],
-      "description": "POST body for the merge add/clear verbs \u2014 scoped to one worktree's repo."
+      "description": "POST body for the merge add/clear verbs — scoped to one worktree's repo."
     },
     "CalendarQuery": {
       "type": "object",
@@ -2831,7 +2834,7 @@
         "from",
         "to"
       ],
-      "description": "`?from=2026-08-01&to=2026-08-31` \u2014 inclusive ISO dates."
+      "description": "`?from=2026-08-01&to=2026-08-31` — inclusive ISO dates."
     },
     "AgentSessionsQuery": {
       "type": "object",
@@ -3258,7 +3261,7 @@
           "format": "uint64",
           "minimum": 0
         },
-        "model": {}
+        "model": true
       },
       "required": [
         "session_id",
@@ -3286,7 +3289,7 @@
         },
         "operations": {
           "type": "array",
-          "items": {}
+          "items": true
         }
       },
       "required": [
@@ -3314,8 +3317,7 @@
         }
       },
       "required": [
-        "session_id",
-        "pane"
+        "session_id"
       ],
       "description": "A client-local focus notification. It is intentionally separate from structural layout deltas and is never part of the shared model."
     },
@@ -3339,7 +3341,7 @@
         },
         "operations": {
           "type": "array",
-          "items": {}
+          "items": true
         }
       },
       "required": [
@@ -3350,6 +3352,64 @@
         "operations"
       ],
       "description": "Request to apply ordered semantic layout operations against one revision."
+    },
+    "LayoutApplyReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "ack"
+            },
+            "operation_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "operation_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "delta"
+            },
+            "delta": {
+              "$ref": "#/definitions/LayoutDelta"
+            }
+          },
+          "required": [
+            "outcome",
+            "delta"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "needs_snapshot"
+            },
+            "current_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "outcome",
+            "current_revision"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "Outcome of a revision-fenced semantic layout batch.\n\n`Ack` confirms an accepted operation without carrying a change, `Delta` carries the structural change, and `NeedsSnapshot` asks the caller to read a fresh `SessionModel` before retrying."
     }
   }
 }

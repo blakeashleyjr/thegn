@@ -10,7 +10,7 @@ use clap::Subcommand;
 use thegn_core::config::Config;
 use thegn_core::control_wire::{EventFrame, FeedFilter};
 use thegn_core::outln;
-use thegn_svc::control::client::{AttachStream, StreamEnd, frame_json};
+use thegn_svc::control::client::{AttachStream, ControlClient, StreamEnd, frame_json};
 
 #[derive(Subcommand, Clone)]
 pub enum Action {
@@ -32,6 +32,14 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Stream a session's semantic model and ordered layout deltas.
+    Layout {
+        /// Session whose semantic layout should be followed.
+        session: String,
+        /// Emit one canonical JSON frame per line (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -42,26 +50,37 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 }
 
 async fn run_async(cfg: &Config, action: Action) -> Result<()> {
-    let Action::Tail {
-        kinds,
-        session,
-        signal_lag,
-        json,
-    } = action;
-    let filter = FeedFilter::parse(kinds.as_deref(), session.as_deref(), signal_lag)
-        .map_err(|e| anyhow!("invalid event filter: {e}"))?;
+    match action {
+        Action::Tail {
+            kinds,
+            session,
+            signal_lag,
+            json,
+        } => {
+            let filter = FeedFilter::parse(kinds.as_deref(), session.as_deref(), signal_lag)
+                .map_err(|e| anyhow!("invalid event filter: {e}"))?;
+            let client = connect_client(cfg, json).await?;
+            let stream = client.subscribe_events_opts(&filter).await?;
+            drain(stream, json).await
+        }
+        Action::Layout { session, json } => {
+            let client = connect_client(cfg, json).await?;
+            let stream = client.subscribe_layout(&session).await?;
+            drain(stream, json).await
+        }
+    }
+}
 
-    let client = match crate::cmd::session::connect(cfg).await {
-        Ok(client) => client,
+async fn connect_client(cfg: &Config, json: bool) -> Result<ControlClient> {
+    match crate::cmd::session::connect(cfg).await {
+        Ok(client) => Ok(client),
         Err(error) => {
             if json {
                 outln!("{}", serde_json::json!({ "error": "no_daemon" }));
             }
-            return Err(error);
+            Err(error)
         }
-    };
-    let stream = client.subscribe_events_opts(&filter).await?;
-    drain(stream, json).await
+    }
 }
 
 async fn drain(mut stream: AttachStream, json: bool) -> Result<()> {
@@ -79,6 +98,9 @@ async fn drain(mut stream: AttachStream, json: bool) -> Result<()> {
         )),
         StreamEnd::SequenceGap { expected, got } => Err(anyhow!(
             "event stream sequence gap: expected {expected}, got {got}"
+        )),
+        StreamEnd::RevisionGap { expected, got } => Err(anyhow!(
+            "layout stream revision gap: expected base {expected}, got {got}; fetch a fresh snapshot"
         )),
         StreamEnd::TransportLost(message) => Err(anyhow!("event stream transport lost: {message}")),
         StreamEnd::LivenessTimeout => Err(anyhow!("event stream liveness timeout")),
@@ -453,6 +475,20 @@ mod tests {
         assert_eq!(kinds.as_deref(), Some("activity,exit"));
         assert_eq!(session.as_deref(), Some("s1"));
         assert!(signal_lag && json);
+    }
+
+    #[test]
+    fn top_level_parser_exposes_events_layout_session() {
+        let cli = crate::Cli::try_parse_from(["thegn", "events", "layout", "s1", "--json"])
+            .unwrap();
+        let Some(crate::Command::Events {
+            action: Action::Layout { session, json },
+        }) = cli.command
+        else {
+            panic!("events layout did not parse as the layout command");
+        };
+        assert_eq!(session, "s1");
+        assert!(json);
     }
 
     #[test]

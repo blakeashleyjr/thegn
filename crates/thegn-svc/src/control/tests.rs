@@ -21,7 +21,9 @@ use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
 
 use super::auth;
-use super::http::{ControlState, dispatch_local, router};
+use super::http::{
+    ControlState, dispatch_local, layout_model_matches_session, matching_layout_delta, router,
+};
 use super::{
     AttachKind, AttachReply, ControlApi, ControlResult, GitFileStatus, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, SessionInfo,
@@ -73,6 +75,7 @@ struct FakeApi {
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
     /// What `list_sessions` answers (empty by default).
     sessions: Mutex<Vec<SessionInfo>>,
+    semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
     next_attachment: std::sync::atomic::AtomicU64,
@@ -101,6 +104,27 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn session_model<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::SessionModel>> {
+        self.record(&format!("session_model:{session}"));
+        let model = self.semantic_model.lock().unwrap().clone();
+        Box::pin(async move {
+            model.ok_or(super::ControlError::Unimplemented("test session model"))
+        })
+    }
+
+    fn apply_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        request: thegn_core::control_wire::ApplyLayoutRequest,
+    ) -> BoxFuture<'a, ControlResult<super::LayoutApplyReply>> {
+        self.record(&format!("apply_layout:{}", request.session_id));
+        Box::pin(async { Err(super::ControlError::Unimplemented("test layout apply")) })
+    }
+
     fn issues_list<'a>(
         &'a self,
         filter: &'a thegn_core::issue::IssueFilter,
@@ -1291,6 +1315,16 @@ async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     (format!("ws://{addr}/v1/events"), server)
 }
 
+async fn layout_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("ws://{addr}/v1/sessions/s1/layout/subscribe"), server)
+}
+
 async fn connect_event_stream(
     url: &str,
     token: &str,
@@ -2240,16 +2274,25 @@ async fn shared_layout_routes_enforce_read_and_write_scopes() {
 async fn semantic_session_routes_deny_unrelated_scopes_before_the_api() {
     let r = rig(false);
     let git = token(&r, "git");
-    for (method, path) in [
-        ("GET", "/v1/sessions/s1/model"),
-        ("GET", "/v1/sessions/s1/layout/subscribe"),
-    ] {
-        assert_eq!(
-            call(&r, method, path, Some(&git)).await,
-            StatusCode::FORBIDDEN,
-            "{method} {path} must reject a Git-only token"
-        );
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/model", Some(&git)).await,
+        StatusCode::FORBIDDEN,
+        "model read must reject a Git-only token"
+    );
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {git}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected scope refusal before WebSocket upgrade, got {other:?}"),
     }
+    server.abort();
     let request = Request::builder()
         .method("POST")
         .uri("/v1/sessions/s1/layout/apply")
@@ -2267,6 +2310,25 @@ async fn semantic_session_routes_deny_unrelated_scopes_before_the_api() {
             .status(),
         StatusCode::FORBIDDEN,
         "layout mutation must reject a Git-only token"
+    );
+    let read = token(&r, "read");
+    let read_only_apply = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {read}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op2","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(read_only_apply)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "read-only pairing must not apply layout"
     );
     assert!(
         r.api.calls().is_empty(),
@@ -2299,6 +2361,52 @@ async fn shared_layout_update_must_match_the_route_session() {
         r.api.calls().is_empty(),
         "mismatched session must not reach the API"
     );
+}
+
+#[test]
+fn semantic_layout_stream_checks_snapshot_identity_and_keeps_focus_private() {
+    let mismatched = super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    };
+    assert!(!layout_model_matches_session(&mismatched, "s1"));
+
+    let focus = EventFrame::FocusChanged(thegn_core::control_wire::FocusChanged {
+        session_id: "s1".into(),
+        pane: Some(7),
+    });
+    // Two subscribers to the same session must both be excluded: this frame
+    // describes the origin client's local view, not shared session state.
+    for (_client, session) in [("client-a", "s1"), ("client-b", "s1")] {
+        assert!(matching_layout_delta(&focus, session, 4).is_none());
+    }
+}
+
+#[tokio::test]
+async fn semantic_layout_stream_rejects_mismatched_snapshot_before_upgrade() {
+    let r = rig(false);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    });
+    let read = token(&r, "read");
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {read}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        other => panic!("mismatched model must be refused before WebSocket upgrade: {other:?}"),
+    }
+    server.abort();
+    assert_eq!(r.api.calls(), ["session_model:s1"]);
 }
 
 #[tokio::test]
