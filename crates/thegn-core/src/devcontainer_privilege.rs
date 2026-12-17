@@ -560,6 +560,40 @@ mod tests {
     }
 
     #[test]
+    fn pinned_cli_070_read_configuration_golden_refuses_feature_privileges() {
+        let merged: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/devcontainer/cli/0.70.0/read-configuration.json"
+        ))
+        .unwrap();
+        let requests = requests_from_merged(&merged, &[]).unwrap();
+        assert!(requests.contains(&(
+            PrivilegeRequest::Privileged,
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::CapAdd("SYS_PTRACE".into()),
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::Init,
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        assert!(requests.contains(&(
+            PrivilegeRequest::RunArg("--unsupported-option".into()),
+            RequestOrigin::Feature("merged metadata".into())
+        )));
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect();
+        assert_eq!(compare(&requests, &[]), PrivilegeVerdict::Refused);
+        assert_eq!(
+            compare(&[PrivilegeRequest::Init], &[]),
+            PrivilegeVerdict::Allowed
+        );
+    }
+
+    #[test]
     fn inspect_array_output_is_parsed_and_malformed_is_error() {
         let inspect = json!([{ "HostConfig": { "Privileged": true } }]);
         assert_eq!(
