@@ -1545,18 +1545,18 @@ impl PrQueueRow {
         if !matches!(self.status.as_str(), "blocked_ci" | "blocked_conflict") {
             return None;
         }
-        self.detail
-            .as_deref()
-            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail)
+        matches!(
+            self.admission_refusal.as_ref(),
+            Some(crate::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform { .. })
+        )
+        .then_some(crate::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
     }
 
     /// The human-readable portion of a typed headless capability hold.
     pub fn headless_hold_reason(&self) -> Option<&str> {
         self.detail.as_deref().and_then(|detail| {
             self.headless_hold_code()?;
-            detail
-                .lines()
-                .find(|line| !line.starts_with("[thegn-headless-hold:v1:"))
+            Some(detail)
         })
     }
 

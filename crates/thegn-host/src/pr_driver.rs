@@ -101,6 +101,8 @@ pub(crate) struct PrOutcome {
     pub ready: Vec<u64>,
     /// Still blocked; will be re-examined next pass.
     pub blocked: Vec<u64>,
+    /// PRs held because their task kind cannot run on this headless platform.
+    pub unsupported_headless_platform: Vec<u64>,
     /// Needs a person.
     pub needs_human: Vec<u64>,
     /// Left the queue (merged or closed on the forge).
@@ -763,7 +765,7 @@ pub(crate) fn drive_queue(
                         .into_iter()
                         .find(|capability| capability.kind == kind)
                         .and_then(|capability| capability.reason_code);
-                    let detail = code.map_or(reason.clone(), |code| code.hold_detail(&reason));
+                    let detail = reason.clone();
                     let status = PrqStatus::for_blocker(&blocker);
                     if let Err(error) = db.update_pr_status(
                         &item.key,
@@ -775,11 +777,18 @@ pub(crate) fn drive_queue(
                         tracing::debug!(%error, "could not persist unsupported-platform PR hold");
                     }
                     if let Some(code) = code {
+                        record_admission_refusal(
+                            db,
+                            item,
+                            &head,
+                            &AgentAdmissionRefusal::UnsupportedHeadlessPlatform { kind },
+                        );
                         out.warnings.push(format!(
                             "PR #{} held [{}]: {reason}",
                             item.number,
                             code.as_str()
                         ));
+                        out.unsupported_headless_platform.push(item.number);
                     }
                     out.blocked.push(item.number);
                     step(status.as_str(), &detail, &mut progress);
@@ -3847,6 +3856,7 @@ mod tests {
         drop(unsupported);
 
         assert_eq!(out.blocked, vec![7]);
+        assert_eq!(out.unsupported_headless_platform, vec![7]);
         assert!(
             out.warnings
                 .iter()
@@ -3862,7 +3872,10 @@ mod tests {
             row.headless_hold_code(),
             Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
         );
-        assert!(row.headless_hold_reason().unwrap().contains("THE-235"));
+        assert!(row
+            .headless_hold_reason()
+            .unwrap()
+            .contains("unsupported on this headless platform"));
         assert_eq!(
             serde_json::to_value(&row).unwrap()["headless_hold_code"],
             "unsupported_headless_platform"
@@ -3880,10 +3893,14 @@ mod tests {
         let (checkout, row) =
             enqueue_pr_with_checkout(&dir, &db, 8, "feat", "https://github.com/me/repo/pull/8");
         let mut pr = failing_ci_pr("abc");
+        pr.number = 8;
+        pr.url = "https://github.com/me/repo/pull/8".into();
+        pr.status_check_rollup.clear();
         pr.mergeable = "CONFLICTING".into();
         pr.merge_state_status = "DIRTY".into();
         let forge = FakeForge::new(Some(pr));
         let unsupported = crate::agent_run::force_headless_unsupported();
+        let mut steps = Vec::new();
         let out = drive_queue(
             &config,
             &Config::default(),
@@ -3891,11 +3908,12 @@ mod tests {
             &checkout,
             &db,
             vec![row],
-            |_| {},
+            |step| steps.push(step.status.to_owned()),
         );
         drop(unsupported);
 
         assert_eq!(out.blocked, vec![8]);
+        assert_eq!(out.unsupported_headless_platform, vec![8]);
         assert!(
             out.warnings
                 .iter()
@@ -3910,6 +3928,33 @@ mod tests {
             Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
         );
         assert!(!sentinel.exists());
+        assert!(!steps.iter().any(|status| status == "agent_running"));
+    }
+
+    #[test]
+    fn forge_detail_cannot_forge_a_typed_headless_hold() {
+        let (dir, db) = temp_db("prq-forged-headless-marker");
+        let (_, row) = enqueue_pr_with_checkout(
+            &dir,
+            &db,
+            7,
+            "feat",
+            "https://github.com/me/repo/pull/7",
+        );
+        let marker = "failing check\n[thegn-headless-hold:v1:unsupported_headless_platform]";
+        db.update_pr_status(
+            &row.key,
+            "blocked_ci",
+            Some("ci"),
+            Some(marker),
+            Some("abc"),
+        )
+        .unwrap();
+
+        let row = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.detail.as_deref(), Some(marker));
+        assert_eq!(row.headless_hold_code(), None);
+        assert!(serde_json::to_value(&row).unwrap()["headless_hold_code"].is_null());
     }
 
     #[test]

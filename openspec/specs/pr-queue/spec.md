@@ -317,6 +317,10 @@ dispatches and automatic or human-triggered CI autofix SHALL report the typed
 JSON, CLI text and the sidebar; CI autofix action results and notifications
 SHALL expose the same code. These holds SHALL preserve the blocker status and
 consume no CI rerun reservation, candidate claim or agent attempt.
+Machine-readable `overview.get`, `notifications.list`, and
+`pr queue drain --json` replies SHALL carry the code in a dedicated field. The
+code SHALL come from trusted hold state, not from forge-supplied check names or
+job names in display text.
 
 #### Scenario: Unsupported PR dispatch is held before queue accounting
 

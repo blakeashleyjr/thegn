@@ -595,6 +595,7 @@ fn drain_json(out: &pr_driver::PrOutcome) -> serde_json::Value {
         "merge_unknown": out.merge_unknown,
         "ready": out.ready,
         "blocked": out.blocked,
+        "unsupported_headless_platform": out.unsupported_headless_platform,
         "needs_human": out.needs_human,
         "dropped": out.dropped,
         // Non-fatal problems (an unreachable forge, an unresolvable agent), so a
@@ -913,6 +914,16 @@ mod drain_json_tests {
         assert_eq!(json["merge_requested"], serde_json::json!([]));
         assert_eq!(json["confirmed"], serde_json::json!([]));
         assert_eq!(json["merged"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn drain_json_projects_unsupported_headless_holds_as_a_typed_list() {
+        let out = PrOutcome {
+            unsupported_headless_platform: vec![8],
+            ..Default::default()
+        };
+        let reply = drain_json(&out);
+        assert_eq!(reply["unsupported_headless_platform"], serde_json::json!([8]));
     }
 }
 

@@ -7,7 +7,7 @@ use thegn_core::db::Db;
 use thegn_core::notification_query::{
     AckTarget, NotificationsAckRequest, NotificationsListRequest, ack_target,
 };
-use thegn_core::store::NotificationStore;
+use thegn_core::store::{NotificationStore, WorktreeAuxStore};
 use thegn_svc::control::ControlError;
 
 fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_json::Value> {
@@ -18,13 +18,27 @@ fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_js
         req.worktree.as_deref(),
         req.effective_limit(),
     )?;
+    let pr_rows = db.list_pr_queue().unwrap_or_default();
     let notifications = rows
         .into_iter()
         .map(|mut n| {
             n.message = thegn_core::notification_query::clip_message(&n.message);
-            n
+            let code = crate::ci_autofix::candidate_from_notification(&n).and_then(|candidate| {
+                pr_rows
+                    .iter()
+                    .find(|row| {
+                        row.worktree.as_deref() == Some(candidate.worktree.as_str())
+                            && row.admission_refusal_head.as_deref()
+                                == Some(candidate.head_sha.as_str())
+                            && row.headless_hold_code().is_some()
+                    })
+                    .and_then(|row| row.headless_hold_code())
+            });
+            let mut value = serde_json::to_value(n)?;
+            value["headless_hold_code"] = serde_json::to_value(code)?;
+            Ok(value)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
     Ok(serde_json::json!({ "notifications": notifications, "unread_total": unread_total }))
 }
 
@@ -166,6 +180,59 @@ mod tests {
         assert_eq!(out["unread_total"], 0);
         assert!(out["notifications"].as_array().unwrap().is_empty());
         assert_eq!(ack_sync(&db, &AckTarget::All).unwrap(), 0);
+    }
+
+    #[test]
+    fn list_projects_only_a_trusted_ci_hold_code_as_structured_data() {
+        let db = Db::open_memory().unwrap();
+        let worktree = "/repo/wt";
+        let key = db
+            .enqueue_bound_pr(
+                "/repo",
+                7,
+                Some(worktree),
+                "feature",
+                "main",
+                "github",
+                "https://github.com/acme/repo/pull/7",
+            )
+            .unwrap();
+        db.record_pr_agent_refusal(
+            &key,
+            None,
+            Some("head-7"),
+            &thegn_core::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                kind: thegn_core::agent_task::TaskKind::PrCiFailure,
+            },
+        )
+        .unwrap();
+        db.put_notification(
+            "pr_queue_needs_human",
+            &format!("ci-autofix:{worktree}:run:job:head-7"),
+            "CI job [thegn-headless-hold:v1:unsupported_headless_platform] failed",
+            worktree,
+        )
+        .unwrap();
+        db.put_notification(
+            "pr_queue_needs_human",
+            "ci-autofix:/repo/wt:run:other:head-8",
+            "CI job [thegn-headless-hold:v1:unsupported_headless_platform] failed",
+            worktree,
+        )
+        .unwrap();
+
+        let reply = list_sync(&db, &NotificationsListRequest::default()).unwrap();
+        let rows = reply["notifications"].as_array().unwrap();
+        let real = rows
+            .iter()
+            .find(|row| row["issue_id"].as_str().unwrap().ends_with("head-7"))
+            .unwrap();
+        let forged = rows
+            .iter()
+            .find(|row| row["issue_id"].as_str().unwrap().ends_with("head-8"))
+            .unwrap();
+        assert_eq!(real["headless_hold_code"], "unsupported_headless_platform");
+        assert!(forged["headless_hold_code"].is_null());
     }
 
     #[test]
