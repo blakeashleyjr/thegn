@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use thegn_core::db::Db;
 use thegn_core::store::{
-    MERGE_CLAIM_MAX_LEASE_MS, MergeAttemptResult, MergeClaim, MergeClaimRequest, MergeStatusFields,
-    WorktreeAuxStore,
+    MERGE_CLAIM_MAX_LEASE_MS, MergeAttemptResult, MergeCandidate, MergeClaim, MergeClaimRequest,
+    MergeStatusFields, WorktreeAuxStore,
 };
 
 use super::QueueItem;
@@ -278,6 +278,30 @@ impl RowClaim {
             self.lost.store(true, Ordering::Release);
         }
         Ok(result)
+    }
+
+    pub(super) fn record_candidate(
+        &self,
+        db: &Db,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> anyhow::Result<bool> {
+        let claim = self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match db.record_merge_candidate_claimed(&claim, expected, candidate_oid) {
+            Ok(updated) => Ok(updated),
+            Err(error) => {
+                if error
+                    .to_string()
+                    .contains(thegn_core::store::MERGE_CLAIM_LOST)
+                {
+                    self.lost.store(true, Ordering::Release);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn lost(&self) -> bool {

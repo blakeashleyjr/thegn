@@ -1402,9 +1402,12 @@ branch deletion, or an unexpected ref update SHALL create a typed identity hold
 without dispatching an agent or consuming an attempt. The fixer SHALL never
 switch or repair worktree identity. After the fixer exits, the drain SHALL
 validate the same repository/worktree registration and branch before adopting
-its resulting candidate. Re-enqueue is the explicit operation that captures a
-new identity and candidate. Cross-host routing SHALL continue to use registered
-location metadata without probing remote paths on the local host.
+its resulting candidate, and SHALL write that candidate only if the active claim
+generation and previous candidate pair still match. A branch fast-forward or
+rewrite outside the claimed fixer SHALL remain held until explicit re-enqueue,
+including on a retry of a held row; retry alone SHALL preserve the candidate
+pin. Cross-host routing SHALL continue to use registered location metadata
+without probing remote paths on the local host.
 
 #### Scenario: A queued worktree changes identity before fixer dispatch
 
@@ -1419,6 +1422,20 @@ location metadata without probing remote paths on the local host.
   longer on the queued branch
 - **THEN** the drain records an identity hold and does not fold the changed
   checkout
+
+#### Scenario: A fixer result is recorded against the active claim and old candidate
+
+- **WHEN** the fixer produces a verified commit on the captured checkout and
+  the same claim generation still owns the previous candidate
+- **THEN** the candidate advances to that commit before the next fold, while a
+  stale claim or changed candidate cannot adopt it
+
+#### Scenario: Retry preserves the candidate pin and the next drain holds moved tips
+
+- **WHEN** an operator retries a held row after its branch fast-forwards or is
+  rewritten outside the fixer
+- **THEN** retry re-arms the row with its saved candidate pin, and the next drain
+  holds it without spending an attempt until `merge add` captures the intended tip
 
 #### Scenario: Lifecycle action uses an aliased or changed checkout path
 

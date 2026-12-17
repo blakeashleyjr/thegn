@@ -511,6 +511,15 @@ pub trait WorktreeAuxStore {
         candidate_oid: &str,
     ) -> Result<bool>;
 
+    /// Record a verified fixer result only while the same claim generation and
+    /// candidate pair still own the row.
+    fn record_merge_candidate_claimed(
+        &self,
+        claim: &MergeClaim,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> Result<bool>;
+
     /// Read registry and queue state consistently BEFORE starting a fold. No
     /// reservation is created and no lock may be retained across external work.
     fn observe_merge_outcome(&self, worktree: &str) -> Result<MergeOutcomeObservation>;
