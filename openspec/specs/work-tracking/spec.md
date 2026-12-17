@@ -6,6 +6,35 @@ TBD - created by archiving change add-tracker-provider-suite. Update Purpose aft
 
 ## Requirements
 
+### Requirement: Issue router exposes account-scoped pages
+
+The issue router SHALL enumerate resolved provider/account identities in
+stable configuration order while retaining each account's display label. A
+page read SHALL address exactly one canonical provider/account pair, apply the
+per-account page limit and continuation, stamp validated rows with the
+canonical account, and preserve typed provider failures. Providers that only
+support complete legacy lists SHALL remain readable through bounded router
+pages. Provider-specific filters SHALL be rejected when the selected provider
+cannot implement them.
+
+#### Scenario: Two accounts share a provider and issue identity
+
+- **WHEN** two configured accounts expose the same provider and issue id
+- **THEN** account enumeration retains both canonical identities and labels
+- **AND** a page read returns rows stamped with only the selected account
+
+#### Scenario: Legacy provider list is paged
+
+- **WHEN** a provider does not implement native page reads
+- **THEN** the router returns bounded pages from its complete list with a
+  continuation until all rows have been read
+
+#### Scenario: Account scope is rejected
+
+- **WHEN** a page request selects an unknown account or asks a provider for an
+  unsupported team or label filter
+- **THEN** the router returns a typed error instead of reading another account
+
 ### Requirement: Issue links require explicit confirmation
 
 Creating an issue-to-worktree link from the Issues panel SHALL require an
