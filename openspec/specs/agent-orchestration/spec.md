@@ -6,6 +6,40 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 ## Requirements
 
+### Requirement: Workflow configuration is format-neutral and preserves legacy pipeline charts
+
+The core configuration SHALL expose typed `[workflow]` and
+`[workflows.<name>]` values that deserialize through TOML, YAML, and JSON using
+the same serde schema. `Step`, `Transition`, and `Condition` SHALL reject
+unknown fields. A step's `next` SHALL accept either one destination name or an
+ordered list of `{ if, goto }` transitions. Legacy `[[pipeline.stages]]`
+configuration SHALL be projected into the reserved in-memory `pipeline`
+workflow, and user configuration SHALL NOT define `[workflows.pipeline]`.
+When no legacy stages exist, the reserved chart SHALL contain only the
+implement → review → gate → land path. Workflow kinds SHALL be `implement`,
+`review`, `docs`, `agent`, `gate`, `approval`, `lead_decision`, and `land`, with
+`custom` retained as an alias for `agent`. Steps SHALL support role, prompt,
+user-defined verdicts, block policy, failover, task and dependency fields.
+
+#### Scenario: Legacy stages appear in the reserved workflow chart
+
+- **WHEN** a configuration contains `[[pipeline.stages]]` and no named
+  `pipeline` workflow
+- **THEN** each legacy stage appears in order in the in-memory `pipeline`
+  workflow with its agent, prompt, validation tasks, requirements and next edge
+  preserved
+
+#### Scenario: User-defined reserved chart is rejected
+
+- **WHEN** a configuration defines `[workflows.pipeline]`
+- **THEN** workflow validation reports that `pipeline` is reserved
+
+#### Scenario: Shipped default remains minimal
+
+- **WHEN** no legacy pipeline stages are configured
+- **THEN** the reserved chart contains implement, review, gate and land in that
+  order, with each step transitioning to the next and land terminal
+
 ### Requirement: MCP can launch and durably track one configured agent
 
 thegn SHALL expose a write-scoped `agent.dispatch` MCP action that accepts a
@@ -622,6 +656,29 @@ change.
   the row's `next` stage, and the child shares the lane worktree
 - **THEN** the row is left alone, so it cannot validate the child's live tree;
   same-stage chunk and retry children do not count as stage handoffs
+
+### Requirement: Legacy pipeline policy survives workflow normalization
+
+When a legacy `[[pipeline.stages]]` chart is lowered into the reserved
+`pipeline` workflow, the normalized chart MUST preserve stage declaration order,
+entry, trimmed edges and requirements, named validations, blocked policy,
+concurrency, timeout, and effective execution environment. It MUST retain the
+legacy supervisor switches and terminal requirements as planner inputs, and
+resolve stage launch data with the same agent, harness, model, environment and
+permission precedence as legacy launches. An empty legacy chart MUST NOT carry
+legacy stage or supervisor policy into the reserved workflow.
+
+#### Scenario: A legacy stage is lowered without losing launch policy
+
+- **WHEN** a legacy chart has stage overrides and pipeline defaults
+- **THEN** the reserved workflow carries the same effective launch values and
+  stage policy, with stage execution environment taking precedence over the
+  pipeline default
+
+#### Scenario: An empty legacy chart has no legacy policy inputs
+
+- **WHEN** the legacy chart contains no stages
+- **THEN** the reserved workflow contains no legacy stage or supervisor policy
 
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 

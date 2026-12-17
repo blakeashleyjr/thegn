@@ -3876,6 +3876,10 @@ pub use crate::config_loc::LocConfig;
 pub use crate::config_pipeline::{OnBlocked, Pipeline, PipelineStage};
 pub use crate::config_presets::{Preset, PresetCommand, PresetMode};
 pub use crate::config_push::{PushConfig, PushInboxConfig, PushKind};
+pub use crate::config_workflow::{
+    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
+    WorkflowStepKind, Workflows,
+};
 
 pub use crate::config_calendar::{
     CalendarAccount, CalendarConfig, CalendarProviderKind, TimeFormat, WeekStart, WorldClock,
@@ -5887,9 +5891,14 @@ pub struct Config {
     /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default.
+    /// displays it and never advances a stage itself. Empty by default; its
+    /// workflow projection uses the shipped minimal chart when no stages exist.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
+    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
+    pub workflow: WorkflowConfig,
+    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
+    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -6127,6 +6136,14 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
+            workflow: WorkflowConfig {
+                default: Some("pipeline".to_string()),
+                ..WorkflowConfig::default()
+            },
+            workflows: std::collections::BTreeMap::from([(
+                "pipeline".to_string(),
+                crate::config_workflow::default_pipeline_workflow(),
+            )]),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
@@ -7285,8 +7302,9 @@ impl Config {
         }
 
         let assigned_tree = tree.clone();
-        let new_cfg: Config =
+        let mut new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
+        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A valid map/HashMap key (e.g.
@@ -7477,6 +7495,7 @@ impl Config {
                 },
             ];
         }
+        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {
