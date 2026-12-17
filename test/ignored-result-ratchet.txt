@@ -228,7 +228,6 @@ crates/thegn-host/src/help/ratchet_tests.rs
 crates/thegn-host/src/help/render.rs
 crates/thegn-host/src/hibernator.rs
 crates/thegn-host/src/host_flow.rs
-crates/thegn-host/src/host_provision.rs
 crates/thegn-host/src/host_ui.rs
 crates/thegn-host/src/hydrate_calendar.rs
 crates/thegn-host/src/hydrate_calendar_tests.rs
