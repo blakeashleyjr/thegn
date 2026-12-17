@@ -135,6 +135,10 @@ pub struct SearchOverlay {
     command_choice: Option<SearchMatch>,
     /// The user selected rerun and must confirm it with Enter.
     confirm_command_rerun: bool,
+    /// Show the pinned command with keyboard scrolling during confirmation.
+    inspect_command: bool,
+    inspect_command_row: usize,
+    inspect_command_col: usize,
     agent_panes: Vec<u32>,
     commands: Vec<SearchCommand>,
     commands_available: bool,
@@ -176,6 +180,9 @@ impl SearchOverlay {
             ready: None,
             command_choice: None,
             confirm_command_rerun: false,
+            inspect_command: false,
+            inspect_command_row: 0,
+            inspect_command_col: 0,
             agent_panes: Vec::new(),
             commands: Vec::new(),
             commands_available: false,
@@ -319,12 +326,36 @@ impl SearchOverlay {
         }
 
         if let Some(command) = self.command_choice.as_ref() {
+            if self.inspect_command {
+                match key {
+                    KeyCode::Char('v' | 'V') => self.inspect_command = false,
+                    KeyCode::UpArrow => {
+                        self.inspect_command_row = self.inspect_command_row.saturating_sub(1);
+                    }
+                    KeyCode::DownArrow => {
+                        self.inspect_command_row = self.inspect_command_row.saturating_add(1);
+                    }
+                    KeyCode::LeftArrow => {
+                        self.inspect_command_col = self.inspect_command_col.saturating_sub(1);
+                    }
+                    KeyCode::RightArrow => {
+                        self.inspect_command_col = self.inspect_command_col.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                return SearchOutcome::Pending;
+            }
             match key {
                 KeyCode::Char('c' | 'C') if mods.is_empty() || mods == Modifiers::SHIFT => {
                     return SearchOutcome::CopyCommand(command.clone());
                 }
                 KeyCode::Char('r' | 'R') if mods.is_empty() || mods == Modifiers::SHIFT => {
                     self.confirm_command_rerun = true;
+                }
+                KeyCode::Char('v' | 'V') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    self.inspect_command = true;
+                    self.inspect_command_row = 0;
+                    self.inspect_command_col = 0;
                 }
                 KeyCode::Enter if self.confirm_command_rerun => {
                     return SearchOutcome::RerunCommand(command.clone());
@@ -864,6 +895,32 @@ impl SearchOverlay {
         // bullet(2) + label + [space + age(4)] + gap(2)
         let prefix_cols = 2 + label_cols + if show_age { 7 } else { 2 };
         let age_now = crate::e2e_freeze::clock();
+        if self.inspect_command
+            && let Some(command) = self.command_choice.as_ref()
+        {
+            let mut lines = vec![format!("Origin: {}", command.pane_label)];
+            lines.extend(command.line.split('\n').map(str::to_string));
+            for (row, line) in lines
+                .iter()
+                .skip(self.inspect_command_row)
+                .take(result_rows)
+                .enumerate()
+            {
+                let text: String = line
+                    .chars()
+                    .skip(self.inspect_command_col)
+                    .take(inner.cols.saturating_sub(2))
+                    .collect();
+                seg::draw_line(
+                    surface,
+                    inner.x,
+                    inner.y + 2 + row,
+                    inner.cols,
+                    &Line::segs(vec![sp(2), seg(Tok::Slot(S::Text), text)]),
+                    Tok::SelAccent,
+                );
+            }
+        } else {
         for (row, (i, m)) in matches
             .iter()
             .enumerate()
@@ -930,6 +987,7 @@ impl SearchOverlay {
                 &Line::segs(segs),
                 bg,
             );
+        }
         }
 
         // If no results, show a placeholder.
@@ -1012,11 +1070,21 @@ impl SearchOverlay {
                 count_str
             };
             let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
-            let actions = match (self.command_choice.is_some(), self.confirm_command_rerun) {
-                (true, true) => Some("Enter confirm rerun   Esc cancel"),
-                (true, false) => Some("c copy   r rerun…   Esc cancel"),
-                (false, _) => None,
-            };
+            let actions = self.command_choice.as_ref().map(|command| {
+                let action = if self.inspect_command {
+                    "v back"
+                } else if self.confirm_command_rerun {
+                    "Enter confirm rerun   v inspect   Esc cancel"
+                } else {
+                    "c copy   r rerun…   v inspect"
+                };
+                let detail = if self.inspect_command {
+                    "↑↓ lines ←→ columns · "
+                } else {
+                    ""
+                };
+                format!("{detail}{action} · {} · {}", command.pane_label, command.line)
+            });
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
@@ -1034,7 +1102,7 @@ impl SearchOverlay {
                             seg(Tok::Slot(S::Ghost), " dismiss"),
                         ]
                     },
-                    |hint| vec![seg(Tok::Slot(S::Accent), hint)],
+                    |hint| vec![seg(Tok::Slot(S::Accent), seg::clip_end(&hint, inner.cols))],
                 ),
                 r: vec![
                     seg(Tok::Slot(S::Ghost3), count_str),
@@ -2191,6 +2259,45 @@ mod tests {
         assert_eq!(confirmed.pane_id, 41);
         assert_eq!(confirmed.command_run, Some(7));
         assert_eq!(confirmed.line, "cargo test --lib");
+    }
+
+    #[test]
+    fn command_confirmation_shows_its_pinned_origin_and_command() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('r'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("build-host-1 · tab 1 · zsh"));
+        assert!(rendered.contains("cargo test --lib"));
+        assert!(rendered.contains("Enter confirm rerun"));
+    }
+
+    #[test]
+    fn command_inspection_reveals_a_tail_clipped_from_the_result_row() {
+        let mut ov = command_result_overlay();
+        let mut choice = ov.engine.selected().expect("command result selected").clone();
+        choice.line =
+            "cargo test --features abcdefghijklmnopqrstuvwxyz -- --nocapture tail-visible".into();
+        ov.command_choice = Some(choice);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('v'), Modifiers::NONE, &[]),
+            SearchOutcome::Pending
+        ));
+        for _ in 0..60 {
+            ov.handle_key(&KeyCode::RightArrow, Modifiers::NONE, &[]);
+        }
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("tail-visible"));
     }
 
     #[test]

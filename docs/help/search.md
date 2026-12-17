@@ -79,10 +79,13 @@ filters to panes running configured agent CLIs. `Alt+d` searches captured
 commands once per run, so output that mentions the command is not included.
 Commands are available only when a pane in the current scope has reported
 OSC 133 prompt marks; otherwise the header explains that the integration is
-unavailable. Enter on a command result offers `c` to copy the exact command or
-`r` to choose a rerun; a second Enter confirms the rerun in its originating
-pane. Esc closes the search and cancels that choice. If the originating pane is
-closed or replaced, or its captured run has gone away, the command is not sent.
+unavailable. Enter on a command result offers `c` to copy the exact command,
+`r` to choose a rerun, and `v` to inspect the pinned command and its origin.
+Arrow keys scroll the command view. A second Enter confirms the rerun only when
+the originating shell is at an untouched prompt. Commands that cannot be
+replayed as literal paste are copy-only. Esc closes the search and cancels that
+choice. If the originating pane is closed or replaced, or its captured run has
+gone away, the command is not sent.
 
 `Ctrl-/` starts at the active worktree. `Tab` widens the scope and `Shift-Tab`
 narrows it, through pane, tab, worktree and workspace. Workspace covers every
