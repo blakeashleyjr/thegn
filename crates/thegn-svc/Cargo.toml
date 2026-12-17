@@ -33,6 +33,8 @@ workspace = true
 control-grpc = ["dep:tonic", "dep:prost", "dep:tonic-prost"]
 # Optional call-home transport; release and Nix builds enable it through the host feature (THE-672).
 iroh = ["dep:iroh"]
+# Hermetic Managed Agents API fake for downstream integration tests.
+test-support = []
 
 [package.metadata.cargo-machete]
 # prost and tonic-prost are referenced only by the GENERATED proto bindings

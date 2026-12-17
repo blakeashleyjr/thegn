@@ -193,6 +193,10 @@
       "disposition": "alpha-delivery",
       "owners": [
         {
+          "issue": "THE-2851",
+          "project": "Client API & Remote Access"
+        },
+        {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
         },

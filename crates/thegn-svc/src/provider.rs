@@ -60,7 +60,7 @@ pub(crate) const CONTROL_GLOBAL_PRIORITY_RESERVE: usize = 2;
 pub(crate) const CONTROL_PER_AUTHORITY_PRIORITY_RESERVE: usize = 1;
 /// File contents use a separate, longer policy than metadata/control calls.
 pub(crate) const FILE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
+pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
 const TRANSFER_GLOBAL_CONCURRENCY: usize = 16;
 const TRANSFER_PER_AUTHORITY_CONCURRENCY: usize = 4;
 
@@ -89,7 +89,7 @@ pub(crate) async fn response_text(
         .with_context(|| format!("{provider}: decode {operation} response text"))
 }
 
-async fn response_bytes(
+pub(crate) async fn response_bytes(
     mut response: reqwest::Response,
     provider: &str,
     operation: &str,
@@ -378,7 +378,7 @@ pub(crate) static CONTROL_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
 });
 
 /// Bounds simultaneous long-running file transfers independently of control calls.
-static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
+pub(crate) static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     ControlGate::new(
         TRANSFER_GLOBAL_CONCURRENCY,
         TRANSFER_PER_AUTHORITY_CONCURRENCY,
