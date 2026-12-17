@@ -5,21 +5,36 @@
 ### Requirement: Observer attach is a read-only authorization boundary
 
 A session attach in observer mode SHALL require only read scope, and the server
-MUST reject input and resize messages arriving on an observer attach with the
-stable forbidden error rather than applying them. An interactive attach SHALL
-continue to require write scope. An observer attach MUST NOT resize the PTY or
-hold a relay lease.
+MUST reject input, paste and resize messages arriving on an observer attach
+with a `no_scope` error rather than applying them. The first refusal on each
+WebSocket stream SHALL be audited, and the stream SHALL remain open.
+An interactive attach SHALL continue to require write scope. An observer
+attach MUST NOT resize the PTY, alter solicited-output activity, replace an
+interactive subscription, or hold a relay lease. Observer subscriptions SHALL
+use identities isolated from caller-supplied interactive client ids and SHALL
+be removed when their response stream closes, including while the session is
+quiet.
+
+The HTTP WebSocket attach SHALL begin with its hello frame followed by its
+snapshot. The gRPC attach response SHALL begin with its snapshot; gRPC has no
+hello frame in its current response contract.
 
 #### Scenario: A read-scoped client observes a session
 
 - **WHEN** a client holding only read scope attaches to a session as an observer
 - **THEN** the attach succeeds and the client receives the snapshot and deltas
 
-#### Scenario: An observer tries to type
+#### Scenario: An observer tries input, paste or resize
 
-- **WHEN** an observer attach sends an input or resize message
+- **WHEN** an observer attach sends input, paste or resize
 - **THEN** the server rejects the message, the PTY receives nothing, and the
-  session's geometry is unchanged
+  session's geometry is unchanged; the first refusal is audited and the stream
+  remains open
+
+#### Scenario: An observer response stream closes while the session is quiet
+
+- **WHEN** a gRPC observer's response stream closes without further PTY output
+- **THEN** the daemon removes only that observer subscription
 
 #### Scenario: A read-scoped client requests an interactive attach
 

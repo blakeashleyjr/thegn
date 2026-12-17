@@ -245,7 +245,7 @@ pub const CATALOG: &[HostCapability] = &[
         "sessions.attach",
         Verb::Attach,
         SurfaceSet::STREAMING,
-        "Attach to a session's live output stream (snapshot + deltas)",
+        "Attach to a session's live output stream (snapshot + deltas); observer attach needs only read",
     ),
     cap(
         "sessions.detach",

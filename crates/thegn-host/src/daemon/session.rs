@@ -2865,6 +2865,51 @@ mod tests {
         .expect("successful expiry retry kills the detached session");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_client_observer_detach_preserves_interactive_lease() {
+        let mut h = spawn_actor("cat", None);
+        let _interactive = attach(&h, "same", AttachKind::Interactive, 24, 80).await;
+        assert!(!h.idle_rx.recv().await.unwrap().idle);
+        let _observer = attach(&h, "same:observer:1", AttachKind::Observer, 24, 80).await;
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                client_id: "same:observer:1".into(),
+            })
+            .await
+            .unwrap();
+        let _probe = attach(&h, "probe", AttachKind::Observer, 24, 80).await;
+        // The probe attach round-trip processes the observer detach first.
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+        assert!(
+            h.idle_rx.try_recv().is_err(),
+            "observer cleanup must not release the interactive lease"
+        );
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                client_id: "same".into(),
+            })
+            .await
+            .unwrap();
+        assert!(h.idle_rx.recv().await.unwrap().idle);
+    }
+
+    #[test]
+    fn observer_attach_does_not_mark_output_solicited() {
+        let BuiltActor { mut actor, .. } =
+            build_actor_cfg("cat", None, "claude", Config::default());
+        actor.activity.started_at = unix_now_secs() - 100.0;
+        assert_eq!(actor.activity.last_input_at, None);
+        actor
+            .on_attach("observer".into(), AttachKind::Observer, 24, 80, true)
+            .expect("observer attach");
+        let output_at = unix_now_secs();
+        actor.activity.note_output(output_at);
+        assert!(
+            actor.activity.output_busy(output_at, &actor.cfg.activity),
+            "output after an observer attach remains unsolicited agent activity"
+        );
+    }
+
     /// The `include_history` seam: a no-history snapshot omits the scrollback
     /// tail entirely while the with-history snapshot carries it — the
     /// resync/reconnect duplication fix.

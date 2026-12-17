@@ -15,7 +15,7 @@ use axum::extract::ConnectInfo;
 use futures_util::Stream;
 use tonic::{Request, Response, Status};
 
-use thegn_core::control::{Scope, Verb, required_scope};
+use thegn_core::control::{Scope, Verb, required_attach_scope, required_scope};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, LeaseEventKind, PairingState};
 use thegn_core::store::ControlStore;
@@ -171,6 +171,21 @@ impl GrpcControl {
         verb: Verb,
         target: &str,
     ) -> Result<AuthCtx, Status> {
+        self.checked_auth_needing(req, verb, target, required_scope(verb))
+            .await
+    }
+
+    /// `Self::checked_auth` with the required scope given explicitly, only
+    /// for verbs whose scope depends on the request — today only attach
+    /// (`required_attach_scope`).
+    #[allow(clippy::result_large_err)]
+    async fn checked_auth_needing<T>(
+        &self,
+        req: &Request<T>,
+        verb: Verb,
+        target: &str,
+        need: Scope,
+    ) -> Result<AuthCtx, Status> {
         let peer = req
             .extensions()
             .get::<ConnectInfo<IpcConnectInfo>>()
@@ -228,7 +243,7 @@ impl GrpcControl {
                 "device credentials are not accepted on gRPC",
             ));
         }
-        if let Err(e) = ctx.require(required_scope(verb)) {
+        if let Err(e) = ctx.require(need) {
             grpc_audit(
                 &ctx.pairing_id,
                 &ctx.label,
@@ -533,31 +548,57 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AttachRequest>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        let ctx = self.authed(&req, Verb::Attach).await?;
+        // THE-3213: an observer attach needs only read. gRPC carries no
+        // upstream on this stream (input and resize are the separate
+        // write-scoped `SendInput`/`Resize` RPCs), so the scope is the whole fix.
+        let need = required_attach_scope(req.get_ref().observer);
+        let ctx = self
+            .checked_auth_needing(&req, Verb::Attach, "", need)
+            .await?;
+        if is_audited(Verb::Attach) {
+            grpc_audit(
+                &ctx.pairing_id,
+                &ctx.label,
+                Verb::Attach,
+                "",
+                AuditOutcome::Ok,
+            );
+        }
         let store = self.store.clone();
         let r = req.into_inner();
-        let admission_id = self
-            .api
-            .admit_layout(&ctx, &r.client_id, &r.session)
-            .await
-            .map_err(Status::from)?;
-        let mut admission = LayoutAdmissionGuard {
-            api: Arc::clone(&self.api),
-            ctx: ctx.clone(),
-            client_id: r.client_id.clone(),
-            session: r.session.clone(),
-            admission_id,
-            released: false,
+        // THE-3213: an observer never holds the shared layout, so it skips the
+        // write-side layout admission.
+        let mut admission = if r.observer {
+            None
+        } else {
+            let admission_id = self
+                .api
+                .admit_layout(&ctx, &r.client_id, &r.session)
+                .await
+                .map_err(Status::from)?;
+            Some(LayoutAdmissionGuard {
+                api: Arc::clone(&self.api),
+                ctx: ctx.clone(),
+                client_id: r.client_id.clone(),
+                session: r.session.clone(),
+                admission_id,
+                released: false,
+            })
         };
         let kind = if r.observer {
             AttachKind::Observer
         } else {
             AttachKind::Interactive
         };
+        let client_id = if r.observer {
+            super::observer_subscription_id(&r.client_id)
+        } else {
+            r.client_id.clone()
+        };
         let reply = self
             .api
             .attach(
-                &r.client_id,
+                &client_id,
                 &r.session,
                 kind,
                 r.rows.min(u16::MAX as u32) as u16,
@@ -607,11 +648,14 @@ impl Control for GrpcControl {
             }
             // As the WebSocket adapter does: unregister the client on the way
             // out, or it keeps counting as attached (holding off the relay
-            // lease) until the session next prints.
+            // lease) until the session next prints. An observer unregisters
+            // its private subscription id (THE-3213).
             let _ = api
-                .detach_attachment(&r.client_id, &r.session, attachment_id)
+                .detach_attachment(&client_id, &r.session, attachment_id)
                 .await; // best-effort: nothing to report to a closed stream
-            admission.release().await;
+            if let Some(admission) = admission.as_mut() {
+                admission.release().await;
+            }
         });
         Ok(Response::new(stream))
     }

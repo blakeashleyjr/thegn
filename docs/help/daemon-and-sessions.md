@@ -110,6 +110,10 @@ daemon lists it as exited.
 
 `session snapshot`, `session attach`, and `session wait` accept the id either positionally or with `--session`.
 
+Control API clients can attach as observers with read scope. Observer streams
+are read-only: input, paste and resize are refused, while interactive attach
+continues to require write scope.
+
 Session output replaces terminal control and invisible formatting characters
 in ids, programs, worktree paths, and fork sources with U+FFFD. `--json` escapes
 those characters as `\uXXXX`, preserving parsed values and the layout of clean

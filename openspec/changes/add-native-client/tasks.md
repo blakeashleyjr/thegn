@@ -17,11 +17,13 @@ Only P1 is delivered by this documentation slice. The remaining slices land from
 unit.
 
 ### P — programme and contract
+
 - [ ] P0 (THE-3199) reconcile the programme scope and source history.
 - [x] P1 (THE-3200) record the catch-up programme, landing sequence and issue mappings.
 - [ ] P2 (THE-3201) establish the landing and compatibility policy.
 
 ### A — shared API and transport
+
 - [x] A1 (THE-3202) enforce shared-crate boundaries and wasm coverage.
 - [ ] A2a (THE-3203) move protocol modules into `thegn-proto` with core re-exports.
 - [ ] A2b (THE-3204) move remaining shared theme, terminal and control DTOs.
@@ -35,7 +37,10 @@ unit.
 - [ ] A8 (THE-3212) complete desktop client transport integration.
 
 ### B — client and terminal foundation
-- [ ] B1 (THE-3213) bind connection ownership and observer authorization.
+
+- [ ] B1 (THE-3213) enforce read-only observer authorization, isolated observer
+      subscription identities, quiet gRPC cleanup, and unchanged session
+      activity; connection-owned detach remains open as a separate requirement.
 - [ ] B2 (THE-3214) enforce Hello-first decoding and protocol error handling.
 - [ ] B3 (THE-3215) add browser WebSocket tickets and scoped authentication.
 - [ ] B4 (THE-3216) move key chord and keymap logic into shared UI core.
@@ -53,10 +58,12 @@ unit.
 - [ ] B13 (THE-3227) close the shared client foundation.
 
 ### C — contracts and inventory
+
 - [ ] C1 (THE-3228) publish and verify the client-neutral API contract and bypass inventory.
 - [ ] C2 (THE-3229) complete API contract reconciliation.
 
 ### G — graphical client
+
 - [ ] G1 (THE-3230) create the separate GUI workspace and renderer foundation.
 - [ ] G2 (THE-3231) implement native desktop shell, frame pacing and help.
 - [ ] G3 (THE-3232) complete renderer display-list and image coverage.
@@ -73,6 +80,7 @@ unit.
 - [ ] G11 (THE-2494) defer mobile product work to a later programme.
 
 ### D — daemon-owned session model
+
 - [ ] D1 (THE-3246) define the host `SessionHandle`/`LocalSession` seam.
 - [ ] D2a (THE-3247) add daemon `SessionModel` and `session.model` read projection.
 - [ ] D2b (THE-3248) add `session/{id}` and interim TUI publishing.
@@ -83,6 +91,7 @@ unit.
 - [ ] D6 (THE-3256) remove `sessions.layout_update` after its compatibility window.
 
 ### E — action and web coverage
+
 - [ ] E1 (THE-3243) audit action routes and required catalog capabilities.
 - [ ] E8 (THE-3244) complete browser input and clipboard behavior.
 - [ ] E9 (THE-3245) verify browser pairing, attach and reconnect.
@@ -95,6 +104,7 @@ unit.
 - [ ] E10 (THE-2513) close the final reused action-delivery slice.
 
 ### S/R — security reviews and reducer
+
 - [ ] S1 (THE-3235) security review gates the relevant client wave.
 - [ ] S2 (THE-3251) security review gates the D wave.
 - [ ] S3 (THE-3254) complete the security review for the later session wave.
@@ -105,7 +115,6 @@ unit.
 Claim schema numbers in landing order, with only one schema slice in flight.
 Migrations belong in `crates/thegn-core/src/db_migrate.rs`, not `db_control.rs`;
 a daemon restart is required after a schema migration.
-
 
 ## 1. M0 — contract hardening
 
@@ -138,9 +147,13 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 - [ ] 1.7 Connection-owned detach: a closing socket detaches only its own
       subscription, so an older same-id connection cannot detach its
       replacement. Daemon session-actor test for the race. (done on parity `cf3435a3d2`; lands in B1).
-- [ ] 1.8 Read-only observer: an observer attach requires read scope and the
-      server rejects input and resize from it; an interactive attach still
-      requires write scope. Route tests for both. (done on parity `cf3435a3d2`; lands in B1).
+- [x] 1.8 Read-only observer: an observer attach requires read scope and the
+      server rejects input, paste and resize from it; an interactive attach
+      still requires write scope. Isolate observer subscription identity,
+      clean up quiet gRPC streams, and preserve activity/lease state. Route
+      regression tests cover both. (THE-3213 fix-pass evidence: observer
+      layout guard bypass, unique subscription cleanup, gRPC cancellation,
+      paste refusal/audit and activity/lease regressions).
 - [ ] 1.9 Browser WebSocket authentication: a read- or write-scoped HTTP call
       mints a single-use, short-lived ticket; the attach and event WebSocket
       routes accept it in the subprotocol. Add the catalog row, verb, scope,

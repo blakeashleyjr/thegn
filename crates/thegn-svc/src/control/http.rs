@@ -26,7 +26,9 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use thegn_core::control::{ScopeSet, TokenKind, Verb, required_scope};
+use thegn_core::control::{
+    Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
+};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
 use thegn_core::lead_confine::RequestShape;
@@ -466,6 +468,33 @@ pub(super) async fn authed_shaped(
     target: &str,
     shape: &RequestShape<'_>,
 ) -> Result<AuthCtx, Response> {
+    authed_with(state, headers, verb, required_scope(verb), target, shape).await
+}
+
+/// `authed_target` with the required scope given explicitly, only for verbs
+/// whose scope depends on the request — today only attach, whose observer
+/// form needs read (`required_attach_scope`). Everything else in the chain
+/// (admitted capability, route-to-host, Lead confinement, audit) is unchanged.
+#[allow(clippy::result_large_err)]
+async fn authed_needing(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    need: Scope,
+    target: &str,
+) -> Result<AuthCtx, Response> {
+    authed_with(state, headers, verb, need, target, &RequestShape::Opaque).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn authed_with(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    need: Scope,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
     let audit_target = audit_resource(target);
     let token = bearer(headers);
     let ctx = if token.is_none()
@@ -537,7 +566,7 @@ pub(super) async fn authed_shaped(
             "admitted capability does not match the routed method",
         ));
     }
-    if let Err(e) = ctx.require(required_scope(verb)) {
+    if let Err(e) = ctx.require(need) {
         audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(e.into_response());
     }
@@ -3399,14 +3428,18 @@ pub struct AttachQuery {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum AttachClientMsg {
     Input { b64: String },
+    Paste { text: String },
     Resize { rows: u16, cols: u16 },
 }
 
-/// Warm-attach over WebSocket: the snapshot frame arrives first, then live
-/// deltas; input/resize ride back as JSON text frames. Write scope (an
-/// attached client holds the session and can resize it); observers should
-/// still hold write for now — the read-only view is `snapshot` + the event
-/// feed.
+/// Warm-attach over WebSocket: hello, snapshot, then live deltas; input/resize
+/// ride back as JSON text frames (or raw binary stdin).
+/// An interactive attach needs write scope (the client holds the session and
+/// can type into and resize it). An `observer=true` attach needs only read
+/// (`required_attach_scope`): its input, paste and resize are refused in the
+/// pump with a `no_scope` error frame and the stream stays open. Read scope
+/// therefore includes live terminal contents, as `sessions.snapshot` already
+/// does.
 pub(super) async fn attach_ws(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -3414,7 +3447,8 @@ pub(super) async fn attach_ws(
     Query(q): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::Attach, &s).await {
+    let need = required_attach_scope(q.observer);
+    let ctx = match authed_needing(&state, &headers, Verb::Attach, need, &s).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -3437,21 +3471,32 @@ async fn pump_attach(
     } else {
         AttachKind::Interactive
     };
-    let admission_id = match state.api.admit_layout(&ctx, &q.client_id, &session).await {
-        Ok(id) => id,
-        Err(error) => {
-            let _ = socket
-                .send(Message::Text(
-                    json!({ "error": error.to_string() }).to_string().into(),
-                ))
-                .await;
-            return;
+    let client_id = if q.observer {
+        super::observer_subscription_id(&q.client_id)
+    } else {
+        q.client_id.clone()
+    };
+    // THE-3213: an observer never holds the shared layout, so it skips the
+    // write-side layout admission.
+    let admission_id = if q.observer {
+        None
+    } else {
+        match state.api.admit_layout(&ctx, &client_id, &session).await {
+            Ok(id) => Some(id),
+            Err(error) => {
+                let _ = socket
+                    .send(Message::Text(
+                        json!({ "error": error.to_string() }).to_string().into(),
+                    ))
+                    .await;
+                return;
+            }
         }
     };
     let reply = match state
         .api
         .attach(
-            &q.client_id,
+            &client_id,
             &session,
             kind,
             q.rows.unwrap_or(24),
@@ -3462,10 +3507,7 @@ async fn pump_attach(
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = state
-                .api
-                .release_layout(&ctx, &q.client_id, &session, admission_id)
-                .await;
+            release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
             let _ = socket // best-effort: best we can do is try to report; client may be gone
                 .send(Message::Text(
                     json!({ "error": e.to_string() }).to_string().into(),
@@ -3477,19 +3519,13 @@ async fn pump_attach(
     let hello = hello_frame(&state, &ctx);
     let Some(hello) = wire_message(&hello) else {
         let _ = socket.close().await;
-        let _ = state.api.detach(&q.client_id, &session).await;
-        let _ = state
-            .api
-            .release_layout(&ctx, &q.client_id, &session, admission_id)
-            .await;
+        let _ = state.api.detach(&client_id, &session).await;
+        release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
     };
     if !send_stream_frame(&mut socket, hello).await {
-        let _ = state.api.detach(&q.client_id, &session).await;
-        let _ = state
-            .api
-            .release_layout(&ctx, &q.client_id, &session, admission_id)
-            .await;
+        let _ = state.api.detach(&client_id, &session).await;
+        release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
     }
     let snapshot_sent = match wire_message(&reply.snapshot) {
@@ -3497,16 +3533,15 @@ async fn pump_attach(
         None => false,
     };
     if !snapshot_sent {
-        let _ = state.api.detach(&q.client_id, &session).await; // best-effort: socket already broken
-        let _ = state
-            .api
-            .release_layout(&ctx, &q.client_id, &session, admission_id)
-            .await;
+        let _ = state.api.detach(&client_id, &session).await; // best-effort: socket already broken
+        release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
     }
     let mut frames = reply.frames;
     let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
     expiry_check.tick().await;
+    let observer = q.observer;
+    let mut refused_once = false;
     loop {
         tokio::select! {
             _ = expiry_check.tick() => {
@@ -3528,6 +3563,21 @@ async fn pump_attach(
             msg = socket.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
+                        Ok(AttachClientMsg::Input { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                                break;
+                            }
+                        }
+                        Ok(AttachClientMsg::Paste { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                                break;
+                            }
+                        }
+                        Ok(AttachClientMsg::Resize { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::Resize, &mut refused_once).await {
+                                break;
+                            }
+                        }
                         Ok(AttachClientMsg::Input { b64 }) => {
                             if !pairing_is_live(&state, &ctx).await {
                                 close_revoked_socket(&mut socket).await;
@@ -3539,6 +3589,7 @@ async fn pump_attach(
                                 tracing::debug!(%error, session, "attach keystroke send failed");
                             }
                         }
+                        Ok(AttachClientMsg::Paste { .. }) => {} // paste is not an interactive attach message yet
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
                             if !pairing_is_live(&state, &ctx).await {
                                 close_revoked_socket(&mut socket).await;
@@ -3550,6 +3601,11 @@ async fn pump_attach(
                     }
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
+                Some(Ok(Message::Binary(_))) if observer => {
+                    if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                        break;
+                    }
+                }
                 Some(Ok(Message::Binary(bytes))) => {
                     if !pairing_is_live(&state, &ctx).await {
                         close_revoked_socket(&mut socket).await;
@@ -3564,11 +3620,50 @@ async fn pump_attach(
             },
         }
     }
-    let _ = state.api.detach(&q.client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
-    let _ = state
-        .api
-        .release_layout(&ctx, &q.client_id, &session, admission_id)
-        .await;
+    let _ = state.api.detach(&client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
+    release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
+}
+
+/// Release an interactive attach's layout admission; an observer holds none.
+async fn release_attach_layout(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    client_id: &str,
+    session: &str,
+    admission_id: Option<u64>,
+) {
+    if let Some(admission_id) = admission_id {
+        let _ = state
+            .api
+            .release_layout(ctx, client_id, session, admission_id)
+            .await; // best-effort: the attach is already ending
+    }
+}
+
+/// Error text an observer attach gets back for each input/paste/resize it sends.
+const OBSERVER_REFUSAL: &str = "observer attach is read-only: input, paste and resize are refused";
+
+/// Refuse one upstream (input/paste/resize) message on an observer attach. Only
+/// the first refusal is audited, so a chatty client cannot flood the audit
+/// target; every refusal gets a `no_scope` error frame and the stream stays open.
+/// Returns false when the socket is gone.
+async fn refuse_observer_upstream(
+    socket: &mut WebSocket,
+    ctx: &AuthCtx,
+    session: &str,
+    verb: Verb,
+    refused_once: &mut bool,
+) -> bool {
+    if !*refused_once {
+        audit(ctx, verb, audit_resource(session), AuditOutcome::NoScope);
+        *refused_once = true;
+    }
+    let body = super::ErrorBody {
+        error: OBSERVER_REFUSAL.to_owned(),
+        code: ControlErrorCode::NoScope,
+    };
+    let text = serde_json::to_string(&body).unwrap_or_else(|_| OBSERVER_REFUSAL.to_owned());
+    socket.send(Message::Text(text.into())).await.is_ok()
 }
 
 #[cfg(test)]

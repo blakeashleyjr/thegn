@@ -803,8 +803,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::WorkersStatus
         | Verb::WorkersTranscript
         | Verb::Me => Scope::Read,
-        // Attaching streams pane output (read) but registers a client that
-        // holds the session and can resize it — that is a write-side effect.
+        // An interactive attach registers a client that holds the session and
+        // can type into and resize it — a write-side effect. This row is the
+        // ceiling: an observer attach needs only read (`required_attach_scope`).
         Verb::OpenSession
         | Verb::ForkSession
         | Verb::Attach
@@ -900,6 +901,19 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2878: operator authorization is checked at the approval
         // boundary; this is a write capability and remains unavailable to MCP.
         Verb::WorkersApprove => Scope::Write,
+    }
+}
+
+/// Scope an attach needs. An observer never resizes the PTY, never holds the
+/// relay lease, and every transport refuses its input and resize, so it needs
+/// only [`Scope::Read`]. An interactive attach needs the [`Verb::Attach`] row of
+/// [`required_scope`], which stays the catalog's ceiling. Every transport that
+/// carries attach MUST route its scope check through this function.
+pub fn required_attach_scope(observer: bool) -> Scope {
+    if observer {
+        Scope::Read
+    } else {
+        required_scope(Verb::Attach)
     }
 }
 
@@ -1474,6 +1488,15 @@ mod tests {
         let mut dedup = all.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), all.len(), "Verb::ALL has a duplicate");
+    }
+
+    #[test]
+    fn required_attach_scope_reads_for_observers_only() {
+        // THE-3213: an observer attach is read-only, so a read token suffices;
+        // an interactive attach keeps the verb's (write) row.
+        assert_eq!(required_attach_scope(true), Scope::Read);
+        assert_eq!(required_attach_scope(false), required_scope(Verb::Attach));
+        assert_eq!(required_attach_scope(false), Scope::Write);
     }
 
     #[test]

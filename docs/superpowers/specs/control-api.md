@@ -35,14 +35,14 @@ flag and is reported as unsafe. Every TCP request remains token-gated.
 Every token holds a scope set (csv in `pairings.scope`). The verb→scope table
 is `thegn_core::control::required_scope` — the single tested policy source.
 
-| Scope       | Grants                                                                                                                |
-| ----------- | --------------------------------------------------------------------------------------------------------------------- |
-| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status                                                     |
-| `write`     | open/attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)                                |
-| `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue                   |
-| `exec`      | run a trusted configured tool, the CLI-local launch preset, or bounded preview fetch (implies read, not write or git) |
-| `merge_add` | enqueue a worktree for merge (no read surface; independent of write and git)                                          |
-| `admin`     | pairing management, daemon shutdown (implies everything)                                                              |
+| Scope       | Grants                                                                                                                     |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status, observer attach (read-only: input/paste/resize refused) |
+| `write`     | open/interactive attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)                         |
+| `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue                        |
+| `exec`      | run a trusted configured tool, the CLI-local launch preset, or bounded preview fetch (implies read, not write or git)      |
+| `merge_add` | enqueue a worktree for merge (no read surface; independent of write and git)                                               |
+| `admin`     | pairing management, daemon shutdown (implies everything)                                                                   |
 
 `git`, `write`, and `exec` are independent: a companion that can commit must
 not be able to type into terminals or execute configured tools. Read-only
@@ -165,7 +165,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/sessions/fork`                 | `sessions.fork`                 | `write`     | `stable`  | `http grpc cli mcp plugin` | `ForkSpec`                                                              | `SessionInfo`                                                              | Fork a live daemon or recorded harness session                                                                    |
 | `GET /v1/sessions/search`                | `sessions.search`               | `read`      | `stable`  | `http grpc cli mcp`        | `SessionSearchQuery`                                                    | `SessionSearchReply`                                                       | Search retained terminal output (MCP requires [mcp] terminal_search = true)                                       |
 | `DELETE /v1/sessions/{s}`                | `sessions.kill`                 | `write`     | `stable`  | `http grpc cli mcp plugin` | —                                                                       | `{killed}`                                                                 | Kill a session's process                                                                                          |
-| `GET /v1/sessions/{s}/attach`            | `sessions.attach`               | `write`     | `stable`  | `http grpc cli`            | `AttachQuery`                                                           | `{stream}`                                                                 | Attach to a session's live output stream (snapshot + deltas)                                                      |
+| `GET /v1/sessions/{s}/attach`            | `sessions.attach`               | `write`     | `stable`  | `http grpc cli`            | `AttachQuery`                                                           | `{stream}`                                                                 | Attach to a session's live output stream (snapshot + deltas); observer attach needs only read                     |
 | `POST /v1/sessions/{s}/detach`           | `sessions.detach`               | `write`     | `stable`  | `http grpc cli plugin`     | `DetachBody`                                                            | `{detached}`                                                               | Detach this client from a session                                                                                 |
 | `POST /v1/sessions/{s}/input`            | `sessions.input`                | `write`     | `stable`  | `http grpc cli mcp plugin` | `InputBody`                                                             | `{sent}`                                                                   | Send terminal input bytes to a session                                                                            |
 | `GET /v1/sessions/{s}/layout`            | `sessions.layout`               | `read`      | `stable`  | `http cli`                 | —                                                                       | `LayoutSnapshot`                                                           | Read the authenticated owner's pane layout for a live session                                                     |
@@ -239,6 +239,17 @@ Warm-attach contract: the snapshot at `seq` folds all output through `seq`;
 the first live delta carries `seq + 1` — no gap, no overlap. A slow consumer
 is never allowed to block the PTY: its deltas drop and a fresh snapshot
 resyncs it.
+
+An `observer=true` attach needs only `read` scope
+(`thegn_core::control::required_attach_scope`); an interactive attach needs
+`write`. Every input, paste, binary stdin or resize message an observer sends is
+refused with a `{"error": ..., "code": "no_scope"}` text frame on a stream
+that stays open, and only the first refusal per stream is audited. gRPC
+`Attach` applies the same scope rule (its input and resize are the separate
+write-scoped RPCs), and Iroh serves the same HTTP router. WebSocket attach
+sends hello before the snapshot; gRPC attach begins with its snapshot and has
+no hello frame. Read scope therefore includes live terminal contents, as
+`sessions.snapshot` already does.
 
 ## Capability catalog and surface gaps
 
