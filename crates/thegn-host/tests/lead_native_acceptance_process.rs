@@ -470,6 +470,32 @@ fn lead_wake_guest_hides_both_state_roots_and_keeps_registered_repo_read_only() 
         panic!("required bwrap user namespaces are unavailable: {details}");
     }
 
+    run_lead_state_isolation_guest(fixture, "bwrap", probe_dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lead_wake_seatbelt_guest_hides_both_state_roots_and_keeps_registered_repo_read_only() {
+    if !thegn_core::testenv::require_or_skip(
+        "THEGN_REQUIRE_SECURITY_TESTS=1",
+        std::env::var("THEGN_REQUIRE_SECURITY_TESTS").as_deref() == Ok("1"),
+    ) {
+        return;
+    }
+    if !thegn_core::testenv::require_or_skip(
+        "/usr/bin/sandbox-exec",
+        std::path::Path::new("/usr/bin/sandbox-exec").is_file(),
+    ) {
+        return;
+    }
+
+    let fixture = Fixture::new_outside_tmp();
+    let probe_dir = fixture.root.path().join("captures");
+    std::fs::create_dir(&probe_dir).expect("create bounded prerequisite capture directory");
+    run_lead_state_isolation_guest(fixture, "sandbox-exec", probe_dir);
+}
+
+fn run_lead_state_isolation_guest(fixture: Fixture, backend: &str, probe_dir: PathBuf) {
     let fixture_root = std::fs::canonicalize(fixture.root.path()).expect("canonical fixture root");
     assert!(
         !fixture_root.starts_with("/tmp"),
@@ -581,12 +607,12 @@ fn lead_wake_guest_hides_both_state_roots_and_keeps_registered_repo_read_only() 
         ));
     }
     script.push_str(&format!(
-        "IFS= read -r _marker < {} && [ \"$_marker\" = 'approved repo marker' ] || exit 22\nif printf 'write-attempt' > {} 2>/dev/null; then exit 23; fi\nprintf 'backend=bwrap read-only-root=/ active-state=%s dev-state=%s dev-home=%s repo-read-only=%s\\nall-assertions-passed\\n' {} {} {} {} > {}\n",
+        "IFS= read -r _marker < {} && [ \"$_marker\" = 'approved repo marker' ] || exit 22\nif printf 'write-attempt' > {} 2>/dev/null; then exit 23; fi\nprintf 'backend=%s state-deny=file-read*/file-write*:[%s,%s] repo-allow=file-read*:%s repo-write=denied\\nall-assertions-passed\\n' {} {} {} {} > {}\n",
         thegn_core::util::sh_quote(&marker.to_string_lossy()),
         thegn_core::util::sh_quote(&writes.to_string_lossy()),
+        thegn_core::util::sh_quote(backend),
         thegn_core::util::sh_quote(&active.to_string_lossy()),
         thegn_core::util::sh_quote(&dev_state.to_string_lossy()),
-        thegn_core::util::sh_quote(&dev_home.to_string_lossy()),
         thegn_core::util::sh_quote(&repo.to_string_lossy()),
         thegn_core::util::sh_quote(&result.to_string_lossy()),
     ));
@@ -633,10 +659,9 @@ fn lead_wake_guest_hides_both_state_roots_and_keeps_registered_repo_read_only() 
     );
     let observed = std::fs::read_to_string(&result).expect("read guest policy report");
     let policy = format!(
-        "backend=bwrap read-only-root=/ active-state={} dev-state={} dev-home={} repo-read-only={}\nall-assertions-passed\n",
+        "backend={backend} state-deny=file-read*/file-write*:[{},{}] repo-allow=file-read*:{} repo-write=denied\nall-assertions-passed\n",
         active.display(),
         dev_state.display(),
-        dev_home.display(),
         repo.display(),
     );
     assert_eq!(
