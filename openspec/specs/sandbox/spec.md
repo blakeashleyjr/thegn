@@ -2848,7 +2848,9 @@ Sandbox composition SHALL resolve one effective compiler-cache policy from an
 explicit `[sandbox]` setting: `off` (the default) or fail-soft `auto`.
 Inherited dev-shell and `[disk]` cache values MAY provide wrapper/transport
 inputs but SHALL NOT enable sandbox cache use. Off SHALL remove inherited
-sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
+sccache or kache wrapper and endpoint environment, including kache runtime,
+cache configuration and remote-cache credentials, and SHALL add no
+cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely

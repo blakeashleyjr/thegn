@@ -502,7 +502,7 @@ impl Network {
 }
 config_enum! {
     /// `[sandbox] compiler_cache` is the sole authority for carrying a compiler
-    /// cache wrapper into a sandbox. `off` strips inherited sccache state;
+    /// cache wrapper into a sandbox. `off` strips inherited sccache and kache state;
     /// `auto` retains it only when the resolved containment can use it safely.
     pub enum SandboxCompilerCache: "sandbox compiler cache" {
         Off = "off" | "none" | "disabled",

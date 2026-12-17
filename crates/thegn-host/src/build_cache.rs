@@ -27,6 +27,13 @@ const CACHE_ENDPOINT_VARS: &[&str] = &[
     "SCCACHE_REDIS",
     "SCCACHE_MEMCACHED",
 ];
+const KACHE_VARS: &[&str] = &[
+    "KACHE_SOCKET_PATH",
+    "KACHE_RUNTIME_DIR",
+    "KACHE_CACHE_DIR",
+    "KACHE_CONFIG",
+];
+const KACHE_CREDENTIAL_PREFIXES: &[&str] = &["KACHE_S3_", "AWS_"];
 const WRAPPER_VARS: &[&str] = &["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +444,16 @@ fn is_sccache_wrapper(value: &str) -> bool {
         .is_some_and(|name| name == "sccache" || name == "sccache-fail-soft")
 }
 
+fn is_kache_wrapper(value: &str) -> bool {
+    Path::new(value.trim())
+        .file_name()
+        .is_some_and(|name| name == "kache")
+}
+
+fn is_managed_cache_wrapper(value: &str) -> bool {
+    is_sccache_wrapper(value) || is_kache_wrapper(value)
+}
+
 fn block(spec: &mut SandboxSpec, key: &str) {
     spec.env_overrides.remove(key);
     if !spec.env_block.iter().any(|present| present == key) {
@@ -464,9 +481,27 @@ fn effective_var<'a>(
         })
 }
 
+fn strip_kache_state(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
+    for key in KACHE_VARS {
+        block(spec, key);
+    }
+    let credential_keys = spec
+        .env
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .chain(spec.env_overrides.keys().map(String::as_str))
+        .chain(agent_env.iter().map(|(key, _)| key.as_str()))
+        .filter(|key| KACHE_CREDENTIAL_PREFIXES.iter().any(|prefix| key.starts_with(prefix)))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    for key in credential_keys {
+        block(spec, &key);
+    }
+}
+
 fn strip_sccache(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
     for key in WRAPPER_VARS {
-        if effective_var(spec, agent_env, key).is_some_and(is_sccache_wrapper) {
+        if effective_var(spec, agent_env, key).is_some_and(is_managed_cache_wrapper) {
             block(spec, key);
         }
     }
@@ -475,6 +510,7 @@ fn strip_sccache(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
     }
     spec.env_overrides.remove("SCCACHE_DIR");
     block(spec, "SCCACHE_IGNORE_SERVER_IO_ERROR");
+    strip_kache_state(spec, agent_env);
 }
 
 fn status_with_timeout(argv: &[String], timeout: Duration) -> bool {
@@ -553,7 +589,7 @@ where
     let wrapper = WRAPPER_VARS
         .iter()
         .find_map(|key| effective_var(spec, agent_env, key));
-    if wrapper.is_some_and(|value| !is_sccache_wrapper(value)) {
+    if wrapper.is_some_and(|value| !is_managed_cache_wrapper(value)) {
         return SandboxCacheDecision {
             active: false,
             reason: "custom compiler wrapper preserved; sccache policy not applied".to_string(),
@@ -660,6 +696,9 @@ where
         "SCCACHE_SERVER_UDS".to_string(),
         "/tmp/thegn-sccache.sock".to_string(),
     );
+    // This successful auto path admits only sccache. Do not carry unrelated
+    // kache state or credentials into the sandbox.
+    strip_kache_state(spec, agent_env);
     let mut probe_spec = spec.clone();
     probe_spec.init_script = None;
     probe_spec.devenv = false;
@@ -1758,6 +1797,42 @@ mod tests {
             Some("/opt/custom/wrapper")
         );
         assert!(!spec.env_block.iter().any(|k| k == "RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn sandbox_cache_off_strips_kache_state_and_remote_credentials() {
+        let cfg = Config::default();
+        let mut spec = policy_bwrap_spec();
+        for (key, value) in [
+            ("RUSTC_WRAPPER", "kache"),
+            ("KACHE_SOCKET_PATH", "/run/user/1000/kache.sock"),
+            ("KACHE_RUNTIME_DIR", "/run/user/1000/kache"),
+            ("KACHE_CACHE_DIR", "/home/u/.cache/kache"),
+            ("KACHE_CONFIG", "/etc/kache/config.toml"),
+            ("KACHE_S3_BUCKET", "private-cache"),
+            ("AWS_ACCESS_KEY_ID", "secret"),
+        ] {
+            spec.env_overrides.insert(key.into(), value.into());
+        }
+
+        let decision =
+            apply_sandbox_compiler_cache_with(&mut spec, &cfg, Path::new("/repo"), &[], |_| {
+                panic!("off must not probe")
+            });
+
+        assert!(!decision.active);
+        for key in [
+            "RUSTC_WRAPPER",
+            "KACHE_SOCKET_PATH",
+            "KACHE_RUNTIME_DIR",
+            "KACHE_CACHE_DIR",
+            "KACHE_CONFIG",
+            "KACHE_S3_BUCKET",
+            "AWS_ACCESS_KEY_ID",
+        ] {
+            assert!(!spec.env_overrides.contains_key(key));
+            assert!(spec.env_block.iter().any(|blocked| blocked == key));
+        }
     }
 
     #[test]

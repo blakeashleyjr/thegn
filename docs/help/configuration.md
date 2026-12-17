@@ -950,6 +950,10 @@ The `[disk]` scalar keys are exposed as `diskShowSizes`, `diskWarnThresholdGb`,
 `diskReclaimOnLowDisk` and `diskSccache`. The `sccache_dir` and
 `shared_target_dir` paths are not exposed.
 
+`[sandbox].compiler_cache` controls whether compiler-cache state enters a
+sandbox. `off` strips sccache and kache wrappers, cache settings, and remote
+cache credentials. Kache cache use in `auto` is not yet supported.
+
 The `[daemon]` and `[network]` scalar keys are exposed as `daemonEnabled`,
 `daemonIdleExitSecs`, `daemonLeaseGraceSecs`, `daemonStreamGapWindowSecs`,
 `networkMode`, `networkOfflineAfterFailures` and `networkRecoveryProbeSecs`.
