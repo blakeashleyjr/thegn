@@ -467,14 +467,13 @@ pub(super) async fn authed_shaped(
     shape: &RequestShape<'_>,
 ) -> Result<AuthCtx, Response> {
     let audit_target = audit_resource(target);
-    let ctx = if auth::implicit_local_admin(
-        state.local_admin,
-        state.daemon_euid,
-        headers.peer.as_ref(),
-    ) {
+    let token = bearer(headers);
+    let ctx = if token.is_none()
+        && auth::implicit_local_admin(state.local_admin, state.daemon_euid, headers.peer.as_ref())
+    {
         AuthCtx::local_admin()
     } else {
-        let Some(token) = bearer(headers) else {
+        let Some(token) = token else {
             audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
             return Err(error_json(
                 StatusCode::UNAUTHORIZED,
@@ -541,6 +540,14 @@ pub(super) async fn authed_shaped(
     if let Err(e) = ctx.require(required_scope(verb)) {
         audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(e.into_response());
+    }
+    if ctx.device.is_some() {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            "device authorization is not enabled for this request",
+        ));
     }
     if matches!(verb, Verb::MergeAdd | Verb::MergeDrain)
         && !thegn_core::control::route_to_host_token_allows_worktree(ctx.scopes, &ctx.label, target)
@@ -1026,7 +1033,9 @@ async fn revoke_pairing_local(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref()) {
+    if bearer(&headers).is_some()
+        || !auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref())
+    {
         return error_json(
             StatusCode::UNAUTHORIZED,
             ControlErrorCode::Unauthorized,

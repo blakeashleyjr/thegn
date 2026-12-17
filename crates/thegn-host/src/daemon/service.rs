@@ -12058,6 +12058,7 @@ mod tests {
             pairing_id: "pair-1".into(),
             label: "remote client".into(),
             scopes: thegn_core::control::ScopeSet::parse("write"),
+            device: None,
             lead_confined: false,
         };
         for id in ["ended", "alive"] {
@@ -12130,6 +12131,7 @@ mod tests {
             pairing_id: "pair-1".into(),
             label: "remote client".into(),
             scopes: thegn_core::control::ScopeSet::parse("write"),
+            device: None,
             lead_confined: false,
         };
         let (msg_tx, _msg_rx) = mpsc::channel(1);

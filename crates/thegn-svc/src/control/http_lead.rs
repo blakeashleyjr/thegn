@@ -143,7 +143,9 @@ pub(super) async fn mcp_proxy_profile_env(
         Verb::McpProxyProfileEnv,
         "",
         &thegn_core::lead_confine::RequestShape::DaemonGated,
-    ).await {
+    )
+    .await
+    {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -182,6 +184,7 @@ mod tests {
             pairing_id: "p".into(),
             label: "lead:g/0".into(),
             scopes: ScopeSet::parse("read,write"),
+            device: None,
             lead_confined: true,
         });
         assert_eq!(lead.lead_label.as_deref(), Some("lead:g/0"));
@@ -190,6 +193,7 @@ mod tests {
             pairing_id: "p".into(),
             label: "phone".into(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: false,
         });
         assert!(!phone.admin && phone.lead_label.is_none());
@@ -198,6 +202,7 @@ mod tests {
             pairing_id: "p".into(),
             label: "lead".into(),
             scopes: ScopeSet::parse("admin"),
+            device: None,
             lead_confined: true,
         });
         assert!(!odd.admin);

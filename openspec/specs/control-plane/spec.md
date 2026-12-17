@@ -1424,11 +1424,17 @@ named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
 and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
 require an otherwise valid scoped token or be rejected; they MUST NOT be
 silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
-token policy regardless of local identity.
+token policy regardless of local identity. Credential selection SHALL precede
+local peer evaluation: HTTP SHALL select a presented bearer or `x-api-key`
+credential, and gRPC SHALL select presented bearer metadata, before considering
+implicit Admin. The private local pairing revoke route SHALL reject any
+presented credential, even when the peer matches the daemon identity. These
+precedence rules apply to ordinary credentials as well as device credentials.
 
 #### Scenario: Same UID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified peer/daemon UIDs match
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  peer/daemon UIDs match
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown UID fails closed
@@ -1438,8 +1444,8 @@ token policy regardless of local identity.
 
 #### Scenario: Same Windows SID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified named-pipe client SID equals
-  the daemon process user SID
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  named-pipe client SID equals the daemon process user SID
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown or mismatched Windows SID fails closed
@@ -1452,6 +1458,44 @@ token policy regardless of local identity.
 
 - **WHEN** a same-UID peer connects with `local_admin = false`
 - **THEN** it must present the ordinary scoped token
+
+### Requirement: Device credentials are verified and remain HTTP-only
+
+After a control token's secret is verified, a row with a device kind SHALL
+carry a parseable stored device policy and its stored bound peer into the
+authorization context. Missing or invalid policy SHALL reject the credential
+as unauthorized, including when the request also has a same-UID Unix peer.
+Device credentials SHALL take precedence over implicit local Admin when
+presented, SHALL never receive implicit local Admin, and SHALL never be Lead-
+confined by their label or listener. `AuthCtx::local_admin()` and ordinary
+token rows SHALL have no device context. Until device policy enforcement is
+enabled at the HTTP verb gate, verified device credentials SHALL be denied
+there; the separately mounted gRPC adapter SHALL reject device credentials
+before scope or implicit Admin is granted.
+
+#### Scenario: Device credentials have a valid policy
+
+- **WHEN** a device bearer has a valid secret and a parseable stored policy
+- **THEN** HTTP authentication loads its policy and bound peer and denies the
+  request at the interim device verb gate
+
+#### Scenario: Device policy is missing or corrupt
+
+- **WHEN** a device bearer has no policy or its policy cannot be parsed
+- **THEN** HTTP authentication returns the existing unauthorized response,
+  even for a same-UID Unix peer
+
+#### Scenario: Device credentials are presented on a local or gRPC transport
+
+- **WHEN** a device bearer is presented with a matching local peer or to gRPC
+- **THEN** the bearer is evaluated as a credential, never as implicit Admin,
+  and gRPC rejects it before granting scope
+
+#### Scenario: Tokenless same-UID local access remains available
+
+- **WHEN** a same-UID Unix peer sends no bearer credential
+- **THEN** existing implicit local Admin and local-only management behavior
+  remain available
 
 ### Requirement: Local Admin requires secure socket ownership and modes
 
