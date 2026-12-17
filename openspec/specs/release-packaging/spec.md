@@ -63,6 +63,62 @@ requested verification fails.
 - **THEN** the commands stop before extraction and leave the existing install
   untouched
 
+### Requirement: Instance updates reuse verified release artifacts
+
+The stable and dev instance updater SHALL cache release archives only after
+checksum, requested provenance verification, extraction, and embedded binary
+version validation succeed. Cache entries SHALL be keyed by release tag and
+SHA-256, and later updates SHALL verify and reuse a matching cached artifact
+without downloading the archive again. Checksum-only cache reuse SHALL require
+a private cache path owned by the current user. Cache publication failures
+SHALL NOT prevent installation of an already verified archive. Download
+timeouts SHALL apply to individual reads so transfers can continue while they
+make progress, and failures SHALL report the bytes received. A failed download
+SHALL explain how to retry with the archive and
+its checksum sidecar. Both update targets SHALL accept `--from-file` for that
+archive, and the dev target SHALL reject that option for source builds.
+
+#### Scenario: Stable and dev use one verified download
+
+- **WHEN** the updater installs one release into stable and then dev
+- **THEN** the second update reuses the checksum-matching cached archive
+
+#### Scenario: A release download fails
+
+- **WHEN** an asset download fails before completion
+- **THEN** the error reports the received byte count and explains how to retry
+  with `--from-file` and the matching checksum sidecar
+
+#### Scenario: Asset GET works without a HEAD response
+
+- **WHEN** the asset GET succeeds but a size probe is unavailable
+- **THEN** the updater downloads and verifies the asset using the GET response
+
+#### Scenario: Truncated asset response
+
+- **WHEN** the server ends an asset response before its advertised length or
+  interrupts a chunked response
+- **THEN** the updater reports the bytes received and gives a recovery command
+  naming the archive, even when the checksum sidecar failed
+
+#### Scenario: Rejected archive is not cached
+
+- **WHEN** an archive passes its checksum but extraction or its embedded
+  version check fails
+- **THEN** the archive is not published as a cache hit
+
+#### Scenario: Concurrent cache publication
+
+- **WHEN** another update publishes the same verified archive concurrently
+- **THEN** this update accepts the verified cache entry and continues
+
+#### Scenario: Cache is not private
+
+- **WHEN** a cached artifact is not under a private path owned by the current
+  user
+- **THEN** the updater ignores it and obtains the release through the normal
+  download path
+
 ### Requirement: Release validation covers first-run startup
 
 Release validation SHALL launch the native release binary on Linux and macOS

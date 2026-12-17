@@ -2,11 +2,14 @@
 """Regression tests for scripts/update_instance.py (`just update`). No network, no real home."""
 
 import hashlib
+import http.client
+import errno
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -175,7 +178,230 @@ class TagResolutionTests(Base):
         self.assertTrue(any(c[0] == "fetch" for c in ctx.calls))
 
 
+class DownloadTests(Base):
+    def test_download_failure_reports_received_bytes_and_from_file_recovery(self):
+        class Response:
+            headers = {"Content-Length": "100"}
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size):
+                chunk = next(self.chunks)
+                if isinstance(chunk, Exception):
+                    raise chunk
+                return chunk
+
+        ctx = upd.Ctx(self.home)
+        responses = [Response([b"abc", TimeoutError("slow link")])]
+        timeouts = []
+
+        def open_url(_url, timeout):
+            timeouts.append(timeout)
+            return responses.pop(0)
+
+        ctx.open_url = open_url
+        dest = self.root / "download"
+        dest.mkdir()
+
+        with self.assertRaisesRegex(upd.Refusal, r"3/100 bytes received.*--from-file /path/to/thegn-"):
+            ctx.download("v0.1.0-alpha.130", ["release.tar.gz"], dest)
+
+        self.assertEqual(timeouts, [600])
+
+    def test_download_progress_can_continue_past_six_hundred_seconds(self):
+        class Response:
+            headers = {"Content-Length": "6"}
+
+            def __init__(self):
+                self.chunks = iter([b"abc", b"def", b""])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size):
+                clock[0] += 301
+                return next(self.chunks)
+
+        ctx = upd.Ctx(self.home)
+        called = []
+        clock = [0]
+        ctx.open_url = lambda url, timeout: (called.append((url, timeout)) or Response())
+        dest = self.root / "slow-download"
+        dest.mkdir()
+        with patch.object(upd.time, "monotonic", side_effect=lambda: clock[0]):
+            ctx.download("v0.1.0-alpha.130", ["asset.tar.gz"], dest)
+
+        self.assertEqual((dest / "asset.tar.gz").read_bytes(), b"abcdef")
+        self.assertGreater(clock[0], 600)
+        self.assertEqual(called[0][1], 600)
+        self.assertEqual(called[0][0], "https://github.com/blakeashleyjr/thegn/releases/download/v0.1.0-alpha.130/asset.tar.gz")
+        self.assertEqual(len(called), 1)
+
+    def test_download_reports_short_and_interrupted_responses(self):
+        class Response:
+            headers = {"Content-Length": "10"}
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _size):
+                item = next(self.chunks)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        for chunks in ([b"abc", b""], [http.client.IncompleteRead(b"abc", 7)]):
+            ctx = upd.Ctx(self.home)
+            ctx.open_url = lambda _url, timeout, chunks=chunks: Response(chunks)
+            dest = self.root / f"download-{len(list(self.root.iterdir()))}"
+            dest.mkdir()
+            with self.assertRaisesRegex(upd.Refusal, r"3/10 bytes received.*--from-file /path/to/thegn-"):
+                ctx.download("v0.1.0-alpha.130", ["asset.tar.gz"], dest)
+
+
 class StableTests(Base):
+    def test_verified_release_cache_is_reused_by_stable_then_dev(self):
+        self.stable("0.1.0-alpha.100")
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+
+        self.assertEqual(upd.cmd_stable(ctx, "latest", False, False, True, False), 0)
+        self.assertEqual(upd.cmd_dev(ctx, ["release", "--no-attest"]), 0)
+
+        downloads = [call for call in ctx.calls if call[0] == "download"]
+        self.assertEqual(len(downloads), 1)
+        self.assertIn("reusing cached verified release", ctx.out.getvalue())
+
+    def test_from_file_uses_local_archive_and_matching_checksum(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+        workdir = self.root / "from-file-work"
+        workdir.mkdir()
+
+        binary = upd.fetch_release_binary(
+            ctx, "v0.1.0-alpha.130", workdir, True,
+            release / "thegn-v0.1.0-alpha.130-x86_64-unknown-linux-gnu.tar.gz",
+        )
+
+        self.assertEqual(upd.binary_version(ctx, binary), "0.1.0-alpha.130")
+        self.assertFalse([call for call in ctx.calls if call[0] == "download"])
+
+    def test_from_file_recovery_commands_work_through_main(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        archive = release / f"thegn-v0.1.0-alpha.130-{TARGET}.tar.gz"
+        stable_ctx = self.ctx(release_dir=release)
+        self.assertEqual(upd.main(["stable", "v0.1.0-alpha.130", "--from-file", str(archive),
+                                   "--no-attest", "--no-launch"], stable_ctx), 0)
+        self.assertIn(f"using release archive from {archive}", stable_ctx.out.getvalue())
+
+        dev_ctx = self.ctx(release_dir=release)
+        self.assertEqual(upd.main(["dev", "release=v0.1.0-alpha.130", "--from-file", str(archive),
+                                   "--no-attest", "--no-launch"], dev_ctx), 0)
+        self.assertIn(f"using release archive from {archive}", dev_ctx.out.getvalue())
+        self.assertFalse([call for call in stable_ctx.calls + dev_ctx.calls if call[0] == "download"])
+
+    def test_from_file_rejects_missing_or_incompatible_arguments(self):
+        cases = [
+            ["dev", "main", "--from-file", "--dry-run"],
+            ["dev", "main", "--from-file", "archive.tar.gz"],
+            ["dev", "release", "--from-file"],
+            ["stable", "--rollback", "--from-file", "archive.tar.gz"],
+        ]
+        for args in cases:
+            with self.subTest(args=args), self.assertRaises(upd.Refusal):
+                upd.main(args, self.ctx())
+
+    def test_wrong_version_archive_is_not_cached_and_next_update_fetches_valid_release(self):
+        bad_release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130",
+                                   binary_version="0.1.0-alpha.129")
+        good_root = self.root / "good"
+        good_root.mkdir()
+        good_release = make_release(good_root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=bad_release)
+        for attempt in range(2):
+            ctx.release_dir = bad_release if attempt == 0 else good_release
+            workdir = self.root / f"version-check-{attempt}"
+            workdir.mkdir()
+            if attempt == 0:
+                with self.assertRaisesRegex(upd.Refusal, "expected"):
+                    upd.fetch_release_binary(ctx, "v0.1.0-alpha.130", workdir, True)
+            else:
+                binary = upd.fetch_release_binary(ctx, "v0.1.0-alpha.130", workdir, True)
+                self.assertEqual(upd.binary_version(ctx, binary), "0.1.0-alpha.130")
+        self.assertEqual(len([call for call in ctx.calls if call[0] == "download"]), 2)
+
+    def test_cache_repair_and_already_published_entry_are_safe(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        archive_name, sha_name = upd.asset_names("v0.1.0-alpha.130")
+        digest = upd.sha_file_digest(release / sha_name)
+        cache = self.home / ".cache/thegn/update-artifacts/v0.1.0-alpha.130"
+        entry = cache / digest
+        entry.mkdir(parents=True)
+        (entry / archive_name).write_bytes(b"invalid")
+        (entry / sha_name).write_text(f"{digest}  {archive_name}\n")
+        upd.publish_cache_entry(cache, digest, release / archive_name, release / sha_name,
+                                archive_name, sha_name, self.home)
+        self.assertTrue(upd.cached_entry_valid(entry, archive_name, sha_name))
+
+        # A concurrent publisher may win after the initial existence check.
+        race_cache = self.home / ".cache/thegn/update-artifacts/v0.1.0-alpha.131"
+        race_digest = digest
+
+        def concurrent_replace(source, destination):
+            destination.mkdir()
+            shutil.copyfile(release / archive_name, destination / archive_name)
+            shutil.copyfile(release / sha_name, destination / sha_name)
+            raise OSError(errno.ENOTEMPTY, "published concurrently")
+
+        with patch.object(upd.os, "replace", side_effect=concurrent_replace):
+            upd.publish_cache_entry(race_cache, race_digest, release / archive_name,
+                                    release / sha_name, archive_name, sha_name, self.home)
+        self.assertTrue(upd.cached_entry_valid(race_cache / race_digest, archive_name, sha_name))
+
+    def test_untrusted_cache_is_ignored_for_checksum_only_reuse(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        cache_root = self.home / ".cache"
+        cache_root.mkdir()
+        cache_root.chmod(0o777)
+        ctx = self.ctx(release_dir=release)
+        workdir = self.root / "untrusted-cache-work"
+        workdir.mkdir()
+        binary = upd.fetch_release_binary(ctx, "v0.1.0-alpha.130", workdir, True)
+        self.assertEqual(upd.binary_version(ctx, binary), "0.1.0-alpha.130")
+        self.assertEqual(len([call for call in ctx.calls if call[0] == "download"]), 1)
+
+    def test_cache_io_failure_does_not_block_verified_install(self):
+        release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
+        ctx = self.ctx(release_dir=release)
+        workdir = self.root / "cache-failure-work"
+        workdir.mkdir()
+        original_mkdir = Path.mkdir
+
+        def fail_cache_mkdir(path, *args, **kwargs):
+            if path.name == "v0.1.0-alpha.130":
+                raise PermissionError("read-only cache")
+            return original_mkdir(path, *args, **kwargs)
+
+        with patch.object(upd.Path, "mkdir", fail_cache_mkdir):
+            binary = upd.fetch_release_binary(ctx, "v0.1.0-alpha.130", workdir, True)
+        self.assertEqual(upd.binary_version(ctx, binary), "0.1.0-alpha.130")
+
     def test_installs_keeps_prev_and_signals_nothing_without_a_stale_daemon(self):
         self.stable("0.1.0-alpha.100")
         release = make_release(self.root, "v0.1.0-alpha.130", "0.1.0-alpha.130")
