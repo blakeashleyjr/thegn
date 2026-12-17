@@ -21,6 +21,8 @@ fn spec() -> WorkerSpec {
         model: None,
         effort: None,
         budget_usd: None,
+        max_turns: None,
+        timeout_secs: None,
         bundle_ref: None,
         output_branch: None,
         billing: BillingClass::Included,
@@ -334,7 +336,11 @@ async fn restart_reattaches_every_non_terminal_worker() {
     let handles = reattach_all(&second, fast()).await.unwrap();
     // Two live workers, plus the cancelled one reattached only to drain its
     // final events (the fake provider has EVENTS and the row has a reference).
-    assert_eq!(handles.len(), 3, "every live worker and the event drain are reattached");
+    assert_eq!(
+        handles.len(),
+        3,
+        "every live worker and the event drain are reattached"
+    );
     for (_, handle) in handles {
         tokio::time::timeout(Duration::from_secs(10), handle)
             .await

@@ -30,6 +30,9 @@ impl WorkerCaps {
     pub const EGRESS_CONTROL: Self = Self(1 << 12);
     /// Provider can raise the spend limit on a live worker.
     pub const RAISE_BUDGET: Self = Self(1 << 13);
+    /// Provider enforces a per-worker spend cap server-side (`set_budget`)
+    /// and reports `budget_reached`. Without it thegn interrupts at the cap.
+    pub const HARD_BUDGET: Self = Self(1 << 14);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -80,12 +83,42 @@ pub enum BillingClass {
     Metered,
 }
 
+impl BillingClass {
+    /// Stable storage spelling; `parse` is its inverse.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Included => "included",
+            Self::Metered => "metered",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "included" => Some(Self::Included),
+            "metered" => Some(Self::Metered),
+            _ => None,
+        }
+    }
+
+    /// The stricter of two classes: metered if either is.
+    #[must_use]
+    pub const fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Included, Self::Included) => Self::Included,
+            _ => Self::Metered,
+        }
+    }
+}
+
 /// Lifecycle state of a cloud worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerState {
     Queued,
     Starting,
     Running,
+    /// Stopped at its spend cap (provider `budget_reached`, or thegn's own
+    /// interrupt); `worker budget --raise` resumes it.
+    PausedBudget,
     Completed,
     Failed,
     Cancelled,
@@ -98,6 +131,7 @@ impl WorkerState {
             Self::Queued => "queued",
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::PausedBudget => "paused_budget",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -109,6 +143,7 @@ impl WorkerState {
             "queued" => Self::Queued,
             "starting" => Self::Starting,
             "running" => Self::Running,
+            "paused_budget" => Self::PausedBudget,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
@@ -126,7 +161,8 @@ impl WorkerState {
         match self {
             Queued => &[Starting, Cancelled, Failed],
             Starting => &[Running, Cancelled, Failed],
-            Running => &[Completed, Cancelled, Failed],
+            Running => &[Completed, Cancelled, Failed, PausedBudget],
+            PausedBudget => &[Running, Completed, Cancelled, Failed],
             Completed | Failed | Cancelled => &[],
         }
     }
@@ -152,6 +188,10 @@ pub struct WorkerSpec {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub budget_usd: Option<f64>,
+    /// Turn cap passed to the provider (`None` = provider default).
+    pub max_turns: Option<u32>,
+    /// Wall-clock limit; thegn cancels the worker once it is exceeded.
+    pub timeout_secs: Option<u64>,
     pub bundle_ref: Option<String>,
     pub output_branch: Option<String>,
     pub billing: BillingClass,
@@ -244,6 +284,8 @@ pub enum WorkerError {
     NotFound,
     NotAuthorized,
     BudgetExceeded,
+    /// Every per-env or global worker slot is held.
+    CapacityExhausted,
     ProviderUnavailable,
     InvalidTransition,
     Failed,
@@ -258,6 +300,7 @@ impl WorkerError {
             Self::NotFound => "not_found",
             Self::NotAuthorized => "not_authorized",
             Self::BudgetExceeded => "budget_exceeded",
+            Self::CapacityExhausted => "capacity_exhausted",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::InvalidTransition => "invalid_transition",
             Self::Failed => "failed",
@@ -273,6 +316,7 @@ impl WorkerError {
             Self::NotFound => "The requested worker was not found.",
             Self::NotAuthorized => "The worker operation is not authorized.",
             Self::BudgetExceeded => "The worker request exceeds its configured budget.",
+            Self::CapacityExhausted => "Every worker slot is in use.",
             Self::ProviderUnavailable => "The worker provider is unavailable.",
             Self::InvalidTransition => "The worker cannot make that state transition.",
             Self::Failed => "The worker operation failed.",
@@ -298,14 +342,23 @@ mod tests {
         let matrix = [
             (Queued, &[Starting, Cancelled, Failed][..]),
             (Starting, &[Running, Cancelled, Failed][..]),
-            (Running, &[Completed, Cancelled, Failed][..]),
+            (Running, &[Completed, Cancelled, Failed, PausedBudget][..]),
+            (PausedBudget, &[Running, Completed, Cancelled, Failed][..]),
             (Completed, &[][..]),
             (Failed, &[][..]),
             (Cancelled, &[][..]),
         ];
         for (state, allowed) in matrix {
             assert_eq!(state.legal_transitions(), allowed);
-            for next in [Queued, Starting, Running, Completed, Failed, Cancelled] {
+            for next in [
+                Queued,
+                Starting,
+                Running,
+                PausedBudget,
+                Completed,
+                Failed,
+                Cancelled,
+            ] {
                 assert_eq!(state.can_transition_to(next), allowed.contains(&next));
             }
         }
@@ -319,6 +372,7 @@ mod tests {
             (WorkerError::NotFound, "not_found"),
             (WorkerError::NotAuthorized, "not_authorized"),
             (WorkerError::BudgetExceeded, "budget_exceeded"),
+            (WorkerError::CapacityExhausted, "capacity_exhausted"),
             (WorkerError::ProviderUnavailable, "provider_unavailable"),
             (WorkerError::InvalidTransition, "invalid_transition"),
             (WorkerError::Failed, "failed"),
@@ -327,6 +381,22 @@ mod tests {
             assert!(!error.message().is_empty());
             assert_ne!(error.to_string(), code);
         }
+    }
+
+    #[test]
+    fn paused_budget_round_trips_and_is_resumable_not_terminal() {
+        let state = WorkerState::PausedBudget;
+        assert_eq!(WorkerState::parse(state.as_str()), Some(state));
+        assert!(!state.is_terminal());
+        assert!(WorkerState::Running.can_transition_to(state));
+        assert!(state.can_transition_to(WorkerState::Running));
+        for billing in [BillingClass::Included, BillingClass::Metered] {
+            assert_eq!(BillingClass::parse(billing.as_str()), Some(billing));
+        }
+        assert_eq!(
+            BillingClass::Included.strictest(BillingClass::Metered),
+            BillingClass::Metered
+        );
     }
 
     #[test]

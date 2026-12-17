@@ -16,7 +16,11 @@
 //! * A verb the provider has no capability for is refused with a typed
 //!   [`WorkerOpError::Unsupported`] before any provider call.
 //! * A completed worker must be `collect`ed before it is `archive`d.
+//! * Spend and slots are admitted before the intent is written (see
+//!   [`budget`]): a metered spawn needs a budget, the daily metered cap and the
+//!   env/global slot leases are checked in the intent's transaction.
 
+pub mod budget;
 pub mod conformance;
 pub mod doctor;
 pub mod driver;
@@ -37,6 +41,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
+use thegn_core::worker_budget::{BudgetRefusal, WorkerLimits};
 
 pub use events::EventKind;
 pub use ledger::WorkerLedger;
@@ -63,6 +68,8 @@ pub mod verb {
     pub const PREFLIGHT: &str = "preflight";
     pub const DOCTOR: &str = "doctor";
     pub const RAISE_BUDGET: &str = "raise_budget";
+    pub const SET_BUDGET: &str = "set_budget";
+    pub const BUDGET: &str = "budget";
 }
 
 /// What a provider call can fail with. Only [`Transient`](Self::Transient) and
@@ -191,8 +198,18 @@ pub trait WorkerProvider: Send + Sync {
     fn caps(&self) -> WorkerCaps;
     fn billing_class(&self) -> BillingClass;
 
+    /// Validate provider-enforceable request limits before create. Adapters
+    /// must honor a supplied `max_turns` in `spawn`, or refuse preflight; the
+    /// runtime cannot infer provider turns that are absent from normalized
+    /// events.
     fn preflight<'a>(&'a self, _spec: &'a WorkerSpec) -> PFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if _spec.max_turns.is_some() {
+                Err(ProviderError::Unsupported("max_turns"))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn spawn<'a>(&'a self, request: &'a SpawnRequest) -> PFuture<'a, ProviderRef>;
     fn status<'a>(&'a self, worker: &'a ProviderRef) -> PFuture<'a, WorkerStatus>;
@@ -240,6 +257,11 @@ pub trait WorkerProvider: Send + Sync {
     fn doctor(&self) -> PFuture<'_, Vec<doctor::ProviderCheckRow>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Replace the server-side spend cap (`WorkerCaps::HARD_BUDGET`). A
+    /// worker paused at its cap resumes when the new cap is above its spend.
+    fn set_budget<'a>(&'a self, _worker: &'a ProviderRef, _budget_usd: f64) -> PFuture<'a, ()> {
+        Box::pin(async { Err(ProviderError::Unsupported(verb::SET_BUDGET)) })
+    }
 }
 
 /// Why a runtime operation did not happen.
@@ -264,6 +286,8 @@ pub enum WorkerOpError {
     },
     /// The create has not returned a provider reference yet (intent only).
     NoProviderRef(String),
+    /// Refused by spend or slot policy (nothing was created or changed).
+    Budget(BudgetRefusal),
     Provider(ProviderError),
     Ledger(anyhow::Error),
 }
@@ -284,6 +308,7 @@ impl std::fmt::Display for WorkerOpError {
                 write!(f, "worker {id} is {}; cannot {verb}", state.as_str())
             }
             Self::NoProviderRef(id) => write!(f, "worker {id} has no provider reference yet"),
+            Self::Budget(refusal) => refusal.fmt(f),
             Self::Provider(e) => e.fmt(f),
             Self::Ledger(_) => f.write_str("worker ledger operation failed"),
         }
@@ -301,6 +326,7 @@ impl WorkerOpError {
             Self::CollectFirst(_) | Self::ApprovalNotPending { .. } | Self::WrongState { .. } => {
                 E::InvalidTransition.code()
             }
+            Self::Budget(refusal) => refusal.error().code(),
             Self::Provider(error) => error.stable_code(),
             Self::Ledger(_) => E::Failed.code(),
         }
@@ -314,6 +340,7 @@ impl WorkerOpError {
             Self::CollectFirst(_) | Self::ApprovalNotPending { .. } | Self::WrongState { .. } => {
                 E::InvalidTransition.message()
             }
+            Self::Budget(refusal) => refusal.error().message(),
             Self::Provider(error) => error.safe_summary(),
             Self::Ledger(_) => E::Failed.message(),
         }
@@ -331,7 +358,10 @@ impl From<ProviderError> for WorkerOpError {
 
 impl From<anyhow::Error> for WorkerOpError {
     fn from(error: anyhow::Error) -> Self {
-        Self::Ledger(error)
+        match error.downcast::<BudgetRefusal>() {
+            Ok(refusal) => Self::Budget(refusal),
+            Err(error) => Self::Ledger(error),
+        }
     }
 }
 
@@ -367,9 +397,11 @@ pub struct WorkerRuntime {
     pub(crate) provider: Arc<dyn WorkerProvider>,
     environment: Option<String>,
     provider_account: Option<String>,
+    limits: WorkerLimits,
     drivers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     creating: Arc<Mutex<HashSet<String>>>,
     inventory_retry_until: Arc<Mutex<Option<std::time::Instant>>>,
+    budget_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WorkerRuntime {
@@ -379,9 +411,11 @@ impl WorkerRuntime {
             provider,
             environment: None,
             provider_account: None,
+            limits: WorkerLimits::unlimited(),
             drivers: Arc::new(Mutex::new(HashMap::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
             inventory_retry_until: Arc::new(Mutex::new(None)),
+            budget_changes: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -404,10 +438,24 @@ impl WorkerRuntime {
             provider,
             environment: Some(environment.into()),
             provider_account: Some(provider_account.into()),
+            limits: WorkerLimits::unlimited(),
             drivers: Arc::new(Mutex::new(HashMap::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
             inventory_retry_until: Arc::new(Mutex::new(None)),
+            budget_changes: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Admit and enforce under `limits` (default: no slot or daily cap; a
+    /// metered spawn still needs a budget).
+    #[must_use]
+    pub fn with_limits(mut self, limits: WorkerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> &WorkerLimits {
+        &self.limits
     }
 
     pub fn ledger(&self) -> &WorkerLedger {
@@ -496,12 +544,12 @@ impl WorkerRuntime {
         Ok((row, reference))
     }
 
-    /// Spawn a worker: preflight, ledger intent + roster row, provider create,
+    /// Spawn a worker: admit and record the intent, preflight, provider create,
     /// then bind the reference. Returns the ledger id.
     pub async fn spawn(
         &self,
         env: &str,
-        spec: WorkerSpec,
+        mut spec: WorkerSpec,
         worktree: &str,
         base_sha: &str,
         issue_id: &str,
@@ -522,32 +570,59 @@ impl WorkerRuntime {
                 "environment {env} is not configured for this runtime"
             )));
         }
-        self.call(
-            observe::NO_WORKER,
-            verb::PREFLIGHT,
-            0,
-            self.provider.preflight(&spec),
-        )
-        .await?;
+        if spec.budget_usd.is_none() {
+            spec.budget_usd = self.limits.default_budget_usd;
+        }
+        let billing = spec.billing.strictest(self.provider.billing_class());
+        thegn_core::worker_budget::check_spawn_budget(billing, spec.budget_usd, &self.limits)
+            .map_err(WorkerOpError::Budget)?;
         let id = new_worker_id()?;
+        let intent = ledger::IntentBudget {
+            billing,
+            budget_usd: spec.budget_usd,
+            max_turns: spec.max_turns,
+            timeout_ms: spec
+                .timeout_secs
+                .map(|secs| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)),
+        };
         // Intent first: if the process dies between here and the bind below,
-        // `reconcile` finds the remote worker by this id.
+        // `reconcile` finds the remote worker by this id. Admission (daily
+        // cap, slot leases) commits in the same transaction.
         let (_, inserted) = self
             .ledger
-            .begin(
-                &id,
-                env,
-                self.provider.provider(),
-                self.provider_account.as_deref().unwrap_or("default"),
-                worktree,
-                base_sha,
-                issue_id,
+            .begin_admitted(
+                [
+                    &id,
+                    env,
+                    self.provider.provider(),
+                    self.provider_account.as_deref().unwrap_or("default"),
+                    worktree,
+                    base_sha,
+                    issue_id,
+                ],
+                intent,
+                self.limits.clone(),
             )
             .await?;
         if !inserted {
             return Err(WorkerOpError::Ledger(anyhow::anyhow!(
                 "generated duplicate worker id"
             )));
+        }
+        if let Err(error) = self
+            .call(&id, verb::PREFLIGHT, 0, self.provider.preflight(&spec))
+            .await
+        {
+            self.ledger
+                .apply_state(
+                    &id,
+                    WorkerState::Failed,
+                    false,
+                    None,
+                    Some("provider preflight failed"),
+                )
+                .await?;
+            return Err(error.into());
         }
         let request = SpawnRequest {
             worker_id: id.clone(),
@@ -606,7 +681,12 @@ impl WorkerRuntime {
                 Ok(id)
             }
             // Outcome unknown: keep the intent for `reconcile`.
-            Err(error @ ProviderError::Transient(_)) => Err(error.into()),
+            Err(error @ ProviderError::Transient(_)) => {
+                if self.environment.is_some() {
+                    self.attach_driver(id, driver::DriverConfig::default());
+                }
+                Err(error.into())
+            }
             Err(error) => {
                 let note = format!("{}: {}", error.stable_code(), error.safe_summary());
                 self.ledger
@@ -619,6 +699,7 @@ impl WorkerRuntime {
 
     /// Cancel. Idempotent: a terminal worker and a vanished remote both succeed.
     pub async fn cancel(&self, id: &str) -> Result<(), WorkerOpError> {
+        let _budget_change = self.budget_changes.lock().await;
         let (row, reference) = self.recorded(id).await?;
         self.require(WorkerCaps::CANCEL, verb::CANCEL)?;
         if row.state == WorkerState::Cancelled && reference.is_none() {
@@ -629,9 +710,12 @@ impl WorkerRuntime {
         }
         self.ledger.set_cancel_pending(id, true).await?;
         let cancellation_acknowledged = if let Some(reference) = reference {
-            match self
-                .call(id, verb::CANCEL, 0, self.provider.cancel(&reference))
-                .await
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                self.call(id, verb::CANCEL, 0, self.provider.cancel(&reference)),
+            )
+            .await
+            .map_err(|_| ProviderError::Transient("cancel timed out".into()))?
             {
                 Ok(()) | Err(ProviderError::NotFound) => {}
                 Err(error) => return Err(error.into()),
@@ -651,7 +735,14 @@ impl WorkerRuntime {
 
     pub async fn send(&self, id: &str, message: &str) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::SEND_MESSAGE, verb::SEND)?;
-        let (_, reference) = self.recorded_ref(id).await?;
+        let (row, reference) = self.recorded_ref(id).await?;
+        if row.state == WorkerState::PausedBudget {
+            return Err(WorkerOpError::WrongState {
+                id: id.to_string(),
+                state: row.state,
+                verb: verb::SEND,
+            });
+        }
         Ok(self
             .call(id, verb::SEND, 0, self.provider.send(&reference, message))
             .await?)
@@ -702,7 +793,14 @@ impl WorkerRuntime {
         allow: bool,
     ) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::APPROVE, verb::APPROVE)?;
-        let (_, reference) = self.recorded_ref(id).await?;
+        let (row, reference) = self.recorded_ref(id).await?;
+        if row.state == WorkerState::PausedBudget {
+            return Err(WorkerOpError::WrongState {
+                id: id.to_string(),
+                state: row.state,
+                verb: verb::APPROVE,
+            });
+        }
         if !self
             .ledger
             .open_approvals(id)

@@ -99,6 +99,14 @@ impl WorkerRuntime {
                 }
             }
         }
+        // Deadlines are local policy and must not depend on a successful
+        // provider read. In particular, a rate-limited status endpoint cannot
+        // extend a worker's requested lifetime.
+        if !row.state.is_terminal()
+            && let Ok(true) = self.enforce_limits(id).await
+        {
+            return Ok(Tick::Done);
+        }
         let Some(reference) = row.provider_ref.clone().map(ProviderRef) else {
             // Intent only: try to resolve the crash window.
             if self.provider.caps().contains(WorkerCaps::INVENTORY) {
@@ -129,9 +137,37 @@ impl WorkerRuntime {
                     .get(id)
                     .await?
                     .is_some_and(|row| row.state.is_terminal());
-                Ok(if updated { Tick::Done } else { Tick::Polled })
+                if updated {
+                    return Ok(Tick::Done);
+                }
+                match self.enforce_limits(id).await {
+                    Ok(true) => Ok(Tick::Done),
+                    Ok(false) => Ok(Tick::Polled),
+                    Err(super::WorkerOpError::Provider(ProviderError::RateLimited {
+                        retry_after,
+                    })) => Ok(Tick::Backoff(Some(retry_after))),
+                    Err(error) => {
+                        tracing::debug!(
+                            worker = id,
+                            code = error.stable_code(),
+                            "worker limit enforcement failed: {}",
+                            error.safe_summary()
+                        );
+                        Ok(Tick::Backoff(None))
+                    }
+                }
             }
-            Err(ProviderError::RateLimited { retry_after }) => Ok(Tick::Backoff(Some(retry_after))),
+            Err(ProviderError::RateLimited { retry_after }) => {
+                if let Err(error) = self.enforce_limits(id).await {
+                    tracing::debug!(
+                        worker = id,
+                        code = error.stable_code(),
+                        "worker limit enforcement after rate limit failed: {}",
+                        error.safe_summary()
+                    );
+                }
+                Ok(Tick::Backoff(Some(retry_after)))
+            }
             Err(ProviderError::NotFound) => {
                 self.ledger
                     .apply_state(
@@ -145,6 +181,14 @@ impl WorkerRuntime {
                 Ok(Tick::Done)
             }
             Err(error) => {
+                if let Err(limit_error) = self.enforce_limits(id).await {
+                    tracing::debug!(
+                        worker = id,
+                        code = limit_error.stable_code(),
+                        "worker limit enforcement after poll failure failed: {}",
+                        limit_error.safe_summary()
+                    );
+                }
                 tracing::debug!(
                     worker = id,
                     code = error.stable_code(),
@@ -167,30 +211,37 @@ impl WorkerRuntime {
         let ledger_err = |e: anyhow::Error| ProviderError::Failed(format!("ledger: {e:#}"));
         let mut new_state = None;
         let mut cost = None;
-        // Status first, then events: whatever the provider logged before it
-        // reported a terminal state is fetched after it, so none is missed.
+        // Status is a snapshot taken before event retrieval, so apply it first.
+        // Events fetched after it are newer observations and must win.
         let mut status = None;
         if caps.contains(WorkerCaps::STATUS) {
             status = Some(
-                self.call(
-                    id,
-                    super::verb::STATUS,
-                    retries,
-                    self.provider.status(reference),
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.call(
+                        id,
+                        super::verb::STATUS,
+                        retries,
+                        self.provider.status(reference),
+                    ),
                 )
-                .await?,
+                .await
+                .map_err(|_| ProviderError::Transient("status timed out".into()))??,
             );
         }
         if caps.contains(WorkerCaps::EVENTS) {
-            let events = self
-                .call(
+            let events = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.call(
                     id,
                     super::verb::EVENTS,
                     retries,
                     self.provider
                         .events(reference, row.events_cursor.as_deref()),
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| ProviderError::Transient("events timed out".into()))??;
             let cursor = events.last().map(|e| e.id.clone());
             let encoded: Vec<_> = events.iter().map(encode).collect();
             let fresh = self
@@ -205,17 +256,29 @@ impl WorkerRuntime {
                 match &event.kind {
                     super::EventKind::State(state) => new_state = Some(*state),
                     super::EventKind::Cost(usd) => cost = Some(*usd),
+                    super::EventKind::BudgetReached => new_state = Some(WorkerState::PausedBudget),
                     _ => {}
                 }
             }
         }
         if let Some(status) = status {
-            new_state = Some(status.state);
-            cost = status.cost_usd.or(cost);
+            new_state.get_or_insert(status.state);
+            if let Some(status_cost) = status.cost_usd {
+                cost = Some(cost.map_or(status_cost, |event_cost| event_cost.max(status_cost)));
+            }
         }
         let open = self.ledger.open_approvals(id).await.map_err(ledger_err)?;
         let waiting = !open.is_empty();
-        let state = new_state.unwrap_or(row.state);
+        let persisted = self.ledger.get(id).await.map_err(ledger_err)?;
+        let persisted_state = persisted
+            .as_ref()
+            .map_or(row.state, |current| current.state);
+        let mut state = new_state.unwrap_or(persisted_state);
+        // Only a budget raise resumes a worker paused at its cap: a provider
+        // still reporting `running` (thegn interrupted it) does not.
+        if persisted_state == WorkerState::PausedBudget && state == WorkerState::Running {
+            state = WorkerState::PausedBudget;
+        }
         self.ledger
             .apply_state_walk(id, state, waiting, cost, None)
             .await
@@ -257,7 +320,8 @@ pub fn spawn_driver(runtime: &WorkerRuntime, id: String, config: DriverConfig) -
     tokio::spawn(drive_worker(runtime.clone(), id, config))
 }
 
-/// After a restart: resolve crash-window intents, then drive every
+/// After a restart: resolve crash-window intents, reclaim stale slot leases,
+/// then drive every
 /// live worker of this provider and any terminal worker with events to drain.
 pub async fn reattach_all(
     runtime: &WorkerRuntime,
@@ -271,6 +335,16 @@ pub async fn reattach_all(
             "worker reconcile at reattach failed: {}",
             error.safe_summary()
         );
+    }
+    // The slot reaper: leases whose worker is terminal or gone are reclaimed.
+    match runtime.ledger.reap_slots().await {
+        Ok(reclaimed) if !reclaimed.is_empty() => tracing::info!(
+            target: "thegn::worker",
+            reclaimed = reclaimed.len(),
+            "reclaimed worker slot leases"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(target: "thegn::worker", %error, "worker slot reaper failed"),
     }
     let provider = runtime.provider.provider().to_string();
     Ok(runtime

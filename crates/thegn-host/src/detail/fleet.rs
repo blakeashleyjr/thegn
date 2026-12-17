@@ -654,6 +654,7 @@ mod tests {
             view,
             cost,
             ai: Default::default(),
+            workers: Default::default(),
         }
     }
 

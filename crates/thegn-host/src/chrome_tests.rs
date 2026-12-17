@@ -3611,16 +3611,16 @@ fn strip_lists_all_tabs_wide() {
             30,
             80,
             vec![
-                "‹15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
-                "27", "28", "29", "30",
+                "‹15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27",
+                "28", "29", "30",
             ],
         ),
         (
             30,
             120,
             vec![
-                "‹6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
-                "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+                "‹6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+                "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
             ],
         ),
     ];
@@ -3667,10 +3667,10 @@ fn strip_lists_all_tabs_wide() {
                 .iter()
                 .find(|chip| chip.tab_index == Some(model.active_tab))
                 .expect("the active tab is always painted");
-            let active_bg =
-                theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            let active_bg = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
             let inactive_chip = chips.iter().find(|chip| {
-                chip.tab_index.is_some_and(|index| index != model.active_tab)
+                chip.tab_index
+                    .is_some_and(|index| index != model.active_tab)
             });
             let cells = surface.screen_cells();
             for cell in cells[0].iter().skip(active_chip.x).take(active_chip.width) {
@@ -3730,9 +3730,11 @@ fn focused_tab_never_dropped_when_narrow() {
         rows: 1,
     };
     let chips = strip_chip_layout(&model, strip);
-    assert!(chips
-        .iter()
-        .any(|chip| chip.tab_index == Some(model.active_tab)));
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.tab_index == Some(model.active_tab))
+    );
     let mut surface = Surface::new(strip.cols, strip.rows);
     draw_center_tabs(&mut surface, strip, &model);
     let active = chips
@@ -6287,7 +6289,10 @@ fn statusbar_keeps_locked_and_daemon_chips_visible_with_aligned_spans() {
     let items = crate::chrome::statusbar_items_fitted(&model, rect.cols);
     assert_eq!(
         items.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-        [BarItemId::Badge(BarBadge::Lock), BarItemId::Badge(BarBadge::Persist)]
+        [
+            BarItemId::Badge(BarBadge::Lock),
+            BarItemId::Badge(BarBadge::Persist)
+        ]
     );
     let mut surface = Surface::new(rect.cols, rect.rows);
     draw_statusbar(&mut surface, rect, &model);
@@ -6308,73 +6313,70 @@ fn statusbar_keeps_locked_and_daemon_chips_visible_with_aligned_spans() {
 
 #[test]
 fn statusbar_left_and_right_match_fixed_golden_frames() {
-    crate::caps::test_override::with_unicode(
-        thegn_core::termcaps::UnicodeLevel::Full,
-        || {
-            let mut sidebar_status = crate::sidebar::SidebarStatus::default();
-            sidebar_status.attention.insert(
-                "/wt/b".into(),
-                thegn_core::attention::AttentionScore {
-                    tier: thegn_core::attention::AttentionTier::Blocked,
-                    sub: 0,
-                    reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
-                    since: None,
-                    episode: 0,
-                },
-            );
-            let model = FrameModel {
-                bars: thegn_core::config::BarsConfig {
-                    bottom_left: vec!["help".into(), "keyhints".into()],
-                    bottom_right: vec!["loc".into()],
-                    ..Default::default()
-                },
-                loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
-                daemon_state: crate::chrome::DaemonChipState::Persist,
-                key_locked: true,
-                sync_panes: true,
-                keyhints: vec![("Alt-n".into(), "next pane".into())],
-                sidebar_status,
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        let mut sidebar_status = crate::sidebar::SidebarStatus::default();
+        sidebar_status.attention.insert(
+            "/wt/b".into(),
+            thegn_core::attention::AttentionScore {
+                tier: thegn_core::attention::AttentionTier::Blocked,
+                sub: 0,
+                reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
+                since: None,
+                episode: 0,
+            },
+        );
+        let model = FrameModel {
+            bars: thegn_core::config::BarsConfig {
+                bottom_left: vec!["help".into(), "keyhints".into()],
+                bottom_right: vec!["loc".into()],
                 ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+            daemon_state: crate::chrome::DaemonChipState::Persist,
+            key_locked: true,
+            sync_panes: true,
+            keyhints: vec![("Alt-n".into(), "next pane".into())],
+            sidebar_status,
+            ..Default::default()
+        };
+        let golden_left = "  ?  Alt-n next pane";
+        let golden_right = "12.3k LOC  ✋ 1   ⌁ LOCKED   ⧉ SYNC   ◆  ";
+        for cols in [30usize, 50, 80, 120, 200] {
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
             };
-            let golden_left = "  ?  Alt-n next pane";
-            let golden_right = "12.3k LOC  ✋ 1   ⌁ LOCKED   ⧉ SYNC   ◆  ";
-            for cols in [30usize, 50, 80, 120, 200] {
-                let rect = Rect {
-                    x: 0,
-                    y: 0,
-                    cols,
-                    rows: 1,
-                };
-                let (left, _) = crate::statusbar_left::left_layout(
-                    &model,
-                    crate::chrome::statusbar_left_budget(&model, rect),
-                );
-                let left_text: String = left.iter().map(|seg| seg.text.as_str()).collect();
-                let expected_left = if cols >= 80 { golden_left } else { "  ?  " };
-                assert_eq!(left_text, expected_left, "left cluster at {cols}");
-                assert_eq!(
-                    crate::seg::seg_width(&left),
-                    thegn_core::ui_text::text_cells(expected_left),
-                    "left cluster width at {cols}"
-                );
+            let (left, _) = crate::statusbar_left::left_layout(
+                &model,
+                crate::chrome::statusbar_left_budget(&model, rect),
+            );
+            let left_text: String = left.iter().map(|seg| seg.text.as_str()).collect();
+            let expected_left = if cols >= 80 { golden_left } else { "  ?  " };
+            assert_eq!(left_text, expected_left, "left cluster at {cols}");
+            assert_eq!(
+                crate::seg::seg_width(&left),
+                thegn_core::ui_text::text_cells(expected_left),
+                "left cluster width at {cols}"
+            );
 
-                let expected_right = if cols == 30 {
-                    "  ✋ 1   ⌁ LOCKED   ◆  "
-                } else {
-                    golden_right
-                };
-                let left_width = thegn_core::ui_text::text_cells(expected_left);
-                let right_width = thegn_core::ui_text::text_cells(expected_right);
-                let expected = format!(
-                    "{expected_left}{}{expected_right}",
-                    " ".repeat(cols - left_width - right_width)
-                );
-                let mut surface = Surface::new(cols, 1);
-                draw_statusbar(&mut surface, rect, &model);
-                assert_eq!(lines(&surface)[0], expected, "golden at {cols}");
-            }
-        },
-    );
+            let expected_right = if cols == 30 {
+                "  ✋ 1   ⌁ LOCKED   ◆  "
+            } else {
+                golden_right
+            };
+            let left_width = thegn_core::ui_text::text_cells(expected_left);
+            let right_width = thegn_core::ui_text::text_cells(expected_right);
+            let expected = format!(
+                "{expected_left}{}{expected_right}",
+                " ".repeat(cols - left_width - right_width)
+            );
+            let mut surface = Surface::new(cols, 1);
+            draw_statusbar(&mut surface, rect, &model);
+            assert_eq!(lines(&surface)[0], expected, "golden at {cols}");
+        }
+    });
 }
 
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
@@ -7214,6 +7216,7 @@ fn fleet_snap(
             ..FleetCost::default()
         },
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 
@@ -7301,6 +7304,31 @@ fn fleet_widget_rounds_partial_burn_down_to_a_lower_bound() {
     assert_eq!(
         fleet_widget(&snap, false),
         Some(("≥$0.11/h est.".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_shows_worker_spend_today_and_marks_stale_reports() {
+    use thegn_core::worker_budget::WorkerSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.workers = WorkerSpend {
+        today_usd: 1.5,
+        metered_today_usd: 1.5,
+        stale: false,
+    };
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("$0.00/h wk $1.50".to_string(), false))
+    );
+    snap.workers.stale = true;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $1.50".to_string())
+    );
+    snap.workers.today_usd = 0.0;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $0.00".to_string())
     );
 }
 

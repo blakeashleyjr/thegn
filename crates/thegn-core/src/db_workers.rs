@@ -8,7 +8,10 @@
 
 use crate::db::Db;
 use crate::issue::AgentDispatchStatus;
-use crate::worker::WorkerState;
+use crate::worker::{BillingClass, WorkerState};
+use crate::worker_budget::{
+    COST_STALE_MS, WorkerLimits, WorkerSpend, check_daily_cap, check_slots, utc_day,
+};
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
 
@@ -26,6 +29,8 @@ pub fn roster_status(state: WorkerState, waiting_approval: bool) -> AgentDispatc
         WorkerState::Starting => AgentDispatchStatus::Spawning,
         WorkerState::Running if waiting_approval => AgentDispatchStatus::WaitingHuman,
         WorkerState::Running => AgentDispatchStatus::Running,
+        // Paused at its spend cap: it waits for a person to raise the budget.
+        WorkerState::PausedBudget => AgentDispatchStatus::WaitingHuman,
         WorkerState::Completed => AgentDispatchStatus::Done,
         WorkerState::Failed => AgentDispatchStatus::Failed,
         WorkerState::Cancelled => AgentDispatchStatus::Abandoned,
@@ -53,6 +58,14 @@ pub struct CloudWorkerRow {
     pub note: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    pub billing: BillingClass,
+    /// Per-worker spend cap in USD (`None` only for included work).
+    pub budget_usd: Option<f64>,
+    pub max_turns: Option<u32>,
+    /// Wall-clock limit from `created_ms`; thegn cancels past it.
+    pub timeout_ms: Option<i64>,
+    /// When the provider last reported a cost (`None` = never).
+    pub cost_reported_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +78,10 @@ pub struct NewCloudWorker<'a> {
     pub base_sha: &'a str,
     /// Roster issue identity.
     pub issue_id: &'a str,
+    pub billing: BillingClass,
+    pub budget_usd: Option<f64>,
+    pub max_turns: Option<u32>,
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +107,8 @@ pub struct WorkerEventRow {
 
 const COLS: &str = "id, env, provider, provider_account, provider_ref, worktree, base_sha, state, \
     waiting_approval, roster_id, cost_usd, events_cursor, collected, archived, note, \
-    created_ms, updated_ms, cancel_pending";
+    created_ms, updated_ms, cancel_pending, billing, budget_usd, max_turns, timeout_ms, \
+    cost_reported_ms";
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
     let state: String = row.get(7)?;
@@ -113,6 +131,11 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
         created_ms: row.get(15)?,
         updated_ms: row.get(16)?,
         cancel_pending: row.get::<_, i64>(17)? != 0,
+        billing: BillingClass::parse(&row.get::<_, String>(18)?).unwrap_or(BillingClass::Metered),
+        budget_usd: row.get(19)?,
+        max_turns: row.get(20)?,
+        timeout_ms: row.get(21)?,
+        cost_reported_ms: row.get(22)?,
     })
 }
 
@@ -120,10 +143,18 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
 pub type WorkerTransition = (WorkerState, WorkerState);
 
 impl Db {
-    /// Record the intent for a worker (ledger row + roster row, one
-    /// transaction). Idempotent on `id`; the boolean is true when this call
-    /// created the row.
-    pub fn cloud_worker_begin(&self, new: NewCloudWorker<'_>) -> Result<(CloudWorkerRow, bool)> {
+    /// Record the intent for a worker (ledger row + roster row + slot lease,
+    /// one transaction) after admitting it under `limits`: the daily metered
+    /// cap and the env and global slot pools are checked inside the same
+    /// transaction, so two concurrent spawns cannot both take the last slot.
+    /// A refusal is a [`crate::worker_budget::BudgetRefusal`] (downcast the
+    /// error). Idempotent on `id`; the boolean is true when this call created
+    /// the row.
+    pub fn cloud_worker_begin(
+        &self,
+        new: NewCloudWorker<'_>,
+        limits: &WorkerLimits,
+    ) -> Result<(CloudWorkerRow, bool)> {
         if new.id.trim().is_empty() || new.provider.trim().is_empty() {
             bail!("cloud worker id and provider are required");
         }
@@ -132,6 +163,13 @@ impl Db {
                 return Ok((existing, false));
             }
             let now = crate::util::now_ms();
+            db.cloud_worker_reap_slots()?;
+            let metered_today =
+                db.cloud_worker_spend_on(utc_day(now), Some(BillingClass::Metered))?;
+            check_daily_cap(new.billing, metered_today, limits)?;
+            let all_holders = db.cloud_worker_slot_holders(None)?;
+            let env_holders = db.cloud_worker_slot_holders(Some(new.env))?;
+            check_slots(new.env, &env_holders, &all_holders, limits)?;
             db.conn().execute(
                 "INSERT INTO agent_dispatches
                    (issue_id, worktree_path, agent_name, dispatched_at_ms, status,
@@ -150,8 +188,8 @@ impl Db {
             db.conn().execute(
                 "INSERT INTO cloud_workers
                    (id, env, provider, provider_account, worktree, base_sha, state, roster_id,
-                    created_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?8)",
+                    created_ms, updated_ms, billing, budget_usd, max_turns, timeout_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     new.id,
                     new.env,
@@ -160,8 +198,16 @@ impl Db {
                     new.worktree,
                     new.base_sha,
                     roster_id,
-                    now
+                    now,
+                    new.billing.as_str(),
+                    new.budget_usd,
+                    new.max_turns,
+                    new.timeout_ms
                 ],
+            )?;
+            db.conn().execute(
+                "INSERT INTO cloud_worker_slots(worker_id, env, acquired_ms) VALUES (?1, ?2, ?3)",
+                params![new.id, new.env, now],
             )?;
             let row = db.cloud_worker(new.id)?.expect("row just inserted");
             Ok((row, true))
@@ -230,11 +276,20 @@ impl Db {
     }
 
     pub fn cloud_worker_set_cancel_pending(&self, id: &str, pending: bool) -> Result<()> {
-        self.conn().execute(
-            "UPDATE cloud_workers SET cancel_pending=?2, updated_ms=?3 WHERE id=?1",
-            params![id, pending as i64, crate::util::now_ms()],
-        )?;
-        Ok(())
+        self.transaction_immediate(|db| {
+            db.conn().execute(
+                "UPDATE cloud_workers SET cancel_pending=?2, updated_ms=?3 WHERE id=?1",
+                params![id, pending as i64, crate::util::now_ms()],
+            )?;
+            if !pending
+                && db
+                    .cloud_worker(id)?
+                    .is_some_and(|row| row.state.is_terminal())
+            {
+                db.cloud_worker_release_slot(id)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn cloud_worker_clear_note(&self, id: &str) -> Result<()> {
@@ -265,9 +320,19 @@ impl Db {
             }
             let waiting = waiting_approval && state == WorkerState::Running;
             let now = crate::util::now_ms();
+            let cost_usd = cost_usd.filter(|cost| cost.is_finite());
+            if let Some(cost) = cost_usd {
+                let previous = if row.cost_usd.is_finite() {
+                    row.cost_usd
+                } else {
+                    0.0
+                };
+                db.cloud_worker_record_cost(&row, previous, cost.max(previous), now)?;
+            }
             db.conn().execute(
                 "UPDATE cloud_workers SET state=?2, waiting_approval=?3,
-                   cost_usd=COALESCE(?4, cost_usd), note=COALESCE(?5, note), updated_ms=?6
+                   cost_usd=CASE WHEN ?4 IS NULL THEN cost_usd ELSE MAX(COALESCE(cost_usd, 0), ?4) END,
+                   note=COALESCE(?5, note), updated_ms=?6
                  WHERE id=?1",
                 params![id, state.as_str(), waiting as i64, cost_usd, note, now],
             )?;
@@ -276,6 +341,9 @@ impl Db {
                     "UPDATE agent_dispatches SET status=?2 WHERE id=?1",
                     params![roster, roster_status(state, waiting).as_str()],
                 )?;
+            }
+            if state.is_terminal() && !row.cancel_pending {
+                db.cloud_worker_release_slot(id)?;
             }
             Ok(true)
         })
@@ -323,7 +391,8 @@ impl Db {
                 bail!("unknown cloud worker {id}");
             };
             let mut projected_state = initial.state;
-            let mut projected_cost = None;
+            let mut projected_cost = initial.cost_usd.is_finite().then_some(initial.cost_usd);
+            let mut accounting_cost = projected_cost.unwrap_or(0.0);
             let mut fresh = Vec::new();
             let mut transitions = Vec::new();
             for event in events {
@@ -365,7 +434,11 @@ impl Db {
                             if let Some(next) = WorkerState::parse(&event.detail) {
                                 let mut current = projected_state;
                                 for candidate in [WorkerState::Starting, WorkerState::Running, next] {
-                                    if current == candidate {
+                                    // Only a budget raise resumes a paused worker.
+                                    if current == candidate
+                                        || (current == WorkerState::PausedBudget
+                                            && candidate == WorkerState::Running)
+                                    {
                                         continue;
                                     }
                                     if current.can_transition_to(candidate) {
@@ -376,7 +449,26 @@ impl Db {
                                 projected_state = current;
                             }
                         }
-                        "cost" => projected_cost = event.detail.parse::<f64>().ok(),
+                        "cost" => {
+                            if let Ok(cost) = event.detail.parse::<f64>()
+                                && cost.is_finite()
+                            {
+                                let reported = cost.max(accounting_cost);
+                                db.cloud_worker_record_cost(
+                                    &initial,
+                                    accounting_cost,
+                                    reported,
+                                    event.at_ms,
+                                )?;
+                                accounting_cost = reported;
+                                projected_cost = Some(reported);
+                            }
+                        }
+                        "budget_reached"
+                            if projected_state.can_transition_to(WorkerState::PausedBudget) =>
+                        {
+                            projected_state = WorkerState::PausedBudget;
+                        }
                         _ => {}
                     }
                     fresh.push(WorkerEventRow {
@@ -396,9 +488,12 @@ impl Db {
                 |row| row.get(0),
             )?;
             let waiting = pending > 0 && projected_state == WorkerState::Running;
+            if projected_state.is_terminal() && !initial.cancel_pending {
+                db.cloud_worker_release_slot(id)?;
+            }
             db.conn().execute(
                 "UPDATE cloud_workers SET state=?2, waiting_approval=?3, \
-                   cost_usd=COALESCE(?4, cost_usd), updated_ms=?5 WHERE id=?1",
+                   cost_usd=CASE WHEN ?4 IS NULL THEN cost_usd ELSE MAX(COALESCE(cost_usd, 0), ?4) END, updated_ms=?5 WHERE id=?1",
                 params![id, projected_state.as_str(), waiting as i64, projected_cost, crate::util::now_ms()],
             )?;
             if let Some(roster) = initial.roster_id {
@@ -421,6 +516,133 @@ impl Db {
             )?;
             Ok((fresh, transitions))
         })
+    }
+
+    /// Fold a cumulative cost report into today's spend: the increase over
+    /// the row's last reported cost is added to the (UTC day, worker) bucket.
+    /// A report that went down (provider correction) adds nothing.
+    fn cloud_worker_record_cost(
+        &self,
+        row: &CloudWorkerRow,
+        previous: f64,
+        cost: f64,
+        at_ms: i64,
+    ) -> Result<()> {
+        if !cost.is_finite() || !previous.is_finite() {
+            return Ok(());
+        }
+        let delta = cost - previous;
+        if delta > 0.0 {
+            self.conn().execute(
+                "INSERT INTO cloud_worker_spend(day, worker_id, billing, usd) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(day, worker_id) DO UPDATE SET usd = usd + excluded.usd",
+                params![utc_day(at_ms), row.id, row.billing.as_str(), delta],
+            )?;
+        }
+        self.conn().execute(
+            "UPDATE cloud_workers SET cost_reported_ms=MAX(COALESCE(cost_reported_ms, ?2), ?2) WHERE id=?1",
+            params![row.id, at_ms],
+        )?;
+        Ok(())
+    }
+
+    fn cloud_worker_release_slot(&self, id: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM cloud_worker_slots WHERE worker_id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Worker ids holding a slot (in `env`, or anywhere), oldest first.
+    pub fn cloud_worker_slot_holders(&self, env: Option<&str>) -> Result<Vec<String>> {
+        let mut statement = self.conn().prepare(
+            "SELECT worker_id FROM cloud_worker_slots WHERE (?1 IS NULL OR env=?1)
+             ORDER BY acquired_ms, worker_id",
+        )?;
+        let rows = statement.query_map([env], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The slot reaper: reclaim leases whose worker is gone or terminal (a
+    /// release lost to a crash or written by an older build). Returns the
+    /// reclaimed worker ids. Runs at every admission and at reattach.
+    pub fn cloud_worker_reap_slots(&self) -> Result<Vec<String>> {
+        let mut statement = self.conn().prepare(
+            "SELECT s.worker_id FROM cloud_worker_slots s
+               LEFT JOIN cloud_workers w ON w.id = s.worker_id
+              WHERE (w.id IS NULL OR (w.state IN ('completed','failed','cancelled') AND w.cancel_pending=0))
+              ORDER BY s.worker_id",
+        )?;
+        let reaped: Vec<String> = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &reaped {
+            self.cloud_worker_release_slot(id)?;
+        }
+        Ok(reaped)
+    }
+
+    /// Spend recorded on UTC `day` (optionally one billing class).
+    pub fn cloud_worker_spend_on(&self, day: i64, billing: Option<BillingClass>) -> Result<f64> {
+        Ok(self.conn().query_row(
+            "SELECT COALESCE(SUM(usd), 0) FROM cloud_worker_spend
+              WHERE day=?1 AND (?2 IS NULL OR billing=?2)",
+            params![day, billing.map(BillingClass::as_str)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Today's worker spend for the top bar and alerts. `stale` when a live
+    /// worker has not reported a cost within [`COST_STALE_MS`].
+    pub fn cloud_worker_spend_today(&self, now_ms: i64) -> Result<WorkerSpend> {
+        let day = utc_day(now_ms);
+        let stale: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_workers
+              WHERE state IN ('starting','running','paused_budget')
+                AND COALESCE(cost_reported_ms, created_ms) < ?1)",
+            [now_ms - COST_STALE_MS],
+            |row| row.get(0),
+        )?;
+        Ok(WorkerSpend {
+            today_usd: self.cloud_worker_spend_on(day, None)?,
+            metered_today_usd: self.cloud_worker_spend_on(day, Some(BillingClass::Metered))?,
+            stale,
+        })
+    }
+
+    /// Raise a worker's budget by `by_usd` (a missing budget counts as zero).
+    /// Returns the new budget.
+    pub fn cloud_worker_raise_budget(&self, id: &str, by_usd: f64) -> Result<f64> {
+        if !crate::worker_budget::valid_amount(by_usd) {
+            return Err(crate::worker_budget::BudgetRefusal::InvalidAmount.into());
+        }
+        self.transaction_immediate(|db| {
+            let changed = db.conn().execute(
+                "UPDATE cloud_workers SET budget_usd = COALESCE(budget_usd, 0) + ?2, updated_ms=?3
+                  WHERE id=?1 AND state NOT IN ('completed','failed','cancelled') AND cancel_pending=0
+                    AND provider_ref IS NOT NULL",
+                params![id, by_usd, crate::util::now_ms()],
+            )?;
+            if changed == 0 {
+                bail!("unknown cloud worker {id}");
+            }
+            let raised = db
+                .cloud_worker(id)?
+                .and_then(|row| row.budget_usd)
+                .unwrap_or(by_usd);
+            if !raised.is_finite() {
+                bail!("worker budget must remain finite");
+            }
+            Ok(raised)
+        })
+    }
+
+    /// Workers paused at their spend cap (budget alerts).
+    pub fn cloud_workers_paused_budget(&self) -> Result<Vec<CloudWorkerRow>> {
+        Ok(self
+            .cloud_workers(None)?
+            .into_iter()
+            .filter(|row| row.state == WorkerState::PausedBudget)
+            .collect())
     }
 
     pub fn cloud_worker_open_approvals(&self, id: &str) -> Result<Vec<(String, String)>> {
@@ -470,17 +692,26 @@ mod tests {
             worktree: "wt/one",
             base_sha: "abc",
             issue_id: "worker:one",
+            billing: BillingClass::Included,
+            budget_usd: None,
+            max_turns: None,
+            timeout_ms: None,
         }
+    }
+
+    fn begin(db: &Db, id: &str) -> (CloudWorkerRow, bool) {
+        db.cloud_worker_begin(new(id), &WorkerLimits::unlimited())
+            .unwrap()
     }
 
     #[test]
     fn begin_writes_ledger_and_roster_rows_idempotently() {
         let db = Db::open_memory().unwrap();
-        let (row, created) = db.cloud_worker_begin(new("w1")).unwrap();
+        let (row, created) = begin(&db, "w1");
         assert!(created);
         assert_eq!(row.provider_ref, None);
         let roster = row.roster_id.unwrap();
-        let (again, created) = db.cloud_worker_begin(new("w1")).unwrap();
+        let (again, created) = begin(&db, "w1");
         assert!(!created);
         assert_eq!(again.roster_id, Some(roster));
         let (agent, status): (String, String) = db
@@ -497,7 +728,7 @@ mod tests {
     #[test]
     fn state_maps_onto_roster_and_refuses_illegal_transitions() {
         let db = Db::open_memory().unwrap();
-        let (row, _) = db.cloud_worker_begin(new("w1")).unwrap();
+        let (row, _) = begin(&db, "w1");
         let roster = row.roster_id.unwrap();
         let status = |db: &Db| -> String {
             db.conn()
@@ -537,7 +768,7 @@ mod tests {
     #[test]
     fn events_dedupe_by_provider_id_and_prune_to_retention() {
         let db = Db::open_memory().unwrap();
-        db.cloud_worker_begin(new("w1")).unwrap();
+        begin(&db, "w1");
         let ev = |n: usize| NewWorkerEvent {
             provider_event_id: format!("e{n}"),
             at_ms: n as i64,
@@ -583,7 +814,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workers.db");
         let db = Db::open_at(&path).unwrap();
-        db.cloud_worker_begin(new("w1")).unwrap();
+        begin(&db, "w1");
         let request = NewWorkerEvent {
             provider_event_id: "approval-open".into(),
             at_ms: 1,
@@ -627,7 +858,11 @@ mod tests {
             approval_summary: None,
         };
         reopened
-            .cloud_worker_append_events("w1", std::slice::from_ref(&resolved), Some("approval-close"))
+            .cloud_worker_append_events(
+                "w1",
+                std::slice::from_ref(&resolved),
+                Some("approval-close"),
+            )
             .unwrap();
         let more: Vec<_> = (0..EVENT_RETENTION + 2)
             .map(|n| NewWorkerEvent {
@@ -659,7 +894,7 @@ mod tests {
     #[test]
     fn event_cursor_state_and_cost_projection_commit_together() {
         let db = Db::open_memory().unwrap();
-        db.cloud_worker_begin(new("w1")).unwrap();
+        begin(&db, "w1");
         let events = [
             NewWorkerEvent {
                 provider_event_id: "running".into(),
@@ -689,9 +924,218 @@ mod tests {
     #[test]
     fn set_ref_refuses_a_different_reference() {
         let db = Db::open_memory().unwrap();
-        db.cloud_worker_begin(new("w1")).unwrap();
+        begin(&db, "w1");
         db.cloud_worker_set_ref("w1", "r1").unwrap();
         db.cloud_worker_set_ref("w1", "r1").unwrap();
         assert!(db.cloud_worker_set_ref("w1", "r2").is_err());
+    }
+
+    fn limits(global: usize, env: Option<usize>, daily: f64) -> WorkerLimits {
+        WorkerLimits {
+            global_max_active: global,
+            env_max_active: env,
+            allow_metered: true,
+            metered_daily_usd: daily,
+            default_budget_usd: None,
+            agents_may_raise_budget: false,
+        }
+    }
+
+    fn refusal(error: anyhow::Error) -> crate::worker_budget::BudgetRefusal {
+        error
+            .downcast::<crate::worker_budget::BudgetRefusal>()
+            .expect("typed budget refusal")
+    }
+
+    #[test]
+    fn slot_exhaustion_refusal_names_holders_and_terminal_state_releases() {
+        let db = Db::open_memory().unwrap();
+        let caps = limits(2, Some(1), 100.0);
+        db.cloud_worker_begin(new("w1"), &caps).unwrap();
+        let env_full = refusal(db.cloud_worker_begin(new("w2"), &caps).unwrap_err());
+        assert!(env_full.to_string().contains("w1"), "{env_full}");
+        assert!(
+            db.cloud_worker("w2").unwrap().is_none(),
+            "refusal writes nothing"
+        );
+        let other = NewCloudWorker {
+            env: "build-host-2",
+            ..new("w3")
+        };
+        db.cloud_worker_begin(other.clone(), &caps).unwrap();
+        let global_full = refusal(
+            db.cloud_worker_begin(
+                NewCloudWorker {
+                    env: "build-host-3",
+                    ..new("w4")
+                },
+                &caps,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(
+            global_full.to_string(),
+            "[workers] max_active = 2 reached; slots held by w1, w3"
+        );
+        db.cloud_worker_apply_state("w1", WorkerState::Failed, false, None, None)
+            .unwrap();
+        assert_eq!(db.cloud_worker_slot_holders(None).unwrap(), ["w3"]);
+        db.cloud_worker_begin(new("w2"), &caps).unwrap();
+    }
+
+    #[test]
+    fn reaper_reclaims_a_lease_whose_worker_is_terminal_or_gone() {
+        let db = Db::open_memory().unwrap();
+        begin(&db, "w1");
+        begin(&db, "w2");
+        // A crash (or an older build) left terminal state without a release.
+        db.conn()
+            .execute(
+                "UPDATE cloud_workers SET state='completed' WHERE id='w1'",
+                [],
+            )
+            .unwrap();
+        // A lease whose worker row is gone (a database written with foreign
+        // keys off; with them on the delete cascades).
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO cloud_worker_slots(worker_id, env, acquired_ms) VALUES ('ghost', 'x', 0);
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+        assert_eq!(db.cloud_worker_reap_slots().unwrap(), ["ghost", "w1"]);
+        assert_eq!(db.cloud_worker_slot_holders(None).unwrap(), ["w2"]);
+    }
+
+    #[test]
+    fn daily_metered_cap_sums_spend_across_workers_and_refuses_at_the_cap() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::util::now_ms();
+        let caps = limits(10, None, 5.0);
+        let metered = |id| NewCloudWorker {
+            billing: BillingClass::Metered,
+            budget_usd: Some(10.0),
+            ..new(id)
+        };
+        db.cloud_worker_begin(metered("w1"), &caps).unwrap();
+        db.cloud_worker_begin(metered("w2"), &caps).unwrap();
+        db.cloud_worker_begin(new("inc"), &caps).unwrap();
+        db.cloud_worker_apply_state("w1", WorkerState::Starting, false, Some(2.0), None)
+            .unwrap();
+        // Cumulative reports: only the increase counts.
+        db.cloud_worker_apply_state("w1", WorkerState::Running, false, Some(3.0), None)
+            .unwrap();
+        db.cloud_worker_apply_state("inc", WorkerState::Starting, false, Some(9.0), None)
+            .unwrap();
+        let spend = db.cloud_worker_spend_today(crate::util::now_ms()).unwrap();
+        assert_eq!(spend.metered_today_usd, 3.0);
+        assert_eq!(spend.today_usd, 12.0);
+        assert!(db.cloud_worker_begin(metered("w3"), &caps).is_ok());
+        let cost = NewWorkerEvent {
+            provider_event_id: "c".into(),
+            at_ms: now,
+            kind: "cost".into(),
+            detail: "2".into(),
+            approval_id: None,
+            approval_summary: None,
+        };
+        db.cloud_worker_append_events("w2", &[cost], None).unwrap();
+        let refused = refusal(db.cloud_worker_begin(metered("w4"), &caps).unwrap_err());
+        assert!(matches!(
+            refused,
+            crate::worker_budget::BudgetRefusal::DailyCapReached { spent_usd, cap_usd }
+                if spent_usd == 5.0 && cap_usd == 5.0
+        ));
+        // Included work is not metered spend.
+        db.cloud_worker_begin(new("inc2"), &caps).unwrap();
+    }
+
+    #[test]
+    fn cumulative_cost_is_monotone_deduped_finite_and_allocated_by_event_time() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::util::now_ms();
+        db.cloud_worker_begin(new("cost-worker"), &WorkerLimits::unlimited())
+            .unwrap();
+        db.cloud_worker_apply_state("cost-worker", WorkerState::Starting, false, Some(2.0), None)
+            .unwrap();
+        let next_day = crate::worker_budget::utc_day(now + crate::worker_budget::DAY_MS);
+        let event = NewWorkerEvent {
+            provider_event_id: "cost-5".into(),
+            at_ms: (next_day * crate::worker_budget::DAY_MS) + 1,
+            kind: "cost".into(),
+            detail: "5".into(),
+            approval_id: None,
+            approval_summary: None,
+        };
+        db.cloud_worker_append_events("cost-worker", &[event.clone()], None)
+            .unwrap();
+        db.cloud_worker_append_events("cost-worker", &[event], None)
+            .unwrap();
+        db.cloud_worker_apply_state("cost-worker", WorkerState::Running, false, Some(2.0), None)
+            .unwrap();
+        db.cloud_worker_apply_state(
+            "cost-worker",
+            WorkerState::Running,
+            false,
+            Some(f64::INFINITY),
+            None,
+        )
+        .unwrap();
+        let row = db.cloud_worker("cost-worker").unwrap().unwrap();
+        assert_eq!(row.cost_usd, 5.0);
+        assert_eq!(
+            db.cloud_worker_spend_on(crate::worker_budget::utc_day(now), None)
+                .unwrap(),
+            2.0
+        );
+        assert_eq!(db.cloud_worker_spend_on(next_day, None).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn budget_reached_event_pauses_and_raise_adds_to_the_budget() {
+        let db = Db::open_memory().unwrap();
+        let (row, _) = db
+            .cloud_worker_begin(
+                NewCloudWorker {
+                    budget_usd: Some(1.0),
+                    ..new("w1")
+                },
+                &WorkerLimits::unlimited(),
+            )
+            .unwrap();
+        db.cloud_worker_set_ref("w1", "provider-w1").unwrap();
+        let event = |id: &str, kind: &str, detail: &str| NewWorkerEvent {
+            provider_event_id: id.into(),
+            at_ms: 1,
+            kind: kind.into(),
+            detail: detail.into(),
+            approval_id: None,
+            approval_summary: None,
+        };
+        db.cloud_worker_append_events(
+            "w1",
+            &[
+                event("a", "state", "running"),
+                event("b", "budget_reached", ""),
+            ],
+            None,
+        )
+        .unwrap();
+        let paused = db.cloud_worker("w1").unwrap().unwrap();
+        assert_eq!(paused.state, WorkerState::PausedBudget);
+        let status: String = db
+            .conn()
+            .query_row(
+                "SELECT status FROM agent_dispatches WHERE id=?1",
+                [row.roster_id.unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "waiting_human");
+        assert_eq!(db.cloud_workers_paused_budget().unwrap().len(), 1);
+        assert_eq!(db.cloud_worker_slot_holders(None).unwrap(), ["w1"]);
+        assert_eq!(db.cloud_worker_raise_budget("w1", 2.5).unwrap(), 3.5);
+        assert!(db.cloud_worker_raise_budget("w1", -1.0).is_err());
     }
 }

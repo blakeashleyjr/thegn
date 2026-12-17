@@ -1001,8 +1001,20 @@ provide request defaults (`default_budget_usd = 0` means no global budget
 override). `idle_archive_after_secs` (default one day; `0` disables) is how
 long a finished worker bound to no registered worktree, and holding no
 uncollected result, stays idle before the worker reaper archives it
-(`thegn env reap --workers` previews or applies the same pass). Worker settings
-do not add provider support or enable a provider by themselves.
+(`thegn env reap --workers` previews or applies the same pass). A metered worker must end up with a budget (per spawn, per env or
+`default_budget_usd`); there is no unlimited default. Today's metered spend
+(UTC) is summed from provider cost reports, and a metered spawn is refused once
+it reaches `metered_daily_usd`. Active workers hold slot leases against the
+global `max_active` and an agent-only env's own `[env.<name>.provider]
+max_active` (0 = global cap only); a refusal names the workers holding the
+slots, and a slot is released when its worker finishes, fails or is
+cancelled. A worker that reaches its budget pauses (`paused_budget`):
+providers with a server-side cap stop it themselves, others are interrupted by
+thegn. Raising a worker's budget adds to the cap and resumes it; agents may only
+raise it over MCP with `agents_may_raise_budget = true`.
+Worker spend today shows on the top bar's `fleet` meter as `wk $x` (`wk ≥ $x`
+while a cost report is stale). Worker settings do not add
+provider support or enable a provider by themselves.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

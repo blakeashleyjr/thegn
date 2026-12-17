@@ -2633,7 +2633,9 @@ pub(crate) fn fleet_widget(
     let partial = cost.sprites.is_some_and(|s| s.partial);
     // Sprites billed today from the usage API keeps the meter on the bar even
     // when nothing burns right now (it is real spend, not an estimate).
-    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0);
+    // Cloud workers billed today count the same way (THE-2879).
+    let workers_billed = snap.workers.today_usd > 0.0 || snap.workers.stale;
+    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0) || workers_billed;
     if view.rows.is_empty() && burn <= 0.0 && !warn && !billed && !partial {
         return None;
     }
@@ -2659,6 +2661,15 @@ pub(crate) fn fleet_widget(
     }
     if cost.unpriced > 0 {
         write!(text, " +{}", cost.unpriced).expect("writing to String cannot fail");
+    }
+    // Worker spend today, a lower bound (`≥`) while a cost report is stale.
+    if workers_billed {
+        write!(
+            text,
+            " wk {}",
+            thegn_core::worker_budget::spend_label(snap.workers.today_usd, snap.workers.stale)
+        )
+        .expect("writing to String cannot fail");
     }
     if warn {
         write!(text, " {}", crate::caps::active_glyphs().warn)

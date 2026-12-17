@@ -1907,7 +1907,11 @@ async fn run(
             provider,
             environment.clone(),
             provider_account,
-        );
+        )
+        .with_limits(thegn_core::worker_budget::WorkerLimits::from_config(
+            &cfg.workers,
+            env_config.provider.max_active,
+        ));
         if let Err(error) = thegn_svc::worker::driver::reattach_all(
             &runtime,
             thegn_svc::worker::driver::DriverConfig::default(),

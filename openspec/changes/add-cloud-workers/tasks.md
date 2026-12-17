@@ -63,3 +63,11 @@
       complete history consolidation with ID dedupe. Unit coverage is added for
       pagination, reconnect overlap, malformed action IDs, rate limits, handshake
       deadlines, and credential redaction; live API smoke remains outstanding.
+
+- [ ] 11. THE-2879: per-worker budget/max_turns/timeout, `paused_budget`,
+      hard-budget pass-through and thegn-side interrupt, budget raise
+      (`WorkerRuntime::raise_budget_by`, MCP gated by `agents_may_raise_budget`),
+      per-env and global slot leases with reaper (schema v137), metered daily cap,
+      worker spend on the top bar and budget alerts. The `thegn worker budget`
+      CLI verb and its HTTP/MCP routes remain: no `thegn worker` surface exists in
+      this checkout yet.
