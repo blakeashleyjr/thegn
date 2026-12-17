@@ -132,9 +132,14 @@ themes, live-applies the highlighted candidate to the runtime palette so the
 entire screen previews it, and renders an in-popup preview strip of sample
 chrome (text tiers per surface, the eight hues, a filled chip, a selection
 row, diff markers, activity dots) drawn exclusively from palette roles — never
-color literals. Dismissing the overlay MUST revert the runtime palette to the
-saved theme; confirming MUST persist the selection. While the overlay is open,
-a configuration reload from disk MUST NOT clobber the live preview.
+color literals. A selectable element view SHALL group editable tokens by their
+workspace elements, show each element's swatch and token name, and spotlight
+the selected group's workspace region while dimming the rest. The command
+palette and launch menu SHALL both expose the builder. Dismissing the overlay
+MUST revert the runtime palette to the saved theme; confirming MUST persist the
+selection. Catalog rows SHALL show a compact preview of their own palette.
+While the overlay is open, a configuration reload from disk MUST NOT clobber
+the live preview.
 
 #### Scenario: Preview without commitment
 
@@ -158,12 +163,17 @@ a configuration reload from disk MUST NOT clobber the live preview.
 ### Requirement: Per-token palette editing with contrast feedback
 
 The theme builder SHALL let the user edit every `[theme.colors]` and
-`[theme.hues]` token by hex value, re-resolving and live-applying the palette
-per edit, and SHALL surface the contrast-contract audit's findings for the
-candidate palette inline (failing pair, measured ratio, required floor) as
-warnings that never block the edit. Invalid hex input MUST leave the previous
-value in effect. Confirmed token edits SHALL persist as `[theme.colors]` /
-`[theme.hues]` overrides via comment-preserving config writes.
+`[theme.hues]` token through both hex entry and a scrollable swatch picker
+(current-theme colors, ANSI 16, and a generated hue-by-lightness grid),
+re-resolving and live-applying the palette on each edit. Picker `Enter` SHALL
+keep the candidate transiently, and `Esc` SHALL restore the value from when
+the picker opened. Mouse clicks and wheel scrolling SHALL operate on the
+catalog, element list, and picker. The builder SHALL surface the
+contrast-contract audit's findings for the candidate palette inline (failing
+pair, measured ratio, required floor) as warnings that never block the edit.
+Invalid hex input MUST leave the previous value in effect. Confirmed token
+edits SHALL persist as `[theme.colors]` / `[theme.hues]` overrides via
+comment-preserving config writes.
 
 #### Scenario: An illegible choice is flagged but allowed
 

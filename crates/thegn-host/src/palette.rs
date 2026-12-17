@@ -1215,16 +1215,21 @@ pub(crate) fn build_agent_palette_for(
         .collect()
 }
 
-/// Build the runtime **launch menu** palette: every `[[presets]]` entry (name +
-/// description) first, then the agent picker's choices (agents, tools, `shell`).
-/// Preset rows key on `launch-preset:<name>` and choice rows on `launch:<name>`,
-/// so the Enter handler's pending-selection gate routes them to a launch rather
-/// than an action dispatch — the main command palette's rows-are-actions
-/// invariant is untouched.
+/// Build the runtime **launch menu** palette: the theme-builder action first,
+/// then every `[[presets]]` entry (name + description), then the agent picker's
+/// choices (agents, tools, `shell`). Preset rows key on `launch-preset:<name>`
+/// and choice rows on `launch:<name>`, so the Enter handler's pending-selection
+/// gate routes them to a launch rather than an action dispatch — the main
+/// command palette's rows-are-actions invariant is untouched.
 pub(crate) fn build_launch_palette(
     cfg: &thegn_core::config::Config,
 ) -> Vec<crate::palette::PaletteItem> {
-    let mut items = Vec::new();
+    // Keep the builder reachable from the launch menu and route it through the
+    // same action dispatcher as the command palette.
+    let mut items = vec![
+        crate::palette::PaletteItem::new("theme-builder-open", "Theme…")
+            .with_search("appearance colors palette customize"),
+    ];
     for p in &cfg.presets {
         let name = p.name.trim();
         if name.is_empty() {
@@ -1477,6 +1482,19 @@ mod tests {
             assert_eq!(rows[0].key, key);
             assert!(rows[0].label.ends_with("default"));
         }
+    }
+
+    #[test]
+    fn launch_menu_theme_entry_dispatches_to_the_theme_builder() {
+        let items = build_launch_palette(&thegn_core::config::Config::default());
+        let theme = items.first().expect("launch menu theme entry");
+
+        assert_eq!(theme.key, "theme-builder-open");
+        assert_eq!(theme.label, "Theme…");
+        assert_eq!(
+            crate::keymap::Action::from_key(&theme.key),
+            Some(crate::keymap::Action::ThemeBuilderOpen)
+        );
     }
 
     #[test]
