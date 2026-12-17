@@ -107,6 +107,9 @@ pub enum ProbeRequest {
     /// Support state of each backend in the sandbox chain — OS support,
     /// install state AND whether its service is actually answering.
     Sandbox(Vec<String>),
+    /// Explicit user requested recheck: advance the shared state DB epoch
+    /// before running the replacement probe.
+    RecheckSandbox(Vec<String>),
     /// Reachability of a just-written ssh host (`user@box:port`).
     Host { name: String, ssh: String },
     /// Which coding-agent harnesses are on `PATH` (the welcome tour).
@@ -942,11 +945,13 @@ impl OnboardingWizard {
             && matches!(key, KeyCode::Char('r' | 'R'))
             && !matches!(self.sandbox_avail, Probe::Pending)
         {
-            thegn_core::sandbox_backend::clear_probe_cache();
             // The step is already showing, so `enter` will not re-probe: send
             // the request now or the row sits on "probing…" forever.
             return Outcome::Do(Effects {
-                probes: vec![self.probe_sandbox()],
+                probes: vec![match self.probe_sandbox() {
+                    ProbeRequest::Sandbox(chain) => ProbeRequest::RecheckSandbox(chain),
+                    other => other,
+                }],
                 ..Effects::default()
             });
         }
@@ -1844,7 +1849,10 @@ mod tests {
         w.apply_probe(ProbeResult::Sandbox(Vec::new()));
         assert_eq!(w.sandbox_avail, Probe::Done(Vec::new()));
         match w.handle_key(&KeyCode::Char('r'), NONE) {
-            Outcome::Do(e) => assert!(matches!(e.probes.as_slice(), [ProbeRequest::Sandbox(_)])),
+            Outcome::Do(e) => assert!(matches!(
+                e.probes.as_slice(),
+                [ProbeRequest::RecheckSandbox(_)]
+            )),
             o => panic!("r after probe completion must start a new probe, got {o:?}"),
         }
         assert_eq!(w.sandbox_avail, Probe::Pending);
@@ -1884,7 +1892,7 @@ mod tests {
         // whether it worked, without restarting the wizard.
         match w.handle_key(&KeyCode::Char('r'), NONE) {
             Outcome::Do(e) => assert!(
-                matches!(e.probes.as_slice(), [ProbeRequest::Sandbox(_)]),
+                matches!(e.probes.as_slice(), [ProbeRequest::RecheckSandbox(_)]),
                 "r must dispatch a fresh probe: {e:?}"
             ),
             o => panic!("r must dispatch a fresh probe, got {o:?}"),

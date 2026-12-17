@@ -868,6 +868,28 @@ pub(crate) fn spawn_probe(
         let result = match req {
             ProbeRequest::Forge => ProbeResult::Forge(probe_forge()),
             ProbeRequest::Sandbox(chain) => ProbeResult::Sandbox(probe_sandbox(&chain)),
+            ProbeRequest::RecheckSandbox(chain) => {
+                match thegn_core::db::Db::open() {
+                    Ok(db) => match db.recheck_sandbox_backend_hints() {
+                        Ok(epoch) => {
+                            thegn_core::sandbox_backend::observe_recheck_epoch(epoch);
+                            crate::sandbox_fallback_memo::clear_all();
+                        }
+                        Err(error) => tracing::warn!(
+                            target: "thegn::onboarding",
+                            %error,
+                            "could not advance the sandbox recheck epoch"
+                        ),
+                    },
+                    Err(error) => tracing::warn!(
+                        target: "thegn::onboarding",
+                        %error,
+                        "could not open the state database for sandbox recheck"
+                    ),
+                }
+                thegn_core::sandbox_backend::clear_probe_cache();
+                ProbeResult::Sandbox(probe_sandbox(&chain))
+            }
             ProbeRequest::Host { name, ssh } => probe_host(name, &ssh),
             ProbeRequest::Agents => ProbeResult::Agents(probe_agents()),
         };

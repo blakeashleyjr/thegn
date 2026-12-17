@@ -647,6 +647,19 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     provider_env: &[(String, String)],
 ) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
+    let recheck_epoch = match db.and_then(|db| db.sandbox_backend_recheck_epoch().ok()) {
+        Some(epoch) => {
+            if thegn_core::sandbox_backend::observe_recheck_epoch(epoch) {
+                crate::sandbox_fallback_memo::clear_all();
+            }
+            epoch
+        }
+        None => {
+            thegn_core::sandbox_backend::clear_probe_cache();
+            crate::sandbox_fallback_memo::clear_all();
+            thegn_core::sandbox_backend::observed_recheck_epoch()
+        }
+    };
     let generation =
         crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
     let trusted = resolve_env_trusted(cfg, repo_root, loc, worktree, selection, db)?;
@@ -1471,8 +1484,18 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                         anyhow::bail!("{m} for {worktree}")
                     }
                     if e.downcast_ref::<VpnAttachFailed>().is_none() {
-                        crate::sandbox_fallback_memo::remember_failure(
+                        let epoch_current = db
+                            .and_then(|db| db.sandbox_backend_recheck_epoch().ok())
+                            .unwrap_or(i64::MIN);
+                        if epoch_current != recheck_epoch {
+                            if epoch_current != i64::MIN {
+                                thegn_core::sandbox_backend::observe_recheck_epoch(epoch_current);
+                            }
+                            crate::sandbox_fallback_memo::clear_all();
+                        }
+                        crate::sandbox_fallback_memo::remember_failure_fenced(
                             generation,
+                            recheck_epoch,
                             fallback_key.clone(),
                             spec.backend.label(),
                             &m,
@@ -8428,6 +8451,27 @@ fn launch_spec_full_with_db_impl(
         }
     }
     let db = caller_db.or(opened_db.as_ref()); // best-effort for shells: choice recording and repo-root lookups fall back to local git below
+
+    // A recheck can be issued by another live TUI, daemon, or CLI process.
+    // Observe it before any launch path consults process-local backend memos.
+    if let Some(db) = db {
+        match db.sandbox_backend_recheck_epoch() {
+            Ok(epoch) => {
+                if thegn_core::sandbox_backend::observe_recheck_epoch(epoch) {
+                    crate::sandbox_fallback_memo::clear_all();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    %error,
+                    "could not observe sandbox recheck epoch"
+                );
+                thegn_core::sandbox_backend::clear_probe_cache();
+                crate::sandbox_fallback_memo::clear_all();
+            }
+        }
+    }
 
     // Record the choice for the dashboard / `--resume` (keyed by worktree path).
     // Two launches are deliberately NOT recorded as the worktree's remembered

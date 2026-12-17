@@ -190,6 +190,7 @@ impl Db {
     /// or expired. Generations are globally fenced across row eviction.
     pub fn compare_and_update_sandbox_backend_hint(
         &self,
+        expected_epoch: i64,
         expected_generation: Option<i64>,
         now_ms: i64,
         hint: &SandboxBackendHint,
@@ -205,6 +206,10 @@ impl Db {
         }
         let changed = self
             .transaction_immediate(|db| {
+                let epoch = db.sandbox_backend_recheck_epoch()?;
+                if epoch != expected_epoch {
+                    return Ok(false);
+                }
                 let fence: i64 = db.conn().query_row(
                     "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
                     [],
@@ -296,7 +301,12 @@ mod tests {
     }
 
     fn put(db: &Db, expected: Option<i64>, row: &SandboxBackendHint) -> bool {
-        db.compare_and_update_sandbox_backend_hint(expected, row.succeeded_at_ms, row)
+        db.compare_and_update_sandbox_backend_hint(
+            db.sandbox_backend_recheck_epoch().unwrap(),
+            expected,
+            row.succeeded_at_ms,
+            row,
+        )
             .unwrap()
     }
 
@@ -483,7 +493,12 @@ mod tests {
         );
         let future = hint(Backend::Podman, 2_000, 2);
         assert!(db
-            .compare_and_update_sandbox_backend_hint(Some(1), 1_999, &future)
+            .compare_and_update_sandbox_backend_hint(
+                db.sandbox_backend_recheck_epoch().unwrap(),
+                Some(1),
+                1_999,
+                &future,
+            )
             .is_err());
         assert_eq!(
             db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_001)
@@ -572,7 +587,14 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert!(!put(&observer, None, &stale_write));
+        assert!(!observer
+            .compare_and_update_sandbox_backend_hint(
+                observed_epoch,
+                None,
+                stale_write.succeeded_at_ms,
+                &stale_write,
+            )
+            .unwrap());
 
         let fresh = hint(
             Backend::Podman,
@@ -585,6 +607,33 @@ mod tests {
                 .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_004)
                 .unwrap(),
             Some(fresh)
+        );
+    }
+
+    #[test]
+    fn proof_started_before_recheck_cannot_publish_with_a_fresh_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let proof = Db::open_at(&path).unwrap();
+        let rechecker = Db::open_at(&path).unwrap();
+        let observed_epoch = proof.sandbox_backend_recheck_epoch().unwrap();
+        rechecker.recheck_sandbox_backend_hints().unwrap();
+
+        let retry_generation = proof.next_sandbox_backend_hint_generation().unwrap();
+        let late_proof = hint(Backend::Docker, 10_001, retry_generation);
+        assert!(!proof
+            .compare_and_update_sandbox_backend_hint(
+                observed_epoch,
+                None,
+                late_proof.succeeded_at_ms,
+                &late_proof,
+            )
+            .unwrap());
+        assert_eq!(
+            rechecker
+                .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_002)
+                .unwrap(),
+            None
         );
     }
 

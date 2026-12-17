@@ -770,10 +770,9 @@ impl WelcomeTour {
             // `r` re-checks the runtimes after the user starts one; the probe
             // cache would otherwise re-serve the stale negative answer.
             (Chapter::Sandbox, KeyCode::Char('r' | 'R')) if self.sandbox != Probe::Pending => {
-                thegn_core::sandbox_backend::clear_probe_cache();
                 self.sandbox = Probe::Pending;
                 TourOutcome::Do(TourEffects {
-                    probes: vec![ProbeRequest::Sandbox(self.sandbox_chain())],
+                    probes: vec![ProbeRequest::RecheckSandbox(self.sandbox_chain())],
                     ..TourEffects::default()
                 })
             }
