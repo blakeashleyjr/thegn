@@ -104,9 +104,8 @@ fn sprites_account_usage(
         };
         let account = crate::provider_factory::token_ref(&envc.provider)
             .and_then(|reference| {
-                crate::secret::resolve_for(&reference, "provider:sprites").and_then(|token| {
-                    sprites_usage_account_key(&provider, &reference, &token).ok()
-                })
+                crate::secret::resolve_for(&reference, "provider:sprites")
+                    .and_then(|token| sprites_usage_account_key(&provider, &reference, &token).ok())
             })
             .unwrap_or_else(|| format!("env:{name}"));
         if !seen.insert(account) {
@@ -648,6 +647,7 @@ mod tests {
                 thegn_core::config::EnvConfig {
                     placement: thegn_core::config::PlacementMode::AgentOnly,
                     provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-managed".into(),
                         ..Default::default()
                     },
@@ -1019,6 +1019,9 @@ mod tests {
             .expect("valid Sprites authority");
         let mut seen = BTreeSet::new();
         assert!(seen.insert(left_key));
-        assert!(!seen.insert(right_key), "aliases to one token are one account");
+        assert!(
+            !seen.insert(right_key),
+            "aliases to one token are one account"
+        );
     }
 }

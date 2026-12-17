@@ -346,6 +346,9 @@ pub enum Verb {
     Snapshot,
     LayoutRead,
     LayoutWrite,
+    SessionModel,
+    ApplyLayout,
+    SubscribeLayout,
     KillSession,
     OpenWorktree,
     /// Queue a validated worktree/file target for the owning compositor to
@@ -608,6 +611,9 @@ impl Verb {
         Verb::Snapshot,
         Verb::LayoutRead,
         Verb::LayoutWrite,
+        Verb::SessionModel,
+        Verb::ApplyLayout,
+        Verb::SubscribeLayout,
         Verb::KillSession,
         Verb::OpenWorktree,
         Verb::OpenEditor,
@@ -743,6 +749,8 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ZonesList
         | Verb::Snapshot
         | Verb::LayoutRead
+        | Verb::SessionModel
+        | Verb::SubscribeLayout
         | Verb::Events
         | Verb::LeaseStatus
         | Verb::GitStatus
@@ -803,6 +811,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::Detach
         | Verb::SendInput
         | Verb::LayoutWrite
+        | Verb::ApplyLayout
         | Verb::Resize
         | Verb::KillSession
         | Verb::OpenWorktree
@@ -1320,6 +1329,8 @@ mod tests {
             McpProxyProfileEnv,
             ProducersStatus,
             LayoutRead,
+            SessionModel,
+            SubscribeLayout,
             WorkersList,
             WorkersStatus,
             WorkersTranscript,
@@ -1365,6 +1376,7 @@ mod tests {
             AutomationsPause,
             ApprovalsRedeem,
             LayoutWrite,
+            ApplyLayout,
             WorkersSpawn,
             WorkersSend,
             WorkersInterrupt,

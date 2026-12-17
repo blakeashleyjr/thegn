@@ -38,6 +38,9 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::Snapshot
         | Verb::LayoutRead
         | Verb::LayoutWrite
+        | Verb::SessionModel
+        | Verb::ApplyLayout
+        | Verb::SubscribeLayout
         | Verb::KillSession
         | Verb::OpenWorktree
         | Verb::OpenEditor

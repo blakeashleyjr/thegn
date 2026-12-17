@@ -417,6 +417,11 @@ dropped frames visible as a `lagged` frame with a count; without it, legacy
 consumers retain silent skip behavior. JSON output is NDJSON, one canonical
 frame per line.
 
+`thegn events layout <session>` subscribes to the scoped semantic model and
+revision-ordered layout deltas over WebSocket. Focus stays with each client and
+is not broadcast. The route is reserved ahead of daemon model projection and
+layout mutation, so it can currently return `unimplemented`.
+
 This feed is ephemeral and has no replay or journal. Bootstrap by listing the
 resources you need, subscribing to the applicable observer kinds, and listing
 again after a `sessions` change, an opted-in `lagged` frame, or a reconnect.

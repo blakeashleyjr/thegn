@@ -981,6 +981,7 @@ mod tests {
             "f".into(),
             thegn_core::config::EnvConfig {
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "fly".into(),
                     ..Default::default()
                 },
@@ -990,6 +991,7 @@ mod tests {
         tick(&cfg);
         assert!(!is_vercel_env(&cfg.env["f"].provider));
         assert!(is_vercel_env(&EnvProviderConfig {
+            api_version: None,
             provider: " vercel ".into(),
             ..Default::default()
         }));

@@ -751,6 +751,7 @@ mod tests {
         thegn_core::config::EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: provider.into(),
                 api_key_env: api_key_env.into(),
                 region: region.into(),

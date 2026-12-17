@@ -365,6 +365,7 @@ mod tests {
         let envc = EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "hetzner".into(),
                 ..Default::default()
             },
@@ -437,6 +438,7 @@ mod tests {
         EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: kind.into(),
                 ..Default::default()
             },
@@ -522,6 +524,7 @@ mod tests {
         let env = EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "claude-managed".into(),
                 ..Default::default()
             },
@@ -563,14 +566,7 @@ exec_command = ["sh", "-lc", "echo unsafe"]
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/worktrees/build-host-1/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        let placement = build_env_placement(
-            "cloud-dev",
-            &env,
-            &sb,
-            &loc,
-            wt,
-            Path::new("/repo"),
-        );
+        let placement = build_env_placement("cloud-dev", &env, &sb, &loc, wt, Path::new("/repo"));
         assert!(matches!(&placement, Placement::AgentOnly { .. }));
         assert!(placement.transport_refusal().is_some());
         assert!(placement.interactive_argv(&["sh".into()]).is_empty());
@@ -677,9 +673,7 @@ exec_command = ["sh", "-lc", "echo unsafe"]
         assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
         let legacy = legacy_effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
         assert!(
-            legacy
-                .as_str()
-                .ends_with(&util::short_hash("/w/x/main", 6)),
+            legacy.as_str().ends_with(&util::short_hash("/w/x/main", 6)),
             "{legacy}"
         );
         // A per-worktree template keeps the worktree-path hash when clamped.

@@ -148,8 +148,7 @@ fn fleet_every_slots(cfg: &Config) -> Option<u64> {
     let provider_env = cfg.env.values().any(|envc| {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
-            EnvProviderKind::Custom
-                | EnvProviderKind::ClaudeManaged
+            EnvProviderKind::Custom | EnvProviderKind::ClaudeManaged
         )
     });
     ((provider_env || cfg.model_proxy.enabled) && bars_place(&cfg.bars, "fleet"))
@@ -629,6 +628,7 @@ mod tests {
     fn fly_env() -> thegn_core::config::EnvConfig {
         thegn_core::config::EnvConfig {
             provider: thegn_core::config::EnvProviderConfig {
+                api_version: None,
                 provider: "fly".into(),
                 ..Default::default()
             },
@@ -657,13 +657,17 @@ mod tests {
             thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
                     provider: "claude-managed".into(),
                     ..Default::default()
                 },
                 ..Default::default()
             },
         );
-        assert_eq!(ScheduleConfig::from_config(&managed).fleet_every_slots, None);
+        assert_eq!(
+            ScheduleConfig::from_config(&managed).fleet_every_slots,
+            None
+        );
 
         // A fly env arms the five-minute slot.
         let mut fly = Config::default();

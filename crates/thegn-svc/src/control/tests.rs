@@ -21,7 +21,9 @@ use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
 
 use super::auth;
-use super::http::{ControlState, dispatch_local, router};
+use super::http::{
+    ControlState, dispatch_local, layout_model_matches_session, matching_layout_delta, router,
+};
 use super::{
     AttachKind, AttachReply, ControlApi, ControlResult, GitFileStatus, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, SessionInfo,
@@ -73,6 +75,7 @@ struct FakeApi {
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
     /// What `list_sessions` answers (empty by default).
     sessions: Mutex<Vec<SessionInfo>>,
+    semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
     next_attachment: std::sync::atomic::AtomicU64,
@@ -101,6 +104,27 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn session_model<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::SessionModel>> {
+        self.record(&format!("session_model:{session}"));
+        let model = self.semantic_model.lock().unwrap().clone();
+        Box::pin(
+            async move { model.ok_or(super::ControlError::Unimplemented("test session model")) },
+        )
+    }
+
+    fn apply_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        request: thegn_core::control_wire::ApplyLayoutRequest,
+    ) -> BoxFuture<'a, ControlResult<super::LayoutApplyReply>> {
+        self.record(&format!("apply_layout:{}", request.session_id));
+        Box::pin(async { Err(super::ControlError::Unimplemented("test layout apply")) })
+    }
+
     fn issues_list<'a>(
         &'a self,
         filter: &'a thegn_core::issue::IssueFilter,
@@ -1291,6 +1315,19 @@ async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     (format!("ws://{addr}/v1/events"), server)
 }
 
+async fn layout_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        format!("ws://{addr}/v1/sessions/s1/layout/subscribe"),
+        server,
+    )
+}
+
 async fn connect_event_stream(
     url: &str,
     token: &str,
@@ -2237,6 +2274,72 @@ async fn shared_layout_routes_enforce_read_and_write_scopes() {
 }
 
 #[tokio::test]
+async fn semantic_session_routes_deny_unrelated_scopes_before_the_api() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/model", Some(&git)).await,
+        StatusCode::FORBIDDEN,
+        "model read must reject a Git-only token"
+    );
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {git}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected scope refusal before WebSocket upgrade, got {other:?}"),
+    }
+    server.abort();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {git}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op1","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "layout mutation must reject a Git-only token"
+    );
+    let read = token(&r, "read");
+    let read_only_apply = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {read}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op2","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(read_only_apply)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "read-only pairing must not apply layout"
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "scope denial must precede the API"
+    );
+}
+
+#[tokio::test]
 async fn shared_layout_update_must_match_the_route_session() {
     let r = rig(false);
     let write = token(&r, "write");
@@ -2261,6 +2364,52 @@ async fn shared_layout_update_must_match_the_route_session() {
         r.api.calls().is_empty(),
         "mismatched session must not reach the API"
     );
+}
+
+#[test]
+fn semantic_layout_stream_checks_snapshot_identity_and_keeps_focus_private() {
+    let mismatched = super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    };
+    assert!(!layout_model_matches_session(&mismatched, "s1"));
+
+    let focus = EventFrame::FocusChanged(thegn_core::control_wire::FocusChanged {
+        session_id: "s1".into(),
+        pane: Some(7),
+    });
+    // Two subscribers to the same session must both be excluded: this frame
+    // describes the origin client's local view, not shared session state.
+    for (_client, session) in [("client-a", "s1"), ("client-b", "s1")] {
+        assert!(matching_layout_delta(&focus, session, 4).is_none());
+    }
+}
+
+#[tokio::test]
+async fn semantic_layout_stream_rejects_mismatched_snapshot_before_upgrade() {
+    let r = rig(false);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    });
+    let read = token(&r, "read");
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {read}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        other => panic!("mismatched model must be refused before WebSocket upgrade: {other:?}"),
+    }
+    server.abort();
+    assert_eq!(r.api.calls(), ["session_model:s1"]);
 }
 
 #[tokio::test]
@@ -3245,7 +3394,10 @@ async fn grpc_events_stream_ends_when_shutdown_is_cancelled() {
     let ended = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
         .await
         .expect("gRPC event stream shutdown deadline");
-    assert!(ended.is_none(), "shutdown should close the gRPC event stream");
+    assert!(
+        ended.is_none(),
+        "shutdown should close the gRPC event stream"
+    );
 }
 
 #[tokio::test]
@@ -7406,14 +7558,23 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
         r.api.calls()
     );
     let calls = r.api.calls();
-    let admitted = calls.iter().position(|c| c == "admit_layout:c1:s1").unwrap();
+    let admitted = calls
+        .iter()
+        .position(|c| c == "admit_layout:c1:s1")
+        .unwrap();
     let attached = calls.iter().position(|c| c == "attach").unwrap();
     let detached = calls
         .iter()
         .position(|c| c == "detach_attachment:c1:s1:1")
         .unwrap();
-    let released = calls.iter().position(|c| c == "release_layout:c1:s1").unwrap();
-    assert!(admitted < attached && attached < detached && detached < released, "{calls:?}");
+    let released = calls
+        .iter()
+        .position(|c| c == "release_layout:c1:s1")
+        .unwrap();
+    assert!(
+        admitted < attached && attached < detached && detached < released,
+        "{calls:?}"
+    );
 }
 
 /// A gRPC request from a live Lead token refreshes its sliding expiry.
@@ -7446,13 +7607,12 @@ async fn grpc_lead_token_use_slides_expiry() {
     );
     grpc.list_sessions(request).await.unwrap();
 
-    let row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_for_auth(&pairing_id, super::http::now_ms())
-        .unwrap()
-        .unwrap();
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_for_auth(&pairing_id, super::http::now_ms())
+            .unwrap()
+            .unwrap();
     assert!(row.expires_at.unwrap() > now + 20_000);
 }
 
@@ -7539,10 +7699,9 @@ async fn grpc_authenticated_route_waits_for_store_without_blocking_executor() {
     let r = rig(false);
     let bearer = token(&r, "read");
     let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {bearer}").parse().unwrap(),
-    );
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
     let db = Arc::clone(&r.db);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -7588,10 +7747,9 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             session: "s1".into(),
             ..Default::default()
         });
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {bearer}").parse().unwrap(),
-        );
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
         request
     };
     let mut old = grpc.attach(request()).await.unwrap().into_inner();
@@ -7604,10 +7762,7 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             .calls()
             .iter()
             .any(|c| c == "detach_attachment:c1:s1:1")
-            && r.api
-                .calls()
-                .iter()
-                .any(|c| c == "release_layout:c1:s1")
+            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1")
             && *r.api.active_layout_admissions.lock().unwrap() == 1)
         .await
     );

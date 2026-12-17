@@ -11,7 +11,9 @@
 //! accepted compatibility decision proving the operation has no success path;
 //! THE-103 is that decision for the former browser-driving stub.
 
-use thegn_core::control_wire::FeedFilter;
+use thegn_core::control_wire::{
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
+};
 use thegn_core::worker_api::{
     WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
     WorkerSpawnRequest, WorkerTranscriptRequest,
@@ -20,10 +22,10 @@ use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
 use thegn_svc::control::http::{
-    AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody,
-    DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
-    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody,
-    SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
+    AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody, DetachBody,
+    DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody, IssueRepoQuery,
+    IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody, SessionSearchQuery, SplitBody,
+    StageBody, WaitBody, WorktreeQuery,
 };
 
 fn wire_schema() -> serde_json::Value {
@@ -79,6 +81,11 @@ fn wire_schema() -> serde_json::Value {
         SessionRecord,
         ErrorBody,
         FeedFilter,
+        SessionModel,
+        LayoutDelta,
+        FocusChanged,
+        ApplyLayoutRequest,
+        LayoutApplyReply,
         LayoutSnapshot,
         LayoutUpdate,
     );

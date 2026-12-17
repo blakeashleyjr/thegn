@@ -2528,6 +2528,13 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+    },
+    {
+      "issue": "THE-3687",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "select-sprites-api-generation"
+      ]
     }
   ]
 }

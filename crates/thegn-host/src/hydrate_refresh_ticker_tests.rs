@@ -1090,6 +1090,7 @@ fn container_refresh_bytes_scales_with_listing() {
 fn fly_env() -> thegn_core::config::EnvConfig {
     thegn_core::config::EnvConfig {
         provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "fly".into(),
             ..Default::default()
         },

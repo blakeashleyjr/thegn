@@ -6,6 +6,7 @@ const MISSING_VAR: &str = "THEGN_TEST_JOBS_TOKEN_NEVER_SET";
 
 fn pc(provider: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         provider: provider.into(),
         ..Default::default()
     }
@@ -13,6 +14,7 @@ fn pc(provider: &str) -> EnvProviderConfig {
 
 fn sprites(id: &str, token_var: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         id: id.into(),
         api_key_env: token_var.into(),
         ..pc("sprites")
@@ -21,6 +23,7 @@ fn sprites(id: &str, token_var: &str) -> EnvProviderConfig {
 
 fn vercel(team: &str, project: &str, token_var: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         team_id: team.into(),
         project_id: project.into(),
         api_key_env: token_var.into(),

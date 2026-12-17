@@ -339,6 +339,21 @@ pub fn frame_to_proto(frame: &EventFrame) -> proto::Event {
                 .collect::<Vec<_>>()
                 .join(","),
         }),
+        EventFrame::SessionModel(model) => Kind::SessionModel(proto::SemanticSessionModel {
+            session_id: model.session_id.clone(),
+            revision: model.revision,
+            model_json: serde_json::to_string(&model.model).unwrap_or_default(),
+        }),
+        EventFrame::LayoutDelta(delta) => Kind::LayoutDelta(proto::SemanticLayoutDelta {
+            session_id: delta.session_id.clone(),
+            base_revision: delta.base_revision,
+            revision: delta.revision,
+            operations_json: serde_json::to_string(&delta.operations).unwrap_or_default(),
+        }),
+        EventFrame::FocusChanged(focus) => Kind::FocusChanged(proto::FocusChanged {
+            session_id: focus.session_id.clone(),
+            pane: focus.pane,
+        }),
         EventFrame::PaneSnapshot {
             session,
             seq,
@@ -1825,6 +1840,28 @@ mod tests {
                     })
                     .collect(),
             }),
+            Kind::SessionModel(model) => {
+                EventFrame::SessionModel(thegn_core::control_wire::SessionModel {
+                    session_id: model.session_id.clone(),
+                    revision: model.revision,
+                    model: serde_json::from_str(&model.model_json)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+            }
+            Kind::LayoutDelta(delta) => {
+                EventFrame::LayoutDelta(thegn_core::control_wire::LayoutDelta {
+                    session_id: delta.session_id.clone(),
+                    base_revision: delta.base_revision,
+                    revision: delta.revision,
+                    operations: serde_json::from_str(&delta.operations_json).unwrap_or_default(),
+                })
+            }
+            Kind::FocusChanged(focus) => {
+                EventFrame::FocusChanged(thegn_core::control_wire::FocusChanged {
+                    session_id: focus.session_id.clone(),
+                    pane: focus.pane,
+                })
+            }
             Kind::Snapshot(s) => EventFrame::PaneSnapshot {
                 session: s.session.clone(),
                 seq: s.seq,
@@ -1881,6 +1918,21 @@ mod tests {
                 proto: 1,
                 server: "h thegn 0.1".into(),
                 scopes: vec![Scope::Read, Scope::Git],
+            }),
+            EventFrame::SessionModel(thegn_core::control_wire::SessionModel {
+                session_id: "s".into(),
+                revision: 4,
+                model: serde_json::json!({"groups": []}),
+            }),
+            EventFrame::LayoutDelta(thegn_core::control_wire::LayoutDelta {
+                session_id: "s".into(),
+                base_revision: 4,
+                revision: 5,
+                operations: vec![serde_json::json!({"op":"split"})],
+            }),
+            EventFrame::FocusChanged(thegn_core::control_wire::FocusChanged {
+                session_id: "s".into(),
+                pane: Some(2),
             }),
             EventFrame::PaneSnapshot {
                 session: "s".into(),

@@ -53,6 +53,21 @@
       "path": "/v1/sessions/{s}/layout"
     },
     {
+      "cap": "session.model",
+      "method": "GET",
+      "path": "/v1/sessions/{s}/model"
+    },
+    {
+      "cap": "session.apply_layout",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/layout/apply"
+    },
+    {
+      "cap": "session.subscribe_layout",
+      "method": "WS",
+      "path": "/v1/sessions/{s}/layout/subscribe"
+    },
+    {
       "cap": "sessions.input",
       "method": "POST",
       "path": "/v1/sessions/{s}/input"
@@ -674,6 +689,21 @@
     },
     "WorkerApproveRequest": {
       "$ref": "#/definitions/WorkerApproveRequest"
+    },
+    "SessionModel": {
+      "$ref": "#/definitions/SessionModel"
+    },
+    "LayoutDelta": {
+      "$ref": "#/definitions/LayoutDelta"
+    },
+    "LayoutApplyReply": {
+      "$ref": "#/definitions/LayoutApplyReply"
+    },
+    "FocusChanged": {
+      "$ref": "#/definitions/FocusChanged"
+    },
+    "ApplyLayoutRequest": {
+      "$ref": "#/definitions/ApplyLayoutRequest"
     }
   },
   "definitions": {
@@ -3225,6 +3255,168 @@
         "allow"
       ],
       "description": "`workers.approve` request (operator only)."
+    },
+    "SessionModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": true
+      },
+      "required": [
+        "session_id",
+        "revision",
+        "model"
+      ],
+      "description": "A semantic session snapshot. `model` contains the structural groups, tabs, and pane trees; focus and other presentation state remain client-local."
+    },
+    "LayoutDelta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "base_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "operations": {
+          "type": "array",
+          "items": true
+        }
+      },
+      "required": [
+        "session_id",
+        "base_revision",
+        "revision",
+        "operations"
+      ],
+      "description": "An ordered semantic layout change from one model revision to the next."
+    },
+    "FocusChanged": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "pane": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "description": "A client-local focus notification. It is intentionally separate from structural layout deltas and is never part of the shared model."
+    },
+    "ApplyLayoutRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "expected_epoch": {
+          "type": "string"
+        },
+        "base_revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "operations": {
+          "type": "array",
+          "items": true
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_epoch",
+        "base_revision",
+        "operation_id",
+        "operations"
+      ],
+      "description": "Request to apply ordered semantic layout operations against one revision."
+    },
+    "LayoutApplyReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "ack"
+            },
+            "operation_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "operation_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "delta"
+            },
+            "delta": {
+              "$ref": "#/definitions/LayoutDelta"
+            }
+          },
+          "required": [
+            "outcome",
+            "delta"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "type": "string",
+              "const": "needs_snapshot"
+            },
+            "current_revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "outcome",
+            "current_revision"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "Outcome of a revision-fenced semantic layout batch.\n\n`Ack` confirms an accepted operation without carrying a change, `Delta` carries the structural change, and `NeedsSnapshot` asks the caller to read a fresh `SessionModel` before retrying."
     }
   }
 }

@@ -157,6 +157,8 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProducersStatus
         | Verb::ZonesList
         | Verb::LayoutRead
+        | Verb::SessionModel
+        | Verb::SubscribeLayout
         // THE-2878: the cloud-worker ledger and recorded (untrusted) events.
         | Verb::WorkersList
         | Verb::WorkersStatus
@@ -174,6 +176,7 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProjectRename
         | Verb::ProjectRemove
         | Verb::ProjectAssign
+        | Verb::ApplyLayout
         | Verb::DispatchesSetStatus
         | Verb::DispatchesReport
         | Verb::DispatchesNote
@@ -792,6 +795,9 @@ mod tests {
         (Verb::ZoneAssign, Allow),
         (Verb::LayoutRead, Allow),
         (Verb::LayoutWrite, Refuse),
+        (Verb::SessionModel, Allow),
+        (Verb::ApplyLayout, Refuse),
+        (Verb::SubscribeLayout, Allow),
         (Verb::WorkersSpawn, AllowIf),
         (Verb::WorkersList, Allow),
         (Verb::WorkersStatus, Allow),

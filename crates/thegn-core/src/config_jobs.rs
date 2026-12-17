@@ -178,6 +178,7 @@ mod tests {
     fn env(provider: &str) -> EnvConfig {
         EnvConfig {
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: provider.into(),
                 ..Default::default()
             },

@@ -37,6 +37,9 @@ const T_SESSIONS: u8 = 6;
 const T_EXIT: u8 = 7;
 const T_LAGGED: u8 = 8;
 const T_NOTICE: u8 = 9;
+const T_SESSION_MODEL: u8 = 10;
+const T_LAYOUT_DELTA: u8 = 11;
+const T_FOCUS_CHANGED: u8 = 12;
 
 /// The maximum number of bytes accepted for a session filter, and for a session
 /// id at creation: bounding ids keeps every pane frame header representable in
@@ -106,6 +109,59 @@ pub struct Hello {
     /// than failing the whole greeting and tearing the stream down.
     #[serde(deserialize_with = "deserialize_known_scopes")]
     pub scopes: Vec<Scope>,
+}
+
+/// A semantic session snapshot. `model` contains the structural groups, tabs,
+/// and pane trees; focus and other presentation state remain client-local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionModel {
+    pub session_id: String,
+    pub revision: u64,
+    pub model: serde_json::Value,
+}
+
+/// An ordered semantic layout change from one model revision to the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutDelta {
+    pub session_id: String,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub operations: Vec<serde_json::Value>,
+}
+
+/// Request to apply ordered semantic layout operations against one revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyLayoutRequest {
+    pub session_id: String,
+    pub expected_epoch: String,
+    pub base_revision: u64,
+    pub operation_id: String,
+    pub operations: Vec<serde_json::Value>,
+}
+
+/// Outcome of a revision-fenced semantic layout batch.
+///
+/// `Ack` confirms an accepted operation without carrying a change, `Delta`
+/// carries the structural change, and `NeedsSnapshot` asks the caller to read
+/// a fresh `SessionModel` before retrying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutApplyReply {
+    Ack { operation_id: String },
+    Delta { delta: LayoutDelta },
+    NeedsSnapshot { current_revision: u64 },
+}
+
+/// A client-local focus notification. It is intentionally separate from
+/// structural layout deltas and is never part of the shared model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusChanged {
+    pub session_id: String,
+    pub pane: Option<u32>,
 }
 
 fn deserialize_known_scopes<'de, D>(deserializer: D) -> Result<Vec<Scope>, D::Error>
@@ -187,6 +243,9 @@ struct PairingBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventFrame {
     Hello(Hello),
+    SessionModel(SessionModel),
+    LayoutDelta(LayoutDelta),
+    FocusChanged(FocusChanged),
     /// Full emulator screen for warm-reattach (ANSI repaint bytes from
     /// [`crate::term_snapshot`]). `seq` tags the last output chunk folded in.
     PaneSnapshot {
@@ -510,6 +569,9 @@ impl EventFrame {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Hello(_) => "hello",
+            Self::SessionModel(_) => "session_model",
+            Self::LayoutDelta(_) => "layout_delta",
+            Self::FocusChanged(_) => "focus_changed",
             Self::PaneSnapshot { .. } => "snapshot",
             Self::PaneDelta { .. } => "delta",
             Self::Activity { .. } => "activity",
@@ -529,6 +591,9 @@ impl EventFrame {
             | Self::PaneDelta { session, .. }
             | Self::Lease { session, .. }
             | Self::SessionExit { session, .. } => Some(session),
+            Self::SessionModel(model) => Some(&model.session_id),
+            Self::LayoutDelta(delta) => Some(&delta.session_id),
+            Self::FocusChanged(focus) => Some(&focus.session_id),
             _ => None,
         }
     }
@@ -556,6 +621,18 @@ impl EventFrame {
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
         let (tag, payload): (u8, Vec<u8>) = match self {
             EventFrame::Hello(h) => (T_HELLO, serde_json::to_vec(h).expect("hello json")),
+            EventFrame::SessionModel(model) => (
+                T_SESSION_MODEL,
+                serde_json::to_vec(model).expect("session model json"),
+            ),
+            EventFrame::LayoutDelta(delta) => (
+                T_LAYOUT_DELTA,
+                serde_json::to_vec(delta).expect("layout delta json"),
+            ),
+            EventFrame::FocusChanged(focus) => (
+                T_FOCUS_CHANGED,
+                serde_json::to_vec(focus).expect("focus changed json"),
+            ),
             EventFrame::PaneSnapshot {
                 session,
                 seq,
@@ -709,6 +786,18 @@ impl EventDecoder {
         let frame = match tag {
             T_HELLO => EventFrame::Hello(
                 serde_json::from_slice(&payload).map_err(|_| WireError::BadPayload(T_HELLO))?,
+            ),
+            T_SESSION_MODEL => EventFrame::SessionModel(
+                serde_json::from_slice(&payload)
+                    .map_err(|_| WireError::BadPayload(T_SESSION_MODEL))?,
+            ),
+            T_LAYOUT_DELTA => EventFrame::LayoutDelta(
+                serde_json::from_slice(&payload)
+                    .map_err(|_| WireError::BadPayload(T_LAYOUT_DELTA))?,
+            ),
+            T_FOCUS_CHANGED => EventFrame::FocusChanged(
+                serde_json::from_slice(&payload)
+                    .map_err(|_| WireError::BadPayload(T_FOCUS_CHANGED))?,
             ),
             T_SNAPSHOT => {
                 let (h, bytes) = decode_pane_payload(T_SNAPSHOT, &payload)?;
@@ -879,6 +968,21 @@ mod tests {
             server: "testhost thegn 0.1".into(),
             scopes: vec![Scope::Read, Scope::Git],
         }));
+        roundtrip(EventFrame::SessionModel(SessionModel {
+            session_id: "sess-1".into(),
+            revision: 7,
+            model: serde_json::json!({"groups": [{"tabs": []}]}),
+        }));
+        roundtrip(EventFrame::LayoutDelta(LayoutDelta {
+            session_id: "sess-1".into(),
+            base_revision: 7,
+            revision: 8,
+            operations: vec![serde_json::json!({"op": "split", "pane": 4})],
+        }));
+        roundtrip(EventFrame::FocusChanged(FocusChanged {
+            session_id: "sess-1".into(),
+            pane: Some(4),
+        }));
         roundtrip(EventFrame::PaneSnapshot {
             session: "sess-1".into(),
             seq: 42,
@@ -920,6 +1024,54 @@ mod tests {
             code: None,
         });
         roundtrip(EventFrame::Lagged { missed: 17 });
+    }
+
+    #[test]
+    fn layout_apply_reply_covers_all_public_outcomes() {
+        let replies = [
+            LayoutApplyReply::Ack {
+                operation_id: "op-1".into(),
+            },
+            LayoutApplyReply::Delta {
+                delta: LayoutDelta {
+                    session_id: "sess-1".into(),
+                    base_revision: 7,
+                    revision: 8,
+                    operations: vec![],
+                },
+            },
+            LayoutApplyReply::NeedsSnapshot {
+                current_revision: 8,
+            },
+        ];
+        for reply in replies {
+            let value = serde_json::to_value(&reply).unwrap();
+            let decoded: LayoutApplyReply = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, reply);
+        }
+    }
+
+    #[test]
+    fn oversized_semantic_frames_are_refused_by_fallible_encoder() {
+        let oversized = "x".repeat(MAX_WIRE_PAYLOAD);
+        for frame in [
+            EventFrame::SessionModel(SessionModel {
+                session_id: "sess-1".into(),
+                revision: 1,
+                model: serde_json::Value::String(oversized.clone()),
+            }),
+            EventFrame::LayoutDelta(LayoutDelta {
+                session_id: "sess-1".into(),
+                base_revision: 1,
+                revision: 2,
+                operations: vec![serde_json::Value::String(oversized)],
+            }),
+        ] {
+            assert!(matches!(
+                frame.try_encode(),
+                Err(WireError::PayloadTooLarge(size)) if size > MAX_WIRE_PAYLOAD
+            ));
+        }
     }
 
     #[test]
@@ -1322,6 +1474,9 @@ mod tests {
         assert!(!OBSERVER_KINDS.contains(&"lagged"));
         assert!(!OBSERVER_KINDS.contains(&"snapshot"));
         assert!(!OBSERVER_KINDS.contains(&"delta"));
+        for kind in ["session_model", "layout_delta", "focus_changed"] {
+            assert!(!OBSERVER_KINDS.contains(&kind));
+        }
     }
 
     #[test]
@@ -1371,6 +1526,11 @@ mod tests {
             seq: 1,
             bytes: vec![],
         }));
+        assert!(!filter.matches(&EventFrame::SessionModel(SessionModel {
+            session_id: "s".into(),
+            revision: 1,
+            model: serde_json::json!({}),
+        })));
     }
 
     #[test]

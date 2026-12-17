@@ -34,8 +34,9 @@ use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
 use super::{
-    AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec,
-    LayoutUpdate, OpenSpec, PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
+    ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
+    ForkSpec, LayoutDelta, LayoutUpdate, OpenSpec, PreviewFetchRequest, RecordSpec, SessionModel,
+    SplitDir, WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
@@ -1346,6 +1347,194 @@ pub(super) async fn apply_shared_layout(
         Ok(layout) => axum::Json(layout).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+pub(super) async fn session_model(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::SessionModel, &session).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    match state.api.session_model(&ctx, &session).await {
+        Ok(model) => axum::Json(model).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn apply_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    body: axum::Json<ApplyLayoutRequest>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::ApplyLayout, &session).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if body.session_id != session {
+        return ControlError::InvalidArgument(
+            "layout session_id must match the session path".into(),
+        )
+        .into_response();
+    }
+    match state.api.apply_layout(&ctx, body.0).await {
+        Ok(delta) => axum::Json(delta).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn subscribe_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::SubscribeLayout, &session).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    // Register before fetching the snapshot so the stream cannot miss a change
+    // between bootstrap and subscription. The pump drops queued revisions
+    // already represented by the snapshot.
+    let rx = state.api.subscribe();
+    let model = match state.api.session_model(&ctx, &session).await {
+        Ok(model) => model,
+        Err(error) => return error.into_response(),
+    };
+    if !layout_model_matches_session(&model, &session) {
+        return ControlError::InvalidArgument(
+            "session model identity does not match the session path".into(),
+        )
+        .into_response();
+    }
+    ws.on_upgrade(move |socket| pump_layout(socket, state, ctx, session, model, rx))
+}
+
+async fn pump_layout(
+    mut socket: WebSocket,
+    state: ControlState,
+    ctx: AuthCtx,
+    session: String,
+    model: SessionModel,
+    mut rx: tokio::sync::broadcast::Receiver<Arc<EventFrame>>,
+) {
+    let Some(_connection) = state.event_streams.try_admit() else {
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: axum::extract::ws::close_code::POLICY,
+                reason: "event stream connection limit reached".into(),
+            })))
+            .await;
+        return;
+    };
+    let greeting = hello_frame(&state, &ctx);
+    let Some(hello) = wire_message(&greeting) else {
+        return;
+    };
+    if !send_stream_frame(&mut socket, hello).await {
+        return;
+    }
+    let snapshot = EventFrame::SessionModel(model.clone());
+    let snapshot = match snapshot.try_encode() {
+        Ok(bytes) => Message::Binary(bytes.into()),
+        Err(error) => {
+            tracing::warn!(target: "thegn::control::events", %error, "semantic model exceeds wire cap");
+            close_layout_stream(&mut socket, "snapshot exceeds wire cap").await;
+            return;
+        }
+    };
+    if !send_stream_frame(&mut socket, snapshot).await {
+        return;
+    }
+    let mut current_revision = model.revision;
+    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
+    expiry_check.tick().await;
+    loop {
+        tokio::select! {
+            _ = expiry_check.tick() => {
+                if !pairing_is_live(&state, &ctx).await {
+                    close_revoked_socket(&mut socket).await;
+                    return;
+                }
+            }
+            incoming = socket.next() => match incoming {
+                Some(Ok(Message::Close(_))) => { let _ = socket.close().await; return; }
+                None | Some(Err(_)) => return,
+                Some(Ok(Message::Ping(payload))) => {
+                    if !send_stream_frame(&mut socket, Message::Pong(payload)).await { return; }
+                }
+                Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {}
+            },
+            received = rx.recv() => match received {
+                Ok(frame) => {
+                    if let Some(delta) = matching_layout_delta(&frame, &session, current_revision) {
+                        if delta.base_revision != current_revision {
+                            close_layout_stream(
+                                &mut socket,
+                                "layout revision gap; fetch a fresh snapshot",
+                            )
+                            .await;
+                            return;
+                        }
+                        let revision = delta.revision;
+                        let message = match frame.try_encode() {
+                            Ok(bytes) => Message::Binary(bytes.into()),
+                            Err(error) => {
+                                tracing::warn!(target: "thegn::control::events", %error, "layout delta exceeds wire cap");
+                                close_layout_stream(
+                                    &mut socket,
+                                    "layout delta exceeds wire cap; fetch a fresh snapshot",
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        if !send_stream_frame(&mut socket, message).await {
+                            return;
+                        }
+                        current_revision = revision;
+                    }
+                    // FocusChanged is client-local. The global event bus has no
+                    // origin-client routing key, so forwarding it would disclose
+                    // one subscriber's focus to every other subscriber.
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+}
+
+pub(super) fn layout_model_matches_session(model: &SessionModel, session: &str) -> bool {
+    model.session_id == session
+}
+
+pub(super) fn matching_layout_delta<'a>(
+    frame: &'a EventFrame,
+    session: &str,
+    current_revision: u64,
+) -> Option<&'a LayoutDelta> {
+    match frame {
+        EventFrame::LayoutDelta(delta)
+            if delta.session_id == session && delta.revision > current_revision =>
+        {
+            Some(delta)
+        }
+        // Focus is client-local and is not routed over the shared event bus.
+        _ => None,
+    }
+}
+
+async fn close_layout_stream(socket: &mut WebSocket, reason: &'static str) {
+    let _ = socket
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::POLICY,
+            reason: reason.into(),
+        })))
+        .await;
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

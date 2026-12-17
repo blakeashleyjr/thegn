@@ -1254,6 +1254,7 @@ mod tests {
             let envc = EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: kind.as_str().into(),
                     ..Default::default()
                 },
