@@ -311,6 +311,28 @@ While an agent runs, thegn SHALL renew its durable lease before expiry. If
 database contention prevents renewal before expiry, the dispatcher SHALL stop
 the agent, and a delayed renewal SHALL NOT revive the expired lease.
 
+When the shared headless runner is unsupported, PR conflict and failed-CI
+dispatches and automatic or human-triggered CI autofix SHALL report the typed
+`unsupported_headless_platform` hold. PR queue rows SHALL expose the code in
+JSON, CLI text and the sidebar; CI autofix action results and notifications
+SHALL expose the same code. These holds SHALL preserve the blocker status and
+consume no CI rerun reservation, candidate claim or agent attempt.
+
+#### Scenario: Unsupported PR dispatch is held before queue accounting
+
+- **WHEN** a PR conflict or failed-CI dispatch needs a headless agent on an
+  unsupported platform
+- **THEN** the row reports `unsupported_headless_platform` with its matching
+  blocker status, without reserving a CI rerun, claiming the PR, or spending an
+  agent attempt
+
+#### Scenario: Unsupported CI autofix reports its capability hold
+
+- **WHEN** automatic or human-triggered CI autofix reaches the headless handoff
+  on an unsupported platform
+- **THEN** it reports `unsupported_headless_platform` and leaves the candidate
+  unclaimed with no agent attempt spent
+
 #### Scenario: The agent fixes a red build and the pull request goes green
 
 - **WHEN** a queued pull request is blocked on CI, an agent is configured, and the

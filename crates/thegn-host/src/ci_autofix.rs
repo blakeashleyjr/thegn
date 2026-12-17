@@ -81,7 +81,34 @@ pub(crate) fn authorize(
     // through a remote control path, so known-context cached logs fail closed until refreshed.
     let current = crate::ci_refresh::reader_cache_context(&loc, &full.repo_ci(&root));
     authorize_entry(full, db, &entry, current.as_deref(), None);
+    if let Some(status) = unsupported_action_result(db, candidate) {
+        return Err(status);
+    }
     Ok(())
+}
+
+fn unsupported_action_result(
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+) -> Option<String> {
+    let source_ref = candidate_ref_id(candidate);
+    if let Ok(notifications) = db.get_all_notifications(usize::MAX)
+        && let Some(notification) = notifications.iter().find(|notification| {
+            notification.kind.as_str() == "pr_queue_needs_human"
+                && notification.source_ref == source_ref
+                && notification.worktree_path == candidate.worktree
+        })
+        && let Some(code) = thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(
+            &notification.message,
+        )
+    {
+        return Some(format!(
+            "CI autofix held [{}]: {}",
+            code.as_str(),
+            notification.message.lines().next().unwrap_or("unsupported headless platform")
+        ));
+    }
+    None
 }
 
 /// Report that a human-authorized candidate could not be handed off because
@@ -648,7 +675,15 @@ fn consider_candidate_with_forge(
     }
 
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        notify(format!("CI autofix for PR #{} held: {reason}", item.number));
+        let code = crate::agent_run::headless_capability()
+            .task_kinds
+            .into_iter()
+            .find(|capability| {
+                capability.kind == thegn_core::agent_task::TaskKind::PrCiFailure
+            })
+            .and_then(|capability| capability.reason_code);
+        let detail = code.map_or(reason.clone(), |code| code.hold_detail(&reason));
+        notify(format!("CI autofix for PR #{} held: {detail}", item.number));
         return;
     }
 
@@ -3066,9 +3101,37 @@ mod tests {
                 db.get_unread_notifications()
                     .unwrap()
                     .iter()
-                    .any(|notification| notification.message.contains("THE-235"))
+                    .any(|notification| {
+                        notification.message.contains("THE-235")
+                            && notification.message.contains(
+                                "[thegn-headless-hold:v1:unsupported_headless_platform]",
+                            )
+                    })
             );
         }
+    }
+
+    #[test]
+    fn human_ci_autofix_action_projection_reports_typed_unsupported_platform_hold() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        let candidate = handoff.entry.candidate();
+        let unsupported = crate::agent_run::force_headless_unsupported();
+        consider_candidate_with_forge(
+            &handoff.config,
+            &handoff.db,
+            &handoff.entry,
+            true,
+            Some(&handoff.forge),
+        );
+        let action = unsupported_action_result(&handoff.db, &candidate).unwrap();
+        drop(unsupported);
+
+        assert!(action.contains("unsupported_headless_platform"));
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
     }
 
     fn handoff_with_prompt_capture(

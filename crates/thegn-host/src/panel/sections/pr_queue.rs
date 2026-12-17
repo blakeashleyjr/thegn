@@ -62,10 +62,14 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         // refreshed but *was* refused still owes them the reason, so fall back
         // to the durable typed refusal rather than showing an empty row.
         let detail = r
-            .detail
-            .as_deref()
-            .filter(|s| !s.is_empty())
+            .headless_hold_reason()
             .map(str::to_owned)
+            .or_else(|| {
+                r.detail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| r.admission_refusal.as_ref().map(ToString::to_string));
         if let Some(detail) = detail.as_deref() {
             let head = detail.lines().next().unwrap_or(detail);
@@ -77,6 +81,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 "blocked_review" | "agent_running" => seg(hue(Hue::Amber), display_cell(head)),
                 _ => seg(g(), display_cell(head)),
             });
+        }
+        if let Some(code) = r.headless_hold_code() {
+            left.push(seg(hue(Hue::Amber), format!("  [{}]", code.as_str())));
         }
         out.push(
             PanelRow::plain(Line::split(left, vec![seg(g2(), display_cell(&r.status))]))

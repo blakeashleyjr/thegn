@@ -758,17 +758,31 @@ pub(crate) fn drive_queue(
 
             QueueAction::DispatchAgent(kind) => {
                 if let Some(reason) = crate::agent_run::headless_unsupported() {
+                    let code = crate::agent_run::headless_capability()
+                        .task_kinds
+                        .into_iter()
+                        .find(|capability| capability.kind == kind)
+                        .and_then(|capability| capability.reason_code);
+                    let detail = code.map_or(reason.clone(), |code| code.hold_detail(&reason));
+                    let status = PrqStatus::for_blocker(&blocker);
                     if let Err(error) = db.update_pr_status(
                         &item.key,
-                        PrqStatus::BlockedCi.as_str(),
+                        status.as_str(),
                         Some(blocker.as_str()),
-                        Some(&reason),
+                        Some(&detail),
                         Some(&head),
                     ) {
                         tracing::debug!(%error, "could not persist unsupported-platform PR hold");
                     }
+                    if let Some(code) = code {
+                        out.warnings.push(format!(
+                            "PR #{} held [{}]: {reason}",
+                            item.number,
+                            code.as_str()
+                        ));
+                    }
                     out.blocked.push(item.number);
-                    step(PrqStatus::BlockedCi.as_str(), &reason, &mut progress);
+                    step(status.as_str(), &detail, &mut progress);
                     continue;
                 }
                 let authorship = match crate::pr_authorship::acquire(
@@ -3833,13 +3847,69 @@ mod tests {
         drop(unsupported);
 
         assert_eq!(out.blocked, vec![7]);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|warning| warning.contains("unsupported_headless_platform"))
+        );
         assert!(!forge.calls().iter().any(|call| call.starts_with("rerun")));
         let row = db.list_pr_queue().unwrap().remove(0);
         assert_eq!(row.ci_rerun_head, None);
         assert_eq!(row.agent_attempts, 0);
         assert_eq!(row.status, "blocked_ci");
         assert!(!sentinel.exists());
-        assert!(row.detail.unwrap().contains("THE-235"));
+        assert_eq!(
+            row.headless_hold_code(),
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        );
+        assert!(row.headless_hold_reason().unwrap().contains("THE-235"));
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["headless_hold_code"],
+            "unsupported_headless_platform"
+        );
+    }
+
+    #[test]
+    fn unsupported_platform_holds_pr_conflict_with_typed_code_without_spending_attempt() {
+        let (dir, db) = temp_db("prq-unsupported-conflict");
+        let sentinel = dir.path().join("agent-was-run");
+        let mut config = cfg();
+        config.watch = vec![PrWatchKind::Conflict];
+        config.own_prs_only = false;
+        config.agent_command = format!("touch {}", sentinel.display());
+        let (checkout, row) =
+            enqueue_pr_with_checkout(&dir, &db, 8, "feat", "https://github.com/me/repo/pull/8");
+        let mut pr = failing_ci_pr("abc");
+        pr.mergeable = "CONFLICTING".into();
+        pr.merge_state_status = "DIRTY".into();
+        let forge = FakeForge::new(Some(pr));
+        let unsupported = crate::agent_run::force_headless_unsupported();
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            &checkout,
+            &db,
+            vec![row],
+            |_| {},
+        );
+        drop(unsupported);
+
+        assert_eq!(out.blocked, vec![8]);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|warning| warning.contains("unsupported_headless_platform"))
+        );
+        let row = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.status, "blocked_conflict");
+        assert_eq!(row.agent_attempts, 0);
+        assert_eq!(row.ci_rerun_head, None);
+        assert_eq!(
+            row.headless_hold_code(),
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        );
+        assert!(!sentinel.exists());
     }
 
     #[test]
