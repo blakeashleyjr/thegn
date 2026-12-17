@@ -513,7 +513,7 @@ fi
 case "$1 $2" in
 "session open") : >"$MUSE_SOCKET.started" ;;
 "session wait")
-  case "$*" in *WAIT_FOR_SIGNAL*) /bin/sleep 30 ;; esac
+  case "$*" in *WAIT_FOR_SIGNAL*) : >"$MUSE_SOCKET.waiting"; /bin/sleep 30 ;; esac
   ;;
 "session snap") printf 'stub frame\\n' ;;
 "session trace")
@@ -679,7 +679,9 @@ def stubbed_capture(failures: list[str]) -> None:
         )
         marker = None
         for _ in range(200):
-            marker = next(base.glob("*/muse.sock.started"), None)
+            # Signal only once the driver is inside the long wait step: the session-open marker alone races
+            # the driver issuing `session wait`, and a SIGTERM before it drops that call from the order.
+            marker = next(base.glob("*/muse.sock.waiting"), None)
             if marker is not None or signal_result.poll() is not None:
                 break
             time.sleep(0.025)
