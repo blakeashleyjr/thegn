@@ -726,6 +726,8 @@ fn hook(cfg: &Config, agent: &str, event: &str, payload: &[String]) {
         body: String::new(),
         urgency: urgency.map(str::to_string),
         source: Some(hook_source(agent, &worktree)),
+        kind: None,
+        worktree: Some(worktree.clone()),
         automation_origin: None,
     };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()

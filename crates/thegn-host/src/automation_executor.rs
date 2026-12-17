@@ -129,6 +129,8 @@ pub async fn execute(
                     body,
                     urgency,
                     source: Some(format!("automation:{}", action.rule_id)),
+                    kind: None,
+                    worktree: None,
                     automation_origin: Some(wire_origin),
                 })
                 .await?;

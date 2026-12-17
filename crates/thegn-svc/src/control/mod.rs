@@ -825,6 +825,14 @@ pub struct PushedNote {
     /// Opaque source reference stored on the row; defaults to `"api"`.
     #[serde(default)]
     pub source: Option<String>,
+    /// Explicit notification kind. When absent, the daemon keeps the legacy
+    /// urgency mapping for existing API clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Worktree authorized for this notification. The daemon derives it from
+    /// `source` for legacy agent-hook notes when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// Automation ancestry for loop prevention; absent for human/API pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_origin: Option<AutomationOrigin>,

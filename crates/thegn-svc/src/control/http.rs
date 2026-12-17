@@ -2935,7 +2935,12 @@ pub(super) async fn notify_push(
     body: axum::Json<super::PushedNote>,
 ) -> Response {
     let source = body.0.source.as_deref().unwrap_or_default();
-    let worktree = super::agent_hook_worktree(source).unwrap_or_default();
+    let worktree = body
+        .0
+        .worktree
+        .as_deref()
+        .or_else(|| super::agent_hook_worktree(source))
+        .unwrap_or_default();
     if let Err(r) = authed_target(&state, &headers, Verb::NotifyPush, worktree).await {
         return r;
     }
