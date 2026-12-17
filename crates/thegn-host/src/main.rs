@@ -1277,6 +1277,26 @@ fn user_error_message(error: &anyhow::Error) -> String {
     if crate::cmd::session::is_public_request_error(error) {
         return error.to_string();
     }
+    if let Some(request) = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+    {
+        if let Some(message) = crate::cmd::session::configured_tool_refusal(request) {
+            return message;
+        }
+        if request.code() == Some(thegn_svc::control::ControlErrorCode::Internal) {
+            let request_id = request
+                .request_id()
+                .filter(|id| crate::cmd::session::valid_control_request_id(id));
+            return match request_id {
+                Some(id) => format!(
+                    "The daemon could not complete the request. Check daemon health with thegn doctor and retry. [request id: {id}]"
+                ),
+                None => {
+                    "The daemon could not complete the request. Check daemon health with thegn doctor and retry.".to_string()
+                }
+            };
+        }
+    }
     if error
         .chain()
         .any(|cause| cause.is::<crate::merge_ops::InvalidTargetLocation>())
@@ -1804,6 +1824,48 @@ mod user_error_tests {
             user_error_message(&error),
             "session open requires --worktree"
         );
+    }
+
+    #[test]
+    fn configured_tool_control_refusal_is_rendered_safely() {
+        let error = thegn_svc::control::client::ControlRequestError::with_code(
+            400,
+            "invalid argument: `lazygit` is configured as a tool; `--agent` accepts configured agents or provider ids",
+            Some(thegn_svc::control::ControlErrorCode::BadRequest),
+        );
+        assert_eq!(
+            user_error_message(&anyhow::Error::new(error)),
+            "`lazygit` is configured as a tool; `--agent` accepts configured agents or provider ids"
+        );
+        let untrusted = thegn_svc::control::client::ControlRequestError::with_code(
+            400,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::BadRequest),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(untrusted));
+        assert!(!rendered.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn internal_control_error_shows_only_a_validated_request_id() {
+        let error = thegn_svc::control::client::ControlRequestError::with_code_and_request_id(
+            500,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::Internal),
+            Some("19b2-1".into()),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(error));
+        assert!(rendered.contains("[request id: 19b2-1]"));
+        assert!(!rendered.contains("SENTINEL"));
+        let malformed = thegn_svc::control::client::ControlRequestError::with_code_and_request_id(
+            500,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::Internal),
+            Some("bad\nid".into()),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(malformed));
+        assert!(!rendered.contains("bad"));
+        assert!(!rendered.contains("SENTINEL"));
     }
 
     #[test]

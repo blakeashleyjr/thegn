@@ -6345,7 +6345,7 @@ mod tests {
     #[test]
     fn configured_tool_name_is_a_typed_agent_launch_refusal() {
         let error = map_launch_resolution_error(anyhow::Error::new(
-            super::agent_open::AgentNameError::ConfiguredTool("lazygit".into()),
+            crate::daemon::agent_open::AgentNameError::ConfiguredTool("lazygit".into()),
         ));
         assert_eq!(error.code(), thegn_svc::control::ControlErrorCode::BadRequest);
         assert!(matches!(error, ControlError::InvalidArgument(_)));

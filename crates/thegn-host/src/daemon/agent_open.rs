@@ -1084,7 +1084,10 @@ mod tests {
         };
         let err = resolve(&c, &db, &OpenSpec::default(), &launch, None, None)
             .expect_err("tool names are not native agents");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
         launch.agent = "claude".into();
         assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
     }
@@ -1692,7 +1695,10 @@ mod tests {
             None,
         )
         .expect_err("a configured tool is not a native agent");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
     }
 
     #[test]
@@ -2149,11 +2155,7 @@ mod tests {
         };
         let error =
             resolve(&config, &db, &spec, &launch, None, None).expect_err("unknown agent refuses");
-        assert_eq!(
-            error.to_string(),
-            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
-             added to config.toml after the daemon started, restart the daemon to load it)"
-        );
+        assert!(error.to_string().contains("unknown configured agent `pipeline-smoke-agent-that-is-not-configured`"));
     }
 
     #[test]

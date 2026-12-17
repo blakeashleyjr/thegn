@@ -60,6 +60,7 @@ struct FakeApi {
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     fail_send_input: std::sync::atomic::AtomicBool,
+    fail_send_input_internal: std::sync::atomic::AtomicBool,
     hold_send_input: std::sync::atomic::AtomicBool,
     send_input_started: tokio::sync::Notify,
     release_send_input: tokio::sync::Notify,
@@ -650,6 +651,13 @@ impl ControlApi for FakeApi {
                 self.release_send_input.notified().await;
             }
             if self
+                .fail_send_input_internal
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(super::ControlError::Internal(anyhow::anyhow!(
+                    "internal input write failed"
+                )))
+            } else if self
                 .fail_send_input
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -6307,6 +6315,30 @@ async fn completed_api_error_is_replayed_without_redispatch() {
 }
 
 #[tokio::test]
+async fn completed_internal_input_error_is_correlated_and_replayed() {
+    let r = rig(false);
+    r.api
+        .fail_send_input_internal
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    let first = post_input_keyed(&r, &bearer, Some(&key), body.clone()).await;
+    let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
+    assert_eq!(first.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(first.1, replay.1);
+    let request_id = first.1["request_id"].as_str().expect("request id");
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("internal input write failed"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("internal input write failed"));
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
 async fn cancelled_input_reservation_is_retryable() {
     let r = rig(false);
     r.api
@@ -7502,6 +7534,15 @@ async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
     let response = router(r.state.clone()).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let request_id = body_json["request_id"].as_str().expect("request id");
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("control store mutex was poisoned during authentication"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("control store mutex was poisoned during authentication"));
     assert!(
         String::from_utf8_lossy(&body).contains("control store is unavailable"),
         "poison response was not the safe internal error: {body:?}"
@@ -7527,6 +7568,19 @@ async fn grpc_auth_returns_internal_error_when_store_mutex_is_poisoned() {
     let grpc = grpc_rig(&r);
     let error = grpc.list_sessions(request).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
+    let request_id = error
+        .message()
+        .split("[request id: ")
+        .nth(1)
+        .expect("correlated gRPC error")
+        .trim_end_matches(']');
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("control store mutex was poisoned during authentication"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("control store mutex was poisoned during authentication"));
 }
 
 /// A held store mutex does not block a current-thread gRPC executor.

@@ -11,6 +11,7 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
 use axum::extract::ConnectInfo;
 use futures_util::Stream;
 use tonic::{Request, Response, Status};
@@ -137,8 +138,8 @@ fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
         )
 }
 
-fn response_encoding_error() -> Status {
-    let error = anyhow::anyhow!("could not encode the control response");
+fn response_encoding_error(error: serde_json::Error) -> Status {
+    let error = anyhow::Error::new(error).context("could not encode the control response");
     let request_id = super::http::log_internal_error(&error);
     Status::internal(format!(
         "could not encode the response; retry the request [request id: {request_id}]"
@@ -216,8 +217,17 @@ impl GrpcControl {
                     grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                     return Err(Status::unauthenticated("invalid or revoked token"));
                 }
-                Ok(Err(())) | Err(_) => {
-                    let error = anyhow::anyhow!("control store authentication lookup failed");
+                Ok(Err(())) => {
+                    let error = anyhow::anyhow!(
+                        "control store mutex was poisoned during authentication"
+                    );
+                    let request_id = super::http::log_internal_error(&error);
+                    return Err(Status::internal(format!(
+                        "control store is unavailable [request id: {request_id}]"
+                    )));
+                }
+                Err(join) => {
+                    let error = anyhow::Error::new(join).context("authentication task failed");
                     let request_id = super::http::log_internal_error(&error);
                     return Err(Status::internal(format!(
                         "control store is unavailable [request id: {request_id}]"
@@ -952,7 +962,7 @@ impl Control for GrpcControl {
             .merge_list(&r.worktree)
             .await
             .map_err(Status::from)?;
-        let rows_json = serde_json::to_string(&rows).map_err(|_| response_encoding_error())?;
+        let rows_json = serde_json::to_string(&rows).map_err(response_encoding_error)?;
         Ok(Response::new(proto::MergeListReply { rows_json }))
     }
 
@@ -998,7 +1008,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let events_json =
-            serde_json::to_string(&reply.events).map_err(|_| response_encoding_error())?;
+            serde_json::to_string(&reply.events).map_err(response_encoding_error)?;
         Ok(Response::new(proto::CalendarEventsReply {
             events_json,
             skipped_rows: reply.skipped_rows,
@@ -1012,7 +1022,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::CalendarClocksReply>, Status> {
         self.authed(&req, Verb::CalendarClocks).await?;
         let clocks = self.api.calendar_clocks().await.map_err(Status::from)?;
-        let clocks_json = serde_json::to_string(&clocks).map_err(|_| response_encoding_error())?;
+        let clocks_json = serde_json::to_string(&clocks).map_err(response_encoding_error)?;
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
     }
 
@@ -1147,7 +1157,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::McpProxyStatusReply>, Status> {
         self.authed(&req, Verb::McpProxyStatus).await?;
         let status = self.api.mcp_proxy_status().await.map_err(Status::from)?;
-        let status_json = serde_json::to_string(&status).map_err(|_| response_encoding_error())?;
+        let status_json = serde_json::to_string(&status).map_err(response_encoding_error)?;
         Ok(Response::new(proto::McpProxyStatusReply { status_json }))
     }
 
@@ -1157,7 +1167,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::McpProxyReloadReply>, Status> {
         self.authed(&req, Verb::McpProxyReload).await?;
         let report = self.api.mcp_proxy_reload().await.map_err(Status::from)?;
-        let report_json = serde_json::to_string(&report).map_err(|_| response_encoding_error())?;
+        let report_json = serde_json::to_string(&report).map_err(response_encoding_error)?;
         Ok(Response::new(proto::McpProxyReloadReply { report_json }))
     }
 
@@ -1193,7 +1203,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let listing_json =
-            serde_json::to_string(&listing).map_err(|_| response_encoding_error())?;
+            serde_json::to_string(&listing).map_err(response_encoding_error)?;
         Ok(Response::new(proto::IssuesListReply { listing_json }))
     }
 
@@ -1214,7 +1224,7 @@ impl Control for GrpcControl {
             )
             .await
             .map_err(Status::from)?;
-        let detail_json = serde_json::to_string(&detail).map_err(|_| response_encoding_error())?;
+        let detail_json = serde_json::to_string(&detail).map_err(response_encoding_error)?;
         Ok(Response::new(proto::IssuesGetReply { detail_json }))
     }
 
@@ -1241,7 +1251,7 @@ impl Control for GrpcControl {
             )
             .await
             .map_err(Status::from)?;
-        let issue_json = serde_json::to_string(&issue).map_err(|_| response_encoding_error())?;
+        let issue_json = serde_json::to_string(&issue).map_err(response_encoding_error)?;
         Ok(Response::new(proto::IssuesUpdateReply { issue_json }))
     }
 
@@ -1291,7 +1301,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let dispatches_json =
-            serde_json::to_string(&page.dispatches).map_err(|_| response_encoding_error())?;
+            serde_json::to_string(&page.dispatches).map_err(response_encoding_error)?;
         Ok(Response::new(proto::DispatchesListReply {
             dispatches_json,
             truncated: page.truncated,
@@ -1319,7 +1329,7 @@ impl Control for GrpcControl {
             })
             .await
             .map_err(Status::from)?;
-        let dispatch_json = serde_json::to_string(&row).map_err(|_| response_encoding_error())?;
+        let dispatch_json = serde_json::to_string(&row).map_err(response_encoding_error)?;
         Ok(Response::new(proto::DispatchesPutReply { dispatch_json }))
     }
 
@@ -1380,7 +1390,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::AutomationsListReply>, Status> {
         self.authed(&req, Verb::AutomationsList).await?;
         let rules = self.api.automations_list().await.map_err(Status::from)?;
-        let rules_json = serde_json::to_string(&rules).map_err(|_| response_encoding_error())?;
+        let rules_json = serde_json::to_string(&rules).map_err(response_encoding_error)?;
         Ok(Response::new(proto::AutomationsListReply { rules_json }))
     }
 
@@ -1741,12 +1751,26 @@ mod tests {
 
     #[test]
     fn grpc_response_encoding_status_is_safe() {
-        let status = response_encoding_error();
+        let cause = serde_json::to_string(&f64::NAN).unwrap_err();
+        let status = response_encoding_error(cause);
         assert_eq!(status.code(), tonic::Code::Internal);
-        assert_eq!(
-            status.message(),
-            "could not encode the response; retry the request"
+        assert!(status
+            .message()
+            .starts_with("could not encode the response; retry the request"));
+        let request_id = status
+            .message()
+            .split("[request id: ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']');
+        assert!(super::super::http::valid_internal_request_id(request_id));
+        let logged = super::super::http::internal_error_log_line(
+            request_id,
+            &anyhow::Error::new(serde_json::to_string(&f64::NAN).unwrap_err())
+                .context("could not encode the control response"),
         );
+        assert!(logged.contains(&format!("request_id={request_id}")));
+        assert!(logged.contains("could not encode the control response"));
     }
 
     #[test]

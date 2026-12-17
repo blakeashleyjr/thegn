@@ -230,7 +230,8 @@ impl ControlRequestError {
         Self::with_code_and_request_id(status, message, code, None)
     }
 
-    fn with_code_and_request_id(
+    /// Construct an HTTP error with its machine-readable code and correlation ID.
+    pub fn with_code_and_request_id(
         status: u16,
         message: impl Into<String>,
         code: Option<ControlErrorCode>,
@@ -253,6 +254,12 @@ impl ControlRequestError {
     /// unrecognized future code) and remains readable via status/message.
     pub fn code(&self) -> Option<ControlErrorCode> {
         self.code
+    }
+
+    /// The server's message. Callers should use this only for explicitly
+    /// recognized protocol responses; arbitrary remote text is untrusted.
+    pub fn message(&self) -> &str {
+        &self.message
     }
 
     /// The daemon's correlation id for an internal error, when supplied.

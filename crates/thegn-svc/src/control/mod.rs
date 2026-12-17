@@ -419,7 +419,7 @@ pub fn split_spec(spec: OpenSpec, target: SessionInfo) -> OpenSpec {
 /// goes through, none of which a raw `argv` can reach.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentLaunch {
-    /// An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a
+    /// An `[[agents]]` name, or — when no entry is named that — a
     /// provider id from thegn's provider registry (`claude`, `codex`), so a
     /// supervisor need not know the operator's entry names. Anything else is
     /// an error rather than a guess.
@@ -1271,7 +1271,8 @@ impl ControlError {
 }
 
 /// The additive HTTP error envelope. `error` retains the existing human
-/// message; `code` is stable for machine-readable branching.
+/// message; `code` is stable for machine-readable branching. Internal errors
+/// include an optional request ID for daemon log correlation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ErrorBody {
     pub error: String,

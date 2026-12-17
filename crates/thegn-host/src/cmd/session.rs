@@ -87,7 +87,7 @@ pub enum SessionAction {
     /// composition (same sandbox/credentials/cap as a TUI launch). Prints the
     /// new session id (THE-57).
     Open {
-        /// An `[[agents]]`/`[[tools]]` name, or a provider id (`claude`,
+        /// An `[[agents]]` name, or a provider id (`claude`,
         /// `codex`) when no entry is named that. Required without `--stage`
         /// or `--resume-work`; with `--stage` it defaults to the stage's
         /// configured `agent` — an explicit `--agent` still wins, so a Lead
@@ -2735,6 +2735,39 @@ pub(crate) fn missing_open_worktree_error() -> anyhow::Error {
 
 pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SessionRequestError>().is_some()
+}
+
+pub(crate) fn valid_control_request_id(id: &str) -> bool {
+    let Some((timestamp, sequence)) = id.split_once('-') else {
+        return false;
+    };
+    !timestamp.is_empty()
+        && !sequence.is_empty()
+        && id.len() <= 64
+        && timestamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && sequence.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn configured_tool_refusal(
+    error: &thegn_svc::control::client::ControlRequestError,
+) -> Option<String> {
+    if error.code() != Some(thegn_svc::control::ControlErrorCode::BadRequest) {
+        return None;
+    }
+    let prefix = "invalid argument: `";
+    let suffix = "` is configured as a tool; `--agent` accepts configured agents or provider ids";
+    let name = error.message().strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+    ))
 }
 
 pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
