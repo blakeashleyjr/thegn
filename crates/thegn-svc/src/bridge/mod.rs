@@ -702,6 +702,13 @@ fn env_timeout(var: &str, default_secs: u64) -> Duration {
 }
 
 impl BridgeClient {
+    /// Whether this peer can prove cleanup for descendants that escape the
+    /// command's initial process group. Current peers only supervise that
+    /// group, so panel reads must remain unavailable.
+    pub fn supports_verified_panel_process_tree_cleanup(&self) -> bool {
+        false
+    }
+
     /// Build a client over an already-connected duplex stream (the transport's
     /// reader and writer halves). For a subprocess transport these are the
     /// child's stdout and stdin; for tests, two ends of a socket/pipe.
@@ -961,7 +968,35 @@ impl BridgeClient {
         cancel: &BridgeCancelHandle,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<CancellableExecOutcome> {
-        let timeout = self.read_timeout.min(MAX_CANCELLABLE_READ_TIMEOUT);
+        self.exec_read_cancellable_while_with_limits(
+            argv,
+            cwd,
+            env,
+            cancel,
+            self.read_timeout,
+            MAX_CAPTURE_BYTES,
+            is_cancelled,
+        )
+    }
+
+    /// Run an acknowledged read under caller limits, capped by bridge limits.
+    pub fn exec_read_cancellable_while_with_limits(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        cancel: &BridgeCancelHandle,
+        caller_timeout: Duration,
+        stdout_cap: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<CancellableExecOutcome> {
+        let timeout = caller_timeout
+            .min(self.read_timeout)
+            .min(MAX_CANCELLABLE_READ_TIMEOUT);
+        if timeout.is_zero() {
+            return Ok(CancellableExecOutcome::TimedOut);
+        }
+        let stdout_cap = stdout_cap.min(MAX_CAPTURE_BYTES);
         let params = serde_json::to_value(CancellableExecParams {
             argv: argv.iter().map(|value| (*value).to_owned()).collect(),
             cwd: cwd.map(str::to_owned),
@@ -1016,8 +1051,18 @@ impl BridgeClient {
             }
             match rx.recv_timeout(left.min(Duration::from_millis(20))) {
                 Ok(Ok(value)) => {
-                    return serde_json::from_value::<CancellableExecOutcome>(value)
-                        .context("decode cancellable bridge read result");
+                    let outcome = serde_json::from_value::<CancellableExecOutcome>(value)
+                        .context("decode cancellable bridge read result")?;
+                    return match outcome {
+                        CancellableExecOutcome::Completed(result) => {
+                            if result.stdout_bytes()?.len() > stdout_cap {
+                                Ok(CancellableExecOutcome::Truncated)
+                            } else {
+                                Ok(CancellableExecOutcome::Completed(result))
+                            }
+                        }
+                        other => Ok(other),
+                    };
                 }
                 Ok(Err(error)) if error.contains("unknown method") => {
                     return Ok(CancellableExecOutcome::Unavailable);
@@ -3913,6 +3958,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cancellable_bridge_read_applies_caller_deadline_and_capture_limit_after_cleanup() {
+        let client = connect();
+        let limited = client
+            .exec_read_cancellable_while_with_limits(
+                &["sh", "-c", "printf four"],
+                None,
+                &[],
+                &BridgeCancelHandle::default(),
+                Duration::from_secs(2),
+                2,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(limited, CancellableExecOutcome::Truncated);
+
+        let timed_out = client
+            .exec_read_cancellable_while_with_limits(
+                &["sh", "-c", "sleep 30"],
+                None,
+                &[],
+                &BridgeCancelHandle::default(),
+                Duration::from_millis(50),
+                MAX_CAPTURE_BYTES,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(timed_out, CancellableExecOutcome::TimedOut);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn duplicate_cancellable_request_id_keeps_the_original_registration() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("duplicate-live.pid");
@@ -5067,19 +5143,21 @@ mod tests {
 
         let loc = GitLoc::provider(vec!["panel-test".into(), path.clone()], path.clone());
         let key = bridge_key(&loc).unwrap();
+        assert!(!client.supports_verified_panel_process_tree_cleanup());
         register(&key, client);
         let policy = GitPolicy::read(Duration::from_secs(5));
         let cancel = AtomicBool::new(false);
-        assert!(
-            matches!(panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel), PanelGitRead::Ready(hunks) if !hunks.is_empty())
-        );
+        assert!(matches!(
+            panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
         assert!(matches!(
             panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
-            PanelGitRead::Ready(_)
+            PanelGitRead::Unavailable
         ));
         assert!(matches!(
             panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
-            PanelGitRead::Ready(_)
+            PanelGitRead::Unavailable
         ));
 
         let wrong_authority =
@@ -5097,15 +5175,15 @@ mod tests {
         cancel.store(true, Ordering::Release);
         assert!(matches!(
             panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel),
-            PanelGitRead::Cancelled
+            PanelGitRead::Unavailable
         ));
         assert!(matches!(
             panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
-            PanelGitRead::Cancelled
+            PanelGitRead::Unavailable
         ));
         assert!(matches!(
             panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
-            PanelGitRead::Cancelled
+            PanelGitRead::Unavailable
         ));
         drop_key(&key);
     }

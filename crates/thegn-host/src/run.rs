@@ -3416,9 +3416,11 @@ pub(crate) fn spawn_hunk_fetch(
     let waker = waker.clone();
     let path = path.to_string();
     tokio::task::spawn_blocking(move || {
-        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
         let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
-        let hunks = thegn_svc::git::panel_hunks(&loc, "HEAD", &path, 16, &policy, &cancel);
+        let hunks = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => thegn_svc::git::panel_hunks(&loc, "HEAD", &path, 16, &policy, &cancel),
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
+        };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, path, hunks))
@@ -3449,12 +3451,16 @@ type SubmoduleScanMsg = (
 struct ScanCoalescer {
     inflight: Option<u64>,
     pending: bool,
+    unconfirmed_cleanup: bool,
     next: u64,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScanCoalescer {
     fn request(&mut self) -> Option<u64> {
+        if self.unconfirmed_cleanup {
+            return None;
+        }
         if self.inflight.is_some() {
             self.pending = true;
             return None;
@@ -3472,6 +3478,10 @@ impl ScanCoalescer {
         }
         self.inflight = None;
         std::mem::take(&mut self.pending)
+    }
+
+    fn hold_for_unconfirmed_cleanup(&mut self) {
+        self.unconfirmed_cleanup = true;
     }
 
     fn reset(&mut self) {
@@ -3521,9 +3531,11 @@ fn spawn_submodule_scan(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
         let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
-        let result = thegn_svc::git::panel_submodule_scan(&loc, "HEAD", &policy, &cancel);
+        let result = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => thegn_svc::git::panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
+        };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, print, result))
@@ -13611,14 +13623,20 @@ async fn event_loop<T: Terminal>(
         // from before a refresh or worktree switch are dropped.
         let mut preview_slot_freed = false;
         while let Ok((generation, token, worktree, path, hunks)) = hunk_rx.try_recv() {
-            preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let owns_path = hunk_inflight.finish(
-                &crate::handlers::panel_changes::preview_job_key(
-                    &worktree, generation, "hunk", &path,
-                ),
-                token,
-            );
+            let unconfirmed_cleanup =
+                matches!(&hunks, thegn_svc::git::PanelGitRead::SupervisionFailure(_));
+            let owns_path = if unconfirmed_cleanup {
+                false
+            } else {
+                preview_slot_freed = true;
+                hunk_inflight.finish(
+                    &crate::handlers::panel_changes::preview_job_key(
+                        &worktree, generation, "hunk", &path,
+                    ),
+                    token,
+                )
+            };
             if crate::handlers::panel_changes::preview_completion_is_current(
                 owns_path,
                 generation,
@@ -13632,7 +13650,9 @@ async fn event_loop<T: Terminal>(
                         dirty = true;
                     }
                     outcome => {
-                        tracing::debug!(target: "thegn::panel", path = %path, ?outcome, "hunk preview unavailable")
+                        tracing::debug!(target: "thegn::panel", path = %path, ?outcome, "hunk preview unavailable");
+                        panel_ui.bank_hunks(path, Err(()));
+                        dirty = true;
                     }
                 }
             }
@@ -13642,19 +13662,34 @@ async fn event_loop<T: Terminal>(
         // either can fail without erasing the other or fabricating a clean row.
         while let Ok((generation, token, wt, print, result)) = submodule_scan_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let refresh = submodule_scans.complete(token);
+            let unconfirmed_cleanup =
+                matches!(&result, thegn_svc::git::PanelGitRead::SupervisionFailure(_));
+            let refresh = if unconfirmed_cleanup {
+                submodule_scans.hold_for_unconfirmed_cleanup();
+                false
+            } else {
+                submodule_scans.complete(token)
+            };
             if generation == hydration_gen {
                 match result {
                     thegn_svc::git::PanelGitRead::Ready(scan) => {
                         let before = model.panel.changes.clone();
                         crate::panel::merge_submodule_rows(
                             &mut model.panel.changes,
-                            Some(scan.diffs.as_slice()),
-                            Some(scan.states.as_slice()),
+                            scan.diffs.as_ref().ok().map(Vec::as_slice),
+                            scan.states.as_ref().ok().map(Vec::as_slice),
                         );
                         dirty |= before != model.panel.changes;
-                        SUBMODULE_SEEN.mark(&wt, print);
-                        submodule_merged_for = Some(wt.clone());
+                        if scan.diffs.is_ok() && scan.states.is_ok() {
+                            SUBMODULE_SEEN.mark(&wt, print);
+                            submodule_merged_for = Some(wt.clone());
+                        }
+                        if let Err(outcome) = scan.diffs {
+                            tracing::debug!(target: "thegn::git", ?outcome, "submodule pointer scan unavailable");
+                        }
+                        if let Err(outcome) = scan.states {
+                            tracing::debug!(target: "thegn::git", ?outcome, "submodule state scan unavailable");
+                        }
                     }
                     outcome => {
                         tracing::debug!(target: "thegn::git", ?outcome, "submodule scan unavailable")
@@ -13697,17 +13732,25 @@ async fn event_loop<T: Terminal>(
         }
         while let Ok((generation, token, worktree, path, summary)) = submodule_preview_rx.try_recv()
         {
-            preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let owns_path = submodule_preview_inflight.finish(
-                &crate::handlers::panel_changes::preview_job_key(
-                    &worktree,
-                    generation,
-                    "submodule",
-                    &path,
-                ),
-                token,
+            let unconfirmed_cleanup = matches!(
+                &summary,
+                thegn_svc::git::PanelGitRead::SupervisionFailure(_)
             );
+            let owns_path = if unconfirmed_cleanup {
+                false
+            } else {
+                preview_slot_freed = true;
+                submodule_preview_inflight.finish(
+                    &crate::handlers::panel_changes::preview_job_key(
+                        &worktree,
+                        generation,
+                        "submodule",
+                        &path,
+                    ),
+                    token,
+                )
+            };
             if crate::handlers::panel_changes::preview_completion_is_current(
                 owns_path,
                 generation,

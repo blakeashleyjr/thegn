@@ -547,22 +547,43 @@ SHALL refuse to treat uninspected gitlinks as clean.
 ### Requirement: Panel Git reads are cancellable and cleanup-confirmed
 
 The service panel hunk, submodule preview, and submodule scan reads SHALL use
-bounded local Git execution and the caller's shared cancellation flag. Each
-command SHALL check cancellation before dispatch, and a successful operation
-SHALL check it again before returning. The service SHALL preserve unavailable,
-truncated, timed-out, cancelled, invalid-output, and Git failure outcomes; it
-MUST NOT turn an unexpected command or filesystem failure into empty success.
-An ordinary result SHALL be returned only after the process leader is reaped
-and its contained process group is observed drained or terminated. Authorities
-without a verified process-containment contract SHALL return unavailable before
-dispatch. Preview object probes SHALL disable promisor lazy fetching and
-signature display.
+bounded execution under the repository's exact execution authority and workdir,
+and SHALL carry the caller's shared cancellation flag. Each command SHALL check
+cancellation before dispatch, and a successful operation SHALL check it again
+before returning. The service SHALL preserve unavailable, truncated, timed-out,
+cancelled, invalid-output, Git failure, and supervision failure outcomes; it
+MUST NOT turn an unexpected command, filesystem, or transport failure into
+empty success. An ordinary result SHALL be returned only after the process
+leader is reaped and the authority confirms cleanup of the complete process
+tree. A failed or lost cleanup acknowledgement SHALL remain a supervision
+failure and SHALL NOT release the host's job capacity. Authorities without a
+verified whole-tree process-containment contract SHALL return unavailable before
+dispatch. Provider execution SHALL apply the same `core.fsmonitor=false`
+safeguard and caller deadline/capture limits as local execution, within the
+bridge's hard ceilings. A submodule scan SHALL preserve each successfully read
+field alongside a typed failure for the other field, and SHALL be considered
+complete only when both fields are authoritative. It SHALL establish that
+`.gitmodules` is absent from repository metadata before treating a failed
+content read as absence. Preview object probes SHALL disable promisor lazy
+fetching and signature display.
 
 #### Scenario: Unsupported authority is refused before dispatch
 
 - **WHEN** a panel read targets an authority without confirmed process
   containment
 - **THEN** it returns unavailable without starting a command
+
+#### Scenario: Provider execution requires whole-tree containment
+
+- **WHEN** a registered provider bridge can only confirm cleanup of the initial
+  process group
+- **THEN** panel reads return unavailable without dispatching Git
+
+#### Scenario: Scan fields degrade independently
+
+- **WHEN** pointer diffs succeed but `.gitmodules` or index state reading fails
+- **THEN** the pointer diffs remain visible, the state failure stays typed, and
+  the scan is not marked complete
 
 #### Scenario: Cancellation between scan commands stops the scan
 

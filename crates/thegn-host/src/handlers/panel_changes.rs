@@ -684,10 +684,14 @@ fn spawn_submodule_preview(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let loc = submodule_loc(thegn_core::remote::GitLoc::for_worktree(&wt), &path);
         let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
-        let summary =
-            thegn_svc::git::panel_submodule_preview(&loc, &old, &new, LIMIT, &policy, &cancel);
+        let summary = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => {
+                let loc = submodule_loc(loc, &path);
+                thegn_svc::git::panel_submodule_preview(&loc, &old, &new, LIMIT, &policy, &cancel)
+            }
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
+        };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, path, summary))
@@ -812,6 +816,14 @@ mod tests {
             Some(PreviewTarget::Hunk("a.rs".into()))
         );
         ui.bank_hunks("a.rs".into(), Ok(Vec::new()));
+        assert_eq!(selected_preview_target(&ui, &model), None);
+        ui.clear_hunks();
+        assert_eq!(
+            selected_preview_target(&ui, &model),
+            Some(PreviewTarget::Hunk("a.rs".into()))
+        );
+        ui.bank_hunks("a.rs".into(), Err(()));
+        assert!(ui.hunks_banked("a.rs"));
         assert_eq!(selected_preview_target(&ui, &model), None);
 
         model.panel.changes[0].stage = crate::panel::Stage::Untracked;

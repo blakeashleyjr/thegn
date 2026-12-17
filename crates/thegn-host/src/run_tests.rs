@@ -439,62 +439,14 @@ fn submodule_scan_cancel_reset_raises_the_old_flag_and_installs_a_fresh_one() {
 }
 
 #[test]
-fn submodule_scan_cancel_skips_the_remaining_read_and_the_result() {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let second_ran = std::cell::Cell::new(false);
-    let out = read_submodule_scan(
-        &cancel,
-        || {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-            Some(1_u8)
-        },
-        || {
-            second_ran.set(true);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-    assert!(!second_ran.get());
+fn submodule_scan_unconfirmed_cleanup_keeps_capacity_across_reset() {
+    let mut scans = ScanCoalescer::default();
+    assert!(scans.request().is_some());
 
-    let already_cancelled = std::sync::atomic::AtomicBool::new(true);
-    let reads = std::cell::Cell::new(0);
-    let out = read_submodule_scan(
-        &already_cancelled,
-        || {
-            reads.set(reads.get() + 1);
-            Some(1_u8)
-        },
-        || {
-            reads.set(reads.get() + 1);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-    assert_eq!(reads.get(), 0);
+    scans.hold_for_unconfirmed_cleanup();
+    scans.reset();
 
-    let cancel_in_second_read = std::sync::atomic::AtomicBool::new(false);
-    let out = read_submodule_scan(
-        &cancel_in_second_read,
-        || Some(1_u8),
-        || {
-            cancel_in_second_read.store(true, std::sync::atomic::Ordering::Release);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-}
-
-#[test]
-fn submodule_scan_cancel_runs_both_reads_when_not_cancelled() {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    assert_eq!(
-        read_submodule_scan(&cancel, || Some(1_u8), || Some(2_u8)),
-        Some((Some(1_u8), Some(2_u8)))
-    );
-    assert_eq!(
-        read_submodule_scan(&cancel, || None::<u8>, || Some(2_u8)),
-        Some((None, Some(2_u8)))
-    );
+    assert_eq!(scans.request(), None);
 }
 
 #[test]
