@@ -254,7 +254,10 @@ fn finish_switch(
 ) {
     refresh_tab_model_switch(model, session, sb);
     if let Some(dir) = crate::run::active_cwd(session) {
-        drawer_runtime.reconcile(cfg, &dir, panes, center);
+        let identity = session
+            .active_group()
+            .and_then(|group| group.git_identity.as_ref());
+        drawer_runtime.reconcile_with_identity(cfg, &dir, identity, panes, center);
     }
     persist_active_focus(session);
 }

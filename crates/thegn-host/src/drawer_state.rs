@@ -570,9 +570,9 @@ pub(crate) enum DrawerLaunch {
         env: Vec<(String, String)>,
     },
     /// No runnable manager (binary missing, or an empty custom command): fall
-    /// back to a worktree shell pane. Rare, config-degraded; resolved
-    /// synchronously at the drain (as before).
-    ShellFallback,
+    /// back to a worktree shell pane. Rare, config-degraded; resolution
+    /// retains the verified worktree cwd for the loop-side spawn.
+    ShellFallback { cwd: PathBuf },
 }
 
 /// A scope-aware cold-spawn request. Both fields are required to reject a
@@ -635,12 +635,16 @@ fn resolve_launch(cfg: &thegn_core::config::Config, dir: &Path) -> Result<Drawer
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Ok(DrawerLaunch::ShellFallback);
+        return Ok(DrawerLaunch::ShellFallback {
+            cwd: dir.to_path_buf(),
+        });
     };
     // A manager binary that does not resolve degrades to a shell — no dead pane,
     // and the doctor probe already names what is missing.
     if !manager_available(&program) {
-        return Ok(DrawerLaunch::ShellFallback);
+        return Ok(DrawerLaunch::ShellFallback {
+            cwd: dir.to_path_buf(),
+        });
     }
     let argv = contain_drawer_argv(cfg, spawn.argv, thegn_core::util::have("systemd-run"));
     Ok(DrawerLaunch::Manager {
@@ -854,8 +858,8 @@ pub(crate) fn open_resolved(
         DrawerLaunch::Tool { argv, cwd, env } => panes
             .spawn_argv_env_local(&argv, Some(&cwd), &env, rect)
             .ok(),
-        DrawerLaunch::ShellFallback => {
-            crate::run::spawn_worktree_shell_pane(panes, cfg, Some(dir), rect).ok()
+        DrawerLaunch::ShellFallback { cwd } => {
+            crate::run::spawn_worktree_shell_pane(panes, cfg, Some(&cwd), rect).ok()
         }
     }
 }
@@ -1325,7 +1329,7 @@ impl DrawerRuntime {
         cfg: &thegn_core::config::Config,
         request: DrawerRequest,
         result: Result<DrawerLaunch, String>,
-        dir: &Path,
+        active: (&Path, Option<&thegn_core::worktree::GitWorktreeIdentity>),
         panes: &mut Panes,
         rect: Rect,
     ) {
@@ -1333,7 +1337,7 @@ impl DrawerRuntime {
             cfg,
             request,
             result,
-            dir,
+            active,
             panes,
             rect,
             request_done_occupant,
@@ -1346,12 +1350,23 @@ impl DrawerRuntime {
         cfg: &thegn_core::config::Config,
         request: DrawerRequest,
         result: Result<DrawerLaunch, String>,
-        dir: &Path,
+        active: (&Path, Option<&thegn_core::worktree::GitWorktreeIdentity>),
         panes: &mut Panes,
         rect: Rect,
         on_done: impl FnOnce(&DrawerRequest),
     ) {
+        let (dir, active_identity) = active;
         on_done(&request);
+        if request.scope == DrawerScope::Worktree
+            && request.git_identity.as_ref() != active_identity
+        {
+            tracing::debug!(
+                target: "thegn::drawer",
+                occupant = %request.occupant_id,
+                "dropped a drawer result for a different worktree instance"
+            );
+            return;
+        }
         if request.generation != scope_generation(&request.scope_key) {
             tracing::debug!(
                 target: "thegn::drawer",
@@ -1390,7 +1405,8 @@ impl DrawerRuntime {
                 return;
             }
         };
-        let active = (request.scope != DrawerScope::Worktree || request.worktree.as_path() == dir)
+        let active = (request.scope != DrawerScope::Worktree
+            || request.git_identity.as_ref() == active_identity)
             && Self::target(cfg, dir).is_some_and(|(_, active_key, _)| active_key == key);
         if active && self.visible.is_none() {
             if let Some(pane_id) = open_resolved(panes, launch, cfg, &request.worktree, rect) {
@@ -1699,6 +1715,65 @@ mod tests {
             .expect("capture replacement checkout");
         assert_ne!(captured.generation(), replacement.generation());
         assert_ne!(captured, replacement);
+
+        // A result can finish after a checkout was replaced at the same path.
+        // Even an error from that stale resolve must not clear the new
+        // registration's desired drawer state.
+        let _state = crate::testenv::IsolatedState::new();
+        set_desired_occupant(DrawerScope::Worktree, &worktree, Some(FILES_OCCUPANT_ID));
+        let stale = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(captured),
+        );
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.apply_result(
+            &cfg,
+            stale,
+            Err("stale resolution".into()),
+            (&worktree, Some(&replacement)),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, &worktree).as_deref(),
+            Some(FILES_OCCUPANT_ID),
+            "a stale result must not mutate state for the replacement instance"
+        );
+        let stale_success = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(alias_identity),
+        );
+        runtime.apply_result(
+            &cfg,
+            stale_success,
+            Ok(DrawerLaunch::ShellFallback {
+                cwd: worktree.clone(),
+            }),
+            (&worktree, Some(&replacement)),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert!(
+            runtime.visible.is_none(),
+            "a stale successful result is dropped"
+        );
+
         db.put_worktree(
             "repo/feature",
             root_s.as_ref(),
@@ -2278,7 +2353,7 @@ mod tests {
             &thegn_core::config::Config::default(),
             old,
             Err("boom".into()),
-            p,
+            (p, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -2310,7 +2385,7 @@ mod tests {
             &thegn_core::config::Config::default(),
             r,
             Err("boom".into()),
-            p,
+            (p, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -2367,7 +2442,7 @@ mod tests {
             &cfg,
             request,
             Err("boom".into()),
-            p,
+            (p, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -2463,7 +2538,7 @@ mod tests {
             &cfg,
             request,
             result,
-            dir,
+            (dir, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -2729,8 +2804,12 @@ mod tests {
             panic!("a panicking resolve must yield an Err result");
         };
         assert!(error.contains("panicked"), "{error}");
-        let ok = resolve_catching_panics(&request, |_| Ok(DrawerLaunch::ShellFallback));
-        assert!(matches!(ok, Ok(DrawerLaunch::ShellFallback)));
+        let ok = resolve_catching_panics(&request, |_| {
+            Ok(DrawerLaunch::ShellFallback {
+                cwd: request.worktree.clone(),
+            })
+        });
+        assert!(matches!(ok, Ok(DrawerLaunch::ShellFallback { .. })));
     }
 
     #[tokio::test]
@@ -2773,7 +2852,7 @@ mod tests {
             &cfg,
             failed_request,
             result,
-            dir,
+            (dir, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -2790,7 +2869,11 @@ mod tests {
             &spawner.pending,
             tx,
             spawner.waker.clone(),
-            |_, _| Ok(DrawerLaunch::ShellFallback),
+            |_, request| {
+                Ok(DrawerLaunch::ShellFallback {
+                    cwd: request.worktree.clone(),
+                })
+            },
         );
         let (_, retry_result) = rx.recv().await.expect("retry request accepted");
         assert!(retry_result.is_ok());
@@ -2821,7 +2904,7 @@ mod tests {
             &cfg,
             request,
             Err("prewarm failed".into()),
-            dir,
+            (dir, None),
             &mut panes,
             Rect {
                 x: 0,
