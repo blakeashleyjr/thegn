@@ -53,6 +53,8 @@ pub enum PrivilegeVerdict {
 pub enum PrivilegeParseError {
     /// `read-configuration` output has no `mergedConfiguration` object.
     MissingMergedConfiguration,
+    /// A privilege-bearing field in `mergedConfiguration` has the wrong JSON type.
+    InvalidMergedConfiguration,
     /// `inspect` output is not exactly one object with a `HostConfig` object.
     MissingHostConfig,
 }
@@ -68,6 +70,18 @@ pub fn requests_from_merged(
         .get("mergedConfiguration")
         .filter(|value| value.is_object())
         .ok_or(PrivilegeParseError::MissingMergedConfiguration)?;
+    for key in ["privileged", "init"] {
+        if config.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(PrivilegeParseError::InvalidMergedConfiguration);
+        }
+    }
+    for key in ["capAdd", "securityOpt", "entrypoint", "entrypoints", "runArgs", "mounts"] {
+        if let Some(value) = config.get(key)
+            && !valid_merged_field(key, value)
+        {
+            return Err(PrivilegeParseError::InvalidMergedConfiguration);
+        }
+    }
     let repo = merged.get("configuration").and_then(Value::as_object);
     // RepoFile only when the repo file itself declares this exact value;
     // anything else came from feature or image-label metadata.
@@ -159,6 +173,21 @@ pub fn requests_from_merged(
         }
     }
     Ok(requests)
+}
+
+fn valid_merged_field(key: &str, value: &Value) -> bool {
+    if matches!(key, "capAdd" | "securityOpt" | "entrypoint" | "entrypoints")
+        && value.is_string()
+    {
+        return true;
+    }
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    items.iter().all(|item| match key {
+        "mounts" => item.is_string() || item.is_object(),
+        _ => item.is_string(),
+    })
 }
 
 /// Extract privilege requests from Docker-compatible `inspect` JSON. Accepts
@@ -547,6 +576,15 @@ mod tests {
                 Err(PrivilegeParseError::MissingMergedConfiguration)
             );
         }
+    }
+
+    #[test]
+    fn malformed_privilege_field_fails_closed() {
+        let merged = json!({ "mergedConfiguration": { "capAdd": 123 } });
+        assert_eq!(
+            requests_from_merged(&merged, &[]),
+            Err(PrivilegeParseError::InvalidMergedConfiguration)
+        );
     }
 
     #[test]

@@ -594,11 +594,16 @@ mod unix {
         let release = workspace.join("release");
         let content = b"{\"image\":\"fixture\"}";
         std::fs::write(&config, content).unwrap();
+        std::fs::write(
+            workspace.join("merged.json"),
+            r#"{"configuration":{"image":"fixture"},"mergedConfiguration":{"image":"fixture","init":true}}"#,
+        )
+        .unwrap();
         let digest = super::super::super::config_digest(&config).unwrap();
         std::fs::write(
             &script,
             format!(
-                "#!{}\nif [ \"$1\" = --version ]; then printf 'fixture 1\\n'; exit 0; fi\n[ \"$#\" = 7 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = fake-engine ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\n{body}\n",
+                "#!{}\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then [ \"$2\" = --include-merged-configuration ] && [ \"$3\" = --docker-path ] && [ \"$4\" = fake-engine ] && [ \"$5\" = --workspace-folder ] && [ \"$7\" = --config ] || exit 90; if [ -f \"$6/unsupported\" ]; then printf 'unknown option\\n' >&2; exit 2; fi; if [ -f \"$6/oversized\" ]; then head -c 1048577 /dev/zero; exit 0; fi; cat \"$6/merged.json\"; exit 0; fi\n[ \"$#\" = 7 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = fake-engine ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\n{body}\n",
                 tool("sh").display()
             ),
         )
@@ -761,11 +766,56 @@ mod unix {
             );
             assert!(session.handle.config_snapshot.path().exists());
             assert_eq!(
+                std::fs::read_to_string(session.handle.config_snapshot.path()).unwrap(),
+                r#"{"image":"fixture"}"#
+            );
+            assert_eq!(
                 std::fs::read_to_string(h.directory.path().join("starts")).unwrap(),
                 "up\n"
             );
             h.fixture.finish();
             assert!(h.fixture.operation().clean.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn merged_privilege_preflight_refuses_before_up() {
+        let h = harness("exit 0");
+        std::fs::write(
+            h.directory.path().join("merged.json"),
+            r#"{"configuration":{"features":{"example/feature:1":{}}},"mergedConfiguration":{"privileged":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::Preparation))
+        ));
+        assert!(!h.directory.path().join("starts").exists());
+    }
+
+    #[test]
+    fn malformed_or_incomplete_merged_preflight_refuses_before_up() {
+        for response in ["not-json", r#"{"configuration":{}}"#] {
+            let h = harness("exit 0");
+            std::fs::write(h.directory.path().join("merged.json"), response).unwrap();
+            assert!(matches!(
+                h.fixture.pending(Duration::from_secs(3)),
+                Err(StartFailure::NotStarted(StartReason::Preparation))
+            ));
+            assert!(!h.directory.path().join("starts").exists());
+        }
+    }
+
+    #[test]
+    fn unsupported_merge_flag_and_oversized_output_refuse_before_up() {
+        for marker in ["unsupported", "oversized"] {
+            let h = harness("exit 0");
+            std::fs::write(h.directory.path().join(marker), "").unwrap();
+            assert!(matches!(
+                h.fixture.pending(Duration::from_secs(3)),
+                Err(StartFailure::NotStarted(StartReason::Preparation))
+            ));
+            assert!(!h.directory.path().join("starts").exists());
         }
     }
 
