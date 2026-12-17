@@ -20,7 +20,7 @@ use std::time::SystemTime;
 use crate::history::HistoryBuffer;
 
 /// One flattened source line plus the metadata ranking and rows need:
-/// `(pane_id, idx, line, label, from_tail, captured_at)`.
+/// `(pane_id, idx, line, label, from_tail, captured_at, optional command run ID)`.
 type FlatLine<'a> = (u32, usize, &'a str, &'a str, usize, SystemTime, Option<u64>);
 
 /// Lines between cancellation polls inside a scan. Small enough that a stale
@@ -110,7 +110,7 @@ pub struct SearchMatch {
     pub captured_at: SystemTime,
     /// Number of identical lines grouped into this result (1 = single line).
     pub repeat: u32,
-    /// OSC 133 command run position when this is a captured command result.
+    /// Stable OSC 133 command run ID when this is a captured command result.
     pub command_run: Option<u64>,
 }
 
@@ -119,12 +119,12 @@ pub struct SearchMatch {
 pub struct SearchCommand {
     /// Pane that owns this run.
     pub pane_id: u32,
-    /// Stable history position that identifies this run within its pane.
+    /// Stable per-pane identity assigned to this captured run.
     pub run_id: u64,
-    /// History line at which the run began, used for a jump.
-    pub line_idx: usize,
-    /// Lines between the run's start and the newest retained line.
-    pub from_tail: usize,
+    /// History row at which the run began, when it has entered retained history.
+    pub line_idx: Option<usize>,
+    /// Distance from the newest retained line when the row anchor is available.
+    pub from_tail: Option<usize>,
     /// Captured command text.
     pub command: String,
     /// Display label for the originating pane.
@@ -585,10 +585,10 @@ impl SearchEngine {
                 .map(|command| {
                     (
                         command.pane_id,
-                        command.line_idx,
+                        command.line_idx.unwrap_or(0),
                         command.command.as_str(),
                         command.pane_label.as_str(),
-                        command.from_tail,
+                        command.from_tail.unwrap_or(0),
                         command.captured_at,
                         Some(command.run_id),
                     )
@@ -863,8 +863,8 @@ mod tests {
             SearchCommand {
                 pane_id: 7,
                 run_id: 1,
-                line_idx: 0,
-                from_tail: 2,
+                line_idx: Some(0),
+                from_tail: Some(2),
                 command: "cargo test".into(),
                 pane_label: "worktree · tab · shell".into(),
                 captured_at: std::time::UNIX_EPOCH,
@@ -872,8 +872,8 @@ mod tests {
             SearchCommand {
                 pane_id: 7,
                 run_id: 3,
-                line_idx: 2,
-                from_tail: 0,
+                line_idx: Some(0),
+                from_tail: Some(2),
                 command: "cargo test".into(),
                 pane_label: "worktree · tab · shell".into(),
                 captured_at: std::time::UNIX_EPOCH,
@@ -886,6 +886,7 @@ mod tests {
         search.set_query("cargo test", &sources);
 
         assert_eq!(search.matches().len(), 2);
+        assert!(search.matches().iter().all(|hit| hit.repeat == 1));
         assert!(search.matches().iter().all(|hit| hit.line == "cargo test"));
         assert!(search.matches().iter().all(|hit| hit.pane_id == 7));
         let run_ids: std::collections::HashSet<_> =

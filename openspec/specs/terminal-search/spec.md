@@ -221,7 +221,7 @@ unavailable and name `OSC 133` as the missing capability.
 
 #### Scenario: Commands enable only when shell integration is reported
 
-- **WHEN** at least one pane in the current scope has reported OSC 133 marks
+- **WHEN** at least one pane in the current scope has reported the OSC 133 `B` input-boundary mark
 - **THEN** the commands chip is enabled
 
 ### Requirement: Search feedback explains empty and capped results

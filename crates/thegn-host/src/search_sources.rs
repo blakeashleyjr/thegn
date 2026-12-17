@@ -166,7 +166,7 @@ pub(crate) fn build_command_sources(
         SearchScope::Pane(id) => vec![id],
         SearchScope::Tab => session
             .active_tab()
-            .map(|tab| tab.center.pane_ids().to_vec())
+            .map(|tab| tab.center.pane_ids())
             .unwrap_or_default(),
         SearchScope::Worktree => session
             .active_group()
@@ -174,7 +174,7 @@ pub(crate) fn build_command_sources(
                 group
                     .tabs
                     .iter()
-                    .flat_map(|tab| tab.center.pane_ids().iter().copied())
+                    .flat_map(|tab| tab.center.pane_ids())
                     .collect()
             })
             .unwrap_or_default(),
@@ -182,7 +182,7 @@ pub(crate) fn build_command_sources(
             .worktrees
             .iter()
             .flat_map(|group| group.tabs.iter())
-            .flat_map(|tab| tab.center.pane_ids().iter().copied())
+            .flat_map(|tab| tab.center.pane_ids())
             .collect(),
         SearchScope::Past => Vec::new(),
     };
@@ -194,7 +194,7 @@ pub(crate) fn build_command_sources(
         let history = &pane.history;
         let oldest = history.oldest_line_position();
         let len = history.len();
-        if !pane.command_capture_available() || len == 0 {
+        if !pane.command_capture_available() {
             continue;
         }
         let label = owner(session, pane_id)
@@ -210,14 +210,15 @@ pub(crate) fn build_command_sources(
             let Ok(line_idx) = usize::try_from(position) else {
                 continue;
             };
-            if line_idx >= len {
+            if line_idx > len {
                 continue;
             }
+            let anchored_line_idx = (line_idx < len).then_some(line_idx);
             commands.push(SearchCommand {
                 pane_id,
-                run_id: record.history_position,
-                line_idx,
-                from_tail: len - 1 - line_idx,
+                run_id: record.run_id,
+                line_idx: anchored_line_idx,
+                from_tail: anchored_line_idx.map(|idx| len - 1 - idx),
                 command: record.command.clone(),
                 pane_label: label.clone(),
                 captured_at: history
@@ -238,7 +239,7 @@ pub(crate) fn command_capture_available(
         SearchScope::Pane(id) => vec![id],
         SearchScope::Tab => session
             .active_tab()
-            .map(|tab| tab.center.pane_ids().to_vec())
+            .map(|tab| tab.center.pane_ids())
             .unwrap_or_default(),
         SearchScope::Worktree => session
             .active_group()
@@ -246,7 +247,7 @@ pub(crate) fn command_capture_available(
                 group
                     .tabs
                     .iter()
-                    .flat_map(|tab| tab.center.pane_ids().iter().copied())
+                    .flat_map(|tab| tab.center.pane_ids())
                     .collect()
             })
             .unwrap_or_default(),
@@ -254,7 +255,7 @@ pub(crate) fn command_capture_available(
             .worktrees
             .iter()
             .flat_map(|group| group.tabs.iter())
-            .flat_map(|tab| tab.center.pane_ids().iter().copied())
+            .flat_map(|tab| tab.center.pane_ids())
             .collect(),
         SearchScope::Past => Vec::new(),
     };
@@ -322,6 +323,14 @@ pub(crate) fn apply_search_jump(
 ) -> SearchJump {
     use crate::focus::Zone;
 
+    if m.command_run.is_some() {
+        model.status = "search: command result has no rendered-line anchor".into();
+        return SearchJump {
+            highlight: None,
+            switched_group: false,
+        };
+    }
+
     let mut switched = false;
     let mut switched_group = false;
     'outer: for (gi, group) in session.worktrees.iter().enumerate() {
@@ -387,6 +396,7 @@ mod tests {
     use super::*;
     use crate::center::CenterTree;
     use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+    use thegn_core::search::{SearchEngine, SearchFilter};
 
     #[test]
     fn agent_cli_classification_includes_configured_commands_and_excludes_shells() {
@@ -598,8 +608,8 @@ mod tests {
         let (session, mut panes) = fixture();
         let pane = panes.table.get_mut(&1).expect("fixture pane exists");
         pane.feed(b"cargo test printed by a tool\r\n");
-        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
-        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\x1b]133;C\x07");
+        pane.feed(b"\r\x1b[2K\x1b]133;A\x07\x1b]133;B\x07cargo test\x1b]133;C\x07");
 
         let commands = build_command_sources(SearchScope::Pane(1), &session, &panes);
         assert!(command_capture_available(SearchScope::Pane(1), &session, &panes));
@@ -607,6 +617,95 @@ mod tests {
         assert!(commands.iter().all(|command| command.command == "cargo test"));
         assert_eq!(commands.iter().map(|command| command.pane_id).collect::<Vec<_>>(), [1, 1]);
         assert_ne!(commands[0].run_id, commands[1].run_id);
+        let records = panes
+            .table
+            .get(&1)
+            .expect("fixture pane exists")
+            .command_history();
+        assert_eq!(records[0].history_position, records[1].history_position);
+        assert!(commands.iter().all(|command| command.line_idx.is_none()));
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let source_refs: Vec<_> = sources
+            .iter()
+            .map(|(id, label, history)| (*id, label.as_str(), history))
+            .collect();
+        let mut search = SearchEngine::new(SearchScope::Pane(1), 20);
+        search.queue_commands(&commands);
+        search.set_filter(SearchFilter::Commands, &[], &source_refs);
+        search.set_query("cargo test", &source_refs);
+        assert_eq!(search.matches().len(), 2);
+        assert!(search.matches().iter().all(|hit| hit.repeat == 1));
+        assert_eq!(
+            search.matches().iter().map(|hit| hit.command_run).collect::<Vec<_>>(),
+            [Some(commands[0].run_id), Some(commands[1].run_id)]
+        );
+    }
+
+    #[test]
+    fn completed_command_without_newline_has_an_unresolved_row_anchor() {
+        let (session, mut panes) = fixture();
+        panes
+            .table
+            .get_mut(&1)
+            .expect("fixture pane exists")
+            .feed(b"\x1b]133;B\x07printf x\x1b]133;C\x07");
+
+        let commands = build_command_sources(SearchScope::Pane(1), &session, &panes);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].command, "printf x");
+        assert_eq!(commands[0].line_idx, None);
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let source_refs: Vec<_> = sources
+            .iter()
+            .map(|(id, label, history)| (*id, label.as_str(), history))
+            .collect();
+        let mut search = SearchEngine::new(SearchScope::Pane(1), 20);
+        search.queue_commands(&commands);
+        search.set_filter(SearchFilter::Commands, &[], &source_refs);
+        search.set_query("printf x", &source_refs);
+        assert_eq!(search.matches().len(), 1);
+        assert_eq!(search.matches()[0].command_run, Some(commands[0].run_id));
+    }
+
+    #[test]
+    fn command_result_does_not_jump_to_an_exact_output_echo() {
+        let (mut session, mut panes) = fixture();
+        panes
+            .table
+            .get_mut(&1)
+            .expect("fixture pane exists")
+            .feed(b"$ cargo test\r\ncargo test\r\n");
+        let mut focus = crate::focus::FocusState::default();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sidebar = crate::run::SidebarState::default();
+        let mut need_relayout = false;
+        let outcome = apply_search_jump(
+            thegn_core::search::SearchMatch {
+                pane_id: 1,
+                line_idx: 1,
+                line: "cargo test".into(),
+                score: 10,
+                pane_label: "shell".into(),
+                span: Some((0, 10)),
+                from_tail: 0,
+                captured_at: std::time::UNIX_EPOCH,
+                repeat: 1,
+                command_run: Some(1),
+            },
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &mut model,
+            &mut sidebar,
+            &mut need_relayout,
+        );
+
+        assert!(outcome.highlight.is_none());
+        assert!(!outcome.switched_group);
+        assert_eq!(model.status, "search: command result has no rendered-line anchor");
+        assert!(!need_relayout);
     }
 
     #[test]

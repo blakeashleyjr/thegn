@@ -193,14 +193,50 @@ impl SearchOverlay {
 
     /// Refresh captured command runs and whether this scope has prompt marks.
     pub fn set_commands(&mut self, commands: &[SearchCommand], available: bool) {
-        if self.commands.as_slice() != commands || self.commands_available != available {
-            self.commands = commands.to_vec();
-            self.commands_available = available;
+        self.set_command_availability(available);
+        self.set_command_snapshot(commands.to_vec());
+    }
+
+    /// Replace a newly collected command snapshot without copying it again.
+    pub fn set_command_snapshot(&mut self, commands: Vec<SearchCommand>) {
+        if self.commands.as_slice() != commands.as_slice() {
+            self.commands = commands;
             if self.engine.filter() == SearchFilter::Commands {
-                self.engine.queue_commands(commands);
+                self.engine.queue_commands(&self.commands);
                 self.expect_scan();
             }
         }
+    }
+
+    /// Update whether this scope has OSC 133 marks without collecting command
+    /// records. Losing integration while Commands is selected restores All.
+    pub fn set_command_availability(&mut self, available: bool) {
+        if self.commands_available == available {
+            return;
+        }
+        self.commands_available = available;
+        if !available && self.engine.filter() == SearchFilter::Commands {
+            self.engine.queue_filter(SearchFilter::All, &self.agent_panes);
+            self.expect_scan();
+        }
+    }
+
+    /// Whether this key can start a command-filter scan that needs a fresh
+    /// command snapshot. Navigation and category exits reuse existing results.
+    pub fn needs_command_snapshot_for_key(&self, key: &KeyCode, mods: Modifiers) -> bool {
+        if matches!(key, KeyCode::Char('d' | 'D')) && mods == Modifiers::ALT {
+            return true;
+        }
+        if self.engine.filter() != SearchFilter::Commands {
+            return false;
+        }
+        if matches!(key, KeyCode::UpArrow | KeyCode::DownArrow | KeyCode::Enter | KeyCode::Escape)
+            || (matches!(key, KeyCode::Char('g' | 'c')) && mods == Modifiers::CTRL)
+            || (matches!(key, KeyCode::Char('e' | 'E' | 'a' | 'A')) && mods == Modifiers::ALT)
+        {
+            return false;
+        }
+        true
     }
 
     /// Populate the result list before the user types. An empty query ranks
@@ -436,7 +472,11 @@ impl SearchOverlay {
             options: self.engine.options(),
             filter: self.engine.filter(),
             agent_panes: self.agent_panes.clone(),
-            commands: self.commands.clone(),
+            commands: if self.engine.filter() == SearchFilter::Commands {
+                self.commands.clone()
+            } else {
+                Vec::new()
+            },
             sources: self.snapshot.clone(),
         };
         if let Some(worker) = self.worker.as_mut() {
@@ -451,7 +491,9 @@ impl SearchOverlay {
         self.searching = false;
         self.worker_stopped = false;
         self.snapshot.clear();
-        self.engine.queue_commands(&self.commands);
+        if self.engine.filter() == SearchFilter::Commands {
+            self.engine.queue_commands(&self.commands);
+        }
         self.engine.rescore(sources);
         self.refresh_preview(sources);
         self.settle_pending_jump();
@@ -617,11 +659,15 @@ impl SearchOverlay {
         match scoring {
             Scoring::Now => {
                 self.engine.set_filter(filter, &self.agent_panes, sources);
-                self.engine.set_commands(&self.commands, sources);
+                if filter == SearchFilter::Commands {
+                    self.engine.set_commands(&self.commands, sources);
+                }
             }
             Scoring::Deferred => {
                 self.engine.queue_filter(filter, &self.agent_panes);
-                self.engine.queue_commands(&self.commands);
+                if filter == SearchFilter::Commands {
+                    self.engine.queue_commands(&self.commands);
+                }
             }
         }
         self.expect_scan();
@@ -646,6 +692,9 @@ impl SearchOverlay {
         let Some(selected) = self.engine.selected() else {
             return;
         };
+        if selected.command_run.is_some() {
+            return;
+        }
         let Some((_, _, history)) = sources
             .iter()
             .find(|(pane_id, _, _)| *pane_id == selected.pane_id)
@@ -1929,6 +1978,125 @@ mod tests {
 
         // Nothing to fold in before a worker exists.
         assert!(!ov.drain_search());
+    }
+
+    #[test]
+    fn async_command_filter_preserves_runs_and_other_categories() {
+        let shell = buf_from(&[
+            "$ cargo test",
+            "cargo test",
+            "error: cargo test first",
+            "error: cargo test second",
+        ]);
+        let agent = buf_from(&["cargo test agent response"]);
+        let plain_shell = buf_from(&["cargo test shell response"]);
+        let srcs = vec![
+            (1, "integrated shell", &shell),
+            (2, "agent", &agent),
+            (3, "plain shell", &plain_shell),
+        ];
+        let commands = [
+            SearchCommand {
+                pane_id: 1,
+                run_id: 1,
+                line_idx: Some(0),
+                from_tail: Some(2),
+                command: "cargo test".into(),
+                pane_label: "integrated shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+            SearchCommand {
+                pane_id: 1,
+                run_id: 2,
+                line_idx: Some(0),
+                from_tail: Some(2),
+                command: "cargo test".into(),
+                pane_label: "integrated shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+        ];
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 1, 100);
+        ov.set_agent_panes(&[2]);
+        ov.set_commands(&commands, true);
+        for c in "cargo test".chars() {
+            ov.handle_key_async(&KeyCode::Char(c), Modifiers::NONE, &srcs);
+        }
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+
+        assert!(ov.needs_command_snapshot_for_key(&KeyCode::Char('d'), Modifiers::ALT));
+        ov.handle_key_async(&KeyCode::Char('d'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Commands);
+        assert_eq!(ov.engine().matches().len(), 2);
+        assert!(ov.engine().matches().iter().all(|hit| hit.repeat == 1));
+        assert!(ov.preview.is_empty(), "command results have no history preview");
+
+        ov.handle_key_async(&KeyCode::Char('e'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Errors);
+        assert_eq!(
+            ov.engine()
+                .matches()
+                .iter()
+                .map(|hit| hit.line.as_str())
+                .collect::<Vec<_>>(),
+            ["error: cargo test second", "error: cargo test first"]
+        );
+
+        ov.handle_key_async(&KeyCode::Char('a'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Agents);
+        assert!(ov.engine().matches().iter().all(|hit| hit.pane_id == 2));
+        assert!(ov.engine().matches().iter().all(|hit| hit.line.contains("agent")));
+        drop(ov);
+    }
+
+    #[test]
+    fn async_command_filter_falls_back_when_narrowed_scope_lacks_marks() {
+        let integrated = buf_from(&["$ cargo test"]);
+        let unintegrated = buf_from(&["cargo test output"]);
+        let worktree = vec![(1, "integrated", &integrated), (2, "plain shell", &unintegrated)];
+        let tab = vec![(2, "plain shell", &unintegrated)];
+        let commands = [SearchCommand {
+            pane_id: 1,
+            run_id: 1,
+            line_idx: Some(0),
+            from_tail: Some(0),
+            command: "cargo test".into(),
+            pane_label: "integrated".into(),
+            captured_at: std::time::UNIX_EPOCH,
+        }];
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 1, 100);
+        ov.set_commands(&commands, true);
+        for c in "cargo test".chars() {
+            ov.handle_key_async(&KeyCode::Char(c), Modifiers::NONE, &worktree);
+        }
+        ov.start_pending_search_with(&worktree, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        ov.handle_key_async(&KeyCode::Char('d'), Modifiers::ALT, &worktree);
+        ov.start_pending_search_with(&worktree, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Commands);
+        assert_eq!(ov.engine().matches().len(), 1);
+
+        assert!(matches!(
+            ov.handle_key_async(&KeyCode::Tab, Modifiers::SHIFT, &worktree),
+            SearchOutcome::Rescope(SearchScope::Tab)
+        ));
+        ov.set_command_availability(false);
+        ov.apply_scope_async(SearchScope::Tab);
+        ov.start_pending_search_with(&tab, Box::new(|| {}));
+        let _ = pump(&mut ov);
+
+        assert_eq!(ov.engine().filter(), SearchFilter::All);
+        assert_eq!(ov.engine().matches().len(), 1);
+        assert_eq!(ov.engine().matches()[0].line, "cargo test output");
+        assert!(draw(&ov, 120, 30).contains("commands unavailable: OSC 133"));
+        drop(ov);
     }
 
     /// Fold worker output in until the deferred outcome (or the end of the

@@ -241,6 +241,8 @@ fn decode_edited_command(bytes: &[u8]) -> String {
 pub struct CommandRecord {
     #[allow(dead_code)]
     pub command: String,
+    /// Monotonic identity assigned to this captured run, independent of its row.
+    pub run_id: u64,
     pub history_position: u64,
     /// True when capture stopped at the configured byte limit.
     pub truncated: bool,
@@ -248,6 +250,7 @@ pub struct CommandRecord {
 
 #[derive(Default)]
 struct CommandCapture {
+    run_id: u64,
     history_position: u64,
     bytes: Vec<u8>,
     truncated: bool,
@@ -371,6 +374,7 @@ pub struct PtyPane {
     command_capture_stripper: AnsiStripper,
     command_capture: Option<CommandCapture>,
     command_history: VecDeque<CommandRecord>,
+    next_command_run_id: u64,
     command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
@@ -685,6 +689,7 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
             pid: pty.pid,
             child_process: Some(pty.process),
@@ -783,6 +788,7 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
             pid: None,
             child_process: None,
@@ -1101,7 +1107,10 @@ impl PtyPane {
                         capture.ignore_prompt = false;
                     }
                 } else {
+                    let run_id = self.next_command_run_id;
+                    self.next_command_run_id = self.next_command_run_id.wrapping_add(1);
                     self.command_capture = Some(CommandCapture {
+                        run_id,
                         history_position: self
                             .history_stripper
                             .current_line_position(&self.history),
@@ -1119,6 +1128,7 @@ impl PtyPane {
                         }
                         self.command_history.push_back(CommandRecord {
                             command,
+                            run_id: capture.run_id,
                             history_position: capture.history_position,
                             truncated: capture.truncated,
                         });
