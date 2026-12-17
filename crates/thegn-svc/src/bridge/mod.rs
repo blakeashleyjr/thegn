@@ -945,6 +945,22 @@ impl BridgeClient {
         env: &[(String, String)],
         cancel: &BridgeCancelHandle,
     ) -> Result<CancellableExecOutcome> {
+        self.exec_read_cancellable_while(argv, cwd, env, cancel, || {
+            cancel.0.canceled.load(Ordering::Acquire)
+        })
+    }
+
+    /// Run an acknowledged cancellable read while polling a shared owner flag.
+    /// The bridge request still owns its own request-scoped handle, so each
+    /// command in a multi-command operation can use the same caller flag.
+    pub fn exec_read_cancellable_while(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        cancel: &BridgeCancelHandle,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<CancellableExecOutcome> {
         let timeout = self.read_timeout.min(MAX_CANCELLABLE_READ_TIMEOUT);
         let params = serde_json::to_value(CancellableExecParams {
             argv: argv.iter().map(|value| (*value).to_owned()).collect(),
@@ -985,7 +1001,8 @@ impl BridgeClient {
         let deadline = Instant::now() + MAX_QUEUED_WAIT + timeout + CANCELLABLE_CLEANUP_BOUND;
         let mut cancel_sent = false;
         loop {
-            if cancel.0.canceled.load(Ordering::Acquire) && !cancel_sent {
+            if is_cancelled() && !cancel_sent {
+                cancel.cancel();
                 if let Err(error) = self.send_exec_cancel(request_id) {
                     self.pending.lock().unwrap().remove(&request_id);
                     return Err(error);
@@ -4988,6 +5005,109 @@ mod tests {
         drop_key(&key);
         assert!(for_loc(&loc).is_none());
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn panel_reads_use_registered_provider_authority_and_workdir_with_typed_cancellation() {
+        use crate::git::{
+            PanelGitRead, panel_hunks, panel_submodule_preview, panel_submodule_scan,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use thegn_core::{git_run::GitPolicy, remote::GitLoc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let client = Arc::new(connect());
+        client
+            .exec(&["git", "init", "-q", "-b", "main"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.name", "Panel Fixture"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.email", "panel@example.invalid"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("a.rs"), "before\n").unwrap();
+        std::fs::write(dir.path().join(".gitmodules"), "").unwrap();
+        client
+            .exec(&["git", "add", "a.rs", ".gitmodules"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(&["git", "commit", "-qm", "first"], Some(&path), &[])
+            .unwrap();
+        let old = client
+            .exec(&["git", "rev-parse", "HEAD"], Some(&path), &[])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        std::fs::write(dir.path().join("a.rs"), "middle\n").unwrap();
+        client
+            .exec(&["git", "add", "a.rs"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(&["git", "commit", "-qm", "second"], Some(&path), &[])
+            .unwrap();
+        let new = client
+            .exec(&["git", "rev-parse", "HEAD"], Some(&path), &[])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        std::fs::write(dir.path().join("a.rs"), "after\n").unwrap();
+
+        let loc = GitLoc::provider(vec!["panel-test".into(), path.clone()], path.clone());
+        let key = bridge_key(&loc).unwrap();
+        register(&key, client);
+        let policy = GitPolicy::read(Duration::from_secs(5));
+        let cancel = AtomicBool::new(false);
+        assert!(
+            matches!(panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel), PanelGitRead::Ready(hunks) if !hunks.is_empty())
+        );
+        assert!(matches!(
+            panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
+            PanelGitRead::Ready(_)
+        ));
+        assert!(matches!(
+            panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            PanelGitRead::Ready(_)
+        ));
+
+        let wrong_authority =
+            GitLoc::provider(vec!["unregistered-panel-test".into()], path.clone());
+        assert!(matches!(
+            panel_hunks(&wrong_authority, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        let wrong_workdir =
+            GitLoc::provider(vec!["panel-test".into(), path.clone()], "/missing/workdir");
+        assert!(!matches!(
+            panel_hunks(&wrong_workdir, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Ready(_)
+        ));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Cancelled
+        ));
+        assert!(matches!(
+            panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
+            PanelGitRead::Cancelled
+        ));
+        assert!(matches!(
+            panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            PanelGitRead::Cancelled
+        ));
+        drop_key(&key);
     }
 
     #[test]

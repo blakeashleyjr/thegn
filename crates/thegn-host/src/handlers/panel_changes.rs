@@ -63,7 +63,12 @@ fn entity_target_at(
     if hit < base {
         return None;
     }
-    panel.entities.as_ref()?.entity_targets().into_iter().nth(hit - base)
+    panel
+        .entities
+        .as_ref()?
+        .entity_targets()
+        .into_iter()
+        .nth(hit - base)
 }
 
 /// Everything the Changes-section Enter/activation path touches, bundled so the
@@ -491,6 +496,8 @@ pub(crate) struct PreviewOwners {
     next: u64,
     owners: std::collections::HashMap<String, u64>,
     active_tokens: std::collections::HashSet<(String, u64)>,
+    cancel_handles:
+        std::collections::HashMap<(String, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     running: usize,
     stats: PreviewStats,
     permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -546,6 +553,10 @@ impl PreviewOwners {
         self.next = self.next.saturating_add(1);
         self.owners.insert(key.to_owned(), self.next);
         self.active_tokens.insert((key.to_owned(), self.next));
+        self.cancel_handles.insert(
+            (key.to_owned(), self.next),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         self.running = self.running.saturating_add(1);
         self.stats.started = self.stats.started.saturating_add(1);
         self.stats.high_water = self.stats.high_water.max(self.running);
@@ -553,11 +564,13 @@ impl PreviewOwners {
     }
 
     pub(crate) fn finish(&mut self, key: &str, token: u64) -> bool {
-        if self.active_tokens.remove(&(key.to_owned(), token)) {
+        let token_key = (key.to_owned(), token);
+        if self.active_tokens.remove(&token_key) {
             self.running = self.running.saturating_sub(1);
             self.permits
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+        self.cancel_handles.remove(&token_key);
         if self.owners.get(key) != Some(&token) {
             self.stats.stale_drops = self.stats.stale_drops.saturating_add(1);
             tracing::debug!(
@@ -575,11 +588,22 @@ impl PreviewOwners {
     }
 
     pub(crate) fn clear(&mut self) {
+        for cancel in self.cancel_handles.values() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.stats.cleared_owners = self
             .stats
             .cleared_owners
             .saturating_add(u64::try_from(self.owners.len()).unwrap_or(u64::MAX));
         self.owners.clear();
+    }
+
+    pub(crate) fn cancel_flag(
+        &self,
+        key: &str,
+        token: u64,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel_handles.get(&(key.to_owned(), token)).cloned()
     }
 
     #[cfg(test)]
@@ -624,7 +648,7 @@ pub(crate) type SubmodulePreviewMsg = (
     u64,
     std::path::PathBuf,
     String,
-    thegn_core::submodule::SubmoduleSummary,
+    thegn_svc::git::PanelGitRead<thegn_core::submodule::SubmoduleSummary>,
 );
 
 /// Fetch a bounded, local-object-only gitlink summary off the event loop.
@@ -647,8 +671,11 @@ fn spawn_submodule_preview(
         return;
     };
     let wt = crate::hydrate::active_tab_path(session);
-    let Some(token) = inflight.begin(&preview_job_key(&wt, generation, "submodule", &row.path))
-    else {
+    let key = preview_job_key(&wt, generation, "submodule", &row.path);
+    let Some(token) = inflight.begin(&key) else {
+        return;
+    };
+    let Some(cancel) = inflight.cancel_flag(&key, token) else {
         return;
     };
     let path = row.path.clone();
@@ -657,18 +684,10 @@ fn spawn_submodule_preview(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
         let loc = submodule_loc(thegn_core::remote::GitLoc::for_worktree(&wt), &path);
-        let summary = thegn_svc::git::CliGit
-            .submodule_summary(&loc, &path, &old, &new, LIMIT)
-            .unwrap_or_else(|_| {
-                thegn_core::submodule::SubmoduleSummary::bounded(
-                    thegn_core::submodule::SubmoduleDirection::Unknown,
-                    Vec::new(),
-                    LIMIT,
-                    true,
-                )
-            });
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let summary =
+            thegn_svc::git::panel_submodule_preview(&loc, &old, &new, LIMIT, &policy, &cancel);
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, path, summary))
@@ -761,6 +780,18 @@ mod tests {
         assert_eq!(owners.begin("new-path"), None);
         assert!(!owners.finish("path-0", tokens[0]));
         assert!(owners.begin("new-path").is_some());
+    }
+
+    #[test]
+    fn clearing_preview_owners_signals_the_worker_shared_cancel_handle() {
+        let mut owners = PreviewOwners::default();
+        let token = owners.begin("provider-hunk").unwrap();
+        let cancel = owners.cancel_flag("provider-hunk", token).unwrap();
+
+        owners.clear();
+
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!owners.finish("provider-hunk", token));
     }
 
     #[test]
@@ -1075,10 +1106,8 @@ mod tests {
 
     #[test]
     fn filtered_change_hit_resolves_from_each_renderers_index_space() {
-        let (ui, mut model) = filter_fixture(
-            "main",
-            &["src/lib.rs", "src/main.rs", "docs/main.md"],
-        );
+        let (ui, mut model) =
+            filter_fixture("main", &["src/lib.rs", "src/main.rs", "docs/main.md"]);
         model.panel.changes[2].submodule = Some(crate::panel::SubmoduleChange {
             diff: thegn_core::submodule::SubmoduleDiff {
                 path: "docs/main.md".into(),

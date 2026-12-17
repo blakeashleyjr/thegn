@@ -3405,24 +3405,20 @@ pub(crate) fn spawn_hunk_fetch(
         return;
     }
     let wt = active_tab_path(session);
-    let Some(token) = hunk_inflight.begin(&crate::handlers::panel_changes::preview_job_key(
-        &wt, generation, "hunk", path,
-    )) else {
+    let key = crate::handlers::panel_changes::preview_job_key(&wt, generation, "hunk", path);
+    let Some(token) = hunk_inflight.begin(&key) else {
+        return;
+    };
+    let Some(cancel) = hunk_inflight.cancel_flag(&key, token) else {
         return;
     };
     let tx = hunk_tx.clone();
     let waker = waker.clone();
     let path = path.to_string();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
         let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
-        let hunks = match thegn_svc::git::CliGit.diff_hunks(&loc, "HEAD", &path, 16) {
-            Ok(hunks) => Ok(hunks),
-            Err(error) => {
-                tracing::debug!(target: "thegn::panel", path = %path, %error, "hunk preview diff failed");
-                Err(())
-            }
-        };
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let hunks = thegn_svc::git::panel_hunks(&loc, "HEAD", &path, 16, &policy, &cancel);
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, path, hunks))
@@ -3438,7 +3434,7 @@ pub(crate) type HunkMsg = (
     u64,
     PathBuf,
     String,
-    Result<Vec<thegn_svc::git::Hunk>, ()>,
+    thegn_svc::git::PanelGitRead<Vec<thegn_svc::git::Hunk>>,
 );
 
 type SubmoduleScanMsg = (
@@ -3446,8 +3442,7 @@ type SubmoduleScanMsg = (
     u64,
     PathBuf,
     Option<crate::diff_watch::WatchPrint>,
-    Option<Vec<thegn_core::submodule::SubmoduleDiff>>,
-    Option<Vec<thegn_core::submodule::SubmoduleState>>,
+    thegn_svc::git::PanelGitRead<thegn_svc::git::PanelSubmoduleScan>,
 );
 
 #[derive(Debug, Default)]
@@ -3510,33 +3505,9 @@ fn submodule_scan_due(
     has_gitlink_rows || !(merged_for == Some(active) && seen.matches(active, print))
 }
 
-/// Run the two gitlink reads of one scan. `cancel` is checked before each read
-/// and once more before returning, so a scan superseded by a worktree switch
-/// skips its remaining read and its result. `None` means cancelled: the caller
-/// sends nothing.
-fn read_submodule_scan<D, S>(
-    cancel: &std::sync::atomic::AtomicBool,
-    diffs: impl FnOnce() -> Option<D>,
-    states: impl FnOnce() -> Option<S>,
-) -> Option<(Option<D>, Option<S>)> {
-    use std::sync::atomic::Ordering;
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let diffs = diffs();
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let states = states();
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    Some((diffs, states))
-}
-
 /// Enrich hydrated change rows with gitlink data without putting git reads on
-/// either hydration's ordinary-file path or the event loop. Each read remains
-/// independently degradable (`None` retains the last-known field).
+/// either hydration's ordinary-file path or the event loop. Unavailable scans
+/// retain the last-known fields.
 fn spawn_submodule_scan(
     generation: u64,
     token: u64,
@@ -3550,20 +3521,12 @@ fn spawn_submodule_scan(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
         let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
-        let git = thegn_svc::git::CliGit;
-        let Some((diffs, states)) = read_submodule_scan(
-            &cancel,
-            || git.submodule_diffs(&loc, "HEAD").ok(),
-            || git.submodule_states(&loc).ok(),
-        ) else {
-            tracing::debug!(target: "thegn::git", "submodule scan cancelled by a worktree switch");
-            return;
-        };
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let result = thegn_svc::git::panel_submodule_scan(&loc, "HEAD", &policy, &cancel);
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
-            .blocking_send((generation, token, wt, print, diffs, states))
+            .blocking_send((generation, token, wt, print, result))
             .is_ok()
         {
             let _ = waker.wake(); // best-effort: a closed terminal is already exiting
@@ -13663,27 +13626,39 @@ async fn event_loop<T: Terminal>(
                 &worktree,
                 &active_tab_path(&session),
             ) {
-                panel_ui.bank_hunks(path, hunks);
-                dirty = true;
+                match hunks {
+                    thegn_svc::git::PanelGitRead::Ready(hunks) => {
+                        panel_ui.bank_hunks(path, Ok(hunks));
+                        dirty = true;
+                    }
+                    outcome => {
+                        tracing::debug!(target: "thegn::panel", path = %path, ?outcome, "hunk preview unavailable")
+                    }
+                }
             }
         }
 
         // Gitlink state/diffs and bounded drill summaries are separate reads:
         // either can fail without erasing the other or fabricating a clean row.
-        while let Ok((generation, token, wt, print, diffs, states)) = submodule_scan_rx.try_recv() {
+        while let Ok((generation, token, wt, print, result)) = submodule_scan_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Hunk);
             let refresh = submodule_scans.complete(token);
             if generation == hydration_gen {
-                let before = model.panel.changes.clone();
-                crate::panel::merge_submodule_rows(
-                    &mut model.panel.changes,
-                    diffs.as_deref(),
-                    states.as_deref(),
-                );
-                dirty |= before != model.panel.changes;
-                if diffs.is_some() && states.is_some() {
-                    SUBMODULE_SEEN.mark(&wt, print);
-                    submodule_merged_for = Some(wt.clone());
+                match result {
+                    thegn_svc::git::PanelGitRead::Ready(scan) => {
+                        let before = model.panel.changes.clone();
+                        crate::panel::merge_submodule_rows(
+                            &mut model.panel.changes,
+                            Some(scan.diffs.as_slice()),
+                            Some(scan.states.as_slice()),
+                        );
+                        dirty |= before != model.panel.changes;
+                        SUBMODULE_SEEN.mark(&wt, print);
+                        submodule_merged_for = Some(wt.clone());
+                    }
+                    outcome => {
+                        tracing::debug!(target: "thegn::git", ?outcome, "submodule scan unavailable")
+                    }
                 }
             }
             if refresh {
@@ -13746,7 +13721,15 @@ async fn event_loop<T: Terminal>(
                 .find(|row| row.path == path)
                 .and_then(|row| row.submodule.as_mut())
             {
-                submodule.summary = Some(summary);
+                submodule.summary = Some(match summary {
+                    thegn_svc::git::PanelGitRead::Ready(summary) => summary,
+                    _ => thegn_core::submodule::SubmoduleSummary::bounded(
+                        thegn_core::submodule::SubmoduleDirection::Unknown,
+                        Vec::new(),
+                        8,
+                        true,
+                    ),
+                });
                 dirty = true;
             }
         }
