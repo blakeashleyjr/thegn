@@ -7,10 +7,21 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.179] — 2026-12-17
+
 ### Changed
 
 - `thegn pair list` shows a device column (`phone`, or `-` for an ordinary token), and `--json` includes each
   pairing's device kind, device policy and bound peer.
+
+### Fixed
+
+- The merge queue keeps retrying when a fixer leaves the branch unchanged, returns a cancelled fixer's row to the queue, and holds a deleted branch for drift instead of reporting a gate error.
+- Stopping a remote SSH job checks the job is still alive; a stop that fails leaves the job marked indeterminate and keeps its slot. Job attempt records are written owner-only.
+- A split pane opens in the worktree of the pane it splits.
+- Control API observers need only read scope, and worker budget refusals return precise error codes.
+- A config schema that refers to itself no longer crashes the config reader.
+- Fixes and hardening from 62 lanes across Sprites, sandboxes, devcontainers, panes, the sidebar, search, the Lead, releases and packaging.
 
 ## [0.1.0-alpha.178] — 2026-12-17
 
