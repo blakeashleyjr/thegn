@@ -52,6 +52,10 @@ branch, when that history should be landed.
 On native Windows, the shared headless agent runner is unsupported. A merge
 conflict or gate failure handoff is rejected before an agent attempt is spent,
 and `thegn config validate` warns when queue agent settings are configured.
+The held row keeps the reason and reports the typed
+`headless_hold_code: "unsupported_headless_platform"` field in
+`thegn merge list --json` and the queue panel. It remains eligible for a
+supported runner.
 
 - **Integrate** (palette, or the section's key) drains the queue once:
   each queued branch is folded into `main` and the configured gate must pass

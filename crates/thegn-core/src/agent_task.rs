@@ -68,6 +68,30 @@ pub enum HeadlessCapabilityCode {
     UnsupportedHeadlessPlatform,
 }
 
+impl HeadlessCapabilityCode {
+    /// Stable wire id for persisting and reporting a headless capability hold.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedHeadlessPlatform => "unsupported_headless_platform",
+        }
+    }
+
+    /// Add the typed code to a durable human-readable hold detail.
+    pub fn hold_detail(self, reason: &str) -> String {
+        format!("{reason}\n[thegn-headless-hold:v1:{}]", self.as_str())
+    }
+
+    /// Recover a typed code from a durable hold detail, if one is present.
+    pub fn from_hold_detail(detail: &str) -> Option<Self> {
+        detail.lines().find_map(|line| match line {
+            "[thegn-headless-hold:v1:unsupported_headless_platform]" => {
+                Some(Self::UnsupportedHeadlessPlatform)
+            }
+            _ => None,
+        })
+    }
+}
+
 /// One task kind's execution capability on the current host/backend.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskKindCapability {
@@ -1468,10 +1492,9 @@ mod tests {
 
     #[test]
     fn provider_id_infers_from_a_quoted_executable_path() {
-        let e: crate::config::NamedCommand = toml::from_str(
-            "name = \"quoted\"\ncommand = \"'/opt/My Tools/claude' --flag\"",
-        )
-        .unwrap();
+        let e: crate::config::NamedCommand =
+            toml::from_str("name = \"quoted\"\ncommand = \"'/opt/My Tools/claude' --flag\"")
+                .unwrap();
         assert_eq!(provider_id(&e), "claude");
     }
 

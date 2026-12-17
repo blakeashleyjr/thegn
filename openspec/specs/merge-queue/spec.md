@@ -415,6 +415,14 @@ timeout.
   and bounded gate-log tail, and the fold and enabled gate run again after the
   agent finishes
 
+#### Scenario: Unsupported headless platforms hold merge agent handoffs
+
+- **WHEN** a conflict or gate failure needs a headless agent on an unsupported
+  platform
+- **THEN** the row remains eligible for a supported runner, spends no agent
+  attempt, retains a human-readable reason, and exposes the typed
+  `unsupported_headless_platform` hold in the merge queue read model
+
 #### Scenario: Sandbox admission refuses an agent task
 
 - **WHEN** the configured isolation floor cannot admit the merge-queue agent
