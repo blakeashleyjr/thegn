@@ -469,102 +469,212 @@ where
         + 'static,
     H: FnMut(),
 {
+    supervise_child_process_with_deadline_hook(
+        command,
+        stall_limit,
+        offset,
+        total,
+        progress,
+        label,
+        move |stdin, stdout, sent, cancelled| {
+            let stdin = stdin.ok_or_else(|| ClassifiedErr::permanent("transfer: no stdin"))?;
+            transfer(stdin, stdout, sent, cancelled)
+        },
+        |code, stderr, permanent_255| ClassifiedErr {
+            class: if code == Some(255) && permanent_255 {
+                thegn_core::transport_error::ErrorClass::Permanent
+            } else {
+                classify_exec(code, false, stderr)
+            },
+            msg: describe_exec_failure(label, code, false, stderr),
+        },
+        deadline_hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise_child_process_with_deadline_hook<F, C, H>(
+    command: &mut std::process::Command,
+    stall_limit: Duration,
+    offset: u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    label: &'static str,
+    worker_fn: F,
+    classify_exit: C,
+    mut deadline_hook: H,
+) -> Result<(), ClassifiedErr>
+where
+    F: FnOnce(
+            Option<std::process::ChildStdin>,
+            Option<std::process::ChildStdout>,
+            Arc<AtomicU64>,
+            Arc<AtomicBool>,
+        ) -> Result<(), ClassifiedErr>
+        + Send
+        + 'static,
+    C: FnOnce(Option<i32>, &str, bool) -> ClassifiedErr,
+    H: FnMut(),
+{
     use std::process::Stdio;
 
-    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    command.stderr(Stdio::piped());
     crate::plugin::proc::set_process_group(command);
     let mut child = command
         .spawn()
-        .map_err(|error| ClassifiedErr::permanent(format!("transfer: spawn: {error}")))?;
+        .map_err(|error| ClassifiedErr::permanent(format!("{label}: spawn: {error}")))?;
     let stderr = TransferStderr::spawn(child.stderr.take());
-    let Some(stdin) = child.stdin.take() else {
-        crate::plugin::proc::kill_group(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr.finish_by(Instant::now() + Duration::from_secs(2));
-        return Err(ClassifiedErr::permanent("transfer: no stdin"));
-    };
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    // Nonblocking writes make cancellation independent of whether a wrapper
-    // or one of its descendants still holds the read end open.
-    if let Err(error) = set_pipe_nonblocking(&stdin) {
-        crate::plugin::proc::kill_group(child.id());
-        let _ = child.kill();
+    if let Some(stdin) = &stdin
+        && let Err(error) = set_pipe_nonblocking(stdin)
+    {
+        stop_child_group(&mut child);
         let _ = child.wait();
-        let _ = stderr.finish_by(Instant::now() + Duration::from_secs(2));
+        let _ = stderr.finish_by(Instant::now() + Duration::from_millis(100));
         return Err(ClassifiedErr::permanent(format!(
-            "transfer: configure nonblocking stdin: {error}"
+            "{label}: configure nonblocking stdin: {error}"
+        )));
+    }
+    if let Some(stdout) = &stdout
+        && let Err(error) = set_stdout_nonblocking(stdout)
+    {
+        stop_child_group(&mut child);
+        let _ = child.wait();
+        let _ = stderr.finish_by(Instant::now() + Duration::from_millis(100));
+        return Err(ClassifiedErr::permanent(format!(
+            "{label}: configure nonblocking stdout: {error}"
         )));
     }
     let sent = Arc::new(AtomicU64::new(offset));
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_sent = Arc::clone(&sent);
     let worker_cancelled = Arc::clone(&cancelled);
-    let worker = thegn_core::thread_name::spawn_named("thegn-dlv-write", move || {
-        transfer(stdin, stdout, worker_sent, worker_cancelled)
+    let worker = thegn_core::thread_name::spawn_named("thegn-dlv-io", move || {
+        worker_fn(stdin, stdout, worker_sent, worker_cancelled)
     });
     let mut last_sent = offset;
     let mut last_progress = Instant::now();
     let mut timed_out = false;
+    let mut exit_status = None;
     let status = loop {
-        let status = child
-            .try_wait()
-            .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?;
-        if let Some(status) = status {
-            cancelled.store(true, Ordering::Relaxed);
-            break status;
+        let leader_exited = observe_child_exit(&mut child, &mut exit_status)
+            .map_err(|error| ClassifiedErr::permanent(format!("{label}: wait: {error}")))?;
+        if leader_exited && worker.is_finished() {
+            #[cfg(unix)]
+            crate::plugin::proc::kill_group(child.id());
+            if exit_status.is_none() {
+                exit_status = Some(child.wait().map_err(|error| {
+                    ClassifiedErr::permanent(format!("{label}: wait: {error}"))
+                })?);
+            }
+            break exit_status.take().ok_or_else(|| {
+                ClassifiedErr::permanent(format!("{label}: missing exit status"))
+            })?;
         }
         let current = sent.load(Ordering::Relaxed);
-        if current != last_sent {
+        if current > last_sent {
             last_sent = current;
             last_progress = Instant::now();
             progress(current, Some(total));
         } else if last_progress.elapsed() >= stall_limit {
-            // Recheck at the deadline boundary: if exit and expiry became
-            // ready together, a completed child wins over the timeout kill.
             deadline_hook();
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?
-            {
-                cancelled.store(true, Ordering::Relaxed);
-                break status;
+            let current = sent.load(Ordering::Relaxed);
+            if current > last_sent {
+                last_sent = current;
+                last_progress = Instant::now();
+                progress(current, Some(total));
+                continue;
+            }
+            let leader_exited = observe_child_exit(&mut child, &mut exit_status)
+                .map_err(|error| ClassifiedErr::permanent(format!("{label}: wait: {error}")))?;
+            if leader_exited && worker.is_finished() {
+                #[cfg(unix)]
+                crate::plugin::proc::kill_group(child.id());
+                if exit_status.is_none() {
+                    exit_status = Some(child.wait().map_err(|error| {
+                        ClassifiedErr::permanent(format!("{label}: wait: {error}"))
+                    })?);
+                }
+                break exit_status.take().ok_or_else(|| {
+                    ClassifiedErr::permanent(format!("{label}: missing exit status"))
+                })?;
             }
             timed_out = true;
             cancelled.store(true, Ordering::Relaxed);
-            crate::plugin::proc::kill_group(child.id());
-            let _ = child.kill();
-            break child
-                .wait()
-                .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?;
+            stop_child_group(&mut child);
+            if exit_status.is_none() {
+                exit_status = Some(child.wait().map_err(|error| {
+                    ClassifiedErr::permanent(format!("{label}: wait: {error}"))
+                })?);
+            }
+            break exit_status.take().ok_or_else(|| {
+                ClassifiedErr::permanent(format!("{label}: missing exit status"))
+            })?;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     cancelled.store(true, Ordering::Relaxed);
-    let transfer_result = worker
-        .join()
-        .unwrap_or_else(|_| Err(ClassifiedErr::permanent("transfer: I/O worker panicked")));
-    // The child can exit before the loop sees the last bytes the worker sent;
-    // report them so progress ends at the bytes actually written.
+    let transfer_result = join_worker_by(worker, Instant::now() + Duration::from_millis(200));
+    // Include a worker publication racing with process exit before classifying
+    // the exit, including failed transfers which have no synthetic total.
     let current = sent.load(Ordering::Relaxed);
-    if current != last_sent {
+    if current > last_sent {
+        last_sent = current;
         progress(current, Some(total));
     }
-    let err = stderr.finish_by(Instant::now() + Duration::from_secs(2));
+    let err = stderr.finish_by(Instant::now() + Duration::from_millis(200));
     if timed_out {
         return Err(ClassifiedErr::transient(format!(
-            "transfer stalled: no progress for {}s at {}/{total} bytes",
-            stall_limit.as_secs(),
-            sent.load(Ordering::Relaxed)
+            "{label} stalled: no progress for {}s at {last_sent}/{total} bytes",
+            stall_limit.as_secs_f64()
         )));
     }
     if !status.success() {
-        return Err(ClassifiedErr {
-            class: classify_exec(status.code(), false, &err),
-            msg: describe_exec_failure(label, status.code(), false, &err),
-        });
+        return Err(classify_exit(status.code(), &err.tail, err.permanent_255));
     }
-    transfer_result
+    transfer_result?;
+    Ok(())
+}
+
+fn stop_child_group(child: &mut std::process::Child) {
+    crate::plugin::proc::kill_group(child.id());
+    let _ = child.kill();
+}
+
+fn join_worker_by(
+    worker: std::thread::JoinHandle<Result<(), ClassifiedErr>>,
+    until: Instant,
+) -> Result<(), ClassifiedErr> {
+    while !worker.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if worker.is_finished() {
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(ClassifiedErr::permanent("transfer: I/O worker panicked")))
+    } else {
+        Err(ClassifiedErr::transient("transfer: I/O worker cancelled"))
+    }
+}
+
+#[cfg(unix)]
+fn observe_child_exit(
+    child: &mut std::process::Child,
+    _status: &mut Option<std::process::ExitStatus>,
+) -> std::io::Result<bool> {
+    crate::plugin::proc::leader_exited_nowait(child.id())
+}
+
+#[cfg(not(unix))]
+fn observe_child_exit(
+    child: &mut std::process::Child,
+    status: &mut Option<std::process::ExitStatus>,
+) -> std::io::Result<bool> {
+    if status.is_none() {
+        *status = child.try_wait()?;
+    }
+    Ok(status.is_some())
 }
 
 #[cfg(unix)]
@@ -585,10 +695,30 @@ fn set_pipe_nonblocking(_pipe: &std::process::ChildStdin) -> std::io::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_stdout_nonblocking(pipe: &std::process::ChildStdout) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl only reads and updates flags for this live pipe descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn set_stdout_nonblocking(_pipe: &std::process::ChildStdout) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// A continuously drained stderr tail. Its finish deadline prevents a child
 /// descendant that inherited stderr from holding transfer completion open.
 struct TransferStderr {
     bytes: Arc<Mutex<Vec<u8>>>,
+    cancelled: Arc<AtomicBool>,
+    permanent_255: Arc<AtomicBool>,
     reader: std::thread::JoinHandle<()>,
 }
 
@@ -596,13 +726,47 @@ impl TransferStderr {
     fn spawn(pipe: Option<std::process::ChildStderr>) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&bytes);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader_cancelled = Arc::clone(&cancelled);
+        let permanent_255 = Arc::new(AtomicBool::new(false));
+        let reader_permanent_255 = Arc::clone(&permanent_255);
         let reader = thegn_core::thread_name::spawn_named("thegn-dlv-err", move || {
             let Some(mut pipe) = pipe else { return };
+            if set_stderr_nonblocking(&pipe).is_err() {
+                return;
+            }
             let mut buf = [0u8; 4096];
+            let mut evidence = String::new();
             loop {
                 match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if reader_cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                     Ok(n) => {
+                        evidence.push_str(&String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                        if [
+                            "permission denied",
+                            "host key verification failed",
+                            "could not resolve hostname",
+                            "no matching host key",
+                            "too many authentication failures",
+                            "no route to host",
+                            "name or service not known",
+                        ]
+                        .iter()
+                        .any(|pattern| evidence.contains(pattern))
+                        {
+                            reader_permanent_255.store(true, Ordering::Relaxed);
+                        }
+                        if evidence.len() > 128 {
+                            evidence.drain(..evidence.len() - 64);
+                        }
                         let Ok(mut tail) = kept.lock() else { break };
                         tail.extend_from_slice(&buf[..n]);
                         if tail.len() > 8192 {
@@ -613,12 +777,22 @@ impl TransferStderr {
                 }
             }
         });
-        Self { bytes, reader }
+        Self {
+            bytes,
+            cancelled,
+            permanent_255,
+            reader,
+        }
     }
 
-    fn finish_by(self, until: Instant) -> String {
+    fn finish_by(self, until: Instant) -> StderrResult {
         while !self.reader.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        self.cancelled.store(true, Ordering::Relaxed);
+        let join_until = Instant::now() + Duration::from_millis(100);
+        while !self.reader.is_finished() && Instant::now() < join_until {
+            std::thread::sleep(Duration::from_millis(2));
         }
         let captured = self
             .bytes
@@ -628,8 +802,34 @@ impl TransferStderr {
         if self.reader.is_finished() {
             let _ = self.reader.join();
         }
-        String::from_utf8_lossy(&captured).into_owned()
+        StderrResult {
+            tail: String::from_utf8_lossy(&captured).into_owned(),
+            permanent_255: self.permanent_255.load(Ordering::Relaxed),
+        }
     }
+}
+
+struct StderrResult {
+    tail: String,
+    permanent_255: bool,
+}
+
+#[cfg(unix)]
+fn set_stderr_nonblocking(pipe: &std::process::ChildStderr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl only reads and updates flags for this live pipe descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn set_stderr_nonblocking(_pipe: &std::process::ChildStderr) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// rsync `--partial --inplace` variant: sturdier resume; progress scraped from
@@ -641,6 +841,18 @@ fn rsync_class(code: Option<i32>, stderr: &str) -> thegn_core::transport_error::
     match code {
         Some(10) | Some(12) | Some(30) => thegn_core::transport_error::ErrorClass::Transient,
         _ => classify_exec(code, false, stderr),
+    }
+}
+
+fn rsync_class_with_evidence(
+    code: Option<i32>,
+    stderr: &str,
+    permanent_255: bool,
+) -> thegn_core::transport_error::ErrorClass {
+    if code == Some(255) && permanent_255 {
+        thegn_core::transport_error::ErrorClass::Permanent
+    } else {
+        rsync_class(code, stderr)
     }
 }
 
@@ -695,91 +907,60 @@ fn supervise_rsync_command(
     progress: &mut dyn FnMut(u64, Option<u64>),
     stall_limit: Duration,
 ) -> Result<(), ClassifiedErr> {
-    use std::io::BufRead;
     use std::process::Stdio;
 
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::plugin::proc::set_process_group(command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| ClassifiedErr::permanent(format!("rsync: spawn: {error}")))?;
-    let stderr = TransferStderr::spawn(child.stderr.take());
-    let observed = Arc::new(AtomicU64::new(0));
-    let reader_observed = Arc::clone(&observed);
-    let reader = child.stdout.take().map(|stdout| {
-        thegn_core::thread_name::spawn_named("thegn-dlv-prog", move || {
-            let reader = std::io::BufReader::new(stdout);
-            for line in reader.split(b'\r') {
-                let Ok(line) = line else { break };
-                let Some(bytes) = parse_rsync_progress(&line) else {
-                    continue;
-                };
-                let _ = reader_observed.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |current| (bytes > current).then_some(bytes),
-                );
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    supervise_child_process_with_deadline_hook(
+        command,
+        stall_limit,
+        0,
+        total,
+        progress,
+        "rsync",
+        move |_stdin, stdout, observed, cancelled| {
+            let Some(mut stdout) = stdout else {
+                return Err(ClassifiedErr::permanent("rsync: no stdout"));
+            };
+            let mut token = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match stdout.read(&mut byte) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) if byte[0] == b'\r' => token.clear(),
+                    Ok(_) if byte[0].is_ascii_digit() || byte[0] == b',' => {
+                        token.push(byte[0]);
+                    }
+                    Ok(_) if !token.is_empty() => {
+                        if let Some(count) = parse_rsync_progress(&token) {
+                            let _ = observed.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |current| (count > current).then_some(count),
+                            );
+                        }
+                        token.clear();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(ClassifiedErr::transient(
+                                "rsync progress reader cancelled",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        return Err(ClassifiedErr::transient(format!("rsync stdout: {error}")));
+                    }
+                }
             }
-        })
-    });
-
-    let mut reported = 0;
-    let mut last_progress = Instant::now();
-    let mut status = None;
-    let mut timed_out = false;
-    loop {
-        let current = observed.load(Ordering::Relaxed);
-        if current > reported {
-            reported = current;
-            last_progress = Instant::now();
-            progress(current, Some(total));
-        }
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|error| ClassifiedErr::permanent(format!("rsync: wait: {error}")))?;
-        }
-        let output_finished = reader.as_ref().is_none_or(|reader| reader.is_finished());
-        if status.is_some() && output_finished {
-            break;
-        }
-        if last_progress.elapsed() >= stall_limit {
-            timed_out = true;
-            crate::plugin::proc::kill_group(child.id());
-            let _ = child.kill();
-            if status.is_none() {
-                status = Some(child.wait().map_err(|error| {
-                    ClassifiedErr::permanent(format!("rsync: wait: {error}"))
-                })?);
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    if timed_out {
-        return Err(ClassifiedErr::transient(format!(
-            "rsync stalled: no progress for {}s at {reported}/{total} bytes",
-            stall_limit.as_secs_f64()
-        )));
-    }
-    if let Some(reader) = reader {
-        let settle_by = Instant::now() + Duration::from_millis(100);
-        while !reader.is_finished() && Instant::now() < settle_by {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if reader.is_finished() {
-            let _ = reader.join();
-        }
-    }
-    let err = stderr.finish_by(Instant::now() + Duration::from_millis(100));
-    let status = status.ok_or_else(|| ClassifiedErr::permanent("rsync: missing exit status"))?;
-    if !status.success() {
-        return Err(ClassifiedErr {
-            class: rsync_class(status.code(), &err),
-            msg: describe_exec_failure("rsync", status.code(), false, &err),
-        });
-    }
+        },
+        |code, stderr, permanent_255| ClassifiedErr {
+            class: rsync_class_with_evidence(code, stderr, permanent_255),
+            msg: describe_exec_failure("rsync", code, false, stderr),
+        },
+        || {},
+    )?;
     progress(total, Some(total));
     Ok(())
 }
@@ -874,11 +1055,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rsync_supervisor_times_out_after_increasing_progress_and_ignores_repeats() {
+    fn rsync_supervisor_reports_flushed_increase_before_stdout_closes() {
         let mut command = fake_command(
-            "printf '100 10%%\\r'; sleep 0.08; printf '100 10%%\\r'; \\
-             sleep 0.08; printf '200 20%%\\r'; sleep 0.08; \\
-             printf '200 20%%\\r'; sleep 0.08; printf '200 20%%\\r'; sleep 5",
+            "printf '\\r100 10%% '; sleep 0.15; \\
+            printf '\\r200 20%% '; sleep 0.12; exit 0",
         );
         let mut seen = Vec::new();
         let start = Instant::now();
@@ -886,17 +1066,44 @@ mod tests {
             &mut command,
             1000,
             &mut |done, _| seen.push(done),
-            Duration::from_millis(180),
+            Duration::from_millis(200),
+        );
+        assert!(
+            result.is_ok(),
+            "flushed increase should refresh the watchdog"
+        );
+        assert_eq!(seen, vec![100, 200, 1000]);
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_duplicate_reports_do_not_refresh_the_watchdog() {
+        let mut command = fake_command(
+            "printf '\\r100 10%% '; i=0; while [ $i -lt 12 ]; do \\
+             sleep 0.05; printf '\\r100 10%% '; i=$((i + 1)); done",
+        );
+        let start = Instant::now();
+        let result = supervise_rsync_command(
+            &mut command,
+            1000,
+            &mut |_, _| {},
+            Duration::from_millis(120),
         );
         assert!(result.as_ref().is_err_and(|error| error.is_transient()));
-        assert_eq!(seen, vec![100, 200]);
-        assert!(start.elapsed() < Duration::from_millis(750));
+        assert!(start.elapsed() < Duration::from_millis(350));
     }
 
     #[cfg(unix)]
     #[test]
     fn rsync_supervisor_times_out_when_descendant_keeps_stdout_open() {
-        let mut command = fake_command("sleep 5 & exit 0");
+        let dir = tmpdir("rsync-retained-pipe");
+        let marker = dir.join("outside-group-finished");
+        let mut command = fake_command(&format!(
+            "setsid sh -c 'sleep 0.5; : > {}' & \\
+             printf '\\r1 1%% '; sleep 5",
+            marker.display()
+        ));
         let start = Instant::now();
         let result = supervise_rsync_command(
             &mut command,
@@ -905,26 +1112,51 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(result.as_ref().is_err_and(|error| error.is_transient()));
-        assert!(start.elapsed() < Duration::from_millis(750));
+        assert!(start.elapsed() < Duration::from_millis(600));
+        assert!(
+            !marker.exists(),
+            "detached writer should still be pending at return"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn rsync_supervisor_drains_stderr_and_preserves_transport_classification() {
         let mut command = fake_command(
-            "printf '1 1%%\\r'; i=0; while [ $i -lt 20000 ]; do \\
-             printf 'noise\\n' >&2; \\
-             i=$((i + 1)); done; printf 'Permission denied\\n' >&2; exit 30",
+            "printf '\\r1 1%% '; printf 'Permission denied\\n' >&2; \\
+             i=0; while [ $i -lt 20000 ]; do printf 'noise\\n' >&2; \\
+             i=$((i + 1)); done; printf 'latest diagnostic\\n' >&2; exit 255",
         );
+        let error =
+            supervise_rsync_command(&mut command, 0, &mut |_, _| {}, Duration::from_secs(30))
+                .expect_err("fake rsync exits with a transport error");
+        assert_eq!(
+            error.class,
+            thegn_core::transport_error::ErrorClass::Permanent
+        );
+        assert!(error.msg.contains("latest diagnostic"), "{}", error.msg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_supervisor_flushes_final_progress_before_failed_exit() {
+        let mut command = fake_command("printf '\\r40 40%% '; exit 1");
+        let mut seen = Vec::new();
         let error = supervise_rsync_command(
             &mut command,
-            0,
-            &mut |_, _| {},
-            Duration::from_secs(30),
+            1000,
+            &mut |done, total| seen.push((done, total)),
+            Duration::from_secs(1),
         )
-        .expect_err("fake rsync exits with a transport error");
-        assert_eq!(error.class, thegn_core::transport_error::ErrorClass::Transient);
-        assert!(error.msg.contains("Permission denied"), "{}", error.msg);
+        .expect_err("fake rsync exits unsuccessfully");
+        assert_eq!(
+            error.class,
+            thegn_core::transport_error::ErrorClass::Permanent
+        );
+        assert!(
+            seen.contains(&(40, Some(1000))),
+            "final progress missing: {seen:?}"
+        );
     }
 
     #[cfg(unix)]
