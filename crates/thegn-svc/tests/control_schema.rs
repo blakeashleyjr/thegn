@@ -23,9 +23,9 @@ use thegn_svc::control::*;
 // wire type is a compile error here instead of silently shadowing one.
 use thegn_svc::control::http::{
     AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody, DetachBody,
-    DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody, IssueRepoQuery,
-    IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody, SessionSearchQuery, SplitBody,
-    StageBody, WaitBody, WorktreeQuery,
+    DevicePolicySummary, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
+    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, PairReply, ResizeBody,
+    SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
 
 fn wire_schema() -> serde_json::Value {
@@ -95,6 +95,8 @@ fn wire_schema() -> serde_json::Value {
     // below fails if a new one is added without landing here.
     add!(
         PairBody,
+        PairReply,
+        DevicePolicySummary,
         IssueBody,
         InputBody,
         ResizeBody,

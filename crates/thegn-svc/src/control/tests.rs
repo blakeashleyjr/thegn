@@ -4462,6 +4462,101 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     server.abort();
 }
 
+#[tokio::test]
+async fn device_pair_reply_reports_unapproved_and_policy_summary() {
+    use thegn_core::device_policy::DevicePolicy;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = DevicePolicy::phone_default(["/work/a", "/work/b"])
+        .to_json()
+        .unwrap();
+    let device_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut device_row = device_code.row.clone();
+    device_row.device_kind = Some("phone".into());
+    device_row.device_policy = Some(policy);
+    r.db.lock().unwrap().put_pairing(&device_row).unwrap();
+
+    let mut events = r.api.subscribe();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"phone"}}"#,
+            device_code.token
+        )))
+        .unwrap();
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into()),
+        }));
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["device_kind"], "phone");
+    assert_eq!(reply["device_policy"]["capability_ids"], serde_json::json!([
+        "me",
+        "overview.get",
+        "sessions.input",
+        "sessions.list",
+        "sessions.snapshot",
+        "sessions.wait"
+    ]));
+    assert_eq!(reply["device_policy"]["worktree_count"], 2);
+    assert_eq!(reply["approved"], false);
+    let pairing_id = reply["pairing_id"].as_str().unwrap();
+    let requested = events.recv().await.unwrap();
+    assert!(matches!(
+        requested.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Requested,
+            ..
+        } if id == pairing_id
+    ));
+
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock()
+        .unwrap()
+        .put_pairing(&ordinary_code.row)
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"desktop"}}"#,
+            ordinary_code.token
+        )))
+        .unwrap();
+    let response = router(r.state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["approved"], true);
+    assert!(reply.get("device_kind").is_none());
+    assert!(reply.get("device_policy").is_none());
+}
+
 /// The pairing lifecycle must be visible on the event feed: redeem announces
 /// `Requested` (the `require_approval` park that used to be silent), approve
 /// announces `Approved`, revoke announces `Revoked`.

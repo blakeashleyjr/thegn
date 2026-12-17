@@ -22,12 +22,14 @@ const SEPARATOR: &str = "| --- | --- | --- | --- | --- | --- | --- | --- |";
 const RESERVED_ROW: &str = "| `POST /v1/push/register` | `—` | `—` | `—` | — | — | — | **reserved** for push notifications; absent in v1 |";
 
 /// Notes for the unauthenticated routes (they have no catalog row).
-const OPEN_NOTES: &[(&str, &str, &str)] = &[
-    ("GET", "/health", "liveness"),
-    ("GET", "/pair", "static pairing redeem page"),
+const OPEN_NOTES: &[(&str, &str, &str, &str, &str)] = &[
+    ("GET", "/health", "—", "—", "liveness"),
+    ("GET", "/pair", "—", "—", "static pairing redeem page"),
     (
         "POST",
         "/v1/pair",
+        "PairBody",
+        "PairReply",
         "redeem a pairing code (unauthenticated; possession of the single-use code is the credential)",
     ),
 ];
@@ -101,15 +103,17 @@ fn rows() -> Vec<(String, String, String)> {
         }
     }
     for route in ROUTES.iter().filter(|route| route.caps.is_empty()) {
-        let (method, _, notes) = OPEN_NOTES
+        let (method, _, request, response, notes) = OPEN_NOTES
             .iter()
-            .find(|(_, path, _)| *path == route.path)
+            .find(|(_, path, _, _, _)| *path == route.path)
             .unwrap_or_else(|| {
                 panic!("unauthenticated route {} has no OPEN_NOTES row", route.path)
             });
         let row = format!(
-            "| `{method} {}` | `—` | `—` | — | — | — | — | {} |",
+            "| `{method} {}` | `—` | `—` | — | — | {} | {} | {} |",
             route.path,
+            type_cell(request),
+            type_cell(response),
             cell(notes),
         );
         out.push(((*method).to_owned(), route.path.to_owned(), row));
