@@ -32,7 +32,7 @@ use thegn_core::command_authority::{
 };
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::store::WorkspaceStore;
+use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
@@ -467,6 +467,25 @@ fn resolve_inner(
             crate::agent_run::MAX_RENDERED_COMMAND_BYTES,
         )
     });
+    let handoff_issue = if stage.is_some() {
+        match spec
+            .env
+            .iter()
+            .find(|(key, _)| key == thegn_core::issue::DISPATCH_ROW_ENV)
+        {
+            Some((_, value)) => {
+                let row = value
+                    .parse::<i64>()
+                    .context("pipeline launch has an invalid dispatch row id")?;
+                db.get_dispatch(row)?.and_then(|row| {
+                    crate::cmd::issue::handoff_issue_from_dispatch_id(&row.issue_id)
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // The one call that does everything: sandbox preparation, bundle/identity
     // env, credential directories, build-cache mounts, the CPU cap, and the
@@ -485,6 +504,7 @@ fn resolve_inner(
             stage,
             permissions: &launch.permissions,
             widen_permissions: launch.widen_permissions,
+            handoff_issue: handoff_issue.as_deref(),
             ..LaunchExtras::default()
         },
         db,

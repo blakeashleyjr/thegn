@@ -29,6 +29,7 @@ pub(crate) enum StaticIntent<'a> {
     },
     ApiSchema,
     Instance(&'a cmd::instance::Action),
+    IssueHandoff(&'a str),
 }
 
 pub(crate) fn classify(command: Option<&Command>) -> CommandIntent<'_> {
@@ -120,6 +121,9 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             cmd::host::Action::List { .. } | cmd::host::Action::Rm { .. } => Recovery,
             _ => Configured,
         },
+        Command::Issue {
+            action: cmd::issue::Action::Handoff { issue },
+        } => Static(StaticIntent::IssueHandoff(issue)),
         Command::Pr { .. }
         | Command::Lead { .. }
         | Command::Worker { .. }
@@ -209,6 +213,7 @@ pub(crate) fn dispatch_static(
         StaticIntent::ApiCoverage { json } => cmd::api::coverage(json),
         StaticIntent::ApiSchema => cmd::api::print_schema(),
         StaticIntent::Instance(action) => cmd::instance::run_action(action),
+        StaticIntent::IssueHandoff(issue) => cmd::issue::print_handoff(issue),
     }
 }
 

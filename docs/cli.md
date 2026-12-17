@@ -37,6 +37,10 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 
 `thegn voice` is stable; native capture is available only in builds that include native voice support. See [voice help](help/voice.md) and [release verification](voice-verification.md).
 
+`thegn issue handoff THE-123` creates and prints the current worktree's
+writable per-issue handoff directory. It matches the path from
+`just agent-context THE-123` and does not open the state database.
+
 The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
 `WorktreesCreate`; their capability ids and request/response details are in the
 [gRPC method reference](api/grpc.md). Launch presets stay CLI-only because
@@ -765,7 +769,7 @@ until its scope is granted.
 | `pr_status`                 | `read`        | read cached pull-request status, one row per worktree                     |
 | `calendar_events`           | `read`        | merged calendar events in an inclusive ISO-date window                    |
 | `calendar_clocks`           | `read`        | resolved home and world clocks                                            |
-| `issues_list`               | `read`        | list tracker issues (team/state/label/status/limit/project/query)          |
+| `issues_list`               | `read`        | list tracker issues (team/state/label/status/limit/project/query)         |
 | `issues_get`                | `read`        | one tracker issue with detail and comments                                |
 | `dispatches_list`           | `read`        | the agent-dispatch roster, newest first (limit/before paging)             |
 | `merge_add`                 | `git`         | enqueue a worktree's branch on the merge queue                            |

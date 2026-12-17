@@ -3,11 +3,14 @@
 //! list / view / create / comment over `thegn_core::forge`.
 
 use anyhow::Result;
+use sha2::Digest as _;
 use thegn_core::forge::{CreateIssueOpts, ForgeIssue as Issue};
 use thegn_core::remote::GitLoc;
 use thegn_core::{msg, outln};
 
 use crate::cmd::resolve_worktree;
+
+pub(crate) const HANDOFF_STATE_HOME_ENV: &str = "THEGN_HANDOFF_STATE_HOME";
 
 /// Issue subcommands (mirrors the legacy `IssueAction`).
 #[derive(clap::Subcommand, Clone)]
@@ -65,6 +68,8 @@ pub enum Action {
         #[command(subcommand)]
         action: super::issue_tracker::TrackerAction,
     },
+    /// Print the writable per-worktree handoff directory for a Linear issue.
+    Handoff { issue: String },
 }
 
 pub fn run(
@@ -112,7 +117,115 @@ pub fn run(
             body,
         } => comment_issue(target.worktree, number, body),
         Action::Tracker { action } => super::issue_tracker::run(cfg, action, config_path),
+        Action::Handoff { issue } => print_handoff(&issue),
     }
+}
+
+/// Resolve the same per-worktree state path printed by `just agent-context`.
+pub(crate) fn issue_handoff_dir(root: &std::path::Path, issue: &str) -> Result<std::path::PathBuf> {
+    issue_handoff_dir_at(root, issue, &handoff_state_home())
+}
+
+pub(crate) fn issue_handoff_dir_at(
+    root: &std::path::Path,
+    issue: &str,
+    state_home: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let issue = normalize_handoff_issue(issue)?;
+    let root = std::fs::canonicalize(root)?;
+    #[cfg(unix)]
+    let root_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        root.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(windows)]
+    let root = {
+        let canonical = root.to_string_lossy();
+        if let Some(ordinary) = canonical.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{ordinary}"))
+        } else if let Some(ordinary) = canonical.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(ordinary)
+        } else {
+            root.clone()
+        }
+    };
+    #[cfg(not(unix))]
+    let root_bytes = root.to_string_lossy().into_owned().into_bytes();
+    let worktree_id = thegn_core::util::hex_lower(sha2::Sha256::digest(root_bytes));
+
+    Ok(state_home
+        .join("thegn/worktrees")
+        .join(worktree_id)
+        .join("pipeline")
+        .join(issue))
+}
+
+pub(crate) fn handoff_state_home() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os(HANDOFF_STATE_HOME_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    host_handoff_state_home()
+}
+
+pub(crate) fn host_handoff_state_home() -> std::path::PathBuf {
+    let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
+    let configured = if cfg!(windows) {
+        xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
+    } else {
+        xdg
+    };
+    if let Some(path) = configured
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = thegn_core::util::home();
+    if cfg!(windows) {
+        home.join("AppData/Local")
+    } else {
+        home.join(".local/state")
+    }
+}
+
+fn normalize_handoff_issue(issue: &str) -> Result<String> {
+    let issue = issue.to_ascii_uppercase();
+    let suffix = issue.strip_prefix("THE-").unwrap_or_default();
+    anyhow::ensure!(
+        suffix
+            .as_bytes()
+            .first()
+            .is_some_and(|first| (b'1'..=b'9').contains(first))
+            && suffix.bytes().all(|byte| byte.is_ascii_digit()),
+        "expected a Linear issue identifier such as THE-21"
+    );
+    Ok(issue)
+}
+
+pub(crate) fn handoff_issue_from_dispatch_id(issue_id: &str) -> Option<String> {
+    if let Some((provider, issue)) = issue_id.split_once(':') {
+        if provider.eq_ignore_ascii_case("linear") {
+            normalize_handoff_issue(issue).ok()
+        } else {
+            None
+        }
+    } else {
+        normalize_handoff_issue(issue_id).ok()
+    }
+}
+
+pub(crate) fn print_handoff(issue: &str) -> Result<()> {
+    let issue = normalize_handoff_issue(issue)?;
+    let cwd = std::env::current_dir()?;
+    let root = thegn_core::util::git_out_path(&cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = std::fs::canonicalize(root)?;
+    let directory = issue_handoff_dir(&root, &issue)?;
+    std::fs::create_dir_all(&directory)?;
+    outln!("{}", directory.display());
+    Ok(())
 }
 
 /// The worktree's forge (the process `ForgeSet`, routed by origin host).
@@ -728,5 +841,52 @@ mod repo_scope_tests {
     #[test]
     fn plugin_fetch_hint_is_empty_without_plugin_providers() {
         assert_eq!(plugin_fetch_hint(&[]), "");
+    }
+
+    #[test]
+    fn issue_handoff_dir_matches_the_canonical_worktree_layout() {
+        let _state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().expect("temporary worktree");
+        let canonical = std::fs::canonicalize(root.path()).expect("canonical worktree");
+        let directory = issue_handoff_dir(root.path(), "the-3117").expect("handoff path");
+
+        assert_eq!(
+            directory.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("THE-3117")
+        );
+        assert_eq!(
+            directory
+                .parent()
+                .and_then(std::path::Path::file_name)
+                .and_then(std::ffi::OsStr::to_str),
+            Some("pipeline")
+        );
+        assert!(directory.starts_with(thegn_core::util::xdg_state_home().join("thegn/worktrees")));
+        assert!(!directory.starts_with(&canonical));
+    }
+
+    #[test]
+    fn issue_handoff_rejects_non_linear_or_zero_identifiers() {
+        for issue in ["THE-0", "THE-01", "ABC-12", "THE-12x", "THE-"] {
+            assert!(normalize_handoff_issue(issue).is_err(), "{issue}");
+        }
+        assert_eq!(
+            normalize_handoff_issue("the-12").expect("valid issue"),
+            "THE-12"
+        );
+    }
+
+    #[test]
+    fn pipeline_dispatch_identity_selects_only_linear_the_issues() {
+        assert_eq!(
+            handoff_issue_from_dispatch_id("linear:THE-9").as_deref(),
+            Some("THE-9")
+        );
+        assert_eq!(
+            handoff_issue_from_dispatch_id("THE-9").as_deref(),
+            Some("THE-9")
+        );
+        assert_eq!(handoff_issue_from_dispatch_id("linear:OTHER-9"), None);
+        assert_eq!(handoff_issue_from_dispatch_id("jira:THE-9"), None);
     }
 }

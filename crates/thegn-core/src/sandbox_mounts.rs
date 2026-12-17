@@ -10,6 +10,7 @@
 
 use crate::config::SandboxProfile;
 use crate::sandbox::{Backend, BackendFamily, Mount, SandboxSpec};
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 
 /// Mounts that bring the host toolchain into an OCI container so the user's
@@ -1636,7 +1637,7 @@ fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
         .chain(SEALED_ABS_DENY.iter().map(PathBuf::from))
-        .chain(std::iter::once(crate::util::xdg_state_home().join("thegn")))
+        .chain(std::iter::once(absolute_state_home().join("thegn")))
         .collect::<Vec<_>>();
     if let Some(home) = homes.first() {
         let env = |key: &str| std::env::var_os(key);
@@ -1949,6 +1950,21 @@ pub fn sealed_dropped_cfg_mounts(cfg_mounts: &[String], home: &Path) -> Vec<Stri
 /// that an allowlist-shaped mount (read-only, destined under the sealed `$HOME`)
 /// still resolves into an approved root. Fail-safe (the mount is omitted).
 pub fn sealed_mount_still_ok(m: &Mount, home: &Path, worktree: &Path) -> bool {
+    sealed_mount_still_ok_for_worktree(m, home, worktree, false)
+}
+
+pub(crate) fn sealed_mount_still_ok_for_worktree(
+    m: &Mount,
+    home: &Path,
+    worktree: &Path,
+    allow_issue_handoff: bool,
+) -> bool {
+    // Pipeline handoffs live below thegn's state root, which is otherwise
+    // denied to sealed agents. Admit only the path-preserving directory whose
+    // hash matches this worktree and whose leaf is a valid Linear issue key.
+    if allow_issue_handoff && scoped_issue_handoff_mount(m, home, worktree) {
+        return true;
+    }
     if !verified_private_atuin_mount(m, home, worktree) && sealed_mount_inside_deny(m, home) {
         return false;
     }
@@ -1965,6 +1981,139 @@ pub fn sealed_mount_still_ok(m: &Mount, home: &Path, worktree: &Path) -> bool {
         return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home);
     }
     true
+}
+
+fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bool {
+    if mount.ro || mount.cache || mount.host != mount.dest {
+        return false;
+    }
+    let Ok(worktree) = worktree.canonicalize() else {
+        return false;
+    };
+    #[cfg(unix)]
+    let root_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        worktree.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let root_bytes = worktree.to_string_lossy().into_owned().into_bytes();
+    let hash = crate::util::hex_lower(sha2::Sha256::digest(root_bytes));
+    let state_root = absolute_state_home().join("thegn");
+    let destination = Path::new(&mount.dest);
+    if deny_entries(&deny_homes(home)).iter().any(|denied| {
+        denied != &state_root
+            && (destination.starts_with(denied) || denied.starts_with(destination))
+    }) {
+        return false;
+    }
+    let handoff_root = state_root.join("worktrees").join(hash).join("pipeline");
+    let Ok(relative) = destination.strip_prefix(&handoff_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(issue) = components.next().and_then(|part| part.as_os_str().to_str()) else {
+        return false;
+    };
+    if components.next().is_some() || !valid_linear_issue(issue) {
+        return false;
+    }
+    let expected = handoff_root.join(issue);
+    if destination != expected.as_path() || Path::new(&mount.host) != expected.as_path() {
+        return false;
+    }
+    // The bind source was created on the host. Reject symlink aliases in the
+    // worktree hash, state path, or issue leaf, then reject symlink escapes
+    // added below the issue directory.
+    let (Ok(resolved_source), Ok(resolved_expected)) = (
+        Path::new(&mount.host).canonicalize(),
+        expected.canonicalize(),
+    ) else {
+        return false;
+    };
+    if !expected.is_dir()
+        || resolved_source != resolved_expected
+        || handoff_path_contains_symlink(&expected, &state_root)
+        || handoff_tree_contains_symlink(&expected)
+    {
+        return false;
+    }
+    !deny_entries(&deny_homes(home)).iter().any(|denied| {
+        denied != &state_root && (expected.starts_with(denied) || denied.starts_with(&expected))
+    })
+}
+
+fn handoff_path_contains_symlink(path: &Path, state_root: &Path) -> bool {
+    let stop = state_root.parent().unwrap_or(state_root);
+    let mut current = path;
+    loop {
+        let Ok(metadata) = std::fs::symlink_metadata(current) else {
+            return true;
+        };
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+        if current == stop {
+            return false;
+        }
+        let Some(parent) = current.parent() else {
+            return true;
+        };
+        current = parent;
+    }
+}
+
+fn handoff_tree_contains_symlink(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return true;
+        };
+        if file_type.is_symlink()
+            || (file_type.is_dir() && handoff_tree_contains_symlink(&entry.path()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn absolute_state_home() -> PathBuf {
+    let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
+    let configured = if cfg!(windows) {
+        xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
+    } else {
+        xdg
+    };
+    if let Some(path) = configured
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:/" } else { "/" }));
+    if cfg!(windows) {
+        home.join("AppData/Local")
+    } else {
+        home.join(".local/state")
+    }
+}
+
+fn valid_linear_issue(issue: &str) -> bool {
+    let Some(suffix) = issue.strip_prefix("THE-") else {
+        return false;
+    };
+    suffix
+        .as_bytes()
+        .first()
+        .is_some_and(|first| (b'1'..=b'9').contains(first))
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether `host` is one of the built-in agent config dirs (`~/.claude`,
@@ -3488,5 +3637,75 @@ mod tests {
         let malformed_denied_host = format!("{}:relative", home.path().join(".ssh").display());
         let specs = [malformed_denied_host];
         assert!(sealed_dropped_cfg_mounts(&specs, home.path()).is_empty());
+    }
+
+    #[test]
+    fn sealed_view_admits_only_the_current_worktrees_linear_handoff_mount() {
+        use sha2::Digest;
+
+        let first = tempfile::tempdir().expect("first worktree");
+        let second = tempfile::tempdir().expect("second worktree");
+        let first_root = first.path().canonicalize().expect("canonical worktree");
+        let first_hash = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                crate::util::hex_lower(sha2::Sha256::digest(
+                    first_root.as_os_str().as_bytes().to_vec(),
+                ))
+            }
+            #[cfg(not(unix))]
+            {
+                crate::util::hex_lower(sha2::Sha256::digest(
+                    first_root.to_string_lossy().as_bytes().to_vec(),
+                ))
+            }
+        };
+        let path = absolute_state_home()
+            .join("thegn/worktrees")
+            .join(first_hash)
+            .join("pipeline/THE-3117")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(&path).expect("host-provisioned handoff");
+        let handoff = Mount {
+            host: path.clone(),
+            dest: path.clone(),
+            ro: false,
+            cache: false,
+        };
+
+        assert!(sealed_mount_still_ok_for_worktree(
+            &handoff,
+            Path::new("/home/test"),
+            &first_root,
+            true,
+        ));
+        assert!(!sealed_mount_still_ok_for_worktree(
+            &handoff,
+            Path::new("/home/test"),
+            second.path(),
+            true,
+        ));
+        #[cfg(unix)]
+        {
+            let alias = Path::new(&path).join("other-worktree");
+            std::os::unix::fs::symlink(second.path(), &alias).expect("handoff symlink");
+            assert!(!sealed_mount_still_ok_for_worktree(
+                &handoff,
+                Path::new("/home/test"),
+                &first_root,
+                true,
+            ));
+        }
+        assert!(!sealed_mount_still_ok_for_worktree(
+            &Mount {
+                dest: format!("{path}/nested"),
+                ..handoff
+            },
+            Path::new("/home/test"),
+            first.path(),
+            true,
+        ));
     }
 }

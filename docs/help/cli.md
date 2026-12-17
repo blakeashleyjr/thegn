@@ -269,6 +269,10 @@ one eligible account contains its team prefix and all eligible lookups succeed.
 --account <name>` include the account in the roster identity; without the flag,
 tracking keeps its legacy id-only identity.
 
+`thegn issue handoff THE-123` creates and prints the current worktree's
+writable per-issue handoff directory. It matches the path from
+`just agent-context THE-123` and does not open the state database.
+
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
 `<provider>:<key>` that `issue list --status --json` prints; `--account` is

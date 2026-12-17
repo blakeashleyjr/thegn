@@ -7810,6 +7810,8 @@ pub struct LaunchExtras<'a> {
     pub permissions: &'a [String],
     /// Permit the per-launch grants to widen the configured baseline.
     pub widen_permissions: bool,
+    /// A pipeline issue whose host handoff directory is writable inside local bwrap.
+    pub handoff_issue: Option<&'a str>,
 }
 
 /// Why a settled sandbox must NOT compose an argv, if it can't reach its
@@ -8689,6 +8691,9 @@ fn launch_spec_full_with_db_impl(
     }
     if let Some(spec) = outcome.spec.as_mut() {
         resolved.merge_into_spec(spec);
+        if let Some(issue) = extras.handoff_issue {
+            add_pipeline_handoff_mount(spec, worktree, issue)?;
+        }
         // Profile credential firewall (H): mount the active profile's git/gh/gpg
         // config dirs path-preservingly so the container sees the profile
         // identity its rerooted GIT_CONFIG_GLOBAL/GH_CONFIG_DIR env points at.
@@ -8926,6 +8931,70 @@ fn launch_spec_full_with_db_impl(
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
+}
+
+fn add_pipeline_handoff_mount(
+    spec: &mut sandbox::SandboxSpec,
+    worktree: &str,
+    issue: &str,
+) -> anyhow::Result<()> {
+    if spec.backend != sandbox::Backend::Bwrap || !spec.placement.is_local() {
+        return Ok(());
+    }
+    let state_home = crate::cmd::issue::host_handoff_state_home();
+    let handoff = crate::cmd::issue::issue_handoff_dir_at(Path::new(worktree), issue, &state_home)?;
+    std::fs::create_dir_all(&handoff)
+        .map_err(|error| anyhow::Error::new(error).context("prepare issue handoff directory"))?;
+    ensure_handoff_tree_has_no_symlinks(&handoff)?;
+    let path = handoff.to_string_lossy().into_owned();
+    spec.mounts.retain(|mount| mount.dest != path);
+    spec.mounts.push(sandbox::Mount {
+        host: path.clone(),
+        dest: path,
+        ro: false,
+        cache: false,
+    });
+    let state_home = state_home.to_string_lossy().into_owned();
+    spec.env
+        .retain(|(key, _)| key != crate::cmd::issue::HANDOFF_STATE_HOME_ENV);
+    spec.env
+        .push((crate::cmd::issue::HANDOFF_STATE_HOME_ENV.into(), state_home));
+    Ok(())
+}
+
+fn ensure_handoff_tree_has_no_symlinks(root: &Path) -> anyhow::Result<()> {
+    fn walk(path: &Path) -> anyhow::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff contains a symlink: {}",
+            path.display()
+        );
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                walk(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    let stop = crate::cmd::issue::host_handoff_state_home();
+    let mut current = root;
+    loop {
+        let metadata = std::fs::symlink_metadata(current)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff path contains a symlink: {}",
+            current.display()
+        );
+        if current == stop.as_path() {
+            break;
+        }
+        current = current
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("issue handoff path has no state root"))?;
+    }
+    walk(root)
 }
 
 fn apply_activation_sandbox(
