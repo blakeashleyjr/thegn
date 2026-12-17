@@ -7,6 +7,11 @@
 modified/staged file SHALL keep the worktree, and the refusal SHALL identify a
 dirty path.
 
+Prune SHALL read bounded `git status --porcelain=v1 -z --untracked-files=all`
+output without trimming path whitespace. Rename and copy records SHALL identify
+the destination path and consume their separate source path. Unreadable or
+malformed status output SHALL prevent removal.
+
 #### Scenario: Only Thegn metadata is untracked
 
 - **WHEN** a merged worktree has only untracked paths under `.thegn/`
@@ -22,3 +27,15 @@ dirty path.
 - **WHEN** a merged worktree has modified or staged content, including under
   `.thegn/`
 - **THEN** pruning keeps the worktree and identifies a dirty path
+
+#### Scenario: Whitespace and rename paths are reported exactly
+
+- **WHEN** a merged worktree has a dirty path with leading or trailing spaces,
+  or a staged rename or copy
+- **THEN** pruning keeps the worktree and reports the original whitespace or
+  the rename/copy destination path
+
+#### Scenario: Status cannot be parsed safely
+
+- **WHEN** Git status cannot be read or a rename/copy source record is missing
+- **THEN** pruning refuses to remove the worktree

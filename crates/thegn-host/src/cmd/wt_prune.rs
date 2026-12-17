@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::git_run::{GitOutcome, GitTextError};
+use thegn_core::git_run::{GitOutcome, GitPolicy, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
@@ -68,6 +68,29 @@ pub struct PruneArgs {
 }
 
 const MAX_CHERRY_COMMITS: usize = 256;
+const STATUS_STDOUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Read complete porcelain records without text trimming or output truncation.
+fn read_status(git: &GitLoc) -> std::result::Result<String, GitTextError> {
+    let mut command = git.git_command(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--find-renames",
+        "--untracked-files=all",
+    ]);
+    let mut policy = GitPolicy::read(std::time::Duration::from_secs(60));
+    policy.stdout_cap = STATUS_STDOUT_CAP;
+    match thegn_core::git_run::run_command(
+        &mut command,
+        &policy,
+        &std::sync::atomic::AtomicBool::new(false),
+    ) {
+        GitOutcome::Ok(bytes) => String::from_utf8(bytes).map_err(|_| GitTextError::InvalidUtf8),
+        GitOutcome::EmptyOk => Ok(String::new()),
+        outcome => Err(GitTextError::Failed(outcome)),
+    }
+}
 
 fn add_live_holds(db: &Db, path: &str, facts: &mut PruneFacts) -> Result<()> {
     let mut aliases = vec![path.to_string()];
@@ -572,14 +595,7 @@ fn facts_for_tips(
     let ancestor_of_target =
         ancestor_from_inventory || (contained_enabled && merge_class == MergeClass::Contained);
     let status = if inspect_status {
-        GitLoc::Local(dir.to_path_buf())
-            .git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ])
+        read_status(&GitLoc::Local(dir.to_path_buf()))
             .map_err(|error| anyhow!("git status --porcelain: {error}"))?
     } else {
         String::new()
@@ -1225,14 +1241,7 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                     &revalidate,
                     Some(&|| {
                         revalidate()?;
-                        let status = GitLoc::Local(Path::new(path).to_path_buf())
-                            .git_text(&[
-                                "status",
-                                "--porcelain=v1",
-                                "-z",
-                                "--no-renames",
-                                "--untracked-files=all",
-                            ])
+                        let status = read_status(&GitLoc::Local(Path::new(path).to_path_buf()))
                             .map_err(|error| error.to_string())?;
                         let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
                             .git_text(&["ls-files", "--stage", "-z", "--"])
@@ -1881,13 +1890,7 @@ fn apply_plan_with_options(
             let has_expected_parent = parent_line
                 .as_deref()
                 .is_some_and(|line| line.split_whitespace().nth(1) == planned_tip.as_deref());
-            let status = git.git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ]);
+            let status = read_status(&git);
             let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"]);
             if !matches!(head.as_deref(), Ok(head) if head == expected_head)
                 || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
@@ -1977,6 +1980,58 @@ mod tests {
             "160000 abcdef0123456789 0\tmodules/lib\0",
             false
         ));
+    }
+
+    #[test]
+    fn prune_plan_names_whitespace_and_staged_rename_destination() {
+        let repo = repo();
+        std::fs::write(repo.path().join("before.txt"), "tracked\n").unwrap();
+        git(repo.path(), &["add", "before.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "tracked file"]);
+        let candidate = repo.path().join("candidate");
+        let candidate_s = candidate.to_string_lossy().into_owned();
+        git(
+            repo.path(),
+            &["worktree", "add", "-b", "prune-check", &candidate_s, "main"],
+        );
+
+        let whitespace_path = candidate.join(" leading and trailing ");
+        std::fs::write(&whitespace_path, "dirty\n").unwrap();
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some(" leading and trailing "));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
+
+        std::fs::remove_file(whitespace_path).unwrap();
+        git(&candidate, &["mv", "before.txt", "after.txt"]);
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some("after.txt"));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -2109,9 +2164,7 @@ mod tests {
         let metadata = repo.path().join(".thegn/state.json");
         std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
         std::fs::write(&metadata, "local handoff\n").unwrap();
-        let status = GitLoc::Local(repo.path().to_path_buf())
-            .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
-            .unwrap();
+        let status = read_status(&GitLoc::Local(repo.path().to_path_buf())).unwrap();
         assert!(wt_prune::only_thegn_dirt(&status, true));
         assert_eq!(wt_prune::status_dirty_path(&status, true), None);
 

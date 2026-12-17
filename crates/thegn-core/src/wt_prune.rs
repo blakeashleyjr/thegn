@@ -70,32 +70,19 @@ pub struct PruneFacts {
 /// Only explicitly ignored untracked files inside the root metadata directory
 /// are disposable; tracked changes and every other path remain dirty.
 pub fn status_dirty_path(status: &str, ignore_thegn_metadata: bool) -> Option<String> {
-    let entries = if status.contains('\0') {
-        status.split('\0').collect::<Vec<_>>()
-    } else {
-        status.lines().collect::<Vec<_>>()
+    let Some(entries) = parse_status(status) else {
+        return Some("[malformed Git status]".to_string());
     };
-    entries
-        .into_iter()
-        .filter(|entry| !entry.is_empty())
-        .find_map(|line| {
-            if line.is_empty() {
-                return None;
-            }
-            let Some((code, path)) = line.split_at_checked(2) else {
-                return Some(line.to_string());
-            };
-            let path = path.strip_prefix(' ').unwrap_or(path);
-            // Non-`-z` porcelain C-quotes control/non-ASCII paths.
-            if ignore_thegn_metadata
-                && code == "??"
-                && (path.starts_with(".thegn/") || path.starts_with("\".thegn/"))
-            {
-                None
-            } else {
-                Some(path.to_string())
-            }
-        })
+    entries.into_iter().find_map(|(code, path)| {
+        if ignore_thegn_metadata
+            && code == "??"
+            && (path.starts_with(".thegn/") || path.starts_with("\".thegn/"))
+        {
+            None
+        } else {
+            Some(path)
+        }
+    })
 }
 
 /// Whether the status output contains dirt and every changed path is under
@@ -104,26 +91,64 @@ pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
     if !ignore_thegn_metadata {
         return false;
     }
-    let mut saw_change = false;
-    let entries = if status.contains('\0') {
-        status.split('\0').collect::<Vec<_>>()
-    } else {
-        status.lines().collect::<Vec<_>>()
+    let Some(entries) = parse_status(status) else {
+        return false;
     };
-    for line in entries.into_iter().filter(|line| !line.is_empty()) {
-        if !line.starts_with("??") {
+    if entries.is_empty() {
+        return false;
+    }
+    for (code, path) in entries {
+        if code != "??" {
             return false;
         }
-        let Some((_, rest)) = line.split_at_checked(2) else {
-            return false;
-        };
-        let path = rest.strip_prefix(' ').unwrap_or(rest);
         if !(path.starts_with(".thegn/") || path.starts_with("\".thegn/")) {
             return false;
         }
-        saw_change = true;
     }
-    saw_change
+    true
+}
+
+/// Parse porcelain status records, preserving path whitespace. In `-z` mode
+/// rename and copy records carry a second source path.
+fn parse_status(status: &str) -> Option<Vec<(&str, String)>> {
+    let nul_terminated = status.contains('\0');
+    let mut records = Vec::new();
+    let mut fields = if nul_terminated {
+        let mut fields = status.split('\0').collect::<Vec<_>>();
+        if fields.last() == Some(&"") {
+            fields.pop();
+        }
+        fields
+    } else {
+        if status.is_empty() {
+            Vec::new()
+        } else {
+            status.lines().collect::<Vec<_>>()
+        }
+    }
+    .into_iter();
+    while let Some(record) = fields.next() {
+        if record.is_empty() {
+            return None;
+        }
+        let bytes = record.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return None;
+        }
+        let code = record.get(..2)?;
+        if !code.bytes().all(|byte| b" MADRCU?!".contains(&byte)) {
+            return None;
+        }
+        let path = record.get(3..)?.to_string();
+        if path.is_empty() {
+            return None;
+        }
+        if nul_terminated && matches!(code, "R " | " R" | "C " | " C" | "RC" | "CR") {
+            fields.next()?;
+        }
+        records.push((code, path));
+    }
+    Some(records)
 }
 
 /// Why a worktree is kept.
@@ -319,23 +344,22 @@ mod tests {
 
     #[test]
     fn status_dirty_path_names_trimmed_first_worktree_change() {
-        // `git_text` trims the output, turning ` M src/lib.rs` into
-        // `M src/lib.rs`; the reported path must not include the status code.
+        // A blank status column must not be confused with a leading path byte.
         assert_eq!(
-            status_dirty_path("M src/lib.rs\n?? notes.txt", true).as_deref(),
+            status_dirty_path(" M src/lib.rs\0?? notes.txt\0", true).as_deref(),
             Some("src/lib.rs")
         );
         assert_eq!(
-            status_dirty_path("D gone.txt", true).as_deref(),
+            status_dirty_path("D  gone.txt\0", true).as_deref(),
             Some("gone.txt")
         );
         // Untrimmed and staged shapes are unchanged.
         assert_eq!(
-            status_dirty_path(" M src/lib.rs", true).as_deref(),
+            status_dirty_path(" M src/lib.rs\0", true).as_deref(),
             Some("src/lib.rs")
         );
         assert_eq!(
-            status_dirty_path("M  staged.rs", true).as_deref(),
+            status_dirty_path("M  staged.rs\0", true).as_deref(),
             Some("staged.rs")
         );
         assert_eq!(
@@ -347,11 +371,11 @@ mod tests {
     #[test]
     fn status_dirty_path_ignores_quoted_untracked_thegn_metadata() {
         // Git C-quotes non-ASCII and control bytes in porcelain v1 paths.
-        let status = "?? \".thegn/caf\\303\\251.json\"\n?? \".thegn/a\\tb\"";
+        let status = "?? \".thegn/caf\\303\\251.json\"\0?? \".thegn/a\\tb\"\0";
         assert_eq!(status_dirty_path(status, true), None);
         // A quoted user file outside `.thegn/` is still dirty.
         assert_eq!(
-            status_dirty_path("?? \"caf\\303\\251.txt\"", true).as_deref(),
+            status_dirty_path("?? \"caf\\303\\251.txt\"\0", true).as_deref(),
             Some("\"caf\\303\\251.txt\"")
         );
     }
@@ -366,7 +390,7 @@ mod tests {
 
     #[test]
     fn plan_removes_worktree_with_only_thegn_metadata_untracked() {
-        let status = "?? .thegn/state.json\n?? .thegn/cache/item";
+        let status = "?? .thegn/state.json\0?? .thegn/cache/item\0";
         let dirty_path = status_dirty_path(status, true);
         assert_eq!(dirty_path, None);
         let mut facts = removable();
@@ -380,13 +404,13 @@ mod tests {
 
     #[test]
     fn plan_keeps_worktree_with_other_untracked_file_and_names_it() {
-        let dirty_path = status_dirty_path("?? user-data.txt", true);
+        let dirty_path = status_dirty_path("?? user-data.txt\0", true);
         assert_eq!(dirty_path.as_deref(), Some("user-data.txt"));
         assert_eq!(
-            status_dirty_path(" M .thegn/state.json", true).as_deref(),
+            status_dirty_path(" M .thegn/state.json\0", true).as_deref(),
             Some(".thegn/state.json")
         );
-        assert!(!only_thegn_dirt(" M .thegn/state.json", true));
+        assert!(!only_thegn_dirt(" M .thegn/state.json\0", true));
         let mut facts = removable();
         facts.tree_clean = dirty_path.is_none();
         facts.dirty_path = dirty_path;
@@ -400,11 +424,11 @@ mod tests {
     #[test]
     fn tracked_and_untracked_metadata_dirt_is_separately_identified() {
         assert!(only_thegn_dirt(
-            "?? .thegn/state.json\n?? .thegn/cache/item",
+            "?? .thegn/state.json\0?? .thegn/cache/item\0",
             true
         ));
         assert!(!only_thegn_dirt(
-            " M .thegn/state.json\n?? user-data.txt",
+            " M .thegn/state.json\0?? user-data.txt\0",
             true
         ));
         assert!(!only_thegn_dirt("", true));
@@ -423,9 +447,50 @@ mod tests {
             Some(".thegn/state.json")
         );
         assert_eq!(
-            status_dirty_path("R  .thegn/old\0user-file\0", true).as_deref(),
-            Some(".thegn/old")
+            status_dirty_path("R  .thegn/new\0.thegn/old\0", true),
+            Some(".thegn/new".into())
         );
+    }
+
+    #[test]
+    fn nul_porcelain_preserves_blank_index_column_and_path_whitespace() {
+        assert_eq!(
+            status_dirty_path(" M leading and trailing \0", true).as_deref(),
+            Some("leading and trailing ")
+        );
+        assert_eq!(
+            status_dirty_path("??  leading-space\0", true).as_deref(),
+            Some(" leading-space")
+        );
+    }
+
+    #[test]
+    fn nul_porcelain_rename_and_copy_report_destination_and_consume_source() {
+        assert_eq!(
+            status_dirty_path("R  new name\0old name\0", true).as_deref(),
+            Some("new name")
+        );
+        assert_eq!(
+            status_dirty_path("C  copied file\0source file\0", true).as_deref(),
+            Some("copied file")
+        );
+    }
+
+    #[test]
+    fn nul_porcelain_missing_rename_or_copy_source_is_malformed_and_dirty() {
+        assert_eq!(
+            status_dirty_path("R  new name\0", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert_eq!(
+            status_dirty_path("C  copied file\0", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert_eq!(
+            status_dirty_path("?? first\0\0?? second\0", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert!(!only_thegn_dirt("R  .thegn/new\0", true));
     }
 
     /// Test-only closure that mutates a baseline fact set to trigger one reason.
