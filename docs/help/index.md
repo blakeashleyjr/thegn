@@ -51,7 +51,7 @@ the page for whatever has focus.
 - [[git-and-diffs]] — the git tab, diffs, push/pull/rollback
 - [[workflows]] — task-oriented guides: [[review-a-pr]],
   [[merge-queue]], [[sandboxing]], [[environments]], [[sprites]], [[vercel-sandbox]],
-  [[cloud-workers]], [[stop-owned-work]]
+  [[cloud-workers]], [[stop-owned-work]], [[atuin]]
 
 ## Beyond one machine
 

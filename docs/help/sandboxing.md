@@ -21,6 +21,7 @@ while the process is contained.
 - [[sandbox-resources]] — CPU, memory and process limits, and caches
 - [[sandbox-network]] — network modes and the allow and block lists
 - [[environments]] — named environments, worktree toolchains, lifecycle hooks, remote worktrees and how a remote pane behaves (terminal identity, close versus quit, background setup)
+- [[atuin]] — Atuin shell history in panes, sandboxes and remote environments
 - [[sandbox-profiles]] — pinning a profile per worktree
 - [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host or sealed
 
