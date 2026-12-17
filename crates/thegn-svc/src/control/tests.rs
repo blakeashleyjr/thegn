@@ -1817,12 +1817,40 @@ async fn call_as(
         .status()
 }
 
+async fn call_response(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let body = body.unwrap_or_else(|| default_body(path));
+    let req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    router(rig.state.clone()).oneshot(req).await.unwrap()
+}
+
 fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
+    device_token_with_scopes(rig, label, "read,admin", policy)
+}
+
+fn device_token_with_scopes(
+    rig: &Rig,
+    label: &str,
+    scopes: &str,
+    policy: Option<&str>,
+) -> String {
     use thegn_core::store::ControlStore;
 
     let mut minted = auth::mint(
         TokenKind::Control,
-        ScopeSet::parse("read,admin"),
+        ScopeSet::parse(scopes),
         label,
         None,
         None,
@@ -1861,9 +1889,11 @@ async fn device_row_with_corrupt_policy_is_401() {
 }
 
 #[tokio::test]
-async fn device_credentials_are_denied_on_http_and_local_management() {
+async fn device_token_allowed_verbs_pass() {
     use thegn_core::store::ControlStore;
 
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
     let r = rig(true);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .to_json()
@@ -1881,17 +1911,22 @@ async fn device_credentials_are_denied_on_http_and_local_management() {
         .body(Body::empty())
         .unwrap();
     let response = router(lead_state).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(call(&r, "GET", "/v1/me", Some(&token)).await, StatusCode::OK);
     assert_eq!(
-        call_as(
-            &r,
-            "GET",
-            "/v1/me",
-            Some(&token),
-            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
-        )
-        .await,
+        call(&r, "GET", "/v1/sessions", Some(&token)).await,
+        StatusCode::OK
+    );
+
+    // Policy permission does not grant the read scope required by `me`.
+    let under_scoped = device_token_with_scopes(&r, "phone-readless", "git", Some(&policy));
+    assert_eq!(
+        call(&r, "GET", "/v1/me", Some(&under_scoped)).await,
         StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        captured.records()[0].get("outcome").map(String::as_str),
+        Some("no_scope")
     );
 
     // The private pairing-management route never treats a bearer device as
@@ -1930,7 +1965,105 @@ async fn device_credentials_are_denied_on_http_and_local_management() {
 }
 
 #[tokio::test]
-async fn device_admin_mutation_denial_is_audited() {
+async fn device_token_open_session_is_403() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let response = call_response(&r, "POST", "/v1/sessions", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        error.error,
+        "device-policy: sessions.open is not allowed for this device"
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_kill_session_is_403() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+
+    assert_eq!(
+        call(&r, "DELETE", "/v1/sessions/s1", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_with_admin_scope_still_cannot_issue_pairings() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_input_over_cap_is_403() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+
+    // Enter is appended as one carriage-return byte and counts toward the cap.
+    let at_cap = serde_json::json!({"text": "x".repeat(4095), "enter": true}).to_string();
+    assert_eq!(
+        call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/input",
+            Some(&token),
+            Some(&at_cap)
+        )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let over_cap = serde_json::json!({"text": "x".repeat(4096), "enter": true}).to_string();
+    let response = call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/input",
+        Some(&token),
+        Some(&over_cap),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        error.error,
+        "device-policy: sessions.input: input is 4097 bytes; this device's limit is 4096"
+    );
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn device_refusal_is_audited_with_device_policy_outcome() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
@@ -1957,7 +2090,23 @@ async fn device_admin_mutation_denial_is_audited() {
     );
     assert_eq!(
         records[0].get("outcome").map(String::as_str),
-        Some("no_scope")
+        Some("device_policy")
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_token_is_untouched_by_device_policy() {
+    let r = rig(false);
+    let ordinary = token(&r, "read,admin");
+
+    assert_eq!(
+        call(&r, "GET", "/v1/me", Some(&ordinary)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings", Some(&ordinary)).await,
+        StatusCode::OK
     );
 }
 

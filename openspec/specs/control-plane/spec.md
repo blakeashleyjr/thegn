@@ -1480,7 +1480,7 @@ precedence rules apply to ordinary credentials as well as device credentials.
 - **WHEN** a same-UID peer connects with `local_admin = false`
 - **THEN** it must present the ordinary scoped token
 
-### Requirement: Device credentials are verified and remain HTTP-only
+### Requirement: Device credentials are verified and policy-checked over HTTP
 
 After a control token's secret is verified, a row with a device kind SHALL
 carry a parseable stored device policy and its stored bound peer into the
@@ -1489,16 +1489,55 @@ as unauthorized, including when the request also has a same-UID Unix peer.
 Device credentials SHALL take precedence over implicit local Admin when
 presented, SHALL never receive implicit local Admin, and SHALL never be Lead-
 confined by their label or listener. `AuthCtx::local_admin()` and ordinary
-token rows SHALL have no device context. Until device policy enforcement is
-enabled at the HTTP verb gate, verified device credentials SHALL be denied
-there; the separately mounted gRPC adapter SHALL reject device credentials
-before scope or implicit Admin is granted.
+token rows SHALL have no device context. At the HTTP authorization gate, the
+required scope SHALL be checked first, followed by the stored device policy.
+A policy refusal SHALL return HTTP 403 with the policy refusal text and emit
+an audit record with outcome `device_policy` before any handler action. A
+missing scope SHALL retain the existing `no_scope` outcome. Device policy
+checks the routed verb and the decoded request shape; PTY input length SHALL
+include the appended Enter byte. The separately mounted gRPC adapter SHALL
+reject device credentials before scope or implicit Admin is granted. Session
+and worktree target restrictions are specified by M-POL-6.
 
-#### Scenario: Device credentials have a valid policy
+#### Scenario: Device policy permits an in-scope HTTP verb
 
-- **WHEN** a device bearer has a valid secret and a parseable stored policy
-- **THEN** HTTP authentication loads its policy and bound peer and denies the
-  request at the interim device verb gate
+- **WHEN** a device bearer has a valid secret, a parseable stored policy, the
+  required scope, and the policy allows the routed verb
+- **THEN** HTTP allows the request and authentication loads the policy and
+  bound peer into the authorization context
+
+#### Scenario: A policy refusal is returned and audited before dispatch
+
+- **WHEN** a scoped device bearer requests a verb that its policy refuses
+- **THEN** HTTP returns 403 with the refusal text, emits one
+  `thegn::control::audit` record with outcome `device_policy`, and does not
+  invoke the handler action
+
+#### Scenario: Scope remains required for policy-allowed verbs
+
+- **WHEN** a device policy allows a verb but its bearer lacks the required
+  scope
+- **THEN** HTTP rejects the request with the existing `no_scope` audit
+  outcome before checking device policy
+
+#### Scenario: The default phone policy allows identity and session listing
+
+- **WHEN** a phone bearer with read scope requests `me` or `sessions.list`
+- **THEN** HTTP allows both requests under the default phone policy
+
+#### Scenario: The default phone policy refuses session opening, killing and pairing
+
+- **WHEN** a phone bearer with admin scope requests `sessions.open`,
+  `sessions.kill`, or pairing issuance
+- **THEN** HTTP refuses each request under device policy and dispatches no
+  handler action
+
+#### Scenario: Device input limits include Enter
+
+- **WHEN** a phone sends decoded PTY input whose size equals the stored cap
+  after Enter is appended
+- **THEN** HTTP allows the request, while input one byte above the cap is
+  refused before dispatch
 
 #### Scenario: Device policy is missing or corrupt
 

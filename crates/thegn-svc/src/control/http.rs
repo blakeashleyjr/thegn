@@ -699,12 +699,14 @@ async fn authed_with(
             "the session model needs read scope",
         ));
     }
-    if ctx.device.is_some() {
-        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+    if let Some(device) = &ctx.device
+        && let Err(refusal) = thegn_core::device_policy::check(&device.policy, verb, shape)
+    {
+        audit(&ctx, verb, audit_target, AuditOutcome::DevicePolicy);
         return Err(error_json(
             StatusCode::FORBIDDEN,
             ControlErrorCode::NoScope,
-            "device authorization is not enabled for this request",
+            &refusal.to_string(),
         ));
     }
     if matches!(verb, Verb::MergeAdd | Verb::MergeDrain)
