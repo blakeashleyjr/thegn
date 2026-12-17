@@ -72,6 +72,18 @@ impl ScopedKey {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn controller(&self) -> &str {
+        &self.controller
+    }
 }
 
 /// Scoped identity paired with the existing lifecycle payload.
@@ -159,6 +171,53 @@ pub struct IntentGuard {
     record: Option<VpsRecord>,
     inherited: bool,
     armed: bool,
+}
+
+/// Removes a scoped reservation only while the exact scoped row still matches.
+pub struct ScopedIntentGuard {
+    directory: PathBuf,
+    record: Option<ScopedRecord>,
+    armed: bool,
+}
+
+impl ScopedIntentGuard {
+    pub fn for_record_at(directory: &Path, record: &ScopedRecord) -> Self {
+        Self {
+            directory: directory.to_path_buf(),
+            record: Some(record.clone()),
+            armed: true,
+        }
+    }
+
+    pub fn record(&self) -> Option<&ScopedRecord> {
+        self.record.as_ref()
+    }
+
+    pub fn preserve(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ScopedIntentGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let directory = self.directory.clone();
+        let cleanup = move || {
+            if let Err(error) = compare_remove_scoped_at(&directory, &record.key, &record) {
+                tracing::debug!(target: "thegn::vps", %error, "unable to remove matching scoped VPS intent");
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(cleanup));
+        } else {
+            cleanup();
+        }
+    }
 }
 
 impl IntentGuard {
@@ -636,6 +695,25 @@ pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>>
     };
     let _lock = lock_ledger(&root)?;
     read_scoped_locked(&root, key)
+}
+
+/// Publish a scoped cache row only when the key is empty or already contains
+/// the exact scoped identity. A legacy row at the same name is never replaced.
+pub fn upsert_scoped_at(d: &Path, row: &ScopedRecord) -> Result<bool> {
+    validate_scoped_record(row)?;
+    let root =
+        open_root(d, true)?.ok_or_else(|| anyhow::anyhow!("registry root was not opened"))?;
+    let _lock = lock_ledger(&root)?;
+    let directory = open_scoped_dir(&root, true)?
+        .ok_or_else(|| anyhow::anyhow!("scoped directory was not opened"))?;
+    if read_checked_in(&root, &row.key.name)?.is_some() {
+        return Ok(false);
+    }
+    match read_scoped_in(&directory, &row.key)? {
+        Some(current) if current.key == row.key => write_scoped_in(&directory, row).map(|()| true),
+        Some(_) => Ok(false),
+        None => write_scoped_in(&directory, row).map(|()| true),
+    }
 }
 
 fn read_scoped_locked(
@@ -3385,5 +3463,25 @@ mod tests {
         assert!(migrate_legacy_scoped_at(dir, &key, &proof).is_err());
         assert_eq!(read_checked_at(dir, "same").unwrap(), Some(snapshot));
         assert_eq!(read_scoped_at(dir, &key).unwrap(), Some(conflict));
+    }
+
+    #[test]
+    fn scoped_intent_guard_rolls_back_only_the_exact_reserved_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let intent = scoped_row("hetzner", "https://api.example", "acct-a", "ctl-a", "same");
+        reserve_scoped_at(dir, &intent, 1).unwrap();
+        let guard = ScopedIntentGuard::for_record_at(dir, &intent);
+        let mut replacement = intent.clone();
+        replacement.record.state = "ready".to_owned();
+        assert!(compare_update_scoped_at(dir, &intent.key, &intent, &replacement).unwrap());
+
+        drop(guard);
+
+        assert_eq!(read_scoped_at(dir, &intent.key).unwrap(), Some(replacement));
+        assert!(compare_remove_scoped_at(dir, &intent.key, &replacement).unwrap());
+        reserve_scoped_at(dir, &intent, 1).unwrap();
+        drop(ScopedIntentGuard::for_record_at(dir, &intent));
+        assert!(read_scoped_at(dir, &intent.key).unwrap().is_none());
     }
 }

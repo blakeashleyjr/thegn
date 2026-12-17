@@ -1270,6 +1270,13 @@ and credential-bearing authority inputs refused. Migration SHALL durably sync
 the scoped directory and its parent before retiring the legacy row, including
 when retrying an already published destination. Strict scoped reads SHALL take
 the shared registry lock so they cannot observe an in-progress migration.
+VPS create reservations, readiness publication, cached address lookup and
+updates, owner checks, rollback, and confirmed retirement SHALL use that same
+exact scoped key. A legacy VPS row without matching account, immutable vendor
+id, and live controller-label proof SHALL remain unresolved and SHALL NOT
+authorize name-only cleanup. Until the reaper uses scoped keys, resources
+represented only by scoped rows SHALL be quarantined from its legacy
+name-keyed destructive decisions.
 VPS and Sprites registry intent guards SHALL remove records through the
 registry lock only while the record still exactly matches the reserved intent.
 New guarded intents SHALL carry a unique identity so same-second replacements
