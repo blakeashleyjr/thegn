@@ -285,14 +285,23 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertEqual(1, len(checkouts))
                 self.assertEqual("${{ github.sha }}", checkouts[0].get("with", {}).get("ref"))
-                ruleset_index = next(
+                steps = workflow["jobs"][job_name]["steps"]
+                checkout_index = steps.index(checkouts[0])
+                helper_index = next(
                     index
-                    for index, step in enumerate(workflow["jobs"][job_name]["steps"])
+                    for index, step in enumerate(steps)
+                    if "$GITHUB_WORKSPACE/.github/scripts/" in step.get("run", "")
+                )
+                self.assertLess(checkout_index, helper_index)
+                ruleset_indexes = [
+                    index
+                    for index, step in enumerate(steps)
                     if step.get("name") == "Verify the active publication ledger ruleset"
-                )
-                self.assertLess(
-                    workflow["jobs"][job_name]["steps"].index(checkouts[0]), ruleset_index
-                )
+                ]
+                if job_name != "aur-srcinfo":
+                    self.assertEqual(1, len(ruleset_indexes))
+                for ruleset_index in ruleset_indexes:
+                    self.assertLess(checkout_index, ruleset_index)
 
     def test_no_workflow_trusts_first_seen_host_keys(self) -> None:
         for path in sorted((ROOT / ".github" / "workflows").rglob("*.yml")):
@@ -720,6 +729,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     "GH_TOKEN": "fixture-token",
                     "TAG": "v1.2.3",
                     "RUNNER_TEMP": str(root),
+                    "GITHUB_WORKSPACE": str(ROOT),
                 }
             )
 
@@ -1004,6 +1014,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     "TAG": tag,
                     "GH_INVENTORY": str(inventory_path),
                     "GH_FIXTURES": str(fixtures),
+                    "GITHUB_WORKSPACE": str(ROOT),
                 }
             )
 
@@ -2757,6 +2768,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         "TAG": "v1.2.3",
                         "GH_FIXTURES": str(fixtures),
                         "GH_FAIL_ATTESTATION": "0",
+                        "GITHUB_WORKSPACE": str(ROOT),
                     }
                 )
                 if job_name == "publish-aur":

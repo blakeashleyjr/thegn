@@ -149,10 +149,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.admit.outputs.workflow_sha }}
-          persist-credentials: false
       - name: Verify tag still names the admitted commit
         env:
           TAG: ${{ needs.admit.outputs.tag }}
@@ -170,6 +166,10 @@ jobs:
             echo "::error::release tag moved after admission"
             exit 1
           }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          persist-credentials: false
       - name: Create the draft release only if absent
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -177,7 +177,8 @@ jobs:
           TAG: ${{ needs.admit.outputs.tag }}
         run: |
           set -euo pipefail
-          rows="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+          rows="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" \
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
             --jq '.[] | [.tag_name, (.draft | tostring)] | @tsv')"
           matches="$(printf '%s\n' "$rows" | awk -F '\t' -v tag="$TAG" '$1 == tag')"
           if [ -n "$matches" ]; then
@@ -282,7 +283,8 @@ jobs:
       - name: Stage trusted release retry helper
         run: |
           cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
-          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" \
+            "$RUNNER_TEMP/download-release-assets.sh"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
@@ -365,24 +367,22 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           TARGET: ${{ matrix.target }}
-        run: >-
-          docker run --rm --network none --read-only
-          --tmpfs /run/thegn:rw,nosuid,nodev,size=64m
-          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m
-          --env THEGN_FIRST_RUN_ROOT=/run/thegn
-          --volume "$GITHUB_WORKSPACE:/src:ro"
-          --workdir /src
-          thegn-first-run-smoke
-          "target/$TARGET/release/thegn"
+        run: |
+          docker run --rm --network none --read-only \
+          --tmpfs /run/thegn:rw,nosuid,nodev,size=64m \
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn \
+          --volume "$GITHUB_WORKSPACE:/src:ro" \
+          --workdir /src thegn-first-run-smoke "target/$TARGET/release/thegn"
       - name: Check first-run smoke harness regressions on Linux
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: >-
-          docker run --rm --network none --read-only
-          --tmpfs /run/thegn:rw,exec,nosuid,nodev,size=64m
-          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m
-          --env THEGN_FIRST_RUN_ROOT=/run/thegn
-          --volume "$GITHUB_WORKSPACE:/src:ro"
-          --workdir /src --entrypoint bash
+        run: |
+          docker run --rm --network none --read-only \
+          --tmpfs /run/thegn:rw,exec,nosuid,nodev,size=64m \
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn \
+          --volume "$GITHUB_WORKSPACE:/src:ro" \
+          --workdir /src --entrypoint bash \
           thegn-first-run-smoke test/first-run-smoke-test.sh
       - name: Install GNU timeout for the native macOS smoke
         if: matrix.target == 'aarch64-apple-darwin'
@@ -465,7 +465,8 @@ jobs:
       - name: Stage trusted release retry helper
         run: |
           cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
-          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" \
+            "$RUNNER_TEMP/download-release-assets.sh"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
@@ -698,7 +699,8 @@ jobs:
       - name: Stage trusted release retry helper
         run: |
           cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
-          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" \
+            "$RUNNER_TEMP/download-release-assets.sh"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
@@ -977,7 +979,8 @@ jobs:
       - name: Stage trusted release retry helper
         run: |
           cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
-          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" \
+            "$RUNNER_TEMP/download-release-assets.sh"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
@@ -1127,7 +1130,8 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/publish-release.XXXXXX")"
           echo "PUBLISH_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
           release_json="$RUNNER_TEMP/publish-release.json"
-          bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh release view "$TAG" --json isDraft,assets > "$release_json"
+          bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh release view "$TAG" --json isDraft,assets \
+            > "$release_json"
           python3 packaging/release.py check-asset-sizes --assets-json "$release_json"
           bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$root"
           manifest="$root/thegn-$TAG-manifest.json"
@@ -1307,7 +1311,8 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" \
+            gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1513,7 +1518,10 @@ jobs:
               [ "$ready" = true ] && break
               sleep 5
             done
-            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            [ "${ready:-false}" = true ] || {
+              echo "::error::Both publication intents were not durably approved."
+              exit 1
+            }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
               ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
@@ -1553,7 +1561,10 @@ jobs:
               [ "$ready" = true ] && break
               sleep 5
             done
-            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            [ "${ready:-false}" = true ] || {
+              echo "::error::Both publication intents were not durably approved."
+              exit 1
+            }
             ledger_armed=true
             candidate_oid="$new"
             approved_old="$old"
@@ -1726,7 +1737,8 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" \
+            gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1978,7 +1990,10 @@ jobs:
               [ "$ready" = true ] && break
               sleep 5
             done
-            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            [ "${ready:-false}" = true ] || {
+              echo "::error::Both publication intents were not durably approved."
+              exit 1
+            }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
               ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
@@ -2023,7 +2038,10 @@ jobs:
               [ "$ready" = true ] && break
               sleep 5
             done
-            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            [ "${ready:-false}" = true ] || {
+              echo "::error::Both publication intents were not durably approved."
+              exit 1
+            }
             ledger_armed=true
             candidate_oid="$new"
             approved_old="$old"
