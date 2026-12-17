@@ -74,7 +74,7 @@ pub use compute::{ComputeBudgetRow, ComputeLedgerStore, ComputeMeterRow};
 pub use control::{
     ControlStore, DaemonRow, LeaseRow, PairingRow, RouteCredentialRotation, RouteCredentialState,
 };
-pub use hibernate::{HibernationRow, HibernationStore};
+pub use hibernate::{HibernationRow, HibernationStore, PaneHibernationRow};
 pub use host::HostStore;
 pub use intent::{IntentRow, IntentStore};
 pub use model_proxy::{ModelProxyBudgetStateRow, ModelProxyRequestRow, ModelProxyStore};

@@ -2,6 +2,27 @@
 
 ## Requirements
 
+### Requirement: Live-pane suspension records are isolated from provider snapshots
+
+The hibernation store SHALL persist a live-pane record separately from a
+provider snapshot record, including the exact session ID, daemon ID, and
+suspension generation. Pane intent and completion SHALL be conditional on that
+identity, and provider snapshot reads and sweeps SHALL ignore pane records.
+Existing provider snapshot rows SHALL remain readable after migration.
+
+#### Scenario: Migrating a provider snapshot row
+
+- **WHEN** a database with an existing provider snapshot row is upgraded
+- **THEN** the row remains readable as a provider snapshot
+- **AND** it remains visible to provider snapshot sweeps
+
+#### Scenario: Reading and completing a pane suspension intent
+
+- **WHEN** a pane suspension intent is stored for a session, daemon, and generation
+- **THEN** the exact identity is returned as a pane record
+- **AND** provider snapshot lookup and sweep do not return it
+- **AND** completion succeeds only for the same session, daemon, and generation
+
 ### Requirement: Live local PTY sessions suspend and resume in place
 
 The host SHALL suspend and resume a daemon-owned local PTY only while its

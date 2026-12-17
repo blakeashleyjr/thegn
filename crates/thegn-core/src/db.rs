@@ -271,7 +271,9 @@ mod db_open_memo;
 /// v136: nullable device metadata on pairing rows (THE-3142-S1).
 /// v137: worker budgets, slot leases and daily spend (THE-2879); rebuilds
 /// `cloud_workers` so its state CHECK admits `paused_budget`.
-pub const SCHEMA_VERSION: i64 = 137;
+/// v138: distinguishes provider snapshot rows from live-pane suspension rows
+/// in `worktree_hibernations`, preserving every pre-existing row as a snapshot.
+pub const SCHEMA_VERSION: i64 = 138;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
