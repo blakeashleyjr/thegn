@@ -19,7 +19,9 @@ use thegn_core::db::Db;
 use thegn_core::editor::EditorTarget;
 use thegn_core::graveyard::Graveyard;
 use thegn_core::shared_layout::{self, LayoutError, LayoutSeed, LayoutSnapshot, LayoutUpdate};
-use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
+use thegn_core::store::{
+    ControlStore, IntentStore, LeaseRow, NotificationStore, PlacementStore, WorkspaceStore,
+};
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
@@ -90,6 +92,77 @@ fn admit_tombstone_search_hit(
     *bytes += hit_bytes;
     hits.push(hit);
     Ok(true)
+}
+
+fn remote_split_spec(sibling: OpenSpec, launch: crate::agent::LaunchSpec) -> OpenSpec {
+    sibling.argv = launch.argv;
+    sibling.env = launch.env;
+    sibling.cwd = launch.cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+    sibling.already_capped = true;
+    sibling
+}
+
+fn local_split_shell(mut spec: OpenSpec) -> OpenSpec {
+    if spec.argv.is_empty() {
+        spec.argv
+            .push(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+    }
+    spec
+}
+
+fn resolve_split_launch<'a>(
+    command: Option<&'a str>,
+    cwd: Option<&'a str>,
+    env: &'a [(String, String)],
+    identity: &'a str,
+    resolve: impl FnOnce(crate::agent::LaunchExtras<'a>) -> anyhow::Result<crate::agent::LaunchSpec>,
+) -> anyhow::Result<crate::agent::LaunchSpec> {
+    resolve(crate::agent::LaunchExtras {
+        cmd_override: command,
+        interactive_session_identity: Some(identity),
+        working_directory: cwd,
+        env,
+        suppress_agent_record: true,
+        ..Default::default()
+    })
+}
+
+fn split_placement_is_remote(
+    cfg: &thegn_core::config::Config,
+    db: &Db,
+    worktree: &str,
+) -> anyhow::Result<(bool, Option<String>)> {
+    let loc = thegn_core::remote::GitLoc::for_worktree_op_in(
+        db,
+        std::path::Path::new(worktree),
+        "session split",
+    )
+    .map_err(anyhow::Error::msg)?;
+    let repo_root = db
+        .repo_root_for(worktree)?
+        .filter(|root| !root.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::repo::main_worktree(std::path::Path::new(worktree)))
+        .unwrap_or_else(|| std::path::PathBuf::from(worktree));
+    let selection = db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+    let environment = cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
+    if environment.unresolved_selection {
+        anyhow::bail!("the worktree's selected execution environment is unresolved");
+    }
+    let target_workdir = loc.is_remote().then(|| loc.path());
+    if environment.is_remote() {
+        return Ok((true, target_workdir));
+    }
+    // The placement engine's selected host is recorded as worktree tenancy,
+    // while `resolve_env` intentionally describes only the configured env.
+    // A live session in an engine-placed worktree already has that admission.
+    if cfg.placement.enabled && !cfg.env.contains_key(&environment.name) {
+        let remote = db
+            .tenancy_for(worktree)?
+            .is_some_and(|tenancy| tenancy.state != thegn_core::store::TenancyState::Released);
+        return Ok((remote, target_workdir));
+    }
+    Ok((false, target_workdir))
 }
 
 /// Normal actor teardown needs about 300 ms of PTY TERM grace, 2 s for
@@ -3222,6 +3295,113 @@ impl DaemonService {
 }
 
 impl ControlApi for DaemonService {
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: thegn_svc::control::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        Box::pin(async move {
+            let target = self
+                .list_sessions()
+                .await?
+                .into_iter()
+                .find(|info| info.id == session && info.exited_at_ms.is_none())
+                .ok_or_else(|| ControlError::NotFound(format!("session {session}")))?;
+            let sibling = thegn_svc::control::split_spec(spec.clone(), target.clone());
+            check_pty_size(sibling.rows, sibling.cols)?;
+            if !self.accepting.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ControlError::Conflict("daemon is shutting down".into()));
+            }
+            // Hold the migration fence before any config or placement resolution,
+            // through `open`'s registration, so the target cannot migrate in the gap.
+            let _migration_guard = thegn_core::profile::acquire_session_open_guard_at(
+                &self.profile_root,
+                sibling.worktree.as_deref().or(sibling.cwd.as_deref()),
+            )
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
+
+            let Some(worktree) = sibling.worktree.as_deref() else {
+                return self.open(local_split_shell(sibling)).await;
+            };
+            let worktree = worktree.to_string();
+            let snapshot = self.config.clone();
+            let shared_db = self.db.clone();
+            let placement = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let db = {
+                    let db = shared_db
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("daemon db lock poisoned"))?;
+                    db.open_peer()?
+                };
+                let cfg = crate::config_source::fresh(&snapshot)
+                    .map_err(anyhow::Error::msg)?
+                    .unwrap_or(snapshot);
+                let (remote, target_workdir) = split_placement_is_remote(&cfg, &db, &worktree)?;
+                Ok((cfg, remote, target_workdir))
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split placement task failed");
+                map_launch_resolution_error(anyhow::anyhow!("split placement task failed"))
+            })?
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split placement resolution failed");
+                map_launch_resolution_error(error)
+            })?;
+            if !placement.1 {
+                return self.open(local_split_shell(sibling)).await;
+            }
+
+            let command = (!spec.argv.is_empty()).then(|| {
+                format!(
+                    "exec {}",
+                    spec.argv
+                        .iter()
+                        .map(|arg| thegn_core::util::sh_quote(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            });
+            let identity = format!("thegn-split-{}", fresh_id());
+            let launch_worktree = worktree.clone();
+            let requested_cwd = spec.cwd.clone().or(placement.2);
+            let requested_env = spec.env.clone();
+            let launch = tokio::task::spawn_blocking(move || {
+                resolve_split_launch(
+                    command.as_deref(),
+                    requested_cwd.as_deref(),
+                    &requested_env,
+                    &identity,
+                    |extras| {
+                        crate::agent::launch_spec_center_with(
+                            &placement.0,
+                            &launch_worktree,
+                            None,
+                            "shell",
+                            extras,
+                        )
+                    },
+                )
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split launch task failed");
+                map_launch_resolution_error(anyhow::anyhow!("split launch task failed"))
+            })?
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split launch resolution failed");
+                map_launch_resolution_error(error)
+            })?;
+            if !launch.remote {
+                return Err(map_launch_resolution_error(anyhow::anyhow!(
+                    "remote split placement resolved to a local launch"
+                )));
+            }
+            self.open(remote_split_spec(sibling, launch)).await
+        })
+    }
+
     fn admit_layout<'a>(
         &'a self,
         ctx: &'a thegn_svc::control::auth::AuthCtx,
@@ -6422,6 +6602,130 @@ fn redact_session_search_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_split_spec_keeps_transport_environment_and_remote_metadata() {
+        let sibling = thegn_svc::control::split_spec(
+            OpenSpec::default(),
+            SessionInfo {
+                id: "target".into(),
+                worktree: Some("/remote/worktree".into()),
+                cwd: Some("/home/build/worktree".into()),
+                rows: 40,
+                cols: 120,
+                ..Default::default()
+            },
+        );
+        let launch = crate::agent::LaunchSpec {
+            argv: vec!["ssh".into(), "remote-shell-command".into()],
+            cwd: None,
+            env: vec![("REMOTE_ENV".into(), "yes".into())],
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: true,
+            provider_sandbox: false,
+        };
+
+        let split = remote_split_spec(sibling, launch);
+
+        assert_eq!(
+            split.argv,
+            vec!["ssh".to_string(), "remote-shell-command".to_string()]
+        );
+        assert_eq!(split.cwd, None);
+        assert_eq!(split.worktree.as_deref(), Some("/remote/worktree"));
+        assert_eq!((split.rows, split.cols), (40, 120));
+        assert_eq!(split.env, vec![("REMOTE_ENV".into(), "yes".into())]);
+        assert!(split.already_capped);
+    }
+
+    #[test]
+    fn split_launch_seam_preserves_bare_shell_overrides_and_fresh_remote_identity() {
+        let requested = OpenSpec {
+            argv: vec!["bash".into()],
+            cwd: Some("/remote/worktree/subdir".into()),
+            env: vec![("SPLIT_TEST".into(), "1".into())],
+            ..Default::default()
+        };
+        let command = Some(format!("exec {}", thegn_core::util::sh_quote("bash")));
+        let requested_cwd = requested.cwd.clone();
+        let requested_env = requested.env.clone();
+        let launch_for = |identity: &str| {
+            resolve_split_launch(
+                command.as_deref(),
+                requested_cwd.as_deref(),
+                &requested_env,
+                identity,
+                |extras| {
+                    assert_eq!(extras.cmd_override, command.as_deref());
+                    assert_eq!(extras.working_directory, requested_cwd.as_deref());
+                    assert_eq!(extras.env, requested_env.as_slice());
+                    assert_eq!(extras.interactive_session_identity, Some(identity));
+                    Ok(crate::agent::LaunchSpec {
+                        argv: vec!["ssh".into(), format!("dtach:{identity}")],
+                        cwd: None,
+                        env: vec![("TRANSPORT".into(), "set".into())],
+                        backend: "host".into(),
+                        warnings: Vec::new(),
+                        degraded: false,
+                        remote: true,
+                        provider_sandbox: false,
+                    })
+                },
+            )
+            .expect("fake remote launch resolves")
+        };
+        let target = SessionInfo {
+            id: "parent".into(),
+            worktree: Some("/remote/worktree".into()),
+            cwd: Some("/remote/worktree".into()),
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        };
+        let first = remote_split_spec(
+            thegn_svc::control::split_spec(requested.clone(), target.clone()),
+            launch_for("fresh-one"),
+        );
+        let second = remote_split_spec(
+            thegn_svc::control::split_spec(requested, target),
+            launch_for("fresh-two"),
+        );
+
+        assert_eq!(
+            first.argv,
+            vec!["ssh".to_string(), "dtach:fresh-one".to_string()]
+        );
+        assert_eq!(
+            second.argv,
+            vec!["ssh".to_string(), "dtach:fresh-two".to_string()]
+        );
+        assert_eq!(first.cwd, None, "remote cwd stays in target-side command");
+        assert_eq!(first.env, vec![("TRANSPORT".into(), "set".into())]);
+
+        let bare = resolve_split_launch(None, None, &[], "bare-one", |extras| {
+            assert_eq!(extras.cmd_override, None);
+            assert_eq!(extras.working_directory, None);
+            assert!(extras.env.is_empty());
+            assert_eq!(extras.interactive_session_identity, Some("bare-one"));
+            Ok(crate::agent::LaunchSpec {
+                argv: vec!["ssh".into(), "resolved-target-shell".into()],
+                cwd: None,
+                env: Vec::new(),
+                backend: "host".into(),
+                warnings: Vec::new(),
+                degraded: false,
+                remote: true,
+                provider_sandbox: false,
+            })
+        })
+        .expect("bare split leaves shell selection to placement resolver");
+        assert_eq!(
+            bare.argv,
+            vec!["ssh".to_string(), "resolved-target-shell".to_string()]
+        );
+    }
 
     const FORK_WRITER_MARKER: &str = "the-3410-controlled-handoff";
 

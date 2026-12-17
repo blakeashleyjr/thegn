@@ -7808,6 +7808,13 @@ pub struct LaunchExtras<'a> {
     /// Replaces the `[[agents]]` command resolution wholesale. Already
     /// prompt-substituted and shell-quoted by the caller.
     pub cmd_override: Option<&'a str>,
+    /// Distinguishes otherwise-identical interactive remote sessions (notably
+    /// SSH's dtach socket) without changing the command the user runs.
+    pub interactive_session_identity: Option<&'a str>,
+    /// Target-side cwd requested by a remote session split.
+    pub working_directory: Option<&'a str>,
+    /// Target-side environment pairs requested by a remote session split.
+    pub env: &'a [(String, String)],
     /// Exported as `THEGN_PROMPT` beside `THEGN_WORKTREE`/`THEGN_BRANCH`, so a
     /// wrapper, a hook, or the agent itself can read the task it was given.
     pub prompt: Option<&'a str>,
@@ -7916,6 +7923,32 @@ pub fn compose_spec(
     } else {
         resolve_command(cfg, choice).map_err(|why| anyhow::anyhow!("{why}"))?
     };
+    let mut cmd = match extras.interactive_session_identity {
+        Some(identity) if sb.is_remote => {
+            format!(": {}; {cmd}", thegn_core::util::sh_quote(identity))
+        }
+        _ => cmd,
+    };
+    if sb.is_remote && (extras.working_directory.is_some() || !extras.env.is_empty()) {
+        let mut prefix = String::new();
+        if !extras.env.is_empty() {
+            if let Some(cwd) = extras.working_directory {
+                prefix.push_str(&format!("cd {} && ", thegn_core::util::sh_quote(cwd)));
+            }
+            prefix.push_str("exec env");
+            for (key, value) in extras.env {
+                prefix.push(' ');
+                prefix.push_str(&thegn_core::util::sh_quote(&format!("{key}={value}")));
+            }
+            prefix.push_str(&format!(
+                " /bin/sh -lc {}",
+                thegn_core::util::sh_quote(&cmd)
+            ));
+            cmd = prefix;
+        } else if let Some(cwd) = extras.working_directory {
+            cmd = format!("cd {} && {{ {cmd}; }}", thegn_core::util::sh_quote(cwd));
+        }
+    }
     let placement = sb.spec.as_ref().map(|s| &s.placement);
     let provider_sandbox = provider_sandbox_vm_target(placement)
         .then(|| {

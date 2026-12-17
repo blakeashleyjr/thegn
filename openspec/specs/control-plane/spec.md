@@ -993,6 +993,13 @@ and columns when the request leaves those fields empty or zero.
 - **THEN** the split uses `right` and inherits the target's worktree, cwd, and
   geometry, while an invalid direction or non-live target is rejected
 
+#### Scenario: A split stays in a remote worktree
+
+- **WHEN** a caller splits a session whose worktree resolves to an SSH or
+  provider placement
+- **THEN** the sibling shell uses that placement's remote transport and
+  workdir instead of opening a shell on the daemon host
+
 #### Scenario: Waiting for a worker to finish
 
 - **WHEN** a caller waits on a session with a done condition and a timeout

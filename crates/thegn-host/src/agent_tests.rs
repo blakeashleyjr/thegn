@@ -5568,6 +5568,62 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
     assert!(!claude.provider_sandbox);
 }
 
+#[test]
+fn remote_split_composition_applies_target_overrides_and_unique_identity() {
+    use thegn_core::config::Config;
+
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let provider = outcome_for(Some(provider_spec_with_transport()), true, None);
+    let env = vec![("SPLIT_TEST".to_string(), "target value".to_string())];
+    let compose = |identity, command| {
+        compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &provider,
+            LaunchExtras {
+                cmd_override: command,
+                interactive_session_identity: Some(identity),
+                working_directory: Some("/remote/worktree/subdir"),
+                env: &env,
+                ..Default::default()
+            },
+        )
+        .expect("remote split command composes")
+    };
+
+    let first = compose("thegn-split-first", Some("exec bash"));
+    let second = compose("thegn-split-second", Some("exec bash"));
+    let bare = compose("thegn-split-bare", None);
+    let first_argv = first.argv.join(" ");
+    let second_argv = second.argv.join(" ");
+    let bare_argv = bare.argv.join(" ");
+
+    assert!(first.remote);
+    assert!(first_argv.contains("thegn-split-first"), "{first_argv}");
+    assert!(
+        first_argv.contains("/remote/worktree/subdir"),
+        "{first_argv}"
+    );
+    assert!(
+        first_argv.contains("SPLIT_TEST=target value"),
+        "{first_argv}"
+    );
+    assert_ne!(
+        first_argv, second_argv,
+        "split identities must not share dtach"
+    );
+    assert!(bare.remote);
+    assert!(bare_argv.contains("thegn-split-bare"), "{bare_argv}");
+    assert_ne!(
+        bare_argv, first_argv,
+        "bare split must keep shell resolution distinct"
+    );
+}
+
 /// THE-2044: no settled outcome that claims a remote/provider env may compose
 /// a host argv, and a provider spec with no transport is refused.
 #[test]

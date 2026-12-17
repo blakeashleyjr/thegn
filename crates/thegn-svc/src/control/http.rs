@@ -1965,11 +1965,6 @@ pub(super) async fn record(
     }
 }
 
-/// Default program for a `split` with no argv: the daemon's login shell.
-fn default_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
-}
-
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct WaitBody {
     condition: WaitCondition,
@@ -2024,13 +2019,8 @@ pub(super) async fn split(
         return r;
     }
     let b = body.0;
-    let argv = if b.argv.is_empty() {
-        vec![default_shell()]
-    } else {
-        b.argv
-    };
     let spec = OpenSpec {
-        argv,
+        argv: b.argv,
         cwd: b.cwd,
         env: b.env,
         rows: b.rows,
