@@ -11053,7 +11053,7 @@ mod tests {
     async fn sprites_v2_listing_accepts_output_over_the_generic_exec_cap() {
         let mut raw = Vec::new();
         for index in 0..4_500 {
-            raw.extend_from_slice(b"f\00\0");
+            raw.extend_from_slice(b"f\x000\x00");
             raw.resize(raw.len() + 190, b'x');
             raw.extend_from_slice(index.to_string().as_bytes());
             raw.push(0);
