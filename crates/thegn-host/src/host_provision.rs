@@ -348,16 +348,25 @@ pub(crate) fn provision_worktree_on_host(
     );
 
     let marker_generation = provision_generation(&plan, toolchain_digest.as_deref());
-    let marker_value = thegn_core::util::sh_quote(&marker_generation);
     let already = if let Ok(home) = &home {
-        let marker_path = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-        let marker_probe = format!(
-            "test -f {marker_path} && grep -Fxq {marker_value} {marker_path} && echo HAVE || echo NEED"
-        );
-        matches!(
-            runner.exec_in_container(&container, &marker_probe, secs(30)),
-            Ok((true, ref out, _)) if out.contains("HAVE")
-        )
+        match runner.exec_in_container(
+            &container,
+            &marker_probe_script(home, &marker_generation),
+            secs(30),
+        ) {
+            Ok((true, out, _)) if out.trim() == "HAVE" => true,
+            Ok((true, out, _)) if out.trim() == "NEED" => false,
+            result => {
+                let reason = match result {
+                    Ok((_, _, err)) => err,
+                    Err(error) => error,
+                };
+                thegn_core::msg::warn(&format!(
+                    "host worktree pipeline: could not safely inspect provisioning marker: {reason}"
+                ));
+                return init;
+            }
+        }
     } else {
         false
     };
@@ -494,10 +503,18 @@ pub(crate) fn provision_worktree_on_host(
         }
         progress(&views);
     }
-    if all_succeeded && let Ok(home) = &home {
-        let marker_path = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-        let marker_write = format!("printf '%s\\n' {marker_value} > {marker_path}");
-        let _ = runner.exec_in_container(&container, &marker_write, secs(30)); // best-effort: marker write: a failed write just re-runs init on the next claim
+    if should_publish_marker(all_succeeded, home.is_ok()) && let Ok(home) = &home {
+        let marker_write = marker_publish_script(home, &marker_generation);
+        match runner.exec_in_container(&container, &marker_write, secs(30)) {
+            Ok((true, _, _)) => {}
+            Ok((false, _, error)) => thegn_core::msg::warn(&format!(
+                "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {}",
+                error.lines().last().unwrap_or("failed")
+            )),
+            Err(error) => thegn_core::msg::warn(&format!(
+                "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {error}"
+            )),
+        }
     } else if let Err(reason) = &home
         && !home_error_reported
     {
@@ -778,6 +795,45 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("{MARKER_VERSION}:{hex}")
+}
+
+fn marker_probe_script(home: &str, generation: &str) -> String {
+    let marker = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
+    let generation = thegn_core::util::sh_quote(generation);
+    format!(
+        concat!(
+            "if [ -e {marker} ] || [ -L {marker} ]; then ",
+            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; ",
+            "mode=$(stat -c %a -- {marker}) || exit; ",
+            "[ \"$((0$mode & 077))\" -eq 0 ] || {{ echo NEED; exit 0; }}; ",
+            "if grep -Fxq {generation} {marker}; then echo HAVE; ",
+            "else echo NEED; fi; else echo NEED; fi"
+        )
+    )
+}
+
+fn marker_publish_script(home: &str, generation: &str) -> String {
+    let marker = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
+    let temp_prefix = thegn_core::util::sh_quote(&format!("{home}/{MARKER}.tmp.XXXXXX"));
+    let home_arg = thegn_core::util::sh_quote(home);
+    let generation = thegn_core::util::sh_quote(generation);
+    format!(
+        concat!(
+            "if [ -e {marker} ] || [ -L {marker} ]; then ",
+            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; fi; ",
+            "umask 077 || exit; tmp=$(mktemp {temp_prefix}) || exit; ",
+            "trap 'rm -f -- \"$tmp\"' EXIT; trap 'exit 1' HUP INT TERM; ",
+            "printf '%s\\n' {generation} > \"$tmp\" || exit; ",
+            "chmod 600 \"$tmp\" || exit; sync \"$tmp\" || exit; ",
+            "if [ -e {marker} ] || [ -L {marker} ]; then ",
+            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; fi; ",
+            "mv -fT -- \"$tmp\" {marker} || exit; sync {home_arg} || exit; trap - EXIT"
+        )
+    )
+}
+
+fn should_publish_marker(all_succeeded: bool, home_usable: bool) -> bool {
+    all_succeeded && home_usable
 }
 
 /// Stage files into a private, exclusive temp dir via `fill`, then tar-push
@@ -1971,6 +2027,86 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    fn run_marker_script(script: &str) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("run marker fixture script")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn marker_probe_recognizes_the_existing_generation_and_rejects_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join(MARKER);
+        std::fs::write(&marker, "generation-a\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let home_path = home.path().to_str().unwrap();
+        let existing = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+        assert!(existing.status.success());
+        assert_eq!(String::from_utf8_lossy(&existing.stdout).trim(), "HAVE");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let permissive = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+            assert!(permissive.status.success());
+            assert_eq!(String::from_utf8_lossy(&permissive.stdout).trim(), "NEED");
+        }
+
+        std::fs::remove_file(&marker).unwrap();
+        let unexpected = tempfile::tempdir().unwrap();
+        std::fs::write(unexpected.path().join("target"), "generation-a\n").unwrap();
+        crate::platform::test_symlink(&unexpected.path().join("target"), &marker).unwrap();
+        let refused = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+        assert!(!refused.status.success());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_delivery_does_not_qualify_for_marker_publication() {
+        assert!(!should_publish_marker(false, true));
+        assert!(!should_publish_marker(true, false));
+        assert!(should_publish_marker(true, true));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn marker_publication_is_private_atomic_and_retryable_after_interruption() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap();
+        let marker = home.path().join(MARKER);
+
+        // A leftover temporary file represents interruption before rename.
+        std::fs::write(home.path().join(format!("{MARKER}.tmp.interrupted")), "partial").unwrap();
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(retry.status.success(), "{}", String::from_utf8_lossy(&retry.stderr));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-a\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // A directory at the destination fails publication without replacing it.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let failed = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(!failed.status.success());
+        assert!(marker.is_dir());
+        std::fs::remove_dir(&marker).unwrap();
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(retry.status.success(), "{}", String::from_utf8_lossy(&retry.stderr));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-a\n");
     }
 
     #[test]
