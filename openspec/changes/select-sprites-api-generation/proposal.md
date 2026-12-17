@@ -9,7 +9,8 @@ clear at the provider and doctor boundaries.
 ## Scope
 
 - Select Sprites 1 or Sprites 2 from environment provider config.
-- Implement Sprites 2 create, paged list, delete, one-shot exec, and file write.
+- Implement Sprites 2 create, paged list, delete, one-shot exec, file write,
+  and bounded file reads and directory listings over exec.
 - Preserve retry delays and fail before unsupported endpoint requests.
 - Report selected generation and bounded token reachability in doctor.
 - Document and test the contract.

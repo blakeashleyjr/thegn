@@ -6,6 +6,8 @@
       retained session requests; preserve version 1 request behavior.
 - [x] Implement version 2 create, paged listing, delete confirmation, one-shot
       HTTP exec, and raw file writes with bounded request/response handling.
+- [x] Read binary files and list directories over bounded Sprites 2 exec output
+      for seeding and sync.
 - [x] Return typed unsupported errors before absent endpoint requests and reject
       unsupported memory policy before create.
 - [x] Surface `Retry-After` as a typed rate-limit delay and avoid clearing an

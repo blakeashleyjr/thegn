@@ -15,6 +15,7 @@
 //! auth); field names are defensive and easy to retarget to another platform.
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -61,6 +62,7 @@ pub(crate) const CONTROL_PER_AUTHORITY_PRIORITY_RESERVE: usize = 1;
 /// File contents use a separate, longer policy than metadata/control calls.
 pub(crate) const FILE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
+const SPRITES2_LIST_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const TRANSFER_GLOBAL_CONCURRENCY: usize = 16;
 const TRANSFER_PER_AUTHORITY_CONCURRENCY: usize = 4;
 
@@ -2772,6 +2774,15 @@ pub(crate) fn join_remote(base: &str, rel: &str) -> String {
     }
 }
 
+fn absolute_file_operation_path(path: &str) -> String {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
 /// Collect files under `root` as `(absolute, relative)` pairs for upload. Pure +
 /// iterative (no recursion); skips `.git` (never sync the repo metadata into a
 /// sandbox). Errors if `root` is missing, a walk step fails, or a path is not
@@ -3557,10 +3568,14 @@ impl SpritesProvider {
 }
 
 impl SpritesProvider {
-    /// `GET /fs/read`, streaming the body and refusing it past `limit` bytes.
+    /// Read a file without exposing binary bytes to Sprites 2's text exec
+    /// stream. The encoded data is fetched in bounded chunks so each exec stays
+    /// under the HTTP exec output cap.
     async fn fs_read_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
-        self.require_sprites1("fs/read")?;
         let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
+        if self.api_version == 2 {
+            return self.fs_read_v2_capped(id, path, limit).await;
+        }
         let resp = self
             .client
             .get(self.fs_op_url(id, "read")?)
@@ -3580,6 +3595,216 @@ impl SpritesProvider {
             .into());
         }
         response_bytes(resp, "sprites", "GET /fs/read", limit).await
+    }
+
+    async fn fs_read_v2_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        self.fs_read_v2_capped_with_timeout(id, path, limit, FILE_TRANSFER_TIMEOUT)
+            .await
+    }
+
+    async fn fs_read_v2_capped_with_timeout(
+        &self,
+        id: &str,
+        path: &str,
+        limit: usize,
+        transfer_timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        const CHUNK_BYTES: usize = 393_216;
+        let id = checked_sprite_name(id)?;
+        let absolute_path = absolute_file_operation_path(path);
+        let transfer_deadline = tokio::time::Instant::now() + transfer_timeout;
+        let remaining = transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let probe_script = concat!(
+            "if [ -L \"$1\" ]; then echo 'not a regular file' >&2; exit 2; fi; ",
+            "if [ ! -e \"$1\" ]; then exec /usr/bin/wc -c -- \"$1\"; fi; ",
+            "if [ ! -f \"$1\" ]; then echo 'not a regular file' >&2; exit 2; fi; ",
+            "exec /usr/bin/wc -c -- \"$1\""
+        );
+        let (code, output) = tokio::time::timeout_at(
+            transfer_deadline,
+            self.run_exec_within(
+                id,
+                &[
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    probe_script.into(),
+                    "sprites-read".into(),
+                    absolute_path.clone(),
+                ],
+                None,
+                &[],
+                remaining,
+            ),
+        )
+        .await
+        .context("sprites: file read exceeded its transfer deadline")??;
+        if code != 0 && output.contains("No such file or directory") {
+            return Err(ProviderHttpStatusError::new(
+                format!("sprites read {path} failed"),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into());
+        }
+        anyhow::ensure!(
+            code == 0,
+            "sprites: file size check for {path} exited {code}: {output}"
+        );
+        let size = output
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("sprites: invalid file size response for {path}"))?;
+        anyhow::ensure!(
+            size <= limit,
+            "sprites: file {path} is {size} bytes, over the {limit}-byte read limit"
+        );
+
+        let quoted_path = thegn_core::util::sh_quote(&absolute_path);
+        let mut bytes = Vec::with_capacity(size);
+        for offset in (0..size).step_by(CHUNK_BYTES) {
+            let remaining =
+                transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "sprites: file read exceeded its transfer deadline"
+            );
+            let script = format!(
+                "dd if={quoted_path} bs={CHUNK_BYTES} skip={} count=1 status=none | base64 -w0",
+                offset / CHUNK_BYTES
+            );
+            let (code, output) = tokio::time::timeout_at(
+                transfer_deadline,
+                self.run_exec_within(
+                    id,
+                    &[
+                        "/bin/bash".into(),
+                        "-o".into(),
+                        "pipefail".into(),
+                        "-c".into(),
+                        script,
+                    ],
+                    None,
+                    &[],
+                    remaining,
+                ),
+            )
+            .await
+            .context("sprites: file read exceeded its transfer deadline")??;
+            anyhow::ensure!(
+                code == 0,
+                "sprites: file read for {path} exited {code}: {output}"
+            );
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(output.as_bytes())
+                .with_context(|| format!("sprites: invalid base64 while reading {path}"))?;
+            let expected = (size - bytes.len()).min(CHUNK_BYTES);
+            anyhow::ensure!(
+                chunk.len() <= expected && bytes.len().saturating_add(chunk.len()) <= limit,
+                "sprites: file {path} grew beyond its probed size or read limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        anyhow::ensure!(
+            bytes.len() == size,
+            "sprites: file {path} changed while it was being read"
+        );
+        let remaining = transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "sprites: file read exceeded its transfer deadline"
+        );
+        let (code, final_size) = tokio::time::timeout_at(
+            transfer_deadline,
+            self.run_exec_within(
+                id,
+                &[
+                    "/usr/bin/wc".into(),
+                    "-c".into(),
+                    "--".into(),
+                    absolute_path,
+                ],
+                None,
+                &[],
+                remaining,
+            ),
+        )
+        .await
+        .context("sprites: file read exceeded its transfer deadline")??;
+        anyhow::ensure!(
+            code == 0,
+            "sprites: final file size check for {path} exited {code}: {final_size}"
+        );
+        let final_size = final_size
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("sprites: invalid final file size response for {path}"))?;
+        anyhow::ensure!(
+            final_size == size,
+            "sprites: file {path} changed while it was being read"
+        );
+        Ok(bytes)
+    }
+
+    async fn fs_list_v2(&self, id: &str, path: &str) -> Result<Vec<FileEntry>> {
+        let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+        let id = checked_sprite_name(id)?;
+        let absolute_path = absolute_file_operation_path(path);
+        let quoted_path = thegn_core::util::sh_quote(&absolute_path);
+        let script = format!(
+            "if [ -L {quoted_path} ] || [ ! -d {quoted_path} ]; then echo 'listing root is not a directory' >&2; exit 2; fi; find {quoted_path} -mindepth 1 -maxdepth 1 -printf '%y\\0%s\\0%f\\0' | base64 -w0"
+        );
+        let (code, output) = self
+            .run_exec_with_output_limit(
+                id,
+                &[
+                    "/bin/bash".into(),
+                    "-o".into(),
+                    "pipefail".into(),
+                    "-c".into(),
+                    script,
+                ],
+                None,
+                &[],
+                CONTROL_TIMEOUT,
+                SPRITES2_LIST_OUTPUT_LIMIT,
+            )
+            .await?;
+        anyhow::ensure!(
+            code == 0,
+            "sprites: directory listing for {path} exited {code}: {output}"
+        );
+        let entries = base64::engine::general_purpose::STANDARD
+            .decode(output.as_bytes())
+            .with_context(|| format!("sprites: invalid base64 while listing {path}"))?;
+        let fields = entries.split(|byte| *byte == 0).collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.last().is_some_and(|field| field.is_empty()) && fields.len() % 3 == 1,
+            "sprites: malformed directory listing under {path}"
+        );
+        fields
+            .chunks_exact(3)
+            .map(|entry| {
+                let kind = entry[0];
+                let size = std::str::from_utf8(entry[1])
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry size under {path}"))?;
+                let name = std::str::from_utf8(entry[2])
+                    .ok()
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry name under {path}"))?;
+                let is_dir = match kind {
+                    b"d" => true,
+                    b"f" | b"l" => false,
+                    _ => false,
+                };
+                Ok(FileEntry {
+                    name: name.to_string(),
+                    is_dir,
+                    size,
+                })
+            })
+            .collect()
     }
 }
 
@@ -3632,7 +3857,9 @@ impl ProviderFiles for SpritesProvider {
 
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
         Box::pin(async move {
-            self.require_sprites1("fs/list")?;
+            if self.api_version == 2 {
+                return self.fs_list_v2(id, path).await;
+            }
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
@@ -4860,7 +5087,16 @@ impl SpritesProvider {
         deadline: Duration,
     ) -> Result<(i32, String)> {
         if self.api_version == 2 {
-            return self.run_exec_http_v2(id, argv, cwd, env, deadline).await;
+            return self
+                .run_exec_http_v2(
+                    id,
+                    argv,
+                    cwd,
+                    env,
+                    deadline,
+                    crate::vps::ssh_shim::EXEC_OUTPUT_CAP,
+                )
+                .await;
         }
         let spec = ExecSpec {
             argv: argv.to_vec(),
@@ -4929,6 +5165,7 @@ impl SpritesProvider {
         cwd: Option<&str>,
         env: &[(String, String)],
         deadline: Duration,
+        output_limit: usize,
     ) -> Result<(i32, String)> {
         anyhow::ensure!(!argv.is_empty(), "sprites: exec argv must not be empty");
         let id = checked_sprite_name(id)?;
@@ -4940,7 +5177,7 @@ impl SpritesProvider {
                 .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
                 .collect::<serde_json::Map<String, serde_json::Value>>(),
             "timeout_ms": timeout_ms,
-            "max_output_bytes": 1_048_576,
+            "max_output_bytes": output_limit,
         });
         if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
             body["dir"] = serde_json::Value::String(cwd.to_string());
@@ -4966,8 +5203,12 @@ impl SpritesProvider {
                 response.status(),
             ));
         }
-        const EXEC_RESPONSE_LIMIT: usize = 20 * 1024 * 1024;
-        let bytes = response_bytes(response, "sprites", "POST /exec", EXEC_RESPONSE_LIMIT).await?;
+        let response_limit = (20 * 1024 * 1024).max(
+            output_limit
+                .saturating_mul(2)
+                .saturating_add(4 * 1024 * 1024),
+        );
+        let bytes = response_bytes(response, "sprites", "POST /exec", response_limit).await?;
         let mut output = Vec::new();
         let mut dropped = 0usize;
         let mut saw_stream = false;
@@ -4982,8 +5223,7 @@ impl SpritesProvider {
                 Some("stdout" | "stderr") => {
                     saw_stream = true;
                     if let Some(data) = event.get("data").and_then(serde_json::Value::as_str) {
-                        let available =
-                            crate::vps::ssh_shim::EXEC_OUTPUT_CAP.saturating_sub(output.len());
+                        let available = output_limit.saturating_sub(output.len());
                         let bytes = data.as_bytes();
                         let kept = available.min(bytes.len());
                         output.extend_from_slice(&bytes[..kept]);
@@ -4998,8 +5238,7 @@ impl SpritesProvider {
                     if !saw_stream {
                         for key in ["stdout", "stderr"] {
                             if let Some(data) = event.get(key).and_then(serde_json::Value::as_str) {
-                                let available = crate::vps::ssh_shim::EXEC_OUTPUT_CAP
-                                    .saturating_sub(output.len());
+                                let available = output_limit.saturating_sub(output.len());
                                 let bytes = data.as_bytes();
                                 let kept = available.min(bytes.len());
                                 output.extend_from_slice(&bytes[..kept]);
@@ -5020,8 +5259,28 @@ impl SpritesProvider {
         }
         let code = exit_status
             .ok_or_else(|| anyhow!("sprites: exec stream ended without an exit status"))?;
+        anyhow::ensure!(
+            dropped == 0,
+            "sprites: exec output exceeded the {output_limit}-byte collection limit"
+        );
         let output = crate::vps::ssh_shim::render_capped_output(&output, dropped);
         Ok((code, output))
+    }
+
+    async fn run_exec_with_output_limit(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        deadline: Duration,
+        output_limit: usize,
+    ) -> Result<(i32, String)> {
+        if self.api_version != 2 {
+            return self.run_exec_within(id, argv, cwd, env, deadline).await;
+        }
+        self.run_exec_http_v2(id, argv, cwd, env, deadline, output_limit)
+            .await
     }
 
     /// Run the WSS handshake (bearer auth) and spawn the bridge task. `tty`
@@ -6829,6 +7088,14 @@ mod tests {
         responses: Vec<HttpResponse>,
         repeat: Option<HttpResponse>,
     ) -> (String, HttpSequence) {
+        http_sequence_server_delayed(responses, repeat, Duration::ZERO).await
+    }
+
+    async fn http_sequence_server_delayed(
+        responses: Vec<HttpResponse>,
+        repeat: Option<HttpResponse>,
+        delay: Duration,
+    ) -> (String, HttpSequence) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6847,18 +7114,34 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 4096];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let header_end = loop {
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break index + 4;
+                    }
                     let read = socket.read(&mut buffer).await.unwrap();
                     assert!(read > 0, "request ended before headers completed");
                     request.extend_from_slice(&buffer[..read]);
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end.saturating_add(content_length) {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "request ended before body completed");
+                    request.extend_from_slice(&buffer[..read]);
                 }
-                request_lines.push(
-                    String::from_utf8_lossy(&request)
-                        .lines()
-                        .next()
-                        .expect("HTTP request must contain a request line")
-                        .to_string(),
-                );
+                request_lines.push(String::from_utf8_lossy(&request).into_owned());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let (status, body) = response;
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -8357,10 +8640,7 @@ mod tests {
             .destroy_confirmed("sprite", Duration::ZERO, Duration::ZERO)
             .await
             .unwrap();
-        assert_eq!(
-            server.await.unwrap(),
-            vec!["DELETE /sprites/sprite HTTP/1.1"]
-        );
+        assert!(server.await.unwrap()[0].starts_with("DELETE /sprites/sprite HTTP/1.1\r\n"));
     }
 
     #[test]
@@ -10444,6 +10724,349 @@ mod tests {
         }
     }
 
+    fn sprites_v2_exec_response(stdout: &str, exit_status: i32) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "stdout", "data": stdout}),
+            serde_json::json!({"type": "exec", "exit_status": exit_status})
+        )
+    }
+
+    fn request_body(request: &str) -> &str {
+        request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("")
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_uses_exec_for_binary_file_bytes() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([0x00, 0xff, 0x41, 0x0a]);
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("4 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let bytes = ProviderFiles::read(&provider, "sprite", "/tmp/data")
+            .await
+            .expect("binary file read over exec");
+        assert_eq!(bytes, [0x00, 0xff, 0x41, 0x0a]);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| {
+            request.starts_with("POST /v1/sprites/sprite/exec HTTP/1.1\r\n")
+                && request.contains("Sprites-Api-Version: 2026-12-01\r\n")
+        }));
+        let probe: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        let fetch: serde_json::Value = serde_json::from_str(request_body(&requests[1])).unwrap();
+        assert_eq!(probe["argv"][0], "/bin/bash");
+        assert_eq!(probe["argv"][3], "sprites-read");
+        assert_eq!(probe["argv"][4], "/tmp/data");
+        assert!(
+            probe["argv"][2]
+                .as_str()
+                .unwrap()
+                .contains("exec /usr/bin/wc -c --")
+        );
+        assert_eq!(fetch["argv"][0], "/bin/bash");
+        assert!(
+            fetch["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("dd if='/tmp/data'")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_reports_a_missing_file_from_exec_exit_code() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("wc: /missing: No such file or directory\n", 1),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read(&provider, "sprite", "/missing")
+            .await
+            .expect_err("missing file must fail");
+        assert!(error.downcast_ref::<ProviderHttpStatusError>().is_some());
+        assert_eq!(
+            error
+                .downcast_ref::<ProviderHttpStatusError>()
+                .map(|error| error.status),
+            Some(reqwest::StatusCode::NOT_FOUND)
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("Sprites-Api-Version: 2026-12-01\r\n"));
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_keeps_permission_failures_distinct_from_missing_files() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("wc: /private: Permission denied\n", 1),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read(&provider, "sprite", "/private")
+            .await
+            .expect_err("permission errors must remain failures");
+        assert!(error.downcast_ref::<ProviderHttpStatusError>().is_none());
+        assert!(error.to_string().contains("exited 1"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_file_over_limit_before_fetching_content() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("5 /tmp/data\n", 0),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", 4)
+            .await
+            .expect_err("oversized file must fail");
+        assert!(error.to_string().contains("over the 4-byte read limit"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_a_chunk_larger_than_the_remaining_limit() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"abc");
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("2 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_growth_past_an_aligned_probe_boundary() {
+        const CHUNK_BYTES: usize = 393_216;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; CHUNK_BYTES]);
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("393216 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("393217 /tmp/data\n", 0),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", CHUNK_BYTES)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_uses_one_deadline_for_all_exec_requests() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"x");
+        let (base, server) = http_sequence_server_delayed(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("1 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("1 /tmp/data\n", 0),
+                ),
+            ],
+            None,
+            Duration::from_millis(40),
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = provider
+            .fs_read_v2_capped_with_timeout("sprite", "/tmp/data", 10, Duration::from_millis(65))
+            .await
+            .expect_err("multiple individually short calls must share one deadline");
+        assert!(error.to_string().contains("transfer deadline"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_list_dir_decodes_exec_entries() {
+        let entries = [
+            b'd', 0, b'0', 0, b's', b'r', b'c', 0, b'f', 0, b'1', b'2', 0, b'm', b'a', b'i', b'n',
+            b'.', b'r', b's', 0,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(entries);
+        let (base, server) = http_sequence_server(
+            vec![("200 OK".into(), sprites_v2_exec_response(&encoded, 0))],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("directory listing over exec");
+        assert_eq!(
+            entries,
+            vec![
+                FileEntry {
+                    name: "src".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                FileEntry {
+                    name: "main.rs".into(),
+                    is_dir: false,
+                    size: 12,
+                },
+            ]
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/sprites/sprite/exec HTTP/1.1\r\n"));
+        assert!(requests[0].contains("Sprites-Api-Version: 2026-12-01\r\n"));
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body["argv"][0], "/bin/bash");
+        assert!(
+            body["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("find /workspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_list_anchors_option_like_paths_and_rejects_non_directory_roots() {
+        let entries = base64::engine::general_purpose::STANDARD.encode(b"");
+        let (base, server) = http_sequence_server(
+            vec![
+                ("200 OK".into(), sprites_v2_exec_response(&entries, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("listing root is not a directory\n", 2),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::list_dir(&provider, "sprite", "-delete")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let error = ProviderFiles::list_dir(&provider, "sprite", "/workspace/file")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exited 2"));
+        let requests = server.await.unwrap();
+        let option_body: serde_json::Value =
+            serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert!(
+            option_body["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("find /-delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_keeps_ignored_symlink_records_for_sync_filtering() {
+        let raw = [
+            b'l', 0, b'6', 0, b'r', b'e', b's', b'u', b'l', b't', 0, b'f', 0, b'6', 0, b'm', b'a',
+            b'i', b'n', b'.', b'r', b's', 0,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        let (base, server) = http_sequence_server(
+            vec![("200 OK".into(), sprites_v2_exec_response(&encoded, 0))],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("ignored symlinks must reach the sync ignore walker");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "result");
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[1].name, "main.rs");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_accepts_output_over_the_generic_exec_cap() {
+        let mut raw = Vec::new();
+        for index in 0..4_500 {
+            raw.extend_from_slice(b"f\0 0\0");
+            raw.resize(raw.len() + 190, b'x');
+            raw.extend_from_slice(index.to_string().as_bytes());
+            raw.push(0);
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert!(encoded.len() > crate::vps::ssh_shim::EXEC_OUTPUT_CAP);
+        let response = sprites_v2_exec_response(&encoded, 0);
+        let (base, server) = http_sequence_server(vec![("200 OK".into(), response)], None).await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("large supported directory listing must not hit the generic text cap");
+        assert_eq!(entries.len(), 4_500);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body["max_output_bytes"], SPRITES2_LIST_OUTPUT_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_rejects_genuinely_truncated_exec_output() {
+        let truncated = "x".repeat(SPRITES2_LIST_OUTPUT_LIMIT + 1);
+        let response = sprites_v2_exec_response(&truncated, 0);
+        let (base, server) = http_sequence_server(vec![("200 OK".into(), response)], None).await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect_err("output over the listing cap must not be accepted");
+        assert!(error.to_string().contains("collection limit"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
     #[test]
     fn collect_files_keeps_a_backslash_inside_a_file_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -10675,7 +11298,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("502"), "{error:#}");
-        assert_eq!(server.await.unwrap(), vec!["POST /sandbox HTTP/1.1"]);
+        assert!(server.await.unwrap()[0].starts_with("POST /sandbox HTTP/1.1\r\n"));
     }
 
     #[test]

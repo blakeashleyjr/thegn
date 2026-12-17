@@ -38,9 +38,14 @@ their existing headers and behavior.
 - **WHEN** a Sprites 2 operation receives HTTP 429 with `Retry-After`
 - **THEN** it does not retry before that delay and returns a typed rate-limit error carrying the delay when the caller owns retry or the wait exceeds its budget
 
+#### Scenario: Sprites 2 file reads and listings use bounded exec
+
+- **WHEN** a caller reads or lists files through a Sprites 2 provider
+- **THEN** the provider runs bounded, deadline-limited exec commands, transports file bytes through base64, and reports missing files, nonzero exits, oversized output, and file-size changes as errors
+
 #### Scenario: Sprites 2 unavailable operations fail before HTTP
 
-- **WHEN** an operation requires `fs/read`, `fs/list`, `fs/delete`, `/proxy`, or the unsupported memory policy
+- **WHEN** an operation requires `fs/delete`, `/proxy`, or the unsupported memory policy
 - **THEN** the provider returns a typed error naming the operation as unavailable on Sprites 2 yet and sends no request to that endpoint
 
 #### Scenario: Doctor reports selected API reachability
