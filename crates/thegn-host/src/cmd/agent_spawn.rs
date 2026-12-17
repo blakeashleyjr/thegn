@@ -428,6 +428,62 @@ pub(crate) fn output_tail(raw: &[u8]) -> String {
     tail_lines(&strip_ansi(raw), TAIL_LINES)
 }
 
+const CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC: &str =
+    "bwrap: Unexpected capabilities but not setuid, old file caps config?";
+const CODEX_BWRAP_WARNING: &str = concat!(
+    "a Codex command failed to start because bubblewrap could not initialize its sandbox; ",
+    "task output may be incomplete even if the harness exited 0",
+);
+
+/// Report the recorded Codex bubblewrap bootstrap failure only when it came
+/// from a failed command event, not from agent prose or successful output.
+pub(crate) fn sandbox_launch_warning(harness: &str, tail: &str) -> Option<&'static str> {
+    if harness != "codex" {
+        return None;
+    }
+    tail.lines().find_map(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        if event["type"] != "item.completed" {
+            return None;
+        }
+        let item = &event["item"];
+        if item["type"] != "command_execution"
+            || !item["exit_code"].as_i64().is_some_and(|code| code != 0)
+            || !item["aggregated_output"]
+                .as_str()
+                .is_some_and(|output| output.contains(CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC))
+        {
+            return None;
+        }
+        Some(CODEX_BWRAP_WARNING)
+    })
+}
+
+fn sandbox_warning_line(warning: &str) -> String {
+    format!("[agent run: warning: {warning}]")
+}
+
+fn add_sandbox_warning(result: &mut serde_json::Value, warning: Option<&str>) {
+    if let (Some(warning), Some(object)) = (warning, result.as_object_mut()) {
+        object.insert("sandbox_warning".to_string(), serde_json::json!(warning));
+    }
+}
+
+fn project_wait_result_warning(
+    status: WaitStatus,
+    harness: &str,
+    raw: &[u8],
+    result: &mut serde_json::Value,
+) -> (Option<String>, i32) {
+    let warning = if matches!(status, WaitStatus::Exited(_)) {
+        sandbox_launch_warning(harness, &output_tail(raw))
+    } else {
+        None
+    };
+    add_sandbox_warning(result, warning);
+    (warning.map(sandbox_warning_line), process_exit_code(status))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliCheck {
     Present,
@@ -1166,7 +1222,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     cfg,
                     &client,
                     crate::cmd::session::PlainOpen {
-                        agent: Some(agent),
+                        agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
                         stage: None,
                         worktree: Some(worktree),
@@ -1204,6 +1260,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let (status, raw) = observed;
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
+    let harness = run_harness(cfg, &agent, backend.as_deref());
     let hint = exit_hint(status.exit_code());
     if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
         // Dispatch status and lane history already surface progress notes; use
@@ -1270,32 +1327,34 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     } else {
         None
     };
+    let mut obj = serde_json::json!({
+        "session": info.id,
+        "row": row,
+        "env": pinned,
+        "provision": provision.as_str(),
+        "status": status.label(),
+        "exit_code": status.exit_code(),
+        "output_tail": tail,
+        "duration_ms": duration_ms,
+        "backend": backend,
+        "fallback": fallback_json(fallback_notice.as_ref()),
+        "provider_sandbox": provider_sandbox,
+    });
+    if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
+        map.insert("exit_hint".to_string(), serde_json::json!(hint));
+    }
+    if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
+        map.insert("pull".to_string(), p.json());
+    }
+    if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
+        map.insert("stopped".to_string(), s.json());
+    }
+    if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
+        map.insert("row_close".to_string(), c.json());
+    }
+    let (human_warning, process_code) =
+        project_wait_result_warning(status, &harness, &raw, &mut obj);
     if json {
-        let mut obj = serde_json::json!({
-            "session": info.id,
-            "row": row,
-            "env": pinned,
-            "provision": provision.as_str(),
-            "status": status.label(),
-            "exit_code": status.exit_code(),
-            "output_tail": tail,
-            "duration_ms": duration_ms,
-            "backend": backend,
-            "fallback": fallback_json(fallback_notice.as_ref()),
-            "provider_sandbox": provider_sandbox,
-        });
-        if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
-            map.insert("exit_hint".to_string(), serde_json::json!(hint));
-        }
-        if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
-            map.insert("pull".to_string(), p.json());
-        }
-        if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
-            map.insert("stopped".to_string(), s.json());
-        }
-        if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
-            map.insert("row_close".to_string(), c.json());
-        }
         crate::cmd::emit_json(&obj)?;
     } else {
         if !tail.is_empty() {
@@ -1314,6 +1373,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
+        }
+        if let Some(warning) = human_warning {
+            outln!("{warning}");
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
@@ -1334,7 +1396,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             outln!("{}", s.line());
         }
     }
-    Ok(process_exit_code(status))
+    Ok(process_code)
 }
 
 /// What `--pull` did after the agent exited.
@@ -2021,9 +2083,10 @@ mod tests {
         credential_refusal, credential_refusal_blocking, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, fallback_json, local_fallback_env,
         model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, provider_sandbox_summary, pull_result, quota_retry_gate,
-        remembered_consent, run_harness, should_stop_after_run, ssh_cli_preflight_error,
-        stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_failure_json,
+        process_exit_code, progress_line, project_wait_result_warning, provider_sandbox_summary,
+        pull_result, quota_retry_gate, remembered_consent, run_harness, sandbox_launch_warning,
+        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
+        tracked_exit_status, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2502,6 +2565,89 @@ mod tests {
     #[test]
     fn strip_ansi_invalid_utf8_is_replaced_not_dropped() {
         assert_eq!(strip_ansi(b"a\xffb"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn failed_codex_bwrap_command_warns_in_human_and_json_without_changing_exit() {
+        const DIAGNOSTIC: &str =
+            "bwrap: Unexpected capabilities but not setuid, old file caps config?";
+        let failed_command = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": DIAGNOSTIC,
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string()
+        .into_bytes();
+        let observation = (WaitStatus::Exited(Some(0)), failed_command);
+        let mut json = serde_json::json!({
+            "status": observation.0.label(),
+            "exit_code": observation.0.exit_code(),
+        });
+        let (human, process_code) =
+            project_wait_result_warning(observation.0, "codex", &observation.1, &mut json);
+        let warning = json["sandbox_warning"]
+            .as_str()
+            .expect("failed Codex command with the recorded diagnostic warns");
+        assert!(warning.contains("bubblewrap"));
+        assert!(warning.contains("even if the harness exited 0"));
+        let human = human.expect("human wait result includes the warning");
+        assert!(human.contains("warning:"));
+        assert!(human.contains(warning));
+        assert_eq!(json["exit_code"], observation.0.exit_code());
+        assert_eq!(process_code, process_exit_code(observation.0));
+        assert_eq!(process_code, 0);
+
+        let successful_command = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": DIAGNOSTIC,
+                "exit_code": 0,
+                "status": "completed",
+            },
+        })
+        .to_string();
+        let generic_bwrap = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": "bwrap failed",
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string();
+        let quoted_prose = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": format!("The error was: {DIAGNOSTIC}"),
+            },
+        })
+        .to_string();
+        let unrelated_failure = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": "permission denied",
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string();
+        for (harness, output) in [
+            ("codex", successful_command.as_str()),
+            ("codex", generic_bwrap.as_str()),
+            ("codex", quoted_prose.as_str()),
+            ("codex", unrelated_failure.as_str()),
+            ("claude", failed_command.as_str()),
+        ] {
+            assert_eq!(sandbox_launch_warning(harness, output), None);
+        }
     }
 
     #[test]
