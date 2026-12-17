@@ -20,6 +20,7 @@ pub(crate) struct Context<'a> {
     pub runtime: &'a mut DrawerRuntime,
     pub cfg: &'a Config,
     pub active_dir: &'a Path,
+    pub active_identity: Option<&'a thegn_core::worktree::GitWorktreeIdentity>,
     pub panes: &'a mut Panes,
     pub rect: Rect,
 }
@@ -34,6 +35,7 @@ pub(crate) fn drain(rx: &mut UnboundedReceiver<DrawerRegistryMsg>, ctx: Context<
             request,
             result,
             ctx.active_dir,
+            ctx.active_identity,
             ctx.panes,
             ctx.rect,
         );

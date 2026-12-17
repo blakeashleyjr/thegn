@@ -124,6 +124,14 @@ deduplication entry is always cleared.
 - **THEN** one `(scope-key, occupant-id)` request is in flight and stale
   results cannot open a different selection
 
+#### Scenario: A result from a replaced worktree cannot mutate its replacement
+
+- **WHEN** a drawer result was requested for a captured worktree registration
+  and that checkout is replaced at the same path before the result is drained
+- **THEN** the result is discarded unless its captured registration exactly
+  matches the active worktree instance, and it cannot change the replacement's
+  desired drawer state
+
 ### Requirement: Worktree launches require a captured Git registration
 
 Registration or hydration SHALL capture the exact local Git worktree identity

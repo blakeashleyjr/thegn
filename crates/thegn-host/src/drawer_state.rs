@@ -1326,6 +1326,7 @@ impl DrawerRuntime {
         request: DrawerRequest,
         result: Result<DrawerLaunch, String>,
         dir: &Path,
+        active_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
         panes: &mut Panes,
         rect: Rect,
     ) {
@@ -1334,6 +1335,7 @@ impl DrawerRuntime {
             request,
             result,
             dir,
+            active_identity,
             panes,
             rect,
             request_done_occupant,
@@ -1347,11 +1349,22 @@ impl DrawerRuntime {
         request: DrawerRequest,
         result: Result<DrawerLaunch, String>,
         dir: &Path,
+        active_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
         panes: &mut Panes,
         rect: Rect,
         on_done: impl FnOnce(&DrawerRequest),
     ) {
         on_done(&request);
+        if request.scope == DrawerScope::Worktree
+            && request.git_identity.as_ref() != active_identity
+        {
+            tracing::debug!(
+                target: "thegn::drawer",
+                occupant = %request.occupant_id,
+                "dropped a drawer result for a different worktree instance"
+            );
+            return;
+        }
         if request.generation != scope_generation(&request.scope_key) {
             tracing::debug!(
                 target: "thegn::drawer",
@@ -1699,6 +1712,40 @@ mod tests {
             .expect("capture replacement checkout");
         assert_ne!(captured.generation(), replacement.generation());
         assert_ne!(captured, replacement);
+
+        // A result can finish after a checkout was replaced at the same path.
+        // Even an error from that stale resolve must not clear the new
+        // registration's desired drawer state.
+        let _state = crate::testenv::IsolatedState::new();
+        set_desired_occupant(DrawerScope::Worktree, &worktree, Some(FILES_OCCUPANT_ID));
+        let stale = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(captured.clone()),
+        );
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.apply_result(
+            &cfg,
+            stale,
+            Err("stale resolution".into()),
+            &worktree,
+            Some(&replacement),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, &worktree).as_deref(),
+            Some(FILES_OCCUPANT_ID),
+            "a stale result must not mutate state for the replacement instance"
+        );
+
         db.put_worktree(
             "repo/feature",
             root_s.as_ref(),
@@ -2279,6 +2326,7 @@ mod tests {
             old,
             Err("boom".into()),
             p,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2311,6 +2359,7 @@ mod tests {
             r,
             Err("boom".into()),
             p,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2368,6 +2417,7 @@ mod tests {
             request,
             Err("boom".into()),
             p,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2464,6 +2514,7 @@ mod tests {
             request,
             result,
             dir,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2774,6 +2825,7 @@ mod tests {
             failed_request,
             result,
             dir,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2822,6 +2874,7 @@ mod tests {
             request,
             Err("prewarm failed".into()),
             dir,
+            None,
             &mut panes,
             Rect {
                 x: 0,

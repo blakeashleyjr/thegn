@@ -14205,6 +14205,9 @@ async fn event_loop<T: Terminal>(
                     runtime: &mut drawer_runtime,
                     cfg: keymap.config(),
                     active_dir: &dir,
+                    active_identity: session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     panes: &mut panes,
                     rect: chrome.center,
                 },
