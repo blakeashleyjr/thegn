@@ -1878,11 +1878,30 @@ file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
 setup-script resolution entirely. A resolution failure MUST NOT skip other
 host provisioning steps or record the success marker.
 The host provisioning generation marker MUST be published only after every
-required step and file-delivery attestation succeeds. Publication MUST use a
-private temporary regular file and an atomic replacement, and a failed or
-interrupted publication MUST leave the generation eligible for retry. An
-existing marker that is not a regular non-symlink file MUST be refused. A
-matching generation marker MUST also have owner-only permissions to be accepted.
+required step and file-delivery attestation succeeds. Marker inspection and
+publication MUST use stable home-directory and file descriptors, refuse
+symlinks and unexpected file types without following them, and write through
+the exclusively created owner-only temporary file descriptor inside a private
+temporary directory. Publication
+MUST use an atomic replacement and sync both the file and HOME directory. If
+publication is interrupted after rename or HOME sync fails, a later probe of
+the matching generation MUST sync HOME before accepting it; if that sync
+fails, the probe MUST request a retry. An existing marker that is not a
+regular non-symlink file MUST be refused. A matching generation marker MUST
+also have owner-only permissions to be accepted.
+
+#### Scenario: A visible marker from an interrupted rename is recovered
+
+- **WHEN** publication is interrupted after the marker rename but before HOME
+  is synced
+- **THEN** the next same-generation probe syncs HOME before returning `HAVE`
+- **AND** a failed HOME sync leaves the generation eligible for reprovisioning
+
+#### Scenario: A substituted marker entry is refused
+
+- **WHEN** another writer substitutes a symlink at the marker entry during
+  publication
+- **THEN** publication refuses the changed entry without following it
 
 When the host control channel cannot connect or its initial probe fails, the
 provisioning pipeline MUST skip personal-layer work and warn with the concrete

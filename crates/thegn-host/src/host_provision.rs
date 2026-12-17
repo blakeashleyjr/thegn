@@ -347,6 +347,9 @@ pub(crate) fn provision_worktree_on_host(
         &host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
     );
 
+    // The pane-entry hook is derived purely — compute it even when the marker
+    // probe refuses an unexpected marker or short-circuits the replay.
+    let init = synth_init(&req, cfg, worktree);
     let marker_generation = provision_generation(&plan, toolchain_digest.as_deref());
     let already = if let Ok(home) = &home {
         match runner.exec_in_container(
@@ -371,9 +374,6 @@ pub(crate) fn provision_worktree_on_host(
         false
     };
 
-    // The pane-entry hook is derived purely — compute it even when the marker
-    // short-circuits the replay (a fresh thegn process still needs it).
-    let init = synth_init(&req, cfg, worktree);
     if already {
         return init;
     }
@@ -503,24 +503,37 @@ pub(crate) fn provision_worktree_on_host(
         }
         progress(&views);
     }
-    if should_publish_marker(all_succeeded, home.is_ok()) && let Ok(home) = &home {
-        let marker_write = marker_publish_script(home, &marker_generation);
-        match runner.exec_in_container(&container, &marker_write, secs(30)) {
-            Ok((true, _, _)) => {}
-            Ok((false, _, error)) => thegn_core::msg::warn(&format!(
-                "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {}",
-                error.lines().last().unwrap_or("failed")
-            )),
-            Err(error) => thegn_core::msg::warn(&format!(
-                "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {error}"
-            )),
+    let publication = publish_marker_after_delivery(
+        if all_succeeded {
+            Ok(())
+        } else {
+            Err("a provisioning step failed".to_string())
+        },
+        home.is_ok(),
+        || {
+            let home = home.as_ref().map_err(|error| error.clone())?;
+            let marker_write = marker_publish_script(home, &marker_generation);
+            runner.exec_in_container(&container, &marker_write, secs(30))
+        },
+    );
+    match publication {
+        Ok(Some(Ok((true, _, _)))) => {}
+        Ok(Some(Ok((false, _, error)))) => thegn_core::msg::warn(&format!(
+            "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {}",
+            error.lines().last().unwrap_or("failed")
+        )),
+        Ok(Some(Err(error))) | Err(error) => thegn_core::msg::warn(&format!(
+            "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {error}"
+        )),
+        Ok(None) => {
+            if let Err(reason) = &home
+                && !home_error_reported
+            {
+                thegn_core::msg::warn(&format!(
+                    "host worktree pipeline: container HOME unusable: {reason}; provisioning marker not recorded"
+                ));
+            }
         }
-    } else if let Err(reason) = &home
-        && !home_error_reported
-    {
-        thegn_core::msg::warn(&format!(
-            "host worktree pipeline: container HOME unusable: {reason}; provisioning marker not recorded"
-        ));
     }
     init
 }
@@ -797,43 +810,139 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
     format!("{MARKER_VERSION}:{hex}")
 }
 
+const MARKER_PROBE_PY: &str = r#"import os, stat, sys
+home, marker, generation = sys.argv[1:]
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+try:
+    home_fd = os.open(home, flags)
+    try:
+        try:
+            fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+        except FileNotFoundError:
+            print("NEED")
+            raise SystemExit(0)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit(73)
+            if info.st_mode & 0o077:
+                print("NEED")
+                raise SystemExit(0)
+            content = os.read(fd, 4096)
+            if content == (generation + "\n").encode():
+                try:
+                    os.fsync(home_fd)
+                except OSError:
+                    print("NEED")
+                    raise SystemExit(0)
+                print("HAVE")
+            else:
+                print("NEED")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(home_fd)
+except OSError as error:
+    if error.errno in (getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)):
+        raise SystemExit(73)
+    raise
+"#;
+
+const MARKER_PUBLISH_PY: &str = r#"import os, secrets, stat, sys
+home, marker, generation, interrupt = sys.argv[1:]
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+home_fd = os.open(home, directory_flags)
+while True:
+    temporary_dir = ".thegn-marker-" + secrets.token_hex(16)
+    try:
+        os.mkdir(temporary_dir, 0o700, dir_fd=home_fd)
+        break
+    except FileExistsError:
+        continue
+temporary_fd = os.open(temporary_dir, directory_flags, dir_fd=home_fd)
+temporary = "marker"
+fd = -1
+try:
+    try:
+        existing = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+    except FileNotFoundError:
+        existing = -1
+    if existing >= 0:
+        try:
+            info = os.fstat(existing)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit(73)
+        finally:
+            os.close(existing)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=temporary_fd)
+    data = (generation + "\n").encode()
+    while data:
+        data = data[os.write(fd, data):]
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+    os.close(fd)
+    fd = -1
+    if interrupt == "symlink-before-rename":
+        os.symlink("/etc/passwd", marker, dir_fd=home_fd)
+    try:
+        current = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+    except FileNotFoundError:
+        current = -1
+    if current >= 0:
+        try:
+            if not stat.S_ISREG(os.fstat(current).st_mode):
+                raise SystemExit(73)
+        finally:
+            os.close(current)
+    os.replace(temporary, marker, src_dir_fd=temporary_fd, dst_dir_fd=home_fd)
+    if interrupt == "after-rename":
+        raise SystemExit(1)
+    os.fsync(home_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    try:
+        os.unlink(temporary, dir_fd=temporary_fd)
+    except FileNotFoundError:
+        pass
+    os.close(temporary_fd)
+    try:
+        os.rmdir(temporary_dir, dir_fd=home_fd)
+    except OSError:
+        pass
+    os.close(home_fd)
+"#;
+
 fn marker_probe_script(home: &str, generation: &str) -> String {
-    let marker = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-    let generation = thegn_core::util::sh_quote(generation);
-    format!(
-        concat!(
-            "if [ -e {marker} ] || [ -L {marker} ]; then ",
-            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; ",
-            "mode=$(stat -c %a -- {marker}) || exit; ",
-            "[ \"$((0$mode & 077))\" -eq 0 ] || {{ echo NEED; exit 0; }}; ",
-            "if grep -Fxq {generation} {marker}; then echo HAVE; ",
-            "else echo NEED; fi; else echo NEED; fi"
-        )
-    )
+    let python = thegn_core::util::sh_quote(MARKER_PROBE_PY);
+    let home_arg = thegn_core::util::sh_quote(home);
+    let marker_arg = thegn_core::util::sh_quote(MARKER);
+    let generation_arg = thegn_core::util::sh_quote(generation);
+    format!("python3 -c {python} {home_arg} {marker_arg} {generation_arg}")
 }
 
 fn marker_publish_script(home: &str, generation: &str) -> String {
-    let marker = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-    let temp_prefix = thegn_core::util::sh_quote(&format!("{home}/{MARKER}.tmp.XXXXXX"));
-    let home_arg = thegn_core::util::sh_quote(home);
-    let generation = thegn_core::util::sh_quote(generation);
-    format!(
-        concat!(
-            "if [ -e {marker} ] || [ -L {marker} ]; then ",
-            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; fi; ",
-            "umask 077 || exit; tmp=$(mktemp {temp_prefix}) || exit; ",
-            "trap 'rm -f -- \"$tmp\"' EXIT; trap 'exit 1' HUP INT TERM; ",
-            "printf '%s\\n' {generation} > \"$tmp\" || exit; ",
-            "chmod 600 \"$tmp\" || exit; sync \"$tmp\" || exit; ",
-            "if [ -e {marker} ] || [ -L {marker} ]; then ",
-            "[ -f {marker} ] && [ ! -L {marker} ] || exit 73; fi; ",
-            "mv -fT -- \"$tmp\" {marker} || exit; sync {home_arg} || exit; trap - EXIT"
-        )
-    )
+    marker_publish_script_with_interrupt(home, generation, "")
 }
 
-fn should_publish_marker(all_succeeded: bool, home_usable: bool) -> bool {
-    all_succeeded && home_usable
+fn marker_publish_script_with_interrupt(home: &str, generation: &str, interrupt: &str) -> String {
+    let python = thegn_core::util::sh_quote(MARKER_PUBLISH_PY);
+    let home_arg = thegn_core::util::sh_quote(home);
+    let marker_arg = thegn_core::util::sh_quote(MARKER);
+    let generation_arg = thegn_core::util::sh_quote(generation);
+    let interrupt_arg = thegn_core::util::sh_quote(interrupt);
+    format!("python3 -c {python} {home_arg} {marker_arg} {generation_arg} {interrupt_arg}")
+}
+
+fn publish_marker_after_delivery<T>(
+    delivery: Result<(), String>,
+    home_usable: bool,
+    publish: impl FnOnce() -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    if delivery.is_err() || !home_usable {
+        return Ok(None);
+    }
+    publish().map(Some)
 }
 
 /// Stage files into a private, exclusive temp dir via `fill`, then tar-push
@@ -2030,6 +2139,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[expect(clippy::disallowed_methods, reason = "isolated marker script fixture")]
     fn run_marker_script(script: &str) -> std::process::Output {
         std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -2069,14 +2179,44 @@ mod tests {
         crate::platform::test_symlink(&unexpected.path().join("target"), &marker).unwrap();
         let refused = run_marker_script(&marker_probe_script(home_path, "generation-a"));
         assert!(!refused.status.success());
+        let refused_publication = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(!refused_publication.status.success());
     }
 
     #[test]
     #[cfg(unix)]
     fn failed_delivery_does_not_qualify_for_marker_publication() {
-        assert!(!should_publish_marker(false, true));
-        assert!(!should_publish_marker(true, false));
-        assert!(should_publish_marker(true, true));
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap();
+        let marker = home.path().join(MARKER);
+        let mut publication_attempted = false;
+        let failed = publish_marker_after_delivery(
+            Err("delivery attestation failed".into()),
+            true,
+            || {
+                publication_attempted = true;
+                let output = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+                output
+                    .status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| "publication failed".to_string())
+            },
+        );
+        assert_eq!(failed.unwrap(), None);
+        assert!(!publication_attempted);
+        assert!(!marker.exists());
+
+        let retry = publish_marker_after_delivery(Ok(()), true, || {
+            let output = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+            output
+                .status
+                .success()
+                .then_some(())
+                .ok_or_else(|| "publication failed".to_string())
+        });
+        assert_eq!(retry.unwrap(), Some(()));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "generation-a\n");
     }
 
     #[test]
@@ -2091,6 +2231,30 @@ mod tests {
         let retry = run_marker_script(&marker_publish_script(home_path, "generation-a"));
         assert!(retry.status.success(), "{}", String::from_utf8_lossy(&retry.stderr));
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-a\n");
+
+        // An interruption after rename leaves a visible marker. The next
+        // same-generation probe syncs HOME before accepting it.
+        let interrupted = run_marker_script(&marker_publish_script_with_interrupt(
+            home_path,
+            "generation-b",
+            "after-rename",
+        ));
+        assert!(!interrupted.status.success());
+        let recovered = run_marker_script(&marker_probe_script(home_path, "generation-b"));
+        assert!(recovered.status.success());
+        assert_eq!(String::from_utf8_lossy(&recovered.stdout).trim(), "HAVE");
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-b"));
+        assert!(retry.status.success());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-b\n");
+
+        std::fs::remove_file(&marker).unwrap();
+        let substituted = run_marker_script(&marker_publish_script_with_interrupt(
+            home_path,
+            "generation-c",
+            "symlink-before-rename",
+        ));
+        assert!(!substituted.status.success());
+        assert!(std::fs::symlink_metadata(&marker).unwrap().file_type().is_symlink());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
