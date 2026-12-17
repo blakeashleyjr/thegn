@@ -2090,6 +2090,243 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_container_open_skips_and_failed_delivery_retries_under_lease() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker_dir = dir.path().to_path_buf();
+        let worker_gate = Arc::clone(&gate);
+        let worker_release = Arc::clone(&release);
+        let worker = std::thread::spawn(move || {
+            let lease = acquire_container_lease_in(&worker_dir, "smoke-env", "smoke-box")
+                .unwrap()
+                .expect("first open owns the container lease");
+            worker_gate.wait();
+            worker_release.wait();
+
+            let mut marker_attempted = false;
+            let failed = publish_marker_after_delivery(
+                Err::<(), _>("injected transfer failure".into()),
+                true,
+                || {
+                    marker_attempted = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(failed.unwrap(), None);
+            assert!(!marker_attempted, "failed delivery must withhold marker");
+            drop(lease);
+        });
+
+        gate.wait();
+        assert!(
+            acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
+                .unwrap()
+                .is_none(),
+            "overlapping open must skip while the first open owns the lease"
+        );
+        release.wait();
+        worker.join().unwrap();
+
+        let retry_lease = acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
+            .unwrap()
+            .expect("retry acquires the released lease");
+        let mut marker_published = false;
+        let retry = publish_marker_after_delivery(Ok(()), true, || {
+            marker_published = true;
+            Ok("generation-smoke")
+        });
+        assert_eq!(retry.unwrap(), Some("generation-smoke"));
+        assert!(
+            marker_published,
+            "successful retry publishes its generation"
+        );
+        drop(retry_lease);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "live: requires THEGN_HOST_PROVISION_OCI_IMAGE and a local OCI runtime"]
+    fn live_oci_host_provision_transfer_under_permissive_umask() {
+        use std::os::unix::process::CommandExt;
+
+        const CHILD_ENV: &str = "THEGN_HOST_PROVISION_OCI_CHILD";
+        const TEST_NAME: &str =
+            "host_provision::tests::live_oci_host_provision_transfer_under_permissive_umask";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let executable = std::env::current_exe().expect("test executable path");
+            let mut command = std::process::Command::new(executable);
+            command
+                .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
+                .env(CHILD_ENV, "1");
+            // SAFETY: the pre-exec closure only invokes async-signal-safe umask.
+            unsafe {
+                command.pre_exec(|| {
+                    // SAFETY: this changes only the child test process creation mask.
+                    libc::umask(0);
+                    Ok(())
+                });
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "live smoke re-runs itself with a permissive umask"
+            )]
+            let output = command
+                .output()
+                .expect("run permissive-umask OCI smoke child");
+            assert!(
+                output.status.success(),
+                "status={} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let image = std::env::var("THEGN_HOST_PROVISION_OCI_IMAGE").expect(
+            "set THEGN_HOST_PROVISION_OCI_IMAGE to a Linux image with sh, tar, stat, and python3",
+        );
+        let mut runner =
+            oci_runner_for(&thegn_core::host::Reach::Local).expect("construct local OCI runner");
+        runner.connect().expect("connect to local OCI runtime");
+        let caps = runner.probe().expect("probe local OCI runtime");
+        let runtime = caps.runtime.expect("local OCI runtime is available");
+        assert_ne!(runtime.kind, thegn_core::host::RuntimeKind::CloudManaged);
+
+        let container = format!("tg-host-provision-smoke-{}", std::process::id());
+        let create = format!(
+            "{} run --detach --name {} --entrypoint /bin/sh {} -c 'while :; do sleep 3600; done'",
+            runtime.kind.as_str(),
+            sh_single(&container),
+            sh_single(&image),
+        );
+        let (created, _, error) = runner
+            .host_exec(&create, secs(120))
+            .expect("run disposable smoke container");
+        assert!(created, "create disposable container: {error}");
+
+        struct ContainerCleanup<'a> {
+            runner: &'a OciRunner,
+            container: String,
+            engine: &'static str,
+        }
+        impl Drop for ContainerCleanup<'_> {
+            fn drop(&mut self) {
+                let command = format!("{} rm --force {}", self.engine, sh_single(&self.container));
+                if let Err(error) = self.runner.host_exec(&command, secs(30)) {
+                    tracing::debug!(target: "thegn::host", %error, "OCI smoke container cleanup failed");
+                }
+            }
+        }
+        let _cleanup = ContainerCleanup {
+            runner: &runner,
+            container: container.clone(),
+            engine: runtime.kind.as_str(),
+        };
+        eprintln!(
+            "host-provision OCI smoke: engine={} version={} runner=thegn_svc::host::OciRunner placement=Local image={}",
+            runtime.kind.as_str(),
+            runtime.version,
+            image
+        );
+
+        let home =
+            container_home(runner.exec_in_container(&container, "printf %s \"$HOME\"", secs(30)))
+                .expect("container reports a usable HOME");
+        let host = tempfile::tempdir().expect("synthetic host home");
+        let source = host.path().join(".fixture-dotfile");
+        std::fs::write(&source, b"synthetic host-provision smoke\n")
+            .expect("write synthetic dotfile");
+        let selected = resolve_source_beneath(&source, &[host.path()])
+            .expect("select synthetic dotfile beneath fixture home");
+        let lock_dir = host.path().join("leases");
+        let lease = acquire_container_lease_in(&lock_dir, "smoke-env", &container)
+            .expect("create smoke lease")
+            .expect("first open owns lease");
+
+        let retry_lease_dir = lock_dir.clone();
+        let retry_container = container.clone();
+        let (overlap_tx, overlap_rx) = std::sync::mpsc::channel();
+        let overlap = std::thread::spawn(move || {
+            let result =
+                acquire_container_lease_in(&retry_lease_dir, "smoke-env", &retry_container);
+            overlap_tx
+                .send(result.map(|lease| lease.is_none()))
+                .unwrap();
+        });
+        assert!(
+            overlap_rx.recv().expect("overlapping open result").unwrap(),
+            "second open skips while the first owns the lease"
+        );
+        overlap.join().unwrap();
+
+        let failed = stage_and_push(&runner, &container, &home, false, |_| {
+            Err("injected delivery failure before transfer".into())
+        });
+        assert!(
+            failed.is_err(),
+            "injected delivery failure must be returned"
+        );
+        let plan = EnvPlan {
+            steps: vec![envplan::ProvisionStep {
+                id: "dotfiles".into(),
+                label: "Synthetic dotfile".into(),
+                kind: StepKind::Dotfiles(vec![".fixture-dotfile".into()]),
+            }],
+            tier: envplan::Tier::Bare,
+        };
+        let generation = provision_generation(&plan, None);
+        assert_eq!(
+            runner
+                .exec_in_container(
+                    &container,
+                    &marker_probe_script(&home, &generation),
+                    secs(30)
+                )
+                .unwrap()
+                .1
+                .trim(),
+            "NEED",
+            "failed delivery must not publish the generation marker"
+        );
+
+        stage_and_push(&runner, &container, &home, false, |staging| {
+            stage_selected_file(staging, &selected, &staging.join(".fixture-dotfile"), false)
+        })
+        .expect("successful retry transfers and attests the synthetic dotfile");
+        let content = runner
+            .exec_in_container(
+                &container,
+                &format!("cat -- {}", sh_single(&format!("{home}/.fixture-dotfile"))),
+                secs(30),
+            )
+            .expect("read transferred dotfile");
+        assert!(content.0, "read transferred dotfile: {}", content.2);
+        assert_eq!(content.1, "synthetic host-provision smoke\n");
+        let published = runner
+            .exec_in_container(
+                &container,
+                &marker_publish_script(&home, &generation),
+                secs(30),
+            )
+            .expect("publish successful retry generation");
+        assert!(published.0, "publish marker: {}", published.2);
+        let marker = runner
+            .exec_in_container(
+                &container,
+                &marker_probe_script(&home, &generation),
+                secs(30),
+            )
+            .expect("verify published generation");
+        assert!(marker.0, "probe generation: {}", marker.2);
+        assert_eq!(marker.1.trim(), "HAVE");
+        drop(lease);
+    }
+
+    #[test]
     fn container_lease_file_is_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let lease = acquire_container_lease_in(dir.path(), "box", "tg-a").unwrap();
