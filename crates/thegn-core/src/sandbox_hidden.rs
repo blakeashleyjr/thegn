@@ -841,7 +841,7 @@ mod tests {
             env_meta.clone(),
             f.home.join("configured-meta.sqlite-wal"),
         ] {
-            assert!(hidden.contains(&s(path.clone())), "{path:?} not hidden");
+            assert!(hidden.contains(&path), "{path:?} not hidden");
         }
         let home = f.home.as_path();
         let masks = host_hidden_masks(&hidden, &[(home, home)], &[]);
@@ -850,7 +850,7 @@ mod tests {
         assert!(masks.contains(&EscapeMask::NullBind(configured_key)));
         assert!(masks.contains(&EscapeMask::NullBind(configured_meta)));
         assert!(
-            !hidden.contains(&s(modern)),
+            !hidden.contains(&modern),
             "history directory must remain accessible"
         );
     }

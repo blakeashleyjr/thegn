@@ -415,7 +415,7 @@ pub fn xdg_carveout_report_at(
                         });
                         continue;
                     };
-                    if !source.starts_with(&root) {
+                    if !source.starts_with(root) {
                         omissions.push(XdgOmissionEntry {
                             path: source_path,
                             reason: XdgOmission::LeafEscapesRoot,
@@ -3592,7 +3592,10 @@ mod tests {
                 cache: false,
             };
             assert!(sealed_denies_mount(&mount, home.path()), "{rel}");
-            assert!(!sealed_mount_still_ok(&mount, home.path()), "{rel}");
+            assert!(
+                !sealed_mount_still_ok(&mount, home.path(), Path::new("")),
+                "{rel}"
+            );
         }
     }
 
@@ -3608,7 +3611,7 @@ mod tests {
             cache: false,
         };
         assert!(sealed_denies_mount(&mount, home.path()));
-        assert!(!sealed_mount_still_ok(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path(), Path::new("")));
     }
 
     #[cfg(unix)]
@@ -3627,7 +3630,7 @@ mod tests {
             cache: false,
         };
         assert!(sealed_denies_mount(&mount, home.path()));
-        assert!(!sealed_mount_still_ok(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path(), Path::new("")));
     }
 
     #[cfg(unix)]
@@ -3650,9 +3653,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::ffi::OsStrExt;
-                crate::util::hex_lower(sha2::Sha256::digest(
-                    first_root.as_os_str().as_bytes().to_vec(),
-                ))
+                crate::util::hex_lower(sha2::Sha256::digest(first_root.as_os_str().as_bytes()))
             }
             #[cfg(not(unix))]
             {

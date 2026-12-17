@@ -30,6 +30,7 @@ pub(crate) type PreflightRunner =
 /// is a cheap probe (`true`, with optional mount sentinels) and there is no `-it`
 /// (a capture probe has no controlling TTY). Wrapped through
 /// the placement so a remote OCI target is probed on its own host.
+#[cfg(test)]
 pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     // Seam: the only fs touch. `mount_sentinels` is pure over `host_exists`, and
     // returns nothing when it cannot prove a failure — in which case the body is
@@ -44,6 +45,7 @@ pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, Str
 
 /// [`preflight_exec_argv`] with the probe body chosen by the caller — the pure
 /// half, so the argv shape is unit-tested without touching the filesystem.
+#[cfg(test)]
 pub(crate) fn preflight_exec_argv_with(
     spec: &SandboxSpec,
     body: &str,
@@ -127,6 +129,7 @@ pub fn preflight_exec_with_container(
 
 /// [`preflight_exec`] with an injected executor, allowing route and failure
 /// behavior to be tested without a live container engine.
+#[cfg(test)]
 pub(crate) fn preflight_exec_with(spec: &SandboxSpec, run: &PreflightRunner) -> Result<(), String> {
     let sentinels = crate::sandbox_mountcheck::mount_sentinels(spec, &|path| {
         std::path::Path::new(path).exists()

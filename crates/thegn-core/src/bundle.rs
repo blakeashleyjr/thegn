@@ -903,10 +903,11 @@ fn fold_bundle(
     for (k, v) in &b.config_dirs {
         let path = util::expand_tilde(v);
         push_mount_if_exists(mounts, &path);
-        if is_provider_home_key(k) && !path.is_empty() {
-            if !provider_home_mounts.iter().any(|root| root == &path) {
-                provider_home_mounts.push(path.clone());
-            }
+        if is_provider_home_key(k)
+            && !path.is_empty()
+            && !provider_home_mounts.iter().any(|root| root == &path)
+        {
+            provider_home_mounts.push(path.clone());
         }
         overrides.insert(k.clone(), path);
     }
@@ -945,6 +946,7 @@ fn fold_bundle(
 /// unset are untouched, so a less specific layer (or the profile-root fallback
 /// the pane inherits) fills them — the per-tool mix-and-match. Agent `accounts`
 /// fold exactly like a bundle's. An unknown identity name warns and is skipped.
+#[allow(clippy::too_many_arguments)]
 fn fold_identity(
     cfg: &Config,
     db: &Db,
@@ -1875,7 +1877,7 @@ mod tests {
         let shared = shared.to_string_lossy().into_owned();
         let resolved = ResolvedEnv {
             overrides: vec![
-                ("CODEX_HOME".into(), replacement),
+                ("CODEX_HOME".into(), replacement.clone()),
                 ("API_BASE".into(), "https://proxy.internal".into()),
             ],
             mounts: vec![

@@ -1156,7 +1156,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         );
         batch!(
             ws.jobs
-                .validate(&format!("{}.jobs", join_key("project", slug)), &cfg.env),
+                .validate(&format!("{}.jobs", join_key("project", slug)), cfg),
         );
     }
     // `[[presets]]` semantic checks (empty preset, template `preset`

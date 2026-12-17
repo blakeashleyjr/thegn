@@ -393,12 +393,7 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
     }
     let authority = raw
         .split_once("://")
-        .map(|(_, authority)| {
-            authority
-                .split(|character| matches!(character, '/' | '?' | '#'))
-                .next()
-                .unwrap_or_default()
-        })
+        .map(|(_, authority)| authority.split(['/', '?', '#']).next().unwrap_or_default())
         .unwrap_or_default();
     if authority.contains('@') {
         return Err("must not carry credentials");
@@ -408,10 +403,8 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
         .map(|(_, suffix)| suffix)
         .unwrap_or_default();
     let after_authority = suffix.strip_prefix(authority).unwrap_or_default();
-    if !after_authority.is_empty() && after_authority != "/" {
-        if after_authority.starts_with('/') {
-            return Err("must not have a path");
-        }
+    if after_authority != "/" && after_authority.starts_with('/') {
+        return Err("must not have a path");
     }
     let url = url::Url::parse(raw).map_err(|_| "is not a valid URL")?;
     if url.scheme() != "https" {

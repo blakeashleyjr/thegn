@@ -1068,7 +1068,7 @@ mod tests {
             approval_id: None,
             approval_summary: None,
         };
-        db.cloud_worker_append_events("cost-worker", &[event.clone()], None)
+        db.cloud_worker_append_events("cost-worker", std::slice::from_ref(&event), None)
             .unwrap();
         db.cloud_worker_append_events("cost-worker", &[event], None)
             .unwrap();

@@ -1069,6 +1069,13 @@ impl NotificationStore for Db {
     }
 }
 
+/// A reap candidate, its run identity, and its latest daemon park note id.
+pub type ReapDispatchSnapshot = (
+    crate::issue::AgentDispatch,
+    crate::issue::DispatchRunRef,
+    Option<i64>,
+);
+
 impl Db {
     /// List the unbounded dispatch roster for tests and non-display callers.
     /// Display paths should use [`Self::list_dispatch_roster_window`]. This
@@ -1193,7 +1200,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true, true, false)
+        self.dispatches_with_status_ordered(statuses, limit, true, true)
     }
 
     /// List bounded reaper candidates with the daemon-park note and report
@@ -1223,14 +1230,7 @@ impl Db {
         &self,
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
-    ) -> Result<(
-        Vec<(
-            crate::issue::AgentDispatch,
-            crate::issue::DispatchRunRef,
-            Option<i64>,
-        )>,
-        bool,
-    )> {
+    ) -> Result<(Vec<ReapDispatchSnapshot>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
         }

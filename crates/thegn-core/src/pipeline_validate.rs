@@ -83,16 +83,26 @@ pub enum ValidationClass {
     EnvironmentError,
 }
 
+/// Stable tokens accepted by recorded validation facts and workflow conditions.
+pub const VALIDATION_CLASS_TOKENS: [&str; 6] = [
+    "green",
+    "compile-error",
+    "test-failure",
+    "lint-finding",
+    "inconclusive",
+    "environment-error",
+];
+
 impl ValidationClass {
     /// A short, stable token for tables, `--json` and the DB column.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Green => "green",
-            Self::CompileError => "compile-error",
-            Self::TestFailure => "test-failure",
-            Self::LintFinding => "lint-finding",
-            Self::Inconclusive => "inconclusive",
-            Self::EnvironmentError => "environment-error",
+            Self::Green => VALIDATION_CLASS_TOKENS[0],
+            Self::CompileError => VALIDATION_CLASS_TOKENS[1],
+            Self::TestFailure => VALIDATION_CLASS_TOKENS[2],
+            Self::LintFinding => VALIDATION_CLASS_TOKENS[3],
+            Self::Inconclusive => VALIDATION_CLASS_TOKENS[4],
+            Self::EnvironmentError => VALIDATION_CLASS_TOKENS[5],
         }
     }
 
