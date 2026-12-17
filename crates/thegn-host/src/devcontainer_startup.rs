@@ -6,13 +6,14 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr};
+use std::process::{Child, ChildStderr, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const STDERR_LIMIT: usize = 2 * 1024 * 1024;
+const UP_STDOUT_LIMIT: usize = 1024 * 1024;
 const PENDING: u8 = 0;
 const READY: u8 = 1;
 const PUBLISHING: u8 = 2;
@@ -39,6 +40,7 @@ pub(crate) enum StartReason {
     ReaderUnavailable,
     Read,
     Overflow,
+    Verification,
     Wait,
     Nonzero,
     Abandoned,
@@ -230,6 +232,8 @@ struct Resources {
     child: Option<Child>,
     wait_uncertain: bool,
     reader: Option<JoinHandle<ReadCompletion>>,
+    stdout: Option<ChildStdout>,
+    stdout_reader: Option<JoinHandle<std::io::Result<BoundedStdout>>>,
     read: Option<ReadCompletion>,
     panic: Option<PanicPayload>,
 }
@@ -679,6 +683,10 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
             return;
         }
     };
+    resources.stdout = resources
+        .child
+        .as_mut()
+        .and_then(|child| child.stdout.take());
     // Cancellation during the admitted spawn cannot be overwritten by its
     // completion. A successful child remains retained under Held.
     operation
@@ -698,6 +706,17 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
             return;
         }
     };
+    resources.stdout_reader = match resources.stdout.take() {
+        Some(pipe) => thegn_core::thread_name::try_spawn_named("thegn-dc-stdout", move || {
+            read_bounded_stdout(pipe)
+        })
+        .ok(),
+        None => None,
+    };
+    if resources.stdout_reader.is_none() {
+        operation.held(StartReason::ReaderUnavailable);
+        return;
+    }
     let status = wait_child(
         operation,
         resources.child.as_mut().expect("owned child"),
@@ -727,6 +746,52 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
             .is_ok()
         {
             *reason = StartReason::Nonzero;
+        }
+    }
+    let stdout = match resources
+        .stdout_reader
+        .take()
+        .expect("stdout reader")
+        .join()
+    {
+        Ok(Ok(stdout)) => stdout,
+        Ok(Err(_)) | Err(_) => {
+            operation.held(StartReason::Read);
+            return;
+        }
+    };
+    if status.success() {
+        match provider.verify_start(&prepared.handle, &stdout.bytes, stdout.overflow) {
+            super::StartupVerification::Verified => {}
+            super::StartupVerification::Rejected(message) => {
+                operation
+                    .diagnostic
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .summarize(message.as_bytes());
+                if Instant::now() < operation.deadline
+                    && operation
+                        .state
+                        .compare_exchange(RUNNING, NOT_STARTED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    *operation.reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                        StartReason::Verification;
+                    operation.notify();
+                } else {
+                    operation.held(StartReason::Deadline);
+                }
+                return;
+            }
+            super::StartupVerification::CleanupFailed(message) => {
+                operation
+                    .diagnostic
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .summarize(message.as_bytes());
+                operation.held(StartReason::Verification);
+                return;
+            }
         }
     }
     resources.read = match resources.reader.take().expect("retained reader").join() {
@@ -759,6 +824,29 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
     {
         operation.notify();
     }
+}
+
+struct BoundedStdout {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+fn read_bounded_stdout(mut pipe: ChildStdout) -> std::io::Result<BoundedStdout> {
+    let mut bytes = Vec::with_capacity(UP_STDOUT_LIMIT);
+    let mut buffer = [0_u8; 8192];
+    let mut overflow = false;
+    loop {
+        let count = match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let retain = count.min(UP_STDOUT_LIMIT.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&buffer[..retain]);
+        overflow |= retain < count;
+    }
+    Ok(BoundedStdout { bytes, overflow })
 }
 
 fn spawn_reader(

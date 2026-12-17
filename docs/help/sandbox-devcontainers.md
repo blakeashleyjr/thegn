@@ -176,6 +176,18 @@ session lookup rechecks that both the selected config and its snapshot remain
 regular files inside the worktree; a failed check refuses exec or drops the
 session.
 
+### CLI provider checks
+
+Before `up`, the pinned CLI checks the merged configuration using the same
+snapshot, local OCI endpoint, workspace and allowlisted environment. After
+`up`, thegn captures at most 1 MiB of stdout, resolves the reported container
+ID, and inspects that ID through the same OCI endpoint. The CLI session is
+accepted only when inspection identifies that exact container and its
+privileges pass the same refusal checks. A mismatch removes the attributable
+container with `rm -f` and uses native OCI. If the ID cannot be resolved or
+cleanup cannot be confirmed, startup stays held so a second container is not
+started while the CLI-created one may still exist.
+
 `thegn doctor` shows the `Devcontainer support` block: mode, repo, candidates,
 selected file or selection error, provider, status, trust counts, and backend
 honorability. It reads config and approvals and may run bounded

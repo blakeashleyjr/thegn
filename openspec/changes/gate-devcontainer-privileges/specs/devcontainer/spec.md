@@ -71,6 +71,37 @@ SHALL keep startup on the native OCI path.
 - **THEN** CLI startup is declined before `up` is spawned and native OCI may
   resolve its configured backend chain
 
+### Requirement: CLI startup verifies and cleans up the created container
+
+After successful `up`, thegn SHALL capture no more than 1 MiB of stdout,
+resolve the exact created container ID, and inspect that ID through the same
+selected OCI endpoint before publishing a usable CLI session. The inspection
+SHALL identify the requested ID and pass the merged privilege checks. A
+mismatch SHALL trigger `rm -f` for the attributable container and allow
+native OCI fallback only after cleanup succeeds. Unresolvable output or an
+unconfirmed cleanup SHALL refuse CLI entry and retain startup custody rather
+than starting a second container.
+
+#### Scenario: Matching created container is inspected before session publish
+
+- **WHEN** `up` reports a valid container ID and same-endpoint inspection
+  identifies it with no disallowed privilege requests
+- **THEN** the CLI session becomes usable only after inspection completes
+
+#### Scenario: Mismatched created container is removed before fallback
+
+- **WHEN** inspection identifies disallowed privileges or a different
+  container
+- **THEN** thegn removes the reported container with `rm -f` and falls back
+  to native OCI only after removal succeeds
+
+#### Scenario: Created ID or cleanup cannot be verified
+
+- **WHEN** `up` output is malformed or oversized without an attributable ID,
+  or `rm -f` fails
+- **THEN** CLI entry is refused and startup remains held without native OCI
+  fallback
+
 ## MODIFIED Requirements
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes

@@ -57,6 +57,8 @@ pub enum PrivilegeParseError {
     InvalidMergedConfiguration,
     /// `inspect` output is not exactly one object with a `HostConfig` object.
     MissingHostConfig,
+    /// A privilege-bearing field in `inspect` has an unsupported JSON type.
+    InvalidInspect,
 }
 
 /// Extract privilege requests from the CLI's
@@ -210,6 +212,55 @@ pub fn requests_from_inspect(
         .get("HostConfig")
         .filter(|value| value.is_object())
         .ok_or(PrivilegeParseError::MissingHostConfig)?;
+    for key in ["Privileged", "Init"] {
+        if host
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    for key in [
+        "CapAdd",
+        "SecurityOpt",
+        "DeviceRequests",
+        "DeviceCgroupRules",
+    ] {
+        if host.get(key).is_some_and(|value| {
+            !value.is_null()
+                && !value.as_array().is_some_and(|items| match key {
+                    "DeviceRequests" => items.iter().all(Value::is_object),
+                    _ => items.iter().all(Value::is_string),
+                })
+        }) {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    if host.get("Devices").is_some_and(|value| {
+        !value.is_null()
+            && !value.as_array().is_some_and(|devices| {
+                devices.iter().all(|device| {
+                    device.is_object()
+                        && device
+                            .get("PathOnHost")
+                            .or_else(|| device.get("DevicePath"))
+                            .is_some_and(Value::is_string)
+                })
+            })
+    }) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
+    if inspect.get("Mounts").is_some_and(|value| {
+        !value.is_null()
+            && !value.as_array().is_some_and(|mounts| {
+                mounts.iter().all(|mount| {
+                    mount.is_object()
+                        && mount.get("Source").is_some_and(|source| source.is_string())
+                })
+            })
+    }) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
     let mut requests = Vec::new();
     if host.get("Privileged").and_then(Value::as_bool) == Some(true) {
         requests.push(PrivilegeRequest::Privileged);
@@ -496,6 +547,27 @@ mod tests {
             compare(&[requests[0].0.clone()], &[]),
             PrivilegeVerdict::Refused
         );
+    }
+
+    #[test]
+    fn inspect_malformed_privilege_field_fails_closed() {
+        for inspect in [
+            json!([{
+                "Id": "0123456789abcdef",
+                "HostConfig": { "Privileged": "true" },
+                "Mounts": []
+            }]),
+            json!([{
+                "Id": "0123456789abcdef",
+                "HostConfig": { "Devices": [{}] },
+                "Mounts": []
+            }]),
+        ] {
+            assert_eq!(
+                requests_from_inspect(&inspect, &[]),
+                Err(PrivilegeParseError::InvalidInspect)
+            );
+        }
     }
 
     #[test]

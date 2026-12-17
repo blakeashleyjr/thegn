@@ -31,6 +31,12 @@ pub(crate) struct PreparedStartup {
     handle: DevcontainerHandle,
 }
 
+pub(crate) enum StartupVerification {
+    Verified,
+    Rejected(String),
+    CleanupFailed(String),
+}
+
 /// A concrete local OCI endpoint that both the devcontainer CLI and later
 /// host-side inspection/removal can address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +330,14 @@ impl std::fmt::Debug for DevcontainerHandle {
 pub(crate) trait DevcontainerProvider: Send + Sync {
     fn probe(&self) -> ProbeReport;
     fn prepare_start(&self, input: ProviderStartInput<'_>) -> anyhow::Result<PreparedStartup>;
+    fn verify_start(
+        &self,
+        _handle: &DevcontainerHandle,
+        _stdout: &[u8],
+        _oversized: bool,
+    ) -> StartupVerification {
+        StartupVerification::Verified
+    }
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>>;
 }
 
@@ -813,7 +827,7 @@ impl DevcontainerProvider for CliProvider {
             .args(["--config"])
             .arg(&provider_config_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // The CLI reads the raw repository config and may evaluate
         // `${localEnv:NAME}` itself. Clear the inherited launcher environment
@@ -852,6 +866,92 @@ impl DevcontainerProvider for CliProvider {
         })
     }
 
+    fn verify_start(
+        &self,
+        handle: &DevcontainerHandle,
+        stdout: &[u8],
+        oversized: bool,
+    ) -> StartupVerification {
+        let Some(container_id) = parse_up_container_id(stdout) else {
+            return StartupVerification::CleanupFailed(
+                "up output had no valid container ID; created container cleanup could not be verified".into(),
+            );
+        };
+        let mut inspect = Command::new(&handle.endpoint.executable);
+        inspect.args(["container", "inspect", &container_id]);
+        apply_endpoint_command(handle, &mut inspect);
+        let inspect_limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::HeadOrFail { cap: 1024 * 1024 },
+            stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+            ..thegn_proc::Limits::silent(START_TIMEOUT)
+        };
+        let output = thegn_proc::run(&mut inspect, &inspect_limits, &AtomicBool::new(false));
+        if !output.success() || output.stdout.truncated {
+            return self.remove_rejected_container(
+                handle,
+                &container_id,
+                "container inspect failed or exceeded its output limit",
+            );
+        }
+        let value: serde_json::Value = match serde_json::from_slice(&output.stdout.bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                return self.remove_rejected_container(
+                    handle,
+                    &container_id,
+                    "container inspect returned invalid JSON",
+                );
+            }
+        };
+        let inspected_id = value
+            .as_array()
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items[0].get("Id"))
+            .and_then(serde_json::Value::as_str);
+        if !inspected_id.is_some_and(|id| {
+            id.get(..container_id.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&container_id))
+        }) {
+            return self.remove_rejected_container(
+                handle,
+                &container_id,
+                "container inspect did not identify the created container",
+            );
+        }
+        let mut sockets = thegn_core::sandbox_runtime_escape::engine_socket_paths(
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .as_deref()
+                .map(Path::new),
+        );
+        sockets.push(thegn_core::util::xdg_state_home().join("thegn"));
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            sockets.push(PathBuf::from(runtime_dir).join("thegn"));
+        }
+        let verification =
+            match thegn_core::devcontainer_privilege::requests_from_inspect(&value, &sockets) {
+                Ok(requests)
+                    if thegn_core::devcontainer_privilege::compare(&requests, &[])
+                        == thegn_core::devcontainer_privilege::PrivilegeVerdict::Allowed =>
+                {
+                    StartupVerification::Verified
+                }
+                _ => self.remove_rejected_container(
+                    handle,
+                    &container_id,
+                    "created container requested disallowed privileges",
+                ),
+            };
+        if oversized && matches!(&verification, StartupVerification::Verified) {
+            return self.remove_rejected_container(
+                handle,
+                &container_id,
+                "devcontainer up output exceeded 1 MiB",
+            );
+        }
+        verification
+    }
+
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>> {
         ensure_config_identity(
             &handle.workspace_folder,
@@ -878,6 +978,54 @@ impl DevcontainerProvider for CliProvider {
             "-lc".into(),
             command.into(),
         ])
+    }
+}
+
+impl CliProvider {
+    fn remove_rejected_container(
+        &self,
+        handle: &DevcontainerHandle,
+        id: &str,
+        reason: &str,
+    ) -> StartupVerification {
+        let mut remove = Command::new(&handle.endpoint.executable);
+        remove.args(["rm", "-f", id]);
+        apply_endpoint_command(handle, &mut remove);
+        let limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::Head { cap: 16 * 1024 },
+            stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+            ..thegn_proc::Limits::silent(START_TIMEOUT)
+        };
+        let output = thegn_proc::run(&mut remove, &limits, &AtomicBool::new(false));
+        if output.success() {
+            StartupVerification::Rejected(reason.into())
+        } else {
+            StartupVerification::CleanupFailed(format!(
+                "{reason}; `rm -f` failed with {}",
+                output.status
+            ))
+        }
+    }
+}
+
+fn apply_endpoint_command(handle: &DevcontainerHandle, command: &mut Command) {
+    command.env_clear();
+    for (key, value) in &handle.env {
+        command.env(key, value);
+    }
+    handle
+        .endpoint
+        .context
+        .apply_to_command(command, &handle.endpoint);
+}
+
+fn parse_up_container_id(stdout: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let id = value.get("containerId")?.as_str()?;
+    if (12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(id.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 
@@ -1332,6 +1480,111 @@ mod tests {
             executable: "/fake/engine".into(),
             context: OciEndpointContext::Local,
         }
+    }
+
+    #[test]
+    fn up_container_id_parser_rejects_missing_and_malformed_ids() {
+        assert_eq!(
+            parse_up_container_id(br#"{"containerId":"0123456789abcdef"}"#),
+            Some("0123456789abcdef".into())
+        );
+        assert_eq!(parse_up_container_id(br#"{"remoteUser":"dev"}"#), None);
+        assert_eq!(
+            parse_up_container_id(br#"{"containerId":"not-an-id"}"#),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unverifiable_created_id_keeps_startup_held_for_safe_cleanup() {
+        let (_dir, handle, provider, _engine) = verification_fixture("#!/bin/sh\nexit 99\n");
+        for output in [br#"{}"#.as_slice(), br#"{"containerId":"bad-id"}"#] {
+            assert!(matches!(
+                provider.verify_start(&handle, output, false),
+                StartupVerification::CleanupFailed(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    fn verification_fixture(
+        engine_body: &str,
+    ) -> (tempfile::TempDir, DevcontainerHandle, CliProvider, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("docker");
+        std::fs::write(&engine, engine_body).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("devcontainer.json");
+        let content = b"{}";
+        std::fs::write(&config, content).unwrap();
+        let digest = config_digest(&config).unwrap();
+        let snapshot = snapshot_config(&config, &digest, content).unwrap();
+        let handle = DevcontainerHandle {
+            executable: "/fixtures/devcontainer".into(),
+            endpoint: OciEndpoint {
+                executable: engine.clone(),
+                context: OciEndpointContext::Local,
+            },
+            workspace_folder: dir.path().into(),
+            config_path: config.clone(),
+            config_identity: identity(dir.path(), &config),
+            config_digest: digest,
+            config_snapshot: snapshot,
+            env: Vec::new(),
+        };
+        (
+            dir,
+            handle,
+            CliProvider::with_executable("/fixtures/devcontainer"),
+            engine,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_container_is_inspected_on_the_selected_engine_before_acceptance() {
+        let (dir, handle, provider, engine) = verification_fixture(
+            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{},\\\"Mounts\\\":[]}]'; exit 0; fi\nexit 1\n",
+        );
+        assert!(matches!(
+            provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, false),
+            StartupVerification::Verified
+        ));
+        assert!(dir.path().exists());
+        assert!(engine.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_up_output_removes_attributable_container() {
+        let (dir, handle, provider, engine) = verification_fixture(
+            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{},\\\"Mounts\\\":[]}]'; exit 0; fi\nif [ \"$1\" = rm ]; then printf '%s' \"$*\" > \"$0.log\"; exit 0; fi\nexit 1\n",
+        );
+        let log = engine.with_extension("log");
+        let result = provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, true);
+        assert!(matches!(result, StartupVerification::Rejected(_)));
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            "rm -f 0123456789abcdef"
+        );
+        assert!(engine.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privilege_mismatch_removes_container_and_reports_cleanup_failure() {
+        let (dir, handle, provider, _engine) = verification_fixture(
+            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{\\\"Privileged\\\":true},\\\"Mounts\\\":[]}]'; exit 0; fi\nif [ \"$1\" = rm ]; then exit 37; fi\nexit 1\n",
+        );
+        let result =
+            provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, false);
+        assert!(
+            matches!(result, StartupVerification::CleanupFailed(message) if message.contains("rm -f"))
+        );
+        assert!(dir.path().exists());
     }
 
     #[test]

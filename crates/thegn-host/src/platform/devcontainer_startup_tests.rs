@@ -131,6 +131,38 @@ impl DevcontainerProvider for ReadyCli {
 }
 
 #[cfg(unix)]
+struct RejectedAfterCleanup(super::super::CliProvider);
+#[cfg(unix)]
+impl DevcontainerProvider for RejectedAfterCleanup {
+    fn probe(&self) -> super::super::ProbeReport {
+        self.0.probe()
+    }
+    fn prepare_start(
+        &self,
+        input: crate::devcontainer_provider::ProviderStartInput<'_>,
+    ) -> anyhow::Result<PreparedStartup> {
+        self.0.prepare_start(input)
+    }
+    fn verify_start(
+        &self,
+        _handle: &super::super::DevcontainerHandle,
+        _stdout: &[u8],
+        _oversized: bool,
+    ) -> super::super::StartupVerification {
+        super::super::StartupVerification::Rejected(
+            "fixture mismatch was removed successfully".into(),
+        )
+    }
+    fn exec_argv(
+        &self,
+        handle: &super::super::DevcontainerHandle,
+        command: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.0.exec_argv(handle, command)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) struct OwnedFixture {
     controller: Arc<StartupController>,
     sessions: Arc<SessionMap>,
@@ -1261,6 +1293,27 @@ mod unix {
             "unavailable optional CLI previously fell through silently"
         );
         assert!(!h.directory.path().join("starts").exists());
+    }
+
+    #[test]
+    fn removed_post_up_mismatch_uses_native_fallback() {
+        let mut h = harness("printf '{\\\"containerId\\\":\\\"0123456789abcdef\\\"}'; exit 0");
+        let executable = h.directory.path().join("devcontainer");
+        Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
+            Arc::new(RejectedAfterCleanup(
+                super::super::super::CliProvider::with_executable(&executable),
+            ))
+        });
+        let fallback = AtomicUsize::new(0);
+        let mut warnings = Vec::new();
+        assert!(
+            !h.fixture
+                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
+                .unwrap()
+        );
+        assert_eq!(fallback.load(Ordering::Acquire), 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Verification"));
     }
 
     #[test]
