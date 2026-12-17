@@ -12,6 +12,33 @@ Sprites create API, and a `ready` record after it succeeds.
 - **WHEN** the create call fails
 - **THEN** the `creating` record remains until `env reap` cleans it up
 
+### Requirement: Reconcile unresolved create intents
+
+`env reap --provider sprites` SHALL report a `creating` record whose sprite is
+listed as unresolved and preserve both the sprite and intent, regardless of the
+configured lifetime ceiling. A listed sprite does not prove that the create
+intent owns it. When a complete inventory confirms the sprite is absent and
+the intent is older than the existing one-hour grace period, `--apply` SHALL
+remove only the stale intent, without sending DELETE. Partial or unavailable
+inventory SHALL preserve the intent.
+
+#### Scenario: Listed create remains unresolved
+
+- **WHEN** a complete inventory lists a sprite with a `creating` record
+- **THEN** the report identifies the unresolved create and `--apply` leaves the
+  sprite and intent in place
+
+#### Scenario: Complete inventory confirms a stale create is absent
+
+- **WHEN** a complete inventory omits a `creating` record older than one hour
+- **THEN** `--apply` removes the intent without sending DELETE
+
+#### Scenario: Incomplete inventory cannot resolve an absent create
+
+- **WHEN** inventory is partial or unavailable and does not list a sprite with
+  a `creating` record
+- **THEN** `--apply` preserves the intent
+
 ### Requirement: Proof before delete
 
 thegn MUST delete a sprite only when this host's ledger recorded it. A sprite

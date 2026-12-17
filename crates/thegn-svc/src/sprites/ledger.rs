@@ -380,18 +380,32 @@ pub fn forget_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
 }
 
 /// The reaper's removal: [`forget_at`], additionally refusing unless the
-/// record is still `creating` (`creating == true`, a stale intent) or still
-/// not `creating` (`creating == false`, an orphan record) - the state the
-/// pass judged, re-checked under the lock.
-pub fn forget_reaped(scope: &OwnerScope, name: &str, creating: bool) -> Result<()> {
-    forget_reaped_at(&registry::dir(), scope, name, creating)
+/// current record exactly matches the row the pass observed and is still
+/// `creating` (`creating == true`, a stale intent) or not `creating`
+/// (`creating == false`, an orphan record), re-checked under the lock.
+pub fn forget_reaped(scope: &OwnerScope, expected: &VpsRecord, creating: bool) -> Result<()> {
+    forget_reaped_at(&registry::dir(), scope, expected, creating)
 }
 
 /// [`forget_reaped`] against an explicit ledger directory.
-pub fn forget_reaped_at(dir: &Path, scope: &OwnerScope, name: &str, creating: bool) -> Result<()> {
-    forget_where(dir, scope, name, |existing| {
+pub fn forget_reaped_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    creating: bool,
+) -> Result<()> {
+    forget_where(dir, scope, &expected.name, |existing| {
+        if existing != expected {
+            bail!(
+                "sprites: the ledger record for {} changed; left alone",
+                expected.name
+            );
+        }
         if (existing.state == "creating") != creating {
-            bail!("sprites: the ledger record for {name} changed state; left alone");
+            bail!(
+                "sprites: the ledger record for {} changed state; left alone",
+                expected.name
+            );
         }
         Ok(())
     })
@@ -936,13 +950,16 @@ mod tests {
             .preserve();
         commit_at(dir.path(), &scope(), "sx-a").unwrap();
         // Judged a stale intent, but it is `ready` now: left alone.
-        assert!(forget_reaped_at(dir.path(), &scope(), "sx-a", true).is_err());
+        let expected = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert!(forget_reaped_at(dir.path(), &scope(), &expected, true).is_err());
         assert!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()
                 .is_some()
         );
-        forget_reaped_at(dir.path(), &scope(), "sx-a", false).unwrap();
+        forget_reaped_at(dir.path(), &scope(), &expected, false).unwrap();
         assert!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()
