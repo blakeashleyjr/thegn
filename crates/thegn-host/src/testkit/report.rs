@@ -282,10 +282,11 @@ fn collect(
         let matches = ext
             .map(|x| Path::new(&name).extension().and_then(|s| s.to_str()) == Some(x))
             .unwrap_or(true);
-        if p.is_file() {
-            if matches && let Ok(relative) = p.strip_prefix(root) {
-                out.push(relative.to_path_buf());
-            }
+        if p.is_file()
+            && matches
+            && let Ok(relative) = p.strip_prefix(root)
+        {
+            out.push(relative.to_path_buf());
         }
     }
 }

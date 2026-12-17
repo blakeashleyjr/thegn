@@ -39,6 +39,11 @@ fn ledger_row(state: WorkerState) -> CloudWorkerRow {
         note: None,
         created_ms: 0,
         updated_ms: 0,
+        billing: thegn_core::worker::BillingClass::Included,
+        budget_usd: None,
+        max_turns: None,
+        timeout_ms: None,
+        cost_reported_ms: None,
     }
 }
 
@@ -293,7 +298,10 @@ fn transcript_history_is_bounded_and_marks_dropped_lines() {
     let top = transcript.render(30, 4, 10);
     assert_eq!(
         top[0].trim_end(),
-        format!("{} 3 earlier lines dropped", crate::caps::active_glyphs().ellipsis)
+        format!(
+            "{} 3 earlier lines dropped",
+            crate::caps::active_glyphs().ellipsis
+        )
     );
     assert_eq!(top[1].trim_end(), "line 4");
     let bottom = transcript.render(30, 2, 0);
@@ -525,6 +533,8 @@ async fn approval_round_trip_against_the_fake_provider() {
         bundle_ref: None,
         output_branch: None,
         billing: thegn_core::worker::BillingClass::Included,
+        max_turns: None,
+        timeout_secs: None,
     };
     let id = runtime
         .spawn("cloud", spec, "/work/build-host-1/thegn", "abc", "THE-1")
@@ -563,8 +573,17 @@ async fn approval_round_trip_against_the_fake_provider() {
         .approve(&worker, &request_id, allow)
         .await
         .expect("workers.approve reaches the provider");
-    runtime.poll_once(&id).await.expect("provider resolution is recorded");
-    assert!(ledger.open_approvals(&id).await.expect("resolved inbox").is_empty());
+    runtime
+        .poll_once(&id)
+        .await
+        .expect("provider resolution is recorded");
+    assert!(
+        ledger
+            .open_approvals(&id)
+            .await
+            .expect("resolved inbox")
+            .is_empty()
+    );
     assert!(matches!(
         runtime.approve(&worker, &request_id, false).await,
         Err(thegn_svc::worker::WorkerOpError::ApprovalNotPending { .. })
@@ -623,21 +642,25 @@ fn pane_snapshot_80x24() {
         line.repeat(80),
     ];
     expected.extend(std::iter::repeat_n(String::new(), 11));
-    expected.extend(
-        [
-            format!("{} starting", glyphs.middot),
-            format!("{} running", glyphs.middot),
-            "Reading the repository layout.".to_string(),
-            format!("{} bash cargo test -p thegn-core (5 lines)", glyphs.arrow_right),
-            format!("  {vertical} test a ... ok"),
-            format!("  {vertical} test b ... ok"),
-            format!("  {vertical} test result: ok. 12 passed"),
-            "Using token ***redacted*** to push.".to_string(),
-            "? approval needed: git push origin thegn/worker/branch".to_string(),
-            format!("{line} Enter send {middot} Esc interrupt {middot} ^O open on provider", middot = glyphs.middot),
-            ">".to_string(),
-        ],
-    );
+    expected.extend([
+        format!("{} starting", glyphs.middot),
+        format!("{} running", glyphs.middot),
+        "Reading the repository layout.".to_string(),
+        format!(
+            "{} bash cargo test -p thegn-core (5 lines)",
+            glyphs.arrow_right
+        ),
+        format!("  {vertical} test a ... ok"),
+        format!("  {vertical} test b ... ok"),
+        format!("  {vertical} test result: ok. 12 passed"),
+        "Using token ***redacted*** to push.".to_string(),
+        "? approval needed: git push origin thegn/worker/branch".to_string(),
+        format!(
+            "{line} Enter send {middot} Esc interrupt {middot} ^O open on provider",
+            middot = glyphs.middot
+        ),
+        ">".to_string(),
+    ]);
     assert_eq!(snapshot(&rows), expected.join("\n"));
 }
 
@@ -670,24 +693,25 @@ fn pane_snapshot_120x40() {
         line.repeat(120),
     ];
     expected.extend(std::iter::repeat_n(String::new(), 24));
-    expected.extend(
-        [
-            format!("{} starting", glyphs.middot),
-            format!("{} running", glyphs.middot),
-            "Reading the repository layout.".to_string(),
-            format!("{} bash cargo test -p thegn-core (5 lines)", glyphs.arrow_right),
-            format!("  {vertical} test a ... ok"),
-            format!("  {vertical} test b ... ok"),
-            format!("  {vertical} test result: ok. 12 passed"),
-            "Using token ***redacted*** to push.".to_string(),
-            "? approval needed: git push origin thegn/worker/branch".to_string(),
-            format!("{} approval resolved", glyphs.check),
-            format!("{} result: patch.diff (text/x-diff)", glyphs.diamond_filled),
-            format!("{} completed", glyphs.middot),
-            format!("{line} ^O open on provider"),
-            "(send disabled: provider does not accept messages)".to_string(),
-        ],
-    );
+    expected.extend([
+        format!("{} starting", glyphs.middot),
+        format!("{} running", glyphs.middot),
+        "Reading the repository layout.".to_string(),
+        format!(
+            "{} bash cargo test -p thegn-core (5 lines)",
+            glyphs.arrow_right
+        ),
+        format!("  {vertical} test a ... ok"),
+        format!("  {vertical} test b ... ok"),
+        format!("  {vertical} test result: ok. 12 passed"),
+        "Using token ***redacted*** to push.".to_string(),
+        "? approval needed: git push origin thegn/worker/branch".to_string(),
+        format!("{} approval resolved", glyphs.check),
+        format!("{} result: patch.diff (text/x-diff)", glyphs.diamond_filled),
+        format!("{} completed", glyphs.middot),
+        format!("{line} ^O open on provider"),
+        "(send disabled: provider does not accept messages)".to_string(),
+    ]);
     assert_eq!(snapshot(&rows), expected.join("\n"));
 }
 
@@ -834,7 +858,10 @@ async fn relay_backpressures_slow_consumers_and_exits_when_receiver_drops() {
     let Some(WorkerPaneEvent::Events(rows)) = rx.try_recv().ok() else {
         panic!("bounded relay batch");
     };
-    assert!(rows.iter().all(|row| row.detail.len() <= super::transcript::PROVIDER_EVENT_BYTES + 32));
+    assert!(
+        rows.iter()
+            .all(|row| row.detail.len() <= super::transcript::PROVIDER_EVENT_BYTES + 32)
+    );
     drop(rx);
     tokio::time::timeout(Duration::from_secs(1), &mut relay)
         .await
@@ -905,10 +932,7 @@ fn approval_command_keeps_spacing_and_escapes_ambiguous_controls() {
         &[("req-1".into(), command.into())],
     )
     .remove(0);
-    assert_eq!(
-        item.command,
-        "git\tpush\n\nsecret token=***redacted***"
-    );
+    assert_eq!(item.command, "git\tpush\n\nsecret token=***redacted***");
     let rendered = item.render(80).join("\n");
     assert!(rendered.contains("git\\u{9}push"));
     assert!(rendered.contains("secret token=***redacted***"));

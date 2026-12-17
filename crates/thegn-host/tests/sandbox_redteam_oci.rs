@@ -1,4 +1,8 @@
 //! Opt-in adversarial probes against production-generated Docker and Podman argv.
+#![allow(
+    clippy::disallowed_macros,
+    reason = "opt-in red-team suite prints skip notices and its result table"
+)]
 
 use std::process::Command;
 
@@ -7,10 +11,6 @@ use thegn_core::sandbox::Backend;
 
 #[path = "support/sandbox_redteam.rs"]
 mod support;
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
 
 fn runtime_usable(runtime: &str, endpoint: Option<&str>) -> bool {
     let mut command = Command::new(runtime);
@@ -25,7 +25,10 @@ fn runtime_usable(runtime: &str, endpoint: Option<&str>) -> bool {
     support::command_succeeds(&mut command, std::time::Duration::from_secs(10))
 }
 
-fn selected_backends() -> (Vec<(Backend, &'static str, Option<String>)>, Vec<String>) {
+/// A usable runtime: backend, runtime binary, optional endpoint.
+type SelectedBackend = (Backend, &'static str, Option<String>);
+
+fn selected_backends() -> (Vec<SelectedBackend>, Vec<String>) {
     let mut selected = Vec::new();
     let mut missing = Vec::new();
     let expected = if cfg!(target_os = "macos") {
@@ -49,10 +52,7 @@ fn selected_backends() -> (Vec<(Backend, &'static str, Option<String>)>, Vec<Str
     if cfg!(target_os = "macos")
         && std::env::var_os("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET").is_some()
     {
-        let endpoint = match std::env::var("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET") {
-            Ok(endpoint) => Some(endpoint),
-            Err(_) => None,
-        };
+        let endpoint = std::env::var("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET").ok();
         let usable = endpoint
             .as_deref()
             .is_some_and(|endpoint| runtime_usable("docker", Some(endpoint)));

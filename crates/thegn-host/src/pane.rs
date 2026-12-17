@@ -1520,6 +1520,7 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
             pid: None,
             child_process: None,

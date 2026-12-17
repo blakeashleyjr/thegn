@@ -70,13 +70,12 @@ fn select_candidate(cfg: &Config, name: &str, provider_env: Option<&str>) -> Res
     } else {
         let mut candidates = Vec::new();
         for (env_name, env) in &cfg.env {
-            if let Some(candidate) = candidate(env_name, &env.provider, name)? {
-                if !candidates
+            if let Some(candidate) = candidate(env_name, &env.provider, name)?
+                && !candidates
                     .iter()
                     .any(|existing: &Candidate| existing.identity == candidate.identity)
-                {
-                    candidates.push(candidate);
-                }
+            {
+                candidates.push(candidate);
             }
         }
         candidates

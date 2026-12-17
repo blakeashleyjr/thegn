@@ -1172,7 +1172,7 @@ mod tests {
         MAX_SYNC_BYTES, MAX_SYNC_FILES, SyncCache, UNTRACKED_STREAM_LIMIT, UntrackedSize,
         apply_diff_command, apply_remote_sync_with, attempt_identity, claim_command,
         degrade_oci_runtime_with, pipe_step_error, plan_spec_before_ensure,
-        plan_spec_before_ensure_with_host, probes_apply, promote_command, record_command,
+        plan_spec_before_ensure_with_host, probes_apply, promote_command, q, record_command,
         refresh_command, restore_command, should_apply_tracked_diff, ssh_none_guard, sync_key,
         sync_once, untracked_budget, untracked_size,
     };

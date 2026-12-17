@@ -94,7 +94,7 @@ fn admit_tombstone_search_hit(
     Ok(true)
 }
 
-fn remote_split_spec(sibling: OpenSpec, launch: crate::agent::LaunchSpec) -> OpenSpec {
+fn remote_split_spec(mut sibling: OpenSpec, launch: crate::agent::LaunchSpec) -> OpenSpec {
     sibling.argv = launch.argv;
     sibling.env = launch.env;
     sibling.cwd = launch.cwd.map(|cwd| cwd.to_string_lossy().into_owned());
@@ -142,7 +142,7 @@ fn split_placement_is_remote(
         .repo_root_for(worktree)?
         .filter(|root| !root.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| crate::repo::main_worktree(std::path::Path::new(worktree)))
+        .or_else(|| thegn_core::repo::main_worktree(std::path::Path::new(worktree)))
         .unwrap_or_else(|| std::path::PathBuf::from(worktree));
     let selection = db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
     let environment = cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
@@ -3327,6 +3327,7 @@ impl ControlApi for DaemonService {
             let worktree = worktree.to_string();
             let snapshot = self.config.clone();
             let shared_db = self.db.clone();
+            let placement_worktree = worktree.clone();
             let placement = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let db = {
                     let db = shared_db
@@ -3336,8 +3337,8 @@ impl ControlApi for DaemonService {
                 };
                 let cfg = crate::config_source::fresh(&snapshot)
                     .map_err(anyhow::Error::msg)?
-                    .unwrap_or(snapshot);
-                let (remote, target_workdir) = split_placement_is_remote(&cfg, &db, &worktree)?;
+                    .unwrap_or_else(|| thegn_core::config::Config::clone(&snapshot));
+                let (remote, target_workdir) = split_placement_is_remote(&cfg, &db, &placement_worktree)?;
                 Ok((cfg, remote, target_workdir))
             })
             .await
@@ -6617,6 +6618,7 @@ mod tests {
             },
         );
         let launch = crate::agent::LaunchSpec {
+            secret_env_file: None,
             argv: vec!["ssh".into(), "remote-shell-command".into()],
             cwd: None,
             env: vec![("REMOTE_ENV".into(), "yes".into())],
@@ -6663,6 +6665,7 @@ mod tests {
                     assert_eq!(extras.env, requested_env.as_slice());
                     assert_eq!(extras.interactive_session_identity, Some(identity));
                     Ok(crate::agent::LaunchSpec {
+                        secret_env_file: None,
                         argv: vec!["ssh".into(), format!("dtach:{identity}")],
                         cwd: None,
                         env: vec![("TRANSPORT".into(), "set".into())],
@@ -6710,6 +6713,7 @@ mod tests {
             assert!(extras.env.is_empty());
             assert_eq!(extras.interactive_session_identity, Some("bare-one"));
             Ok(crate::agent::LaunchSpec {
+                secret_env_file: None,
                 argv: vec!["ssh".into(), "resolved-target-shell".into()],
                 cwd: None,
                 env: Vec::new(),

@@ -48,7 +48,7 @@ pub(crate) struct FleetSnapshot {
 pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
     let view = gather(cfg, None)?;
     let generated_ms = thegn_core::util::now_ms();
-    let cost = priced_with_sprites(cfg, &view, generated_ms);
+    let mut cost = priced_with_sprites(cfg, &view, generated_ms);
     let ai = ai_spend_now(generated_ms);
     let workers = worker_spend_now(generated_ms);
     cost.today += workers.today_usd;

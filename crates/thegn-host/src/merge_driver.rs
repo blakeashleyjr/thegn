@@ -1298,7 +1298,7 @@ fn drive_queue_with(
                     .borrow()
                     .as_ref()
                     .map(|claim| crate::merge_remote::IngestClaimScope::enter(claim.generation()));
-                let claim_live = || claim.borrow().as_ref().map_or(true, |claim| !claim.lost());
+                let claim_live = || claim.borrow().as_ref().is_none_or(|claim| !claim.lost());
                 (actions.attempt)(&item.branch, &branch_loc, held, &claim_live)
             };
             let attempt = match attempt_result {
@@ -1747,7 +1747,7 @@ fn drive_queue_with(
                             &target,
                             &failure,
                             sandbox,
-                            &|| claim.borrow().as_ref().map_or(true, |claim| !claim.lost()),
+                            &|| claim.borrow().as_ref().is_none_or(|claim| !claim.lost()),
                         );
                         if matches!(&verdict, crate::agent_run::AgentRunVerdict::Interrupted(_)) {
                             let detail = thegn_core::merge_identity_drift::worktree_drift_detail(
@@ -5002,9 +5002,9 @@ mod typed_read_tests {
     use std::cell::RefCell;
 
     use super::{
-        CandidateUnreadable, Config, DriveActions, Failure, MergeCandidate, MergeQueueConfig,
-        QueueItem, classify_oid, drive_queue, drive_queue_with, expected_branch_oid,
-        local_git_text, run_agent, unreadable_detail, verified_land_pin,
+        CandidateUnreadable, Config, DriveActions, Failure, FixerCheckoutSnapshot, MergeCandidate,
+        MergeQueueConfig, QueueItem, classify_oid, drive_queue, drive_queue_with,
+        expected_branch_oid, local_git_text, run_agent, unreadable_detail, verified_land_pin,
     };
     use thegn_core::git_run::{GitOutcome, GitTextError};
 
@@ -5036,7 +5036,7 @@ mod typed_read_tests {
         }
     }
 
-    fn set_drain_land_test_hook(hook: impl FnOnce() + 'static) {
+    pub(super) fn set_drain_land_test_hook(hook: impl FnOnce() + 'static) {
         DRAIN_LAND_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 

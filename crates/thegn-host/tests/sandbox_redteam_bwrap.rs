@@ -1,8 +1,11 @@
 //! Opt-in adversarial probes against production-generated bubblewrap argv.
+#![allow(
+    clippy::disallowed_macros,
+    reason = "opt-in red-team suite prints skip notices and its result table"
+)]
 
 use std::process::Command;
 
-use thegn_core::config::{Network, SandboxProfile};
 use thegn_core::sandbox::Backend;
 
 #[path = "support/sandbox_redteam.rs"]

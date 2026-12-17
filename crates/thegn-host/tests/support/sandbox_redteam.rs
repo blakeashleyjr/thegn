@@ -48,6 +48,10 @@ pub fn scratch_root() -> tempfile::TempDir {
         .expect("create red-team scratch directory")
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "deterministic local Git fixture setup in an opt-in test target"
+)]
 pub fn fixture_repo(root: &Path) -> PathBuf {
     let main = root.join("main");
     let worktree = root.join("worktree");
@@ -267,6 +271,10 @@ pub fn command_succeeds(command: &mut Command, timeout: Duration) -> bool {
     )
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "waits only after try_wait reported exit; the loop owns the deadline"
+)]
 fn bounded_output(command: &mut Command, timeout: Duration) -> std::io::Result<CaptureOutcome> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -320,6 +328,10 @@ fn bounded_output(command: &mut Command, timeout: Duration) -> std::io::Result<C
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reaps a child that was just killed or had already exited"
+)]
 fn kill_and_wait(child: &mut std::process::Child) -> std::io::Result<()> {
     match child.kill() {
         Ok(()) => {

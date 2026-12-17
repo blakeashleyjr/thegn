@@ -17,7 +17,12 @@ fn registered_row(db: &Db, root: &Path, worktree: &str, branch: &str) -> QueueIt
 
 fn ready_actions<A, F, R>(attempt: A, floor: F, runner: R) -> DriveActions<A, F, R>
 where
-    A: FnMut(&str, &thegn_core::remote::GitLoc, bool) -> anyhow::Result<AttemptOutcome>,
+    A: FnMut(
+        &str,
+        &thegn_core::remote::GitLoc,
+        bool,
+        &dyn Fn() -> bool,
+    ) -> anyhow::Result<AttemptOutcome>,
     F: FnMut(&str) -> crate::agent_run::AgentDispatch,
     R: FnMut(
         &str,
@@ -26,6 +31,7 @@ where
         &str,
         &Failure,
         Option<thegn_core::sandbox::SandboxSpec>,
+        &dyn Fn() -> bool,
     ) -> crate::agent_run::AgentRunVerdict,
 {
     DriveActions {
@@ -46,6 +52,7 @@ fn unused_agent_runner(
     _: &str,
     _: &Failure,
     _: Option<thegn_core::sandbox::SandboxSpec>,
+    _: &dyn Fn() -> bool,
 ) -> crate::agent_run::AgentRunVerdict {
     crate::agent_run::AgentRunVerdict::Exited(Some(1))
 }
@@ -82,7 +89,7 @@ fn racing_drains_on_two_connections_have_one_owner() {
             vec![item],
             |_| {},
             ready_actions(
-                move |_, _, _| {
+                move |_, _, _, _: &dyn Fn() -> bool| {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(AttemptOutcome::Ready { tip: "tip".into() })
@@ -107,7 +114,7 @@ fn racing_drains_on_two_connections_have_one_owner() {
         }],
         |_| {},
         ready_actions(
-            move |_, _, _| {
+            move |_, _, _, _: &dyn Fn() -> bool| {
                 loser_count.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready {
                     tip: "wrong".into(),
@@ -169,7 +176,7 @@ fn row_held_by_another_connection_is_skipped_and_the_next_row_lands() {
         vec![first.clone(), second],
         |step| progressed.push(step.worktree.to_owned()),
         ready_actions(
-            move |_, _, _| {
+            move |_, _, _, _: &dyn Fn() -> bool| {
                 called.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })
             },
@@ -219,7 +226,7 @@ fn claimed_row_is_released_after_the_drain() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
+            |_, _, _, _: &dyn Fn() -> bool| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -248,7 +255,7 @@ fn drain_transitions_are_recorded_in_the_audit_trail() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
+            |_, _, _, _: &dyn Fn() -> bool| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -289,7 +296,7 @@ fn landed_drain_records_the_target_base() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            move |_, _, _| {
+            move |_, _, _, _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::Landed {
                     commit: commit.into(),
                     old_oid: target_base_oid.into(),
@@ -341,7 +348,10 @@ fn budget_is_consumed_through_the_claim() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: move |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: move |_: &str,
+                           _: &thegn_core::remote::GitLoc,
+                           _: bool,
+                           _: &dyn Fn() -> bool| {
                 let connection = rusqlite::Connection::open(&attempt_db_path)?;
                 connection.execute(
                     "UPDATE merge_queue SET agent_attempts = 2 WHERE worktree = ?1",
@@ -358,7 +368,8 @@ fn budget_is_consumed_through_the_claim() {
                           _: &str,
                           _: &str,
                           _: &Failure,
-                          _: Option<thegn_core::sandbox::SandboxSpec>| {
+                          _: Option<thegn_core::sandbox::SandboxSpec>,
+                          _: &dyn Fn() -> bool| {
                 runner_runs.fetch_add(1, Ordering::Relaxed);
                 crate::agent_run::AgentRunVerdict::Exited(Some(0))
             },
@@ -387,7 +398,7 @@ fn unregistered_row_without_git_attribution_is_skipped() {
         }],
         |_| {},
         ready_actions(
-            |_, _, _| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
+            |_, _, _, _: &dyn Fn() -> bool| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -420,7 +431,7 @@ fn stale_folding_row_is_skipped_with_a_warning() {
         vec![item],
         |_| {},
         ready_actions(
-            |_, _, _| panic!("stale row must not be attempted"),
+            |_, _, _, _: &dyn Fn() -> bool| panic!("stale row must not be attempted"),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -446,7 +457,7 @@ fn attempt_runs_inside_the_claim_generation_scope() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| {
+            |_, _, _, _: &dyn Fn() -> bool| {
                 seen.set(crate::merge_remote::current_ingest_claim_generation());
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })
             },
@@ -539,7 +550,7 @@ fn expired_claim_on_in_progress_row_is_recovered_by_the_next_drain() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            move |_, _, _| {
+            move |_, _, _, _: &dyn Fn() -> bool| {
                 called.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })
             },
@@ -603,7 +614,7 @@ fn expired_recovery_fences_the_former_owner() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
+            |_, _, _, _: &dyn Fn() -> bool| Ok(AttemptOutcome::Ready { tip: "tip".into() }),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -651,7 +662,7 @@ fn live_claim_on_in_progress_row_is_still_skipped() {
         vec![item],
         |_| {},
         ready_actions(
-            |_, _, _| panic!("live in-progress claim must not be attempted"),
+            |_, _, _, _: &dyn Fn() -> bool| panic!("live in-progress claim must not be attempted"),
             unexpected_agent_handoff,
             unused_agent_runner,
         ),
@@ -732,14 +743,14 @@ fn cancelled_fixer_returns_row_to_queue_and_releases_its_claim() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| {
+            |_, _, _, _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::GateFailed {
                     base: "base".into(),
                     log: "fixture failure".into(),
                 })
             },
             |_| crate::agent_run::AgentDispatch::Run(None),
-            |_, _, _, _, _, _| {
+            |_, _, _, _, _, _, _: &dyn Fn() -> bool| {
                 cancelled.set(true);
                 crate::agent_run::AgentRunVerdict::Interrupted("cancelled".into())
             },
@@ -831,7 +842,9 @@ fn expired_claim_on_landed_or_agent_running_row_is_not_recovered() {
             vec![item.clone()],
             |_| {},
             ready_actions(
-                |_, _, _| panic!("terminal or agent-running rows must not be recovered"),
+                |_, _, _, _: &dyn Fn() -> bool| {
+                    panic!("terminal or agent-running rows must not be recovered")
+                },
                 unexpected_agent_handoff,
                 unused_agent_runner,
             ),
@@ -960,7 +973,7 @@ fn persisted_agent_blocked_row_is_retried_after_reopen_without_spending_an_attem
         }],
         |_| {},
         ready_actions(
-            move |_, _, held| {
+            move |_, _, held, _: &dyn Fn() -> bool| {
                 seen_held_capture.store(held, Ordering::Relaxed);
                 attempt_count_capture.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })

@@ -146,9 +146,12 @@ pub(crate) enum SessionMsg {
 }
 
 /// Request reversible suspension through the session actor mailbox.
-#[expect(
-    dead_code,
-    reason = "the idle-worktree lane wires this actor entry point"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the idle-worktree lane wires this actor entry point"
+    )
 )]
 pub(crate) async fn suspend_session(
     msg_tx: &mpsc::Sender<SessionMsg>,
@@ -170,9 +173,12 @@ pub(crate) async fn suspend_session(
 }
 
 /// Resume the exact suspended session through its actor mailbox.
-#[expect(
-    dead_code,
-    reason = "the idle-worktree lane wires this actor entry point"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the idle-worktree lane wires this actor entry point"
+    )
 )]
 pub(crate) async fn resume_session(
     msg_tx: &mpsc::Sender<SessionMsg>,
@@ -650,11 +656,11 @@ impl SessionActor {
                     }
 
                     Some(SessionMsg::Suspend { session_id, pid, reply }) => {
-                        let result = self.on_suspend(&session_id, pid).await;
+                        let result = Self::on_suspend(self.owned_process(&session_id, pid), pid).await;
                         let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
                     Some(SessionMsg::Resume { session_id, pid, reply }) => {
-                        let result = self.on_resume(&session_id, pid).await;
+                        let result = Self::on_resume(self.owned_process(&session_id, pid), pid).await;
                         let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
                     Some(SessionMsg::Kill) | None => break (None, false),
@@ -828,26 +834,33 @@ impl SessionActor {
         tracing::debug!(target: "thegn::daemon", session = %self.meta.id, code = ?exit_code, "session ended");
     }
 
-    async fn on_suspend(
+    /// The process owner for `pid`, when it still names this session's child.
+    /// Checked synchronously so the off-runtime signal never borrows the actor
+    /// across an await (the actor is not `Sync`, and its `run` future must stay
+    /// `Send`).
+    fn owned_process(
         &self,
         session_id: &str,
         pid: u32,
-    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+    ) -> Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal> {
         if session_id != self.meta.id || self.meta.pid != Some(pid) {
             return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
         }
-        self.pty.process.suspend_off_runtime(pid).await
+        Ok(self.pty.process.clone())
+    }
+
+    async fn on_suspend(
+        process: Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal>,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        process?.suspend_off_runtime(pid).await
     }
 
     async fn on_resume(
-        &self,
-        session_id: &str,
+        process: Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal>,
         pid: u32,
     ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
-        if session_id != self.meta.id || self.meta.pid != Some(pid) {
-            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
-        }
-        self.pty.process.resume_off_runtime(pid).await
+        process?.resume_off_runtime(pid).await
     }
 
     /// Send the terminal `SessionExit` frame to every subscriber.
@@ -2905,15 +2918,23 @@ mod tests {
     fn observer_attach_does_not_mark_output_solicited() {
         let BuiltActor { mut actor, .. } =
             build_actor_cfg("cat", None, "claude", Config::default());
-        actor.activity.started_at = unix_now_secs() - 100.0;
-        assert_eq!(actor.activity.last_input_at, None);
+        // Past the spawn grace, so output can read as busy at all.
+        actor.activity = SessionActivity::new(unix_now_secs() - 100.0);
         actor
             .on_attach("observer".into(), AttachKind::Observer, 24, 80, true)
             .expect("observer attach");
         let output_at = unix_now_secs();
         actor.activity.note_output(output_at);
+        actor.activity.observe(
+            Observation {
+                now: output_at,
+                agent: Agentness::Present,
+                cpu_busy: false,
+            },
+            &actor.cfg.activity,
+        );
         assert!(
-            actor.activity.output_busy(output_at, &actor.cfg.activity),
+            actor.activity.ever_busy(),
             "output after an observer attach remains unsolicited agent activity"
         );
     }

@@ -106,7 +106,7 @@ fn busy_status_write_before_attempt_stops_without_git_attempt() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 called = true;
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })
             },
@@ -158,7 +158,7 @@ fn busy_landed_write_reports_oids_and_stops_later_rows() {
         ],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 attempts.set(attempts.get() + 1);
                 let connection = rusqlite::Connection::open(&path).unwrap();
                 connection
@@ -246,7 +246,7 @@ fn folding_write_failure_stops_before_git_attempt() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 called = true;
                 Ok(AttemptOutcome::Ready { tip: "tip".into() })
             },
@@ -278,7 +278,7 @@ fn landed_ref_with_terminal_write_failure_is_reported_as_degraded() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::Landed {
                     commit: new_oid.into(),
                     old_oid: old_oid.into(),
@@ -330,7 +330,7 @@ fn landed_bookkeeping_failure_stops_the_remaining_items() {
         ],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 attempts.set(attempts.get() + 1);
                 Ok(AttemptOutcome::Landed {
                     commit: "1234567890123456789012345678901234567890".into(),
@@ -376,7 +376,7 @@ fn failed_attempt_reservation_prevents_agent_dispatch() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::GateFailed {
                     base: "target-base".into(),
                     log: "failure".into(),
@@ -388,7 +388,8 @@ fn failed_attempt_reservation_prevents_agent_dispatch() {
                      _: &str,
                      _: &str,
                      _: &super::Failure,
-                     _: Option<thegn_core::sandbox::SandboxSpec>| {
+                     _: Option<thegn_core::sandbox::SandboxSpec>,
+                     _: &dyn Fn() -> bool| {
                 dispatched = true;
                 crate::agent_run::AgentRunVerdict::Exited(Some(0))
             },
@@ -440,7 +441,10 @@ fn failed_conflict_write_falls_back_to_gate_error_and_stops_drain() {
         ],
         |_| {},
         DriveActions {
-            attempt: |branch: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |branch: &str,
+                      _: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 assert_eq!(branch, "feature", "persistence failure aborts later rows");
                 Ok(AttemptOutcome::Conflict {
                     base: "target-base".into(),
@@ -534,7 +538,10 @@ fn one_outcome(
             steps.push(step.status.to_owned());
         },
         DriveActions {
-            attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 result.take().expect("one attempt only")
             },
             floor: |_worktree: &str| panic!("notify-only never attempts agent admission"),
@@ -688,7 +695,10 @@ fn infrastructure_hold_stops_after_one_attempt_and_admission_without_spending_bu
             assert_fields(&saved, step.fields);
         },
         DriveActions {
-            attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 attempts += 1;
                 assert_eq!(attempts, 1, "hold must not retry the fold");
                 Ok(AttemptOutcome::Conflict {
@@ -770,7 +780,10 @@ fn remote_and_unparseable_locations_hold_before_local_fixer_dispatch() {
             vec![item],
             |_| {},
             DriveActions {
-                attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+                attempt: |_branch: &str,
+                          _location: &thegn_core::remote::GitLoc,
+                          _: bool,
+                          _: &dyn Fn() -> bool| {
                     attempts += 1;
                     Ok(AttemptOutcome::Conflict {
                         base: "target-base".into(),
@@ -834,7 +847,10 @@ fn remote_identifier_collision_leaves_local_directory_untouched() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::Conflict {
                     base: "target-base".into(),
                     paths: vec!["conflict.rs".into()],
@@ -857,6 +873,7 @@ fn unexpected_runner(
     _: &str,
     _: &Failure,
     _: Option<thegn_core::sandbox::SandboxSpec>,
+    _: &dyn Fn() -> bool,
 ) -> crate::agent_run::AgentRunVerdict {
     panic!("fixture must not dispatch an agent")
 }
@@ -1159,7 +1176,10 @@ fn hold_then_recover(failure: RetryFailure) {
         vec![held.clone(), fixture.item("next")],
         |step| fixture.progress(step, &mut panel, &mut observed),
         DriveActions {
-            attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 if branch == "held" {
                     held_attempts += 1;
                     assert_eq!(held_attempts, 1, "hold must not retry the fold");
@@ -1218,7 +1238,10 @@ fn hold_then_recover(failure: RetryFailure) {
         vec![item.clone()],
         |step| fixture.progress(step, &mut panel, &mut observed),
         DriveActions {
-            attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 assert_eq!(branch, "held");
                 attempts += 1;
                 assert!(attempts <= 2, "recovery fold bound");
@@ -1242,7 +1265,8 @@ fn hold_then_recover(failure: RetryFailure) {
                      branch: &str,
                      target: &str,
                      cause: &Failure,
-                     sandbox: Option<thegn_core::sandbox::SandboxSpec>| {
+                     sandbox: Option<thegn_core::sandbox::SandboxSpec>,
+                     _: &dyn Fn() -> bool| {
                 assert_eq!(
                     (template, worktree, branch, target),
                     (INERT_COMMAND, item.worktree.as_str(), "held", "main")
@@ -1321,7 +1345,10 @@ fn unchanged_agent_result_exhausts_only_remaining_budget_for_conflict_and_red_ga
             vec![item.clone()],
             |step| fixture.progress(step, &mut panel, &mut observed),
             DriveActions {
-                attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+                attempt: |branch: &str,
+                          _location: &thegn_core::remote::GitLoc,
+                          _: bool,
+                          _: &dyn Fn() -> bool| {
                     assert_eq!(branch, "budget");
                     attempts += 1;
                     assert!(attempts <= 3, "finite remaining-budget fold bound");
@@ -1333,25 +1360,25 @@ fn unchanged_agent_result_exhausts_only_remaining_budget_for_conflict_and_red_ga
                     assert!(floors <= 2, "no floor admission after budget exhausted");
                     crate::agent_run::AgentDispatch::Run(None)
                 },
-                runner:
-                    |template: &str,
-                     worktree: &str,
-                     branch: &str,
-                     target: &str,
-                     cause: &Failure,
-                     sandbox: Option<thegn_core::sandbox::SandboxSpec>| {
-                        assert_eq!(
-                            (template, worktree, branch, target),
-                            (INERT_COMMAND, item.worktree.as_str(), "budget", "main")
-                        );
-                        assert!(sandbox.is_none());
-                        failure.assert_failure(cause);
-                        runs += 1;
-                        assert!(runs <= 2, "no agent after remaining budget");
-                        assert_eq!(fixture.row("budget").agent_attempts, 1 + runs);
-                        // Advisory failure must still consume the admitted attempt.
-                        crate::agent_run::AgentRunVerdict::Exited(Some(1))
-                    },
+                runner: |template: &str,
+                         worktree: &str,
+                         branch: &str,
+                         target: &str,
+                         cause: &Failure,
+                         sandbox: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
+                    assert_eq!(
+                        (template, worktree, branch, target),
+                        (INERT_COMMAND, item.worktree.as_str(), "budget", "main")
+                    );
+                    assert!(sandbox.is_none());
+                    failure.assert_failure(cause);
+                    runs += 1;
+                    assert!(runs <= 2, "no agent after remaining budget");
+                    assert_eq!(fixture.row("budget").agent_attempts, 1 + runs);
+                    // Advisory failure must still consume the admitted attempt.
+                    crate::agent_run::AgentRunVerdict::Exited(Some(1))
+                },
             },
         );
         assert_eq!((attempts, floors, runs), (3, 2, 2));
@@ -1413,7 +1440,10 @@ fn gate_error_never_admits_agent_and_next_item_still_reaches_ready() {
         vec![fixture.item("error"), fixture.item("next")],
         |step| fixture.progress(step, &mut panel, &mut observed),
         DriveActions {
-            attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 attempts += 1;
                 assert!(attempts <= 2);
                 assert_eq!(branch, if attempts == 1 { "error" } else { "next" });
@@ -1476,7 +1506,10 @@ fn driver_refusal_goes_to_needs_human_without_the_agent() {
         vec![fixture.item("refused")],
         |step| fixture.progress(step, &mut panel, &mut observed),
         DriveActions {
-            attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |branch: &str,
+                      _location: &thegn_core::remote::GitLoc,
+                      _: bool,
+                      _: &dyn Fn() -> bool| {
                 if branch == "refused" {
                     Ok(AttemptOutcome::Conflict {
                         base: "target-base".into(),
@@ -1528,7 +1561,7 @@ fn cancellation_during_fold_does_not_dispatch_fixing_agent() {
         vec![item],
         |_| {},
         DriveActions {
-            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                 // Ctrl-C arrives while the fold is running; the fold itself
                 // still reports the conflict it found.
                 cancelled.set(true);
@@ -1545,7 +1578,8 @@ fn cancellation_during_fold_does_not_dispatch_fixing_agent() {
                      _: &str,
                      _: &str,
                      _: &super::Failure,
-                     _: Option<thegn_core::sandbox::SandboxSpec>| {
+                     _: Option<thegn_core::sandbox::SandboxSpec>,
+                     _: &dyn Fn() -> bool| {
                 dispatched = true;
                 crate::agent_run::AgentRunVerdict::Exited(Some(0))
             },

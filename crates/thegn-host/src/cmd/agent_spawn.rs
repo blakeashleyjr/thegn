@@ -2730,7 +2730,10 @@ mod tests {
         let human = human.expect("human wait result includes the warning");
         assert!(human.contains("warning:"));
         assert!(human.contains(warning));
-        assert_eq!(json["exit_code"], observation.0.exit_code());
+        assert_eq!(
+            json["exit_code"],
+            serde_json::json!(observation.0.exit_code())
+        );
         assert_eq!(process_code, process_exit_code(observation.0));
         assert_eq!(process_code, 0);
 
@@ -2777,7 +2780,10 @@ mod tests {
             ("codex", generic_bwrap.as_str()),
             ("codex", quoted_prose.as_str()),
             ("codex", unrelated_failure.as_str()),
-            ("claude", failed_command.as_str()),
+            (
+                "claude",
+                std::str::from_utf8(&observation.1).expect("utf-8 fixture"),
+            ),
         ] {
             assert_eq!(sandbox_launch_warning(harness, output), None);
         }
@@ -3061,8 +3067,14 @@ mod tests {
             alt_screen: false,
             app_cursor: false,
             bracketed_paste: false,
+            modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
+            utf8_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
             title: String::new(),
             history_tail: format!(
                 "SSH login banner\n{}\nConnection to build-host-1 closed.",
@@ -3099,7 +3111,8 @@ mod tests {
     fn successful_ssh_agent_output_ending_in_refusal_text_stays_successful() {
         use thegn_core::placement::dtach_missing_warning;
 
-        let quoted = format!("Agent completed successfully.\n{dtach_missing_warning()}");
+        let warning = dtach_missing_warning();
+        let quoted = format!("Agent completed successfully.\n{warning}");
         let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(0)), &quoted, true);
         assert_eq!(status, WaitStatus::Exited(Some(0)));
         assert_eq!(refusal, None);

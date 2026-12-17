@@ -323,6 +323,9 @@ pub(crate) fn remembered_agent_relaunch(
             stage: stage.as_deref(),
             permissions: &[],
             widen_permissions: false,
+            interactive_session_identity: None,
+            working_directory: None,
+            env: &[],
             handoff_issue: None,
         },
     )

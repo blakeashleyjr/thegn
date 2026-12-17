@@ -192,6 +192,7 @@ impl SearchOverlay {
     }
 
     /// Refresh captured command runs and whether this scope has prompt marks.
+    #[cfg(test)]
     pub fn set_commands(&mut self, commands: &[SearchCommand], available: bool) {
         self.set_command_availability(available);
         self.set_command_snapshot(commands.to_vec());

@@ -5998,7 +5998,7 @@ fn sprites_api_reachability(pc: &thegn_core::config::EnvProviderConfig) -> &'sta
     match crate::agent::block_on_provider(|| async move {
         tokio::time::timeout(std::time::Duration::from_secs(8), provider.list())
             .await
-            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))?
+            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))
     }) {
         Ok(Ok(_)) => "reachable",
         Ok(Err(error)) => {

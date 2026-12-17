@@ -1591,6 +1591,9 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     stage: None,
                     permissions: &[],
                     widen_permissions: false,
+                    interactive_session_identity: None,
+                    working_directory: None,
+                    env: &[],
                     handoff_issue: None,
                 },
             ) {

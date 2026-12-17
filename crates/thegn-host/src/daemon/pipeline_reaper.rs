@@ -492,7 +492,7 @@ mod tests {
         };
         assert!(matches!(
             &plan[0].verdict,
-            crate::pipeline_reap::ReapVerdict::MarkFailed { .. }
+            thegn_core::pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
         {
             let db = shared.lock().unwrap();

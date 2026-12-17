@@ -28,7 +28,7 @@ use thegn_core::config::Config;
 use thegn_core::outln;
 use thegn_svc::provider::{InventoryReport, SandboxInfo};
 use thegn_svc::vercel::usage::UsageRow;
-use thegn_svc::vps::registry::{self, VpsRecord};
+use thegn_svc::vps::registry;
 
 const KIND: &str = "vercel";
 
@@ -1060,10 +1060,10 @@ mod sprites {
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in &entries {
-                if entry.class.action().is_some() {
-                    if let Some(record) = mine.iter().find(|record| record.name == entry.name) {
-                        targets.push((index, entry.name.clone(), entry.class, (*record).clone()));
-                    }
+                if entry.class.action().is_some()
+                    && let Some(record) = mine.iter().find(|record| record.name == entry.name)
+                {
+                    targets.push((index, entry.name.clone(), entry.class, (*record).clone()));
                 }
             }
             accounts.push((

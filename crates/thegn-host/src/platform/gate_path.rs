@@ -378,7 +378,7 @@ fn remove_directory_contents(
     depth: usize,
 ) -> io::Result<()> {
     use std::ffi::{CStr, CString};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsRawFd;
 
     if depth > 256 {
         return Err(refused("directory removal depth limit exceeded"));
@@ -557,8 +557,8 @@ fn open_and_repair_child_directory(
     // SAFETY: openat returned a new owned descriptor.
     let handle = unsafe { std::fs::File::from_raw_fd(handle_fd) };
     let identity = handle.metadata()?;
-    if identity.dev() != observed.st_dev as u64
-        || identity.ino() != observed.st_ino as u64
+    if identity.dev() != observed.st_dev
+        || identity.ino() != observed.st_ino
         || identity.uid() != owner
         || !identity.is_dir()
         || identity.dev() != root_device

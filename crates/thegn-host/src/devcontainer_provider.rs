@@ -1220,7 +1220,7 @@ fn preflight_merged_configuration(
     endpoint: &OciEndpoint,
     workspace_folder: &Path,
     config_path: &Path,
-    env: &[(String, String)],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> anyhow::Result<()> {
     let mut command = Command::new(executable);
     command
@@ -1259,9 +1259,7 @@ fn preflight_merged_configuration(
     })?;
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let mut sockets = thegn_core::sandbox_runtime_escape::engine_socket_paths(
-        std::env::var_os("HOME")
-            .as_deref()
-            .map(|home| Path::new(home)),
+        std::env::var_os("HOME").as_deref().map(Path::new),
         runtime_dir.as_deref(),
     );
     let state_dir = thegn_core::util::xdg_state_home().join("thegn");

@@ -6983,7 +6983,7 @@ fn test_task_for_run(
                 } else {
                     let mut suites = ids
                         .iter()
-                        .filter_map(|id| suite_for(id).map(str::to_string))
+                        .filter_map(|id| suite_for(id.as_str()))
                         .collect::<Vec<_>>();
                     suites.sort();
                     suites.dedup();

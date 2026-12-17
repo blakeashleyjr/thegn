@@ -8,7 +8,6 @@ use std::{io::Read, thread};
 use thegn_svc::lsp::CancelToken;
 
 pub(crate) const LIMIT: usize = 50;
-const TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -123,10 +122,10 @@ fn repository_root(cwd: &Path) -> Option<std::path::PathBuf> {
         if marker_path.is_dir() {
             return Some(directory.to_path_buf());
         }
-        if let Ok(marker) = std::fs::read_to_string(&marker_path) {
-            if let Some(gitdir) = marker.trim().strip_prefix("gitdir:") {
-                return linked_worktree_repo_root(directory, gitdir);
-            }
+        if let Ok(marker) = std::fs::read_to_string(&marker_path)
+            && let Some(gitdir) = marker.trim().strip_prefix("gitdir:")
+        {
+            return linked_worktree_repo_root(directory, gitdir);
         }
         directory = directory.parent()?;
     }
@@ -182,6 +181,10 @@ pub(crate) fn parse_output(output: &str, format: OutputFormat) -> Vec<String> {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "each wait follows kill or an exited try_wait; the poll loop owns the deadline"
+)]
 fn output_with_deadline(
     args: &[String],
     cancel: &CancelToken,
@@ -198,7 +201,7 @@ fn output_with_deadline(
         .env_remove("ATUIN_QUERY")
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (reader_tx, reader_rx) = mpsc::channel();
     let reader = thread::spawn(move || {
@@ -219,12 +222,12 @@ fn output_with_deadline(
     });
     let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_reader = thread::spawn(move || {
-        let mut stderr = stderr;
+        let stderr = stderr;
         let mut output = Vec::new();
         let result = stderr
             .take(MAX_ERROR_BYTES + 1)
             .read_to_end(&mut output)
-            .map(|()| output);
+            .map(|_| output);
         let _sent = stderr_tx.send(result);
     });
     loop {
@@ -446,16 +449,12 @@ pub(crate) fn spawn_search(request: SearchRequest) {
                 }
             }
         };
-        let root = if should_search_repo_root(
-            all_history,
-            commands.is_empty(),
-            hint.is_none(),
-            true,
-        ) {
-            repository_root(&cwd)
-        } else {
-            None
-        };
+        let root =
+            if should_search_repo_root(all_history, commands.is_empty(), hint.is_none(), true) {
+                repository_root(&cwd)
+            } else {
+                None
+            };
         if should_search_repo_root(
             all_history,
             commands.is_empty(),

@@ -517,12 +517,12 @@ pub(crate) fn provision_worktree_on_host(
         },
     );
     match publication {
-        Ok(Some(Ok((true, _, _)))) => {}
-        Ok(Some(Ok((false, _, error)))) => thegn_core::msg::warn(&format!(
+        Ok(Some((true, _, _))) => {}
+        Ok(Some((false, _, error))) => thegn_core::msg::warn(&format!(
             "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {}",
             error.lines().last().unwrap_or("failed")
         )),
-        Ok(Some(Err(error))) | Err(error) => thegn_core::msg::warn(&format!(
+        Err(error) => thegn_core::msg::warn(&format!(
             "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {error}"
         )),
         Ok(None) => {

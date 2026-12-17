@@ -2,6 +2,10 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "deterministic bwrap and Git fixture processes, test only"
+)]
 fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
     let Some(bwrap) = thegn_core::util::which_path("bwrap") else {
         assert!(!thegn_core::testenv::require_or_skip(
@@ -5134,7 +5138,6 @@ fn record_provider_worktree() -> (tempfile::TempDir, String) {
 #[test]
 fn recorded_provider_launch_keeps_bundle_values_and_drops_host_provider_home() {
     use thegn_core::config::{Bundle, Config};
-    use thegn_core::store::WorkspaceStore;
 
     let _state = crate::testenv::IsolatedState::new();
     let (_dir, wt) = record_provider_worktree();
@@ -5255,7 +5258,7 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 
 #[test]
 fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
-    let _env = crate::testenv::EnvGuard::set(&[
+    let _env = crate::testenv::EnvVarGuard::set(&[
         ("CODEX_HOME", "/home/example/.codex"),
         ("ANTHROPIC_API_KEY", "secret-value"),
     ]);

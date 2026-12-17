@@ -590,7 +590,7 @@ fn lead_wake_guest_hides_both_state_roots_and_keeps_registered_repo_read_only() 
         thegn_core::util::sh_quote(&repo.to_string_lossy()),
         thegn_core::util::sh_quote(&result.to_string_lossy()),
     ));
-    std::fs::write(&repo.join("lead-isolation-probe"), script)
+    std::fs::write(repo.join("lead-isolation-probe"), script)
         .expect("write fixture-only Lead agent probe");
     thegn_core::fsperm::make_executable_for_test(&repo.join("lead-isolation-probe"))
         .expect("make guest probe executable");

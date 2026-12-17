@@ -1008,7 +1008,6 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     let mut floor_miss: Option<thegn_core::sandbox_floor::FloorMiss> = None;
     // Same, for a sealed profile whose `$HOME` confidentiality no candidate met.
     let mut home_miss: Option<String> = None;
-    let mut compose_container_id: Option<String> = None;
     let mut compose_miss: Option<String> = None;
     let mut missing_backend_tools = Vec::new();
     let mut local_runtime_miss: Option<String> = None;
@@ -1362,7 +1361,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // Keep final admission adjacent to every launch effect. Provider
             // sync transmits the worktree, so it must stay behind the same gate
             // as projection acquisition, VPN attachment and container entry.
-            compose_container_id = None;
+            let mut compose_container_id: Option<String> = None;
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
                 if spec.placement.is_local() {
                     for (host, _) in provider_home_mounts_from_env(provider_env) {

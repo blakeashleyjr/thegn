@@ -1565,7 +1565,7 @@ mod tests {
         let (tx, _rx) = tokio_mpsc::channel(8);
         let argv = vec!["sleep".to_string(), "10".to_string()];
         assert!(!is_direct_local_shell(&argv));
-        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None).expect("open pty");
+        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None, None).expect("open pty");
         let pid = handle.pid.expect("local transport pid");
         assert_eq!(
             handle.process.set_suspended(pid, true),

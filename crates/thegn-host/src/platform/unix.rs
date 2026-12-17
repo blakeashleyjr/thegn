@@ -1530,8 +1530,8 @@ fn linux_process_parent_group(stat: &[u8]) -> Option<(i32, i32, char)> {
         .filter(|field| !field.is_empty())
         .collect::<Vec<_>>();
     Some((
-        std::str::from_utf8(*fields.get(1)?).ok()?.parse().ok()?,
-        std::str::from_utf8(*fields.get(2)?).ok()?.parse().ok()?,
+        std::str::from_utf8(fields.get(1)?).ok()?.parse().ok()?,
+        std::str::from_utf8(fields.get(2)?).ok()?.parse().ok()?,
         *fields.first()?.first()? as char,
     ))
 }

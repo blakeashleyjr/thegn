@@ -2309,7 +2309,7 @@ mod retry_tests {
 
 #[cfg(test)]
 mod list_claim_tests {
-    use super::{ClaimJson, ListedRow, claim_json, claim_suffix, landed_suffix};
+    use super::{ClaimJson, ListedRow, claim_json, claim_suffix, landed_suffix, list_line};
     use std::path::Path;
     use thegn_core::db::{Db, MergeQueueRow};
     use thegn_core::db_merge_landed::MergeLandedProvenance;
