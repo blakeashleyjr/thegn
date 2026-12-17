@@ -662,6 +662,29 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The background placement sync and `placement budget` CLI MUST apply the same
+config reconciliation: positive global and zone caps are written, while
+non-positive global caps, configured zones without a positive cap, and capped
+zones removed from config are cleared. Config is authoritative for `global`
+and `zone:` scopes at each sync. A CLI `--set-limit` write can override those
+scopes until the next config sync, when the configured cap is restored.
+Provider and worktree ledger scopes are not changed by config reconciliation.
+
+#### Scenario: Config sync clears removed compute caps
+
+- **WHEN** the global cap becomes non-positive, a configured zone loses its
+  cap, or a capped zone is removed from config
+- **THEN** the next background placement sync or budget CLI sync clears the
+  corresponding ledger cap while preserving spend, reset time, and
+  kill-switch state
+
+#### Scenario: Config takes precedence after a CLI cap override
+
+- **WHEN** `placement budget --set-limit` changes the global or a zone cap
+- **THEN** that value remains effective until the next config sync, which
+  restores the configured cap (or clears it when the config has no positive
+  cap)
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period

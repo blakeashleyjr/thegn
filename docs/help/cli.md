@@ -792,6 +792,13 @@ host or placement engine is configured. If the environment pins a `host` that re
 to no host, the plan exits with an error naming the environment and the host
 instead of reporting an empty pinned host.
 
+Placement budget caps declared in config are reconciled by background
+placement syncs and by `placement budget`. A positive `[placement]
+max_monthly_spend` or zone `budget.limit_compute_cost` sets its ledger cap;
+non-positive or removed caps are cleared. `placement budget --set-limit` can
+override a global or zone cap temporarily, until the next config sync restores
+the configured cap. Provider and worktree caps are unaffected by config sync.
+
 When `[placement]` autoscale creates a host, the worktree
 is reserved there. If the host definition cannot be read or it has no free
 slot, placement stops once under `on_exhaustion` and names the host instead of

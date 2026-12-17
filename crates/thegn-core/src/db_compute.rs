@@ -238,6 +238,18 @@ impl ComputeLedgerStore for Db {
             .optional()?)
     }
 
+    fn capped_zone_compute_budget_scopes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT scope FROM compute_budgets
+             WHERE substr(scope, 1, 5) = 'zone:' AND limit_cost IS NOT NULL
+             ORDER BY scope",
+        )?;
+        let scopes = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(scopes)
+    }
+
     fn recover_compute_budget_window(&self, scope: &str, now_ms: i64) -> Result<()> {
         self.conn().execute(
             "UPDATE compute_budgets SET reset_ms=?2
