@@ -888,6 +888,44 @@ pub(crate) struct ComposeTarget {
     profiles: Vec<String>,
 }
 
+/// The Compose invocation shapes for which the engine-side inspection contract
+/// is known. Podman's rootless and rootful modes are separate because they use
+/// different engine transports, even though both expose the same inspect JSON
+/// fields used here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeVariant {
+    Docker,
+    PodmanRootless,
+    PodmanRootful,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposeVariantCapabilities {
+    inspect_container_ids: bool,
+    attest_runtime_policy: bool,
+    enforce_requested_hardening: bool,
+}
+
+/// Conservative capabilities of each supported engine/mode combination.
+/// Compose does not project `SandboxSpec` hardening into the launched model;
+/// runtime inspection is used to reject unsafe or unverified state, not to
+/// turn user supplied Compose policy into a hardening guarantee.
+fn compose_variant_capabilities(
+    backend: Backend,
+) -> Option<(ComposeVariant, ComposeVariantCapabilities)> {
+    let capabilities = ComposeVariantCapabilities {
+        inspect_container_ids: true,
+        attest_runtime_policy: true,
+        enforce_requested_hardening: false,
+    };
+    match backend {
+        Backend::Docker => Some((ComposeVariant::Docker, capabilities)),
+        Backend::Podman => Some((ComposeVariant::PodmanRootless, capabilities)),
+        Backend::PodmanRootful => Some((ComposeVariant::PodmanRootful, capabilities)),
+        _ => None,
+    }
+}
+
 impl ComposeTarget {
     pub(crate) fn for_spec(spec: &SandboxSpec) -> Result<Self, ComposeError> {
         Self::for_spec_with_profiles(
@@ -900,10 +938,7 @@ impl ComposeTarget {
         spec: &SandboxSpec,
         profiles: Vec<String>,
     ) -> Result<Self, ComposeError> {
-        if !matches!(
-            spec.backend,
-            Backend::Docker | Backend::Podman | Backend::PodmanRootful
-        ) {
+        if compose_variant_capabilities(spec.backend).is_none() {
             return Err(ComposeError::Unsupported {
                 backend: spec.backend.label(),
             });
@@ -1534,6 +1569,25 @@ fn runtime_attestation(
     }
 }
 
+fn runtime_attestation_for_backend(
+    backend: Backend,
+    ps: Option<String>,
+    inspect: Option<String>,
+    guard: &ComposeGuard,
+) -> RuntimeAttestation {
+    let Some((_, capabilities)) = compose_variant_capabilities(backend) else {
+        return RuntimeAttestation::Unverified(
+            "unrecognized Compose engine variant; runtime inspection is unsupported".into(),
+        );
+    };
+    if !capabilities.inspect_container_ids || !capabilities.attest_runtime_policy {
+        return RuntimeAttestation::Unverified(
+            "Compose variant does not support required runtime inspection".into(),
+        );
+    }
+    runtime_attestation(ps, inspect, guard)
+}
+
 fn required_inspect_value<'a>(
     object: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1966,6 +2020,24 @@ fn attest_runtime(
     mut report: EnsureReport,
 ) -> anyhow::Result<EnsureReport> {
     use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
+    let Some((variant, capabilities)) = compose_variant_capabilities(spec.backend) else {
+        if compose_hardening_required(spec) {
+            anyhow::bail!("unrecognized Compose engine variant; refusing hardened launch");
+        }
+        report.compose_unverified = Some("unrecognized Compose engine variant".into());
+        return Ok(report);
+    };
+    if !capabilities.inspect_container_ids || !capabilities.attest_runtime_policy {
+        if compose_hardening_required(spec) {
+            anyhow::bail!(
+                "{variant:?} Compose runtime inspection is unsupported; refusing hardened launch"
+            );
+        }
+        report.compose_unverified = Some(format!(
+            "{variant:?} Compose runtime inspection is unsupported"
+        ));
+        return Ok(report);
+    }
     let inspection = inspect_project(target, compose, project);
     let labels_match = inspection.ids.is_empty()
         || runtime_policy_labels_match(
@@ -2007,7 +2079,7 @@ fn attest_runtime(
             .compose_unverified
             .get_or_insert_with(|| format!("runtime policy could not be confirmed: {reason}"));
     }
-    match runtime_attestation(inspection.ps, inspection.inspect, guard) {
+    match runtime_attestation_for_backend(spec.backend, inspection.ps, inspection.inspect, guard) {
         RuntimeAttestation::Clean(_) => {
             if compose_hardening_required(spec)
                 && spec
@@ -2626,6 +2698,14 @@ pub(crate) fn up_and_verify(
 ) -> anyhow::Result<EnsureReport> {
     let mut target = ComposeTarget::for_spec(spec)?;
     let hardening_required = compose_hardening_required(spec);
+    if let Some((variant, capabilities)) = compose_variant_capabilities(spec.backend)
+        && hardening_required
+        && !capabilities.enforce_requested_hardening
+    {
+        anyhow::bail!(
+            "{variant:?} Compose cannot enforce the requested sandbox hardening; refusing launch"
+        );
+    }
     if hardening_required
         && matches!(&spec.placement, Placement::Local)
         && let Some(reason) = remote_docker_endpoint(spec)
@@ -4586,6 +4666,77 @@ mod tests {
                 &guard
             ),
             RuntimeAttestation::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn compose_variant_smoke_matrix_keeps_unproven_isolation_open() {
+        let guard = ComposeGuard::default();
+        let running_fixture = r#"[
+            {
+                "Id": "container-full-id",
+                "State": {"Running": true},
+                "HostConfig": {"Privileged": false},
+                "Mounts": [],
+                "Config": {"Labels": {"thegn.policy": "policy-v1"}}
+            }
+        ]"#;
+        let open_report = EnsureReport {
+            compose_unverified: Some(
+                "open Compose profile uses user supplied policy at lower trust".into(),
+            ),
+            compose_container_id: None,
+        };
+        let matrix = [
+            (Backend::Docker, ComposeVariant::Docker),
+            (Backend::Podman, ComposeVariant::PodmanRootless),
+            (Backend::PodmanRootful, ComposeVariant::PodmanRootful),
+        ];
+        for (backend, expected_variant) in matrix {
+            let (variant, capabilities) = compose_variant_capabilities(backend)
+                .expect("supported Compose backend has a capability row");
+            assert_eq!(variant, expected_variant);
+            assert!(capabilities.inspect_container_ids);
+            assert!(capabilities.attest_runtime_policy);
+            assert!(!capabilities.enforce_requested_hardening);
+            assert_eq!(
+                runtime_attestation_for_backend(
+                    backend,
+                    Some("container".into()),
+                    Some(running_fixture.into()),
+                    &guard
+                ),
+                RuntimeAttestation::Clean(vec!["container-full-id".into()]),
+                "{variant:?} must match the running container fixture"
+            );
+            let strict = SandboxSpec {
+                read_only_root: true,
+                backend,
+                ..SandboxSpec::default()
+            };
+            assert!(recreate_for_runtime_policy(
+                &["container".into()],
+                Some(running_fixture),
+                &strict
+            ));
+            assert_eq!(
+                compose_reported_isolation(
+                    crate::capabilities::IsolationClass::SharedKernel,
+                    &open_report
+                ),
+                crate::capabilities::IsolationClass::HostProcess,
+                "{variant:?} open profile must not expose the requested isolation"
+            );
+        }
+        assert!(compose_variant_capabilities(Backend::Apple).is_none());
+        assert!(matches!(
+            runtime_attestation_for_backend(
+                Backend::Apple,
+                Some("container".into()),
+                Some(running_fixture.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
         ));
     }
 

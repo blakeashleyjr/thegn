@@ -55,3 +55,25 @@ All three failed before shipping the worktree: the default SSH run rejected
 `~/.ssh/config` permissions; a protected temporary config retry then
 failed because the sandbox could not connect its control socket or resolve
 the Mac build host. No local build was run. Compile, clippy, and test gates remain open.
+
+## THE-250-S3 lane result
+
+Added capability rows for the Docker, rootless Podman, and rootful Podman
+backend modes. They allow the current shared container-ID and runtime-policy
+inspection path, while explicitly denying claims that Compose enforces resolved
+sandbox hardening. Runtime attestation now routes through the capability table;
+unknown backend variants return unverified and therefore open isolation reports
+host-process. The new smoke matrix covers the three rows, runtime comparison,
+stale-policy recreation, and open-profile isolation reporting.
+
+- Source: `crates/thegn-core/src/sandbox_compose.rs`.
+- Requirement: `openspec/specs/sandbox/spec.md`.
+- Test added: `compose_variant_smoke_matrix_keeps_unproven_isolation_open`.
+- `git diff --check`: passed. The required lint ratchets emitted no `ERROR`
+  lines and printed `ratchets-done`.
+- No build or test command was run, per the lane restriction. Compile and test
+  results remain unverified.
+- Open question: the table identifies engine/backend modes, not the version or
+  provider behind an external `podman compose` wrapper. CLI variant discovery
+  and live Docker/Podman smoke execution remain to be done before claiming
+  provider-version-specific inspection compatibility.
