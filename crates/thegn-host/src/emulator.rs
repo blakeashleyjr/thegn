@@ -322,11 +322,31 @@ pub trait PaneEmulator: Send {
     fn bracketed_paste(&self) -> bool {
         false
     }
+    /// Focus-in/focus-out reporting (DECSET 1004).
+    fn focus_reporting(&self) -> bool {
+        false
+    }
+    /// Application keypad mode (DECKPAM/DECKPNM).
+    fn application_keypad(&self) -> bool {
+        false
+    }
+    /// Alternate scroll mode (DECSET 1007).
+    fn alternate_scroll(&self) -> bool {
+        false
+    }
+    /// Effective kitty keyboard protocol flags for the active screen.
+    fn kitty_flags(&self) -> u8 {
+        0
+    }
     /// The mouse reporting the app requested: `(mode, SGR encoding?)`. The
     /// host forwards matching mouse events into the pane instead of using
     /// them for its own selection (hold Shift to force host selection).
     fn mouse_mode(&self) -> (MouseMode, bool) {
         (MouseMode::None, false)
+    }
+    /// DECSET 1005 UTF-8 mouse encoding.
+    fn utf8_mouse(&self) -> bool {
+        false
     }
 }
 
@@ -486,6 +506,7 @@ impl AlacrittyEmulator {
         };
         let config = Config {
             scrolling_history: scrollback,
+            kitty_keyboard: true,
             ..Default::default()
         };
 
@@ -1084,6 +1105,40 @@ impl PaneEmulator for AlacrittyEmulator {
         self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    fn focus_reporting(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    fn application_keypad(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::APP_KEYPAD)
+    }
+
+    fn alternate_scroll(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    fn kitty_flags(&self) -> u8 {
+        let term = self.term.lock();
+        let mode = term.mode();
+        let mut flags = 0;
+        if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+            flags |= 1;
+        }
+        if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+            flags |= 2;
+        }
+        if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+            flags |= 4;
+        }
+        if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+            flags |= 8;
+        }
+        if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+            flags |= 16;
+        }
+        flags
+    }
+
     fn mouse_mode(&self) -> (MouseMode, bool) {
         let term = self.term.lock();
         let mode = term.mode();
@@ -1098,6 +1153,10 @@ impl PaneEmulator for AlacrittyEmulator {
         };
         let sgr = mode.contains(TermMode::SGR_MOUSE);
         (mm, sgr)
+    }
+
+    fn utf8_mouse(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::UTF8_MOUSE)
     }
 }
 
@@ -1114,6 +1173,19 @@ mod tests {
             Some("hello world".to_string())
         );
         assert_eq!(e.cursor(), (0, 11));
+    }
+
+    #[test]
+    fn kitty_flags_follow_the_active_screen_stack() {
+        let mut emulator = AlacrittyEmulator::new(4, 20, 100);
+        emulator.advance(b"\x1b[>5u");
+        assert_eq!(emulator.kitty_flags(), 5);
+
+        emulator.advance(b"\x1b[?1049h");
+        assert_eq!(emulator.kitty_flags(), 0);
+
+        emulator.advance(b"\x1b[?1049l");
+        assert_eq!(emulator.kitty_flags(), 5);
     }
 
     #[test]

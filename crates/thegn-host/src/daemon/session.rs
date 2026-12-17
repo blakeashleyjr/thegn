@@ -1912,8 +1912,13 @@ pub(crate) fn snapshot_of(
         app_cursor: emu.application_cursor(),
         bracketed_paste: emu.bracketed_paste(),
         modify_other_keys,
+        kitty_keyboard_flags: emu.kitty_flags(),
         mouse,
         sgr_mouse,
+        utf8_mouse: emu.utf8_mouse(),
+        focus_reporting: emu.focus_reporting(),
+        application_keypad: emu.application_keypad(),
+        alternate_scroll: emu.alternate_scroll(),
         title: emu.title().unwrap_or_default(),
         history_tail,
         cells,
@@ -2304,15 +2309,18 @@ mod tests {
         let (partial_seq, partial) = snapshot_parts(&first.snapshot_frame(false));
         assert_eq!(partial_seq, 1);
         assert!(partial.contains("\x1b[>4;0m"));
+        assert!(partial.contains("\x1b[=0;1u"));
 
-        first.on_output(b"1m");
+        first.on_output(b"1m\x1b[>5u");
         second.on_output(b"\x1b[>4;2m");
         let (first_seq, first_snapshot) = snapshot_parts(&first.snapshot_frame(false));
         let (second_seq, second_snapshot) = snapshot_parts(&second.snapshot_frame(false));
         assert_eq!(first_seq, 2);
         assert_eq!(second_seq, 1);
         assert!(first_snapshot.contains("\x1b[>4;1m"));
+        assert!(first_snapshot.contains("\x1b[=5;1u"));
         assert!(second_snapshot.contains("\x1b[>4;2m"));
+        assert!(second_snapshot.contains("\x1b[=0;1u"));
     }
 
     #[test]
@@ -3282,6 +3290,74 @@ mod tests {
         assert_eq!(a.cursor(), b.cursor());
         assert_eq!(a.mouse_mode(), b.mouse_mode());
         assert_eq!(a.title(), b.title());
+    }
+
+    #[test]
+    fn snapshot_round_trips_authoritative_input_modes_with_and_without_history() {
+        let BuiltActor {
+            actor: mut source, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        source.on_output(
+            concat!(
+                "older-line\n\x1b[?1h\x1b[?2004h\x1b[?1002h",
+                "\x1b[?1005h\x1b[?1006h\x1b[?1004h\x1b[?1007h",
+                "\x1b=\x1b[>4;2m\x1b[>5u"
+            )
+            .as_bytes(),
+        );
+        for history_lines in [0, 2_000] {
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            assert!(bytes.contains("\x1b[?1005h"));
+            assert!(bytes.contains("\x1b[=5;1u"));
+            let mut restored = AlacrittyEmulator::new(4, 20, 100);
+            restored.advance(bytes.as_bytes());
+            let mut modes = QueryParser::default();
+            modes.track_modes(bytes.as_bytes());
+            assert!(restored.application_cursor());
+            assert!(restored.bracketed_paste());
+            assert_eq!(restored.mouse_mode(), (MouseMode::ButtonMotion, true));
+            assert!(restored.utf8_mouse());
+            assert!(restored.focus_reporting());
+            assert!(restored.application_keypad());
+            assert!(restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags(), 5);
+            assert_eq!(modes.modify_other_keys_level(), 2);
+        }
+
+        source.on_output(
+            concat!(
+                "\x1b[?1l\x1b[?2004l\x1b[?1002l\x1b[?1005l",
+                "\x1b[?1006l\x1b[?1004l\x1b[?1007l\x1b>",
+                "\x1b[>4;0m\x1b[<99u"
+            )
+            .as_bytes(),
+        );
+        for history_lines in [0, 2_000] {
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            let mut restored = AlacrittyEmulator::new(4, 20, 100);
+            restored.advance(
+                concat!(
+                    "\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1005h",
+                    "\x1b[?1006h\x1b[?1004h\x1b[?1007h\x1b=\x1b[>5u"
+                )
+                .as_bytes(),
+            );
+            let mut modes = QueryParser::default();
+            modes.track_modes(b"\x1b[>4;2m\x1b[>5u");
+            restored.advance(bytes.as_bytes());
+            modes.track_modes(bytes.as_bytes());
+            assert!(!restored.application_cursor());
+            assert!(!restored.bracketed_paste());
+            assert_eq!(restored.mouse_mode(), (MouseMode::None, false));
+            assert!(!restored.utf8_mouse());
+            assert!(!restored.focus_reporting());
+            assert!(!restored.application_keypad());
+            assert!(!restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags(), 0);
+            assert_eq!(modes.modify_other_keys_level(), 0);
+        }
     }
 
     // ---- supervision: the primitives a fleet drives ------------------------
