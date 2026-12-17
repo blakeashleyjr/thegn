@@ -780,10 +780,19 @@ set. The enabled profiles from `COMPOSE_PROFILES` SHALL be captured once,
 comma-separated, trimmed, deduplicated, and passed explicitly to inspection
 and launch. The inspected JSON model SHALL be written to a private
 invocation-owned snapshot and used for launch so interpolation values resolved
-during inspection cannot drift before startup. For local Compose,
-runtime inspection SHALL attest every container ID returned by the project
-listing before the requested isolation class is reported; missing, extra, or
-mismatched inspected IDs SHALL downgrade the report to host-process isolation.
+during inspection cannot drift before startup. For local Compose, runtime
+inspection SHALL attest every container ID returned by the project listing
+before the requested isolation class is reported; missing, extra, or mismatched
+inspected IDs SHALL downgrade the report to host-process isolation. The policy
+label SHALL be checked on those same inspected IDs before a project is reused
+or its requested isolation is reported. Runtime policy attestation SHALL
+compare root, temporary and runtime mounts, networking, capabilities,
+privilege, resource limits, environment, UID, ports, and required mounts with
+the resolved sandbox policy. Missing or unsupported inspect fields SHALL be
+treated as unverified; hardened or sealed Compose launches SHALL refuse
+unverified or weaker runtime state. A stale or weaker running project SHALL be
+safely recreated and re-attested before pane entry, or refused when recreation
+cannot be verified.
 OCI preflight and Compose startup refusals SHALL retain distinct timeout,
 output-limit, spawn, supervision, wait, and read failure classes; captured output
 exceeding its bound SHALL be reported as an output-limit refusal. A nonzero

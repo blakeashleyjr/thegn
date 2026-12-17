@@ -1527,6 +1527,9 @@ fn recreate_for_policy(ids: &[String], inspect: Option<&str>, expected: &str) ->
     let Some(inspect) = inspect else {
         return true;
     };
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return true;
+    }
     let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
         return true;
     };
@@ -1543,6 +1546,26 @@ fn recreate_for_policy(ids: &[String], inspect: Option<&str>, expected: &str) ->
             .and_then(|labels| labels.get(crate::sandbox::POLICY_LABEL))
             .and_then(serde_json::Value::as_str)
             != Some(expected)
+    })
+}
+
+fn runtime_policy_labels_match(ids: &[String], inspect: &str, expected: &str) -> bool {
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return false;
+    }
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return false;
+    };
+    let Some(containers) = containers.as_array() else {
+        return false;
+    };
+    containers.iter().all(|container| {
+        container
+            .get("Config")
+            .and_then(|config| config.get("Labels"))
+            .and_then(|labels| labels.get(crate::sandbox::POLICY_LABEL))
+            .and_then(serde_json::Value::as_str)
+            == Some(expected)
     })
 }
 
@@ -1625,10 +1648,24 @@ fn attest_runtime(
     compose: &ComposeSpec,
     project: &str,
     guard: &ComposeGuard,
+    expected_policy: &str,
     mut report: EnsureReport,
 ) -> anyhow::Result<EnsureReport> {
     use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
     let inspection = inspect_project(target, compose, project);
+    if !inspection.ids.is_empty()
+        && !runtime_policy_labels_match(
+            &inspection.ids,
+            inspection.inspect.as_deref().unwrap_or_default(),
+            expected_policy,
+        )
+    {
+        if report.compose_unverified.is_none() {
+            report.compose_unverified = Some(
+                "Compose runtime inspection did not confirm the expected policy label for every listed container".into(),
+            );
+        }
+    }
     match runtime_attestation(inspection.ps, inspection.inspect, guard) {
         RuntimeAttestation::Clean => Ok(report),
         RuntimeAttestation::Unverified(reason) => {
@@ -2345,7 +2382,7 @@ pub(crate) fn up_and_verify(
             ),
         }
     };
-    attest_runtime(&target, &labelled, &project, guard, report)
+    attest_runtime(&target, &labelled, &project, guard, &policy, report)
 }
 
 /// `docker compose … exec [-it] --index 1 [--workdir wd] <service> /bin/sh -lc <script>`.
@@ -2880,12 +2917,12 @@ mod tests {
     #[test]
     fn policy_recreate_decision_table() {
         let ids = ["one".into()];
-        let matching = r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#;
-        let different = r#"[{"Config":{"Labels":{"thegn.policy":"fp2"}}}]"#;
-        let missing = r#"[{"Config":{"Labels":null}}]"#;
+        let matching = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#;
+        let different = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp2"}}}]"#;
+        let missing = r#"[{"Id":"one-full","Config":{"Labels":null}}]"#;
         let two_ids = ["one".into(), "two".into()];
         let one_matching_one_missing =
-            r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}},{"Config":{"Labels":null}}]"#;
+            r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}},{"Id":"two-full","Config":{"Labels":null}}]"#;
         let cases = [
             (&[][..], None, false),
             (&ids[..], None, true),
@@ -2894,11 +2931,46 @@ mod tests {
             (&ids[..], Some(matching), false),
             (&ids[..], Some(different), true),
             (&ids[..], Some(missing), true),
-            (&ids[..], Some(r#"[{"Config":{"Labels":{}}}]"#), true),
+            (&ids[..], Some(r#"[{"Id":"one-full","Config":{"Labels":{}}}]"#), true),
+            (
+                &ids[..],
+                Some(r#"[{"Id":"replacement","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#),
+                true,
+            ),
+            (
+                &ids[..],
+                Some(r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#),
+                true,
+            ),
+            (&ids[..], Some("[]"), true),
             (&two_ids[..], Some(one_matching_one_missing), true),
         ];
         for (ids, inspect, expected) in cases {
             assert_eq!(recreate_for_policy(ids, inspect, "fp1"), expected);
+        }
+    }
+
+    #[test]
+    fn runtime_policy_labels_require_the_listed_container_ids() {
+        let ids = ["one".to_owned()];
+        let cases = [
+            (
+                r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#,
+                true,
+            ),
+            (
+                r#"[{"Id":"replacement","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#,
+                false,
+            ),
+            (
+                r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp2"}}}]"#,
+                false,
+            ),
+            (r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#, false),
+            (r#"[]"#, false),
+        ];
+        for (inspect, expected) in cases {
+            assert_eq!(runtime_policy_labels_match(&ids, inspect, "fp1"), expected);
         }
     }
 
