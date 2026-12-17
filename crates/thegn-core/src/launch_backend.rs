@@ -130,7 +130,13 @@ pub fn candidates_with_hint(sb: &SandboxConfig, hinted: Option<Backend>) -> Vec<
     else {
         return candidates;
     };
-    let Some(index) = candidates.iter().position(|candidate| {
+    // A configured host/none entry terminates automatic resolution. Candidates
+    // after it are not eligible for launch and therefore cannot be promoted.
+    let eligible_end = candidates
+        .iter()
+        .position(|candidate| candidate.backend == SandboxBackend::None)
+        .unwrap_or(candidates.len());
+    let Some(index) = candidates[..eligible_end].iter().position(|candidate| {
         Backend::from_config(candidate.backend) == Some(hinted)
     }) else {
         return candidates;
@@ -410,15 +416,31 @@ mod tests {
         // A failure of the first (hinted) attempt leaves the exact original
         // walk behind it, so the resolver can continue without reconstructing
         // or truncating the configured chain.
+        let mut original = candidates(&sb);
+        original.remove(2);
         assert_eq!(
             hinted_failure[1..]
                 .iter()
                 .map(|candidate| candidate.backend)
                 .collect::<Vec<_>>(),
-            candidates(&sb)[..2]
+            original
                 .iter()
                 .map(|candidate| candidate.backend)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn candidate_hint_does_not_cross_host_stop() {
+        let mut sb = sandbox(SandboxBackend::Auto);
+        sb.backend_chain = vec!["host".into(), "bwrap".into()];
+
+        assert_eq!(
+            candidates_with_hint(&sb, Some(Backend::Bwrap))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::None, SandboxBackend::Bwrap]
         );
     }
 
