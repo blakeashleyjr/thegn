@@ -2394,6 +2394,7 @@ impl Db {
                     crate::db_migrate::verify_v135_schema(&conn)?;
                     crate::db_control::verify_v136_schema(&conn)?;
                     crate::db_migrate::verify_v137_schema(&conn)?;
+                    crate::db_migrate::verify_v138_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3288,6 +3289,7 @@ impl Db {
             crate::db_migrate::verify_v135_schema(&conn)?;
             crate::db_control::verify_v136_schema(&conn)?;
             crate::db_migrate::verify_v137_schema(&conn)?;
+            crate::db_migrate::verify_v138_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

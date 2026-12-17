@@ -169,7 +169,7 @@ impl HibernationStore for Db {
 
     fn delete_hibernation(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "DELETE FROM worktree_hibernations WHERE worktree_path=?1",
+            "DELETE FROM worktree_hibernations WHERE worktree_path=?1 AND record_kind='snapshot'",
             params![worktree_path],
         )?;
         Ok(())
@@ -295,31 +295,87 @@ mod tests {
 
     #[test]
     fn v138_migration_preserves_existing_provider_snapshot_rows() {
-        let db = Db::open_memory().unwrap();
-        db.conn().execute_batch(
-            "DROP TABLE worktree_hibernations;
-             CREATE TABLE worktree_hibernations (
-               worktree_path TEXT PRIMARY KEY,
-               repo_path TEXT NOT NULL,
-               env_name TEXT NOT NULL,
-               sandbox_name TEXT NOT NULL,
-               snapshot_id TEXT NOT NULL,
-               head TEXT,
-               state TEXT NOT NULL,
-               created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL
-             );
-             INSERT INTO worktree_hibernations VALUES
-               ('/legacy','/repo','hetzner','tg-repo-wt','snapshot-1','abcd','hibernated',1,2);",
-        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "DROP TABLE worktree_hibernations;
+                     CREATE TABLE worktree_hibernations (
+                       worktree_path TEXT PRIMARY KEY,
+                       repo_path TEXT NOT NULL,
+                       env_name TEXT NOT NULL,
+                       sandbox_name TEXT NOT NULL,
+                       snapshot_id TEXT NOT NULL,
+                       head TEXT,
+                       state TEXT NOT NULL,
+                       created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO worktree_hibernations VALUES
+                       ('/legacy','/repo','hetzner','tg-repo-wt','snapshot-1','abcd','hibernated',1,2);
+                     PRAGMA user_version=137;",
+                )
+                .unwrap();
+        }
 
-        crate::db_migrate::migrate_hibernations_v138(db.conn());
-
-        let got = db.hibernation_for("/legacy").unwrap().unwrap();
+        let reopened = Db::open_at(&path).unwrap();
+        let got = reopened.hibernation_for("/legacy").unwrap().unwrap();
         assert_eq!(got.snapshot_id, "snapshot-1");
         assert_eq!(got.state, "hibernated");
-        assert_eq!(db.hibernations().unwrap(), vec![got]);
-        assert!(db.pane_hibernation_for("/legacy").unwrap().is_none());
+        assert_eq!(reopened.hibernations().unwrap(), vec![got]);
+        assert_eq!(reopened.user_version().unwrap(), crate::db::SCHEMA_VERSION);
+        assert!(reopened.pane_hibernation_for("/legacy").unwrap().is_none());
+    }
+
+    #[test]
+    fn provider_delete_keeps_a_pane_record_at_the_same_path() {
+        let db = Db::open_memory().unwrap();
+        let intent = pane_row("/wt");
+        assert!(db.begin_pane_hibernation(&intent).unwrap());
+
+        db.delete_hibernation("/wt").unwrap();
+
+        let stored = db.pane_hibernation_for("/wt").unwrap().unwrap();
+        assert_eq!(stored.worktree_path, intent.worktree_path);
+        assert_eq!(stored.repo_path, intent.repo_path);
+        assert_eq!(stored.session_id, intent.session_id);
+        assert_eq!(stored.daemon_id, intent.daemon_id);
+        assert_eq!(stored.generation, intent.generation);
+    }
+
+    #[test]
+    fn v138_reopen_rejects_a_missing_pane_identity_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("valid.db");
+        {
+            let _db = Db::open_at(&valid_path).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&valid_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE worktree_hibernations;
+                 CREATE TABLE worktree_hibernations (
+                   worktree_path TEXT PRIMARY KEY,
+                   repo_path TEXT NOT NULL,
+                   env_name TEXT NOT NULL,
+                   sandbox_name TEXT NOT NULL,
+                   snapshot_id TEXT NOT NULL,
+                   head TEXT,
+                   state TEXT NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        let incomplete_path = dir.path().join("incomplete.db");
+        std::fs::copy(&valid_path, &incomplete_path).unwrap();
+
+        let error = Db::open_at(&incomplete_path).err().unwrap();
+        assert!(format!("{error:#}")
+            .contains("schema v138 worktree_hibernations is incomplete"));
     }
 
     /// Regression (THE-3482): a read failure other than "no row" was logged

@@ -329,9 +329,9 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
         [],
     );
     // v138: keep provider snapshot records distinct from live-pane suspension
-    // intents. Existing rows become snapshots via the column default; nullable
-    // identity fields are populated only for pane records.
-    migrate_hibernations_v138(conn);
+    // intents. Existing rows become snapshots via the column default; propagate
+    // failures so init cannot stamp a schema missing the identity fence.
+    migrate_hibernations_v138(conn)?;
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "ALTER TABLE worktrees ADD COLUMN provider_sandbox_id TEXT",
@@ -814,14 +814,31 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
 
 /// Add the pane identity fence to the v39 snapshot table. The default keeps
 /// rows created before v138 visible to provider snapshot readers.
-pub(crate) fn migrate_hibernations_v138(conn: &Connection) {
-    let _ = conn.execute(
-        "ALTER TABLE worktree_hibernations ADD COLUMN record_kind TEXT NOT NULL DEFAULT 'snapshot'",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE worktree_hibernations ADD COLUMN session_id TEXT", []);
-    let _ = conn.execute("ALTER TABLE worktree_hibernations ADD COLUMN daemon_id TEXT", []);
-    let _ = conn.execute("ALTER TABLE worktree_hibernations ADD COLUMN generation INTEGER", []);
+pub(crate) fn migrate_hibernations_v138(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("record_kind", "TEXT NOT NULL DEFAULT 'snapshot'"),
+        ("session_id", "TEXT"),
+        ("daemon_id", "TEXT"),
+        ("generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "worktree_hibernations", column) {
+            conn.execute(
+                &format!("ALTER TABLE worktree_hibernations ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    verify_v138_schema(conn)
+}
+
+pub(crate) fn verify_v138_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT record_kind, session_id, daemon_id, generation FROM worktree_hibernations LIMIT 0",
+    )
+    .map_err(|error| {
+        anyhow::anyhow!("schema v138 worktree_hibernations is incomplete ({error})")
+    })?;
+    Ok(())
 }
 
 /// v63 companion: the monitor-ownership lease.
