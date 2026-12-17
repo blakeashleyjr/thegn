@@ -379,6 +379,8 @@ fn remove_directory_contents(
 ) -> io::Result<()> {
     use std::ffi::{CStr, CString};
     use std::os::fd::AsRawFd;
+    #[cfg(not(target_os = "linux"))]
+    use std::os::fd::FromRawFd;
 
     if depth > 256 {
         return Err(refused("directory removal depth limit exceeded"));
