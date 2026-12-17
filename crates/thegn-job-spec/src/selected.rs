@@ -152,9 +152,9 @@ impl SelectedCancel {
                     // A panic payload can itself panic when dropped. Contain
                     // that cleanup panic so it cannot skip later hooks or
                     // replace the first hook's panic.
-                    if let Err(cleanup_panic) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(payload)),
-                    ) {
+                    if let Err(cleanup_panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                    {
                         std::mem::forget(cleanup_panic);
                     }
                 } else {
@@ -194,6 +194,12 @@ impl SelectedCancel {
 /// during dispatch must come back as `Ok` with a cancelled completion, or with
 /// an indeterminate receipt when remote cancellation cannot be proven.
 pub trait SelectedRunner: Send + Sync {
+    /// Commit id the runner is configured to materialize for exact-commit jobs.
+    /// General worktree runners return `None`.
+    fn exact_commit_identity(&self) -> Option<&str> {
+        None
+    }
+
     fn submit(
         &self,
         runner_alias: &str,

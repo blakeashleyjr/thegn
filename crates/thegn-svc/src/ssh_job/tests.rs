@@ -528,6 +528,64 @@ fn the_checkout_holds_exactly_the_snapshot_files() {
 }
 
 #[test]
+fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\ncat src/main.rs\nexit 0\n");
+    let git = |args: &[&str]| {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let policy = thegn_core::git_run::GitPolicy::read(Duration::from_secs(10));
+        match thegn_core::git_run::git_run(&rig.work, args, &policy, &cancel) {
+            thegn_core::git_run::GitOutcome::Ok(bytes) => String::from_utf8(bytes).unwrap(),
+            thegn_core::git_run::GitOutcome::EmptyOk => String::new(),
+            other => panic!("git command failed: {other}"),
+        }
+    };
+    git(&["init", "-q"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "Cargo.toml", "src/main.rs"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "claimed",
+    ]);
+    let claimed = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(rig.work.join("src/main.rs"), "moved branch\n").unwrap();
+    git(&["add", "src/main.rs"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "moved",
+    ]);
+    std::fs::write(rig.work.join("src/main.rs"), "dirty bytes\n").unwrap();
+
+    let source = crate::selected_job::ExactCommitSource::new(&rig.work, &claimed);
+    let digest = source.capture().unwrap().digest().unwrap();
+    let runner = rig.runner().with_exact_commit_source(source);
+    let result = runner
+        .submit(
+            runner.alias(),
+            Recipe::CargoBuild,
+            &digest,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    assert_eq!(result.log_tail, "committed bytes\n");
+}
+
+#[test]
 fn the_work_tree_is_reset_to_each_commit_and_keeps_unchanged_timestamps() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script

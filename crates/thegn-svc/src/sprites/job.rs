@@ -182,6 +182,10 @@ fn denied_path(rel: &str) -> bool {
 /// portable REAPI entry name per component, and not one of the credential
 /// trees. Every transferred path goes through here.
 pub(crate) fn checked_rel_path(path: &str) -> Result<()> {
+    checked_rel_path_inner(path, false)
+}
+
+fn checked_rel_path_inner(path: &str, exact_commit: bool) -> Result<()> {
     ensure!(!path.is_empty(), "path must not be empty");
     ensure!(path.len() <= 1024, "path is longer than 1024 bytes");
     ensure!(!path.starts_with('/'), "path must be relative: {path}");
@@ -202,7 +206,8 @@ pub(crate) fn checked_rel_path(path: &str) -> Result<()> {
         );
     }
     ensure!(
-        !denied_path(path),
+        !denied_path(path)
+            || (exact_commit && thegn_core::builder_tree::is_exact_project_file(path)),
         "credentials and version-control state are never part of a job snapshot: {path}"
     );
     Ok(())
@@ -328,7 +333,26 @@ impl SnapshotContent {
     /// a directory, and anything over the file, count or byte caps, so a caller
     /// cannot widen the snapshot by accident.
     pub fn insert_file(&mut self, path: &str, bytes: Vec<u8>, executable: bool) -> Result<()> {
-        checked_rel_path(path)?;
+        self.insert_file_inner(path, bytes, executable, false)
+    }
+
+    pub(crate) fn insert_exact_commit_file(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        executable: bool,
+    ) -> Result<()> {
+        self.insert_file_inner(path, bytes, executable, true)
+    }
+
+    fn insert_file_inner(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        executable: bool,
+        exact_commit: bool,
+    ) -> Result<()> {
+        checked_rel_path_inner(path, exact_commit)?;
         ensure!(
             bytes.len() as u64 <= SNAPSHOT_MAX_FILE_BYTES,
             "snapshot file {path} is larger than {SNAPSHOT_MAX_FILE_BYTES} bytes"
@@ -3707,6 +3731,23 @@ mod tests {
         assert!(!denied_path(".cargo/config.toml"));
         checked_rel_path("src/main.rs").unwrap();
         checked_rel_path("a/b/c.txt").unwrap();
+        let mut exact = SnapshotContent::new();
+        exact
+            .insert_exact_commit_file(".claude/settings.json", b"project".to_vec(), false)
+            .unwrap();
+        exact
+            .insert_exact_commit_file(".envrc", b"use flake".to_vec(), false)
+            .unwrap();
+        assert!(
+            exact
+                .insert_exact_commit_file(".ssh/id_ed25519", b"credential".to_vec(), false)
+                .is_err()
+        );
+        assert!(
+            exact
+                .insert_exact_commit_file(".env.local", b"credential".to_vec(), false)
+                .is_err()
+        );
         assert!(checked_rel_path("../escape").is_err());
         assert!(checked_rel_path("/abs").is_err());
         assert!(checked_rel_path("a//b").is_err());
