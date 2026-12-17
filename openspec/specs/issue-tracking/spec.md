@@ -88,11 +88,20 @@ has at least one of the requested label names.
 
 #### Scenario: A caller limit does not claim a truncated listing is complete
 
-- **WHEN** Linear reports another page after the requested issue limit is
-  reached
-- **THEN** `issues.list` returns the bounded rows with `complete: false` and a
-  partial-list reason
-- **AND** the CLI retains those rows and reports the partial result on stderr
+- **WHEN** the legacy CLI list reaches its requested limit while Linear has
+  another provider page
+- **THEN** the CLI retains the bounded rows and reports the partial result on
+  stderr
+
+#### Scenario: A daemon caller continues after its aggregate page limit
+
+- **WHEN** `issues.list` reaches its aggregate limit while an account has more
+  matching rows
+- **THEN** the daemon returns the bounded rows with `complete: false` and a
+  continuation cursor
+- **AND** an ordinary page boundary does not add an incomplete-provider reason
+- **AND** following the cursor returns the remaining rows in account traversal
+  order
 
 ### Requirement: Provider issue pages preserve continuation state
 

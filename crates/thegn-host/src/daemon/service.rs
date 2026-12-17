@@ -2211,6 +2211,7 @@ type AccountListing<'a> = (
 
 const ISSUE_LIST_CURSOR_MAX_BYTES: usize = 16 * 1024;
 const ISSUE_LIST_DEFAULT_LIMIT: usize = 200;
+const ISSUE_LIST_ACCOUNT_PAGE_BUDGET: usize = 1_000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct IssueListCursor {
@@ -2218,43 +2219,58 @@ struct IssueListCursor {
     workspace: Option<String>,
     accounts: Vec<(String, String)>,
     filters: serde_json::Value,
+    config_digest: String,
     positions: Vec<IssueListAccountPosition>,
     incomplete: Vec<IssueListGap>,
+    traversal_index: usize,
+    buffered: Vec<thegn_core::issue::Issue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct IssueListAccountPosition {
     provider_cursor: Option<String>,
     complete: bool,
+    seen_cursors: Vec<String>,
+    pages_read: usize,
 }
 
+static ISSUE_LIST_CURSOR_STATES: std::sync::OnceLock<Mutex<HashMap<String, IssueListCursor>>> =
+    std::sync::OnceLock::new();
+
 fn issue_list_cursor_encode(cursor: &IssueListCursor) -> ControlResult<String> {
-    use base64::Engine as _;
-    let bytes = serde_json::to_vec(cursor)
+    let mut random = [0_u8; 24];
+    getrandom::fill(&mut random)
         .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let token = format!("issues-v1.{encoded}");
-    if token.len() > ISSUE_LIST_CURSOR_MAX_BYTES {
-        return Err(ControlError::Internal(anyhow::anyhow!(
-            "issues.list continuation exceeds the size limit"
-        )));
+    let token = format!("issues-v1.{}", thegn_core::util::hex_lower(random));
+    let states = ISSUE_LIST_CURSOR_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut states = states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if states.len() >= 4096 {
+        if let Some(oldest) = states.keys().next().cloned() {
+            states.remove(&oldest);
+        }
     }
+    states.insert(token.clone(), cursor.clone());
     Ok(token)
 }
 
 fn issue_list_cursor_decode(token: &str) -> ControlResult<IssueListCursor> {
-    use base64::Engine as _;
     let invalid = || ControlError::InvalidArgument("issues.list cursor is invalid".into());
     if token.len() > ISSUE_LIST_CURSOR_MAX_BYTES {
         return Err(ControlError::InvalidArgument(
             "issues.list cursor exceeds the size limit".into(),
         ));
     }
-    let encoded = token.strip_prefix("issues-v1.").ok_or_else(invalid)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| invalid())?;
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    let suffix = token.strip_prefix("issues-v1.").ok_or_else(invalid)?;
+    if suffix.len() != 48 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let states = ISSUE_LIST_CURSOR_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    states
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(token)
+        .cloned()
+        .ok_or_else(invalid)
 }
 
 fn normalized_issue_list_filters(
@@ -2276,11 +2292,13 @@ fn issue_list_cursor_scope_matches(
     workspace: Option<&str>,
     accounts: &[(String, String)],
     filters: &serde_json::Value,
+    config_digest: &str,
 ) -> bool {
     state.version == 1
         && state.workspace.as_deref() == workspace
         && state.accounts.as_slice() == accounts
         && &state.filters == filters
+        && state.config_digest == config_digest
         && state.positions.len() == accounts.len()
 }
 
@@ -5632,18 +5650,45 @@ impl ControlApi for DaemonService {
             }
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            if !router.is_configured() {
-                return Err(ControlError::Unimplemented(
-                    "no issue tracker configured (set [issues] providers/accounts)",
-                ));
-            }
             let has_linear_filter = filter.team.is_some() || !filter.labels.is_empty();
             let accounts: Vec<_> = router
                 .list_accounts()
                 .into_iter()
                 .filter(|account| !has_linear_filter || account.provider == "linear")
                 .collect();
+            let account_keys: Vec<_> = accounts
+                .iter()
+                .map(|account| (account.provider.clone(), account.account.clone()))
+                .collect();
+            let filters = normalized_issue_list_filters(filter)?;
+            let config_bytes = serde_json::to_vec(&issues_cfg)
+                .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
+            use sha2::Digest as _;
+            let config_digest = thegn_core::util::hex_lower(sha2::Sha256::digest(config_bytes));
+            let cursor_state = match filter.cursor.as_deref() {
+                Some(token) => {
+                    let state = issue_list_cursor_decode(token)?;
+                    if !issue_list_cursor_scope_matches(
+                        &state,
+                        repo,
+                        &account_keys,
+                        &filters,
+                        &config_digest,
+                    ) {
+                        return Err(ControlError::InvalidArgument(
+                            "issues.list cursor scope changed".into(),
+                        ));
+                    }
+                    Some(state)
+                }
+                None => None,
+            };
             if accounts.is_empty() {
+                if cursor_state.is_some() {
+                    return Err(ControlError::InvalidArgument(
+                        "issues.list cursor scope changed".into(),
+                    ));
+                }
                 if has_linear_filter {
                     return Err(issue_router_control_error(
                         "list",
@@ -5655,34 +5700,27 @@ impl ControlApi for DaemonService {
                 }
                 return Err(ControlError::Unimplemented("no issue tracker configured"));
             }
-
-            let account_keys: Vec<_> = accounts
-                .iter()
-                .map(|account| (account.provider.clone(), account.account.clone()))
-                .collect();
-            let filters = normalized_issue_list_filters(filter)?;
             let mut state = match filter.cursor.as_deref() {
-                Some(token) => {
-                    let state = issue_list_cursor_decode(token)?;
-                    if !issue_list_cursor_scope_matches(&state, repo, &account_keys, &filters) {
-                        return Err(ControlError::InvalidArgument(
-                            "issues.list cursor scope changed".into(),
-                        ));
-                    }
-                    state
-                }
+                Some(_) => cursor_state.ok_or_else(|| ControlError::InvalidArgument(
+                    "issues.list cursor is invalid".into(),
+                ))?,
                 None => IssueListCursor {
                     version: 1,
                     workspace: repo.map(str::to_owned),
                     accounts: account_keys,
                     filters,
+                    config_digest,
                     positions: (0..accounts.len())
                         .map(|_| IssueListAccountPosition {
                             provider_cursor: None,
                             complete: false,
+                            seen_cursors: Vec::new(),
+                            pages_read: 0,
                         })
                         .collect(),
                     incomplete: Vec::new(),
+                    traversal_index: 0,
+                    buffered: Vec::new(),
                 },
             };
 
@@ -5691,114 +5729,132 @@ impl ControlApi for DaemonService {
             } else {
                 filter.limit
             };
-            let mut issues = Vec::new();
-            let mut rounds = 0usize;
-            while issues.len() < limit && rounds < 100 {
-                rounds += 1;
-                let active: Vec<_> = accounts
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !state.positions[*index].complete)
-                    .collect();
-                if active.is_empty() {
+            let mut issues: Vec<_> = state.buffered.drain(..).take(limit).collect();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut provider_reads = 0usize;
+            let mut unsupported_accounts = 0usize;
+            while issues.len() < limit && provider_reads < 4 {
+                while state.traversal_index < accounts.len()
+                    && state.positions[state.traversal_index].complete
+                {
+                    state.traversal_index += 1;
+                }
+                if state.traversal_index >= accounts.len() {
                     break;
                 }
-                let page_results = futures::future::join_all(
-                    active.iter().map(|(index, account)| {
-                        let continuation = state.positions[*index].provider_cursor.as_deref();
-                        async move {
-                            (
-                                *index,
-                                router.list_account_page(account, filter, 1, continuation).await,
-                            )
-                        }
-                    }),
+                let index = state.traversal_index;
+                let account = &accounts[index];
+                let position = &mut state.positions[index];
+                let continuation = position.provider_cursor.as_deref();
+                provider_reads += 1;
+                let page_result = tokio::time::timeout_at(
+                    deadline,
+                    router.list_account_page(account, filter, limit.min(200).max(1), continuation),
                 )
                 .await;
-                for (index, result) in page_results {
-                    if issues.len() >= limit {
-                        break;
+                match page_result {
+                    Ok(Ok(page)) => {
+                        position.pages_read += 1;
+                        state.buffered.extend(page.issues.into_iter().filter_map(|issue| {
+                            match thegn_svc::issue::validate_issue_identity(&issue) {
+                                Ok(()) => Some(issue),
+                                Err(error) => {
+                                    tracing::warn!(account = %account.display_account, error = %error, "issues.list page identity rejected");
+                                    None
+                                }
+                            }
+                        }));
+                        if let Some(next) = page.next_cursor {
+                            let cursor_fingerprint = thegn_core::util::hex_lower(
+                                sha2::Sha256::digest(next.as_bytes()),
+                            );
+                            if position.seen_cursors.contains(&cursor_fingerprint)
+                                || position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
+                            {
+                                state.incomplete.push(IssueListGap {
+                                    account: account.display_account.clone(),
+                                    provider: account.provider.clone(),
+                                    kind: "partial".into(),
+                                    reason: if position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET {
+                                        "provider account page budget exhausted".into()
+                                    } else {
+                                        "provider continuation cycled".into()
+                                    },
+                                });
+                                position.complete = true;
+                                position.provider_cursor = None;
+                                state.traversal_index += 1;
+                            } else {
+                                position.seen_cursors.push(cursor_fingerprint);
+                                position.provider_cursor = Some(next);
+                            }
+                        } else {
+                            position.complete = true;
+                            state.traversal_index += 1;
+                        }
                     }
-                    let account = &accounts[index];
-                    let position = &mut state.positions[index];
-                    match result {
-                        Ok(page) => {
-                            issues.extend(page.issues.into_iter().filter_map(|issue| {
-                                match thegn_svc::issue::validate_issue_identity(&issue) {
-                                    Ok(()) => Some(issue),
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            account = %account.display_account,
-                                            provider = %account.provider,
-                                            error = %error,
-                                            "issues.list page identity rejected"
-                                        );
-                                        None
-                                    }
-                                }
-                            }));
-                            match page.next_cursor {
-                                Some(next)
-                                    if position.provider_cursor.as_deref()
-                                        != Some(next.as_str()) =>
-                                {
-                                    position.provider_cursor = Some(next);
-                                }
-                                Some(_) => {
-                                    state.incomplete.push(IssueListGap {
-                                        account: account.display_account.clone(),
-                                        provider: account.provider.clone(),
-                                        kind: "partial".into(),
-                                        reason: "provider repeated its continuation cursor".into(),
-                                    });
-                                    position.complete = true;
-                                }
-                                None => {
-                                    position.complete = true;
-                                }
-                            }
-                        }
-                        Err(thegn_svc::issue::IssueError::PartialList {
-                            issues: rows,
+                    Ok(Err(thegn_svc::issue::IssueError::PartialList { issues: rows, reason })) => {
+                        state.buffered.extend(rows.into_iter().filter_map(|issue| {
+                            thegn_svc::issue::validate_issue_identity(&issue).ok().map(|_| issue)
+                        }));
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "partial".into(),
+                            reason: reason.to_string(),
+                        });
+                        position.complete = true;
+                        position.provider_cursor = None;
+                        state.traversal_index += 1;
+                    }
+                    Ok(Err(error @ thegn_svc::issue::IssueError::Unsupported(_))) => {
+                        unsupported_accounts += 1;
+                        let reason = error.to_string();
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
                             reason,
-                        }) => {
-                            issues.extend(rows.into_iter().filter_map(|issue| {
-                                thegn_svc::issue::validate_issue_identity(&issue)
-                                    .ok()
-                                    .map(|_| issue)
-                            }));
-                            state.incomplete.push(IssueListGap {
-                                account: account.display_account.clone(),
-                                provider: account.provider.clone(),
-                                kind: "partial".into(),
-                                reason: reason.to_string(),
-                            });
-                            position.complete = true;
-                            position.provider_cursor = None;
-                        }
-                        Err(error) => {
-                            if matches!(
-                                &error,
-                                thegn_svc::issue::IssueError::Unsupported(_)
-                                    | thegn_svc::issue::IssueError::UnsupportedPatchFields(_)
-                                    | thegn_svc::issue::IssueError::EmptyPatch
-                                    | thegn_svc::issue::IssueError::Parse(_)
-                                    | thegn_svc::issue::IssueError::UnknownAccount { .. }
-                            ) {
-                                return Err(issue_router_control_error("list", "filters", error));
-                            }
-                            let reason = error.to_string();
-                            state.incomplete.push(IssueListGap {
-                                account: account.display_account.clone(),
-                                provider: account.provider.clone(),
-                                kind: "failed".into(),
-                                reason,
-                            });
-                            position.complete = true;
-                            position.provider_cursor = None;
-                        }
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
+                    }
+                    Ok(Err(error)) => {
+                        let reason = error.to_string();
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
+                            reason,
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
+                    }
+                    Err(_) => {
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
+                            reason: "issues.list request deadline exceeded".into(),
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
                     }
                 }
+                let remaining = limit.saturating_sub(issues.len());
+                issues.extend(state.buffered.drain(..).take(remaining));
+            }
+            if has_linear_filter
+                && issues.is_empty()
+                && unsupported_accounts == accounts.len()
+            {
+                return Err(issue_router_control_error(
+                    "list",
+                    "filters",
+                    thegn_svc::issue::IssueError::unsupported(
+                        "no configured Linear account permits the requested team or labels",
+                    ),
+                ));
             }
             if state.positions.iter().all(|position| position.complete)
                 && issues.is_empty()
@@ -5809,7 +5865,8 @@ impl ControlApi for DaemonService {
                     "issues.list: every configured account errored"
                 )));
             }
-            let cursor = state.positions.iter().any(|position| !position.complete)
+            let cursor = (state.positions.iter().any(|position| !position.complete)
+                || !state.buffered.is_empty())
                 .then(|| issue_list_cursor_encode(&state))
                 .transpose()?;
             Ok(IssueListing {
@@ -10103,11 +10160,16 @@ mod tests {
             workspace: Some("/work/build-host-1/project".into()),
             accounts: vec![("linear".into(), "work".into())],
             filters: serde_json::json!({"statuses":["todo"],"query":"sandbox"}),
+            config_digest: "digest".into(),
             positions: vec![IssueListAccountPosition {
                 provider_cursor: Some("provider-next".into()),
                 complete: false,
+                seen_cursors: vec!["cursor-fingerprint".into()],
+                pages_read: 1,
             }],
             incomplete: vec![],
+            traversal_index: 0,
+            buffered: Vec::new(),
         };
         let encoded = issue_list_cursor_encode(&state).unwrap();
         assert!(!encoded.contains("provider-next"));
@@ -10115,6 +10177,13 @@ mod tests {
         let decoded = issue_list_cursor_decode(&encoded).unwrap();
         assert_eq!(decoded.accounts, state.accounts);
         assert_eq!(decoded.positions, state.positions);
+        let mut tampered = encoded.clone();
+        tampered.pop();
+        tampered.push(if encoded.ends_with('0') { '1' } else { '0' });
+        assert!(matches!(
+            issue_list_cursor_decode(&tampered),
+            Err(ControlError::InvalidArgument(_))
+        ));
         assert!(issue_list_cursor_decode("issues-v1.!").is_err());
         assert!(
             issue_list_cursor_decode(&"x".repeat(ISSUE_LIST_CURSOR_MAX_BYTES + 1)).is_err()
@@ -10160,39 +10229,89 @@ mod tests {
         let state = IssueListCursor {
             version: 1,
             workspace: Some("/work/project".into()),
-            accounts: vec![("linear".into(), "work".into())],
+            accounts: vec![
+                ("linear".into(), "work".into()),
+                ("jira".into(), "home".into()),
+            ],
             filters: serde_json::json!({"query":"sandbox"}),
-            positions: vec![IssueListAccountPosition {
-                provider_cursor: None,
-                complete: false,
-            }],
+            config_digest: "digest".into(),
+            positions: vec![
+                IssueListAccountPosition {
+                    provider_cursor: None,
+                    complete: false,
+                    seen_cursors: Vec::new(),
+                    pages_read: 0,
+                },
+                IssueListAccountPosition {
+                    provider_cursor: None,
+                    complete: false,
+                    seen_cursors: Vec::new(),
+                    pages_read: 0,
+                },
+            ],
             incomplete: Vec::new(),
+            traversal_index: 0,
+            buffered: Vec::new(),
         };
-        let accounts = vec![("linear".into(), "work".into())];
+        let accounts = vec![
+            ("linear".into(), "work".into()),
+            ("jira".into(), "home".into()),
+        ];
         let filters = serde_json::json!({"query":"sandbox"});
         assert!(issue_list_cursor_scope_matches(
             &state,
             Some("/work/project"),
             &accounts,
-            &filters
+            &filters,
+            "digest"
         ));
         assert!(!issue_list_cursor_scope_matches(
             &state,
             Some("/work/other"),
             &accounts,
-            &filters
+            &filters,
+            "digest"
         ));
         assert!(!issue_list_cursor_scope_matches(
             &state,
             Some("/work/project"),
-            &[("linear".into(), "other".into())],
-            &filters
+            &[
+                ("linear".into(), "other".into()),
+                ("jira".into(), "home".into()),
+            ],
+            &filters,
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &[
+                ("jira".into(), "home".into()),
+                ("linear".into(), "work".into()),
+            ],
+            &filters,
+            "digest"
         ));
         assert!(!issue_list_cursor_scope_matches(
             &state,
             Some("/work/project"),
             &accounts,
-            &serde_json::json!({"query":"different"})
+            &serde_json::json!({"query":"different"}),
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &accounts,
+            &filters,
+            "changed-defaults"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &[],
+            &filters,
+            "digest"
         ));
     }
 
