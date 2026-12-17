@@ -466,6 +466,9 @@ impl std::error::Error for ComposeBindRefusal {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnsureReport {
     pub compose_unverified: Option<String>,
+    /// Full ID of the single running container attested for a service pane.
+    /// `None` means the caller must not enter a Compose service by replica index.
+    pub compose_container_id: Option<String>,
 }
 
 /// Report host-process isolation whenever Compose config could not be checked.
@@ -1443,7 +1446,7 @@ fn judge_runtime_inspect(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeAttestation {
-    Clean,
+    Clean(Vec<String>),
     Refused(ComposeRuntimeRefusal),
     Unverified(String),
 }
@@ -1465,7 +1468,45 @@ fn runtime_attestation(
     };
     match judge_runtime_inspect(&inspect, guard) {
         Ok(Some(refusal)) => RuntimeAttestation::Refused(refusal),
-        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => RuntimeAttestation::Clean,
+        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => {
+            match serde_json::from_str::<serde_json::Value>(&inspect) {
+                Ok(containers) => {
+                    let Some(containers) = containers.as_array() else {
+                        return RuntimeAttestation::Unverified(
+                            "container inspect output is not an array".into(),
+                        );
+                    };
+                    let mut full_ids = Vec::with_capacity(containers.len());
+                    for container in containers {
+                        let Some(object) = container.as_object() else {
+                            return RuntimeAttestation::Unverified(
+                                "container inspect entry is not an object".into(),
+                            );
+                        };
+                        if object
+                            .get("State")
+                            .and_then(|state| state.get("Running"))
+                            .and_then(serde_json::Value::as_bool)
+                            != Some(true)
+                        {
+                            return RuntimeAttestation::Unverified(
+                                "a listed container is not confirmed running".into(),
+                            );
+                        }
+                        let Some(id) = object.get("Id").and_then(serde_json::Value::as_str) else {
+                            return RuntimeAttestation::Unverified(
+                                "container inspect omitted a full container ID".into(),
+                            );
+                        };
+                        full_ids.push(id.to_owned());
+                    }
+                    RuntimeAttestation::Clean(full_ids)
+                }
+                Err(error) => RuntimeAttestation::Unverified(format!(
+                    "container inspect could not be parsed: {error}"
+                )),
+            }
+        }
         Ok(None) => RuntimeAttestation::Unverified(
             "container inspect did not attest every listed container ID".into(),
         ),
@@ -1473,6 +1514,214 @@ fn runtime_attestation(
             "container inspect could not be parsed: {error}"
         )),
     }
+}
+
+fn required_inspect_value<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    group: &str,
+) -> Result<&'a serde_json::Value, String> {
+    object
+        .get(key)
+        .ok_or_else(|| format!("runtime inspection omitted {group}.{key}"))
+}
+
+/// Compare Docker/Podman inspect evidence with the resolved policy. Values the
+/// spec cannot express (currently an exact UID) are deliberately unverified.
+fn runtime_policy_matches(
+    container: &serde_json::Value,
+    spec: &SandboxSpec,
+    expected_user: Option<&str>,
+) -> Result<(), String> {
+    let object = container
+        .as_object()
+        .ok_or_else(|| "container inspect entry is not an object".to_owned())?;
+    let host = object
+        .get("HostConfig")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "runtime inspection omitted HostConfig".to_owned())?;
+    let config = object
+        .get("Config")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "runtime inspection omitted Config".to_owned())?;
+    let bool_field = |key: &str, expected: bool| -> Result<(), String> {
+        let actual = required_inspect_value(host, key, "HostConfig")?
+            .as_bool()
+            .ok_or_else(|| format!("runtime inspection has malformed HostConfig.{key}"))?;
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "runtime HostConfig.{key} does not match the resolved policy"
+            ))
+        }
+    };
+    bool_field("ReadonlyRootfs", spec.read_only_root)?;
+    bool_field("Privileged", false)?;
+    let security = required_inspect_value(host, "SecurityOpt", "HostConfig")?
+        .as_array()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.SecurityOpt".to_owned())?;
+    let no_new_privileges = security
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|option| option == "no-new-privileges:true" || option == "no-new-privileges");
+    if no_new_privileges != spec.no_new_privileges {
+        return Err("runtime no-new-privileges setting does not match the resolved policy".into());
+    }
+    let network = required_inspect_value(host, "NetworkMode", "HostConfig")?
+        .as_str()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.NetworkMode".to_owned())?;
+    let network_matches = match spec.network.resolved() {
+        crate::config::Network::None => network == "none",
+        crate::config::Network::Host => network == "host",
+        crate::config::Network::Nat => network != "none" && network != "host",
+        crate::config::Network::Allowlist => false,
+    };
+    if !network_matches {
+        return Err("runtime network mode does not match the resolved policy".into());
+    }
+    let string_set = |key: &str| -> Result<std::collections::BTreeSet<String>, String> {
+        required_inspect_value(host, key, "HostConfig")?
+            .as_array()
+            .ok_or_else(|| format!("runtime inspection has malformed HostConfig.{key}"))?
+            .iter()
+            .map(|value| {
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    format!("runtime inspection has malformed HostConfig.{key} entry")
+                })
+            })
+            .collect()
+    };
+    let normalize_cap = |cap: String| {
+        let upper = cap.to_ascii_uppercase();
+        upper.strip_prefix("CAP_").unwrap_or(&upper).to_owned()
+    };
+    let add = string_set("CapAdd")?
+        .into_iter()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let drop = string_set("CapDrop")?
+        .into_iter()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_add = spec
+        .add_capabilities
+        .iter()
+        .cloned()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_drop = spec
+        .drop_capabilities
+        .iter()
+        .cloned()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    if add != expected_add || drop != expected_drop {
+        return Err("runtime capabilities do not match the resolved policy".into());
+    }
+    let pids = required_inspect_value(host, "PidsLimit", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.PidsLimit".to_owned())?;
+    if spec.pids_limit.unwrap_or(0) != pids {
+        return Err("runtime PID limit does not match the resolved policy".into());
+    }
+    let memory = required_inspect_value(host, "Memory", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.Memory".to_owned())?;
+    if let Some(limit) = &spec.limits.memory {
+        let expected = crate::sandbox_manage::parse_size_bytes(limit)
+            .and_then(|bytes| i64::try_from(bytes).ok())
+            .ok_or_else(|| "resolved memory limit has an unsupported format".to_owned())?;
+        if memory <= 0 || memory > expected {
+            return Err("runtime memory limit is weaker than the resolved policy".into());
+        }
+    }
+    let cpu_quota = required_inspect_value(host, "CpuQuota", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.CpuQuota".to_owned())?;
+    let cpu_period = required_inspect_value(host, "CpuPeriod", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.CpuPeriod".to_owned())?;
+    if let Some(limit) = &spec.limits.cpu {
+        let cores = limit
+            .parse::<f64>()
+            .map_err(|_| "resolved CPU limit has an unsupported format".to_owned())?;
+        if !cores.is_finite()
+            || cores <= 0.0
+            || cpu_quota <= 0
+            || cpu_period <= 0
+            || (cpu_quota as f64 / cpu_period as f64) > cores
+        {
+            return Err("runtime CPU limit is weaker than the resolved policy".into());
+        }
+    }
+    let env = required_inspect_value(config, "Env", "Config")?
+        .as_array()
+        .ok_or_else(|| "runtime inspection has malformed Config.Env".to_owned())?;
+    let env = env
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    if spec.env_block.iter().any(|key| {
+        env.iter()
+            .any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == key))
+    }) {
+        return Err("runtime environment restores a blocked key".into());
+    }
+    if spec
+        .env
+        .iter()
+        .any(|(key, value)| !env.iter().any(|entry| *entry == format!("{key}={value}")))
+    {
+        return Err("runtime environment does not match the resolved policy".into());
+    }
+    let user = required_inspect_value(config, "User", "Config")?
+        .as_str()
+        .ok_or_else(|| "runtime inspection has malformed Config.User".to_owned())?;
+    let expected_user = expected_user.ok_or_else(|| {
+        "resolved sandbox policy does not specify an expected container UID".to_owned()
+    })?;
+    if user.is_empty() || user != expected_user {
+        return Err("runtime UID does not match the resolved policy".into());
+    }
+    let ports = required_inspect_value(host, "PortBindings", "HostConfig")?
+        .as_object()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.PortBindings".to_owned())?;
+    if spec.ports.is_empty() && !ports.is_empty() {
+        return Err("runtime published ports exceed the resolved policy".into());
+    }
+    if !spec.ports.is_empty() && ports.is_empty() {
+        return Err("runtime published ports are weaker than the resolved policy".into());
+    }
+    let mounts = object
+        .get("Mounts")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "runtime inspection omitted Mounts".to_owned())?;
+    if spec.read_only_root {
+        let tmpfs = required_inspect_value(host, "Tmpfs", "HostConfig")?
+            .as_object()
+            .ok_or_else(|| "runtime inspection has malformed HostConfig.Tmpfs".to_owned())?;
+        if !tmpfs.contains_key("/tmp") {
+            return Err("runtime /tmp is not a private tmpfs".into());
+        }
+    }
+    for required in &spec.mounts {
+        let found = mounts.iter().any(|mount| {
+            mount.get("Type").and_then(serde_json::Value::as_str) == Some("bind")
+                && mount.get("Source").and_then(serde_json::Value::as_str)
+                    == Some(required.host.as_str())
+                && mount.get("Destination").and_then(serde_json::Value::as_str)
+                    == Some(required.dest.as_str())
+                && mount.get("RW").and_then(serde_json::Value::as_bool) == Some(!required.ro)
+        });
+        if !found {
+            return Err(format!(
+                "runtime mount {} -> {} does not match the resolved policy",
+                required.host, required.dest
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn runtime_inspect_covers_ids(ids: &[String], inspect: &str) -> bool {
@@ -1569,6 +1818,53 @@ fn runtime_policy_labels_match(ids: &[String], inspect: &str, expected: &str) ->
     })
 }
 
+fn runtime_service_container_id(ids: &[String], inspect: &str, service: &str) -> Option<String> {
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return None;
+    }
+    let containers = serde_json::from_str::<serde_json::Value>(inspect).ok()?;
+    let containers = containers.as_array()?;
+    let mut matches = containers.iter().filter_map(|container| {
+        let is_service = container
+            .get("Config")?
+            .get("Labels")?
+            .get("com.docker.compose.service")?
+            .as_str()?
+            == service;
+        let is_running = container.get("State")?.get("Running")?.as_bool()?;
+        let id = container.get("Id")?.as_str()?;
+        (is_service && is_running).then(|| id.to_owned())
+    });
+    let id = matches.next()?;
+    matches.next().is_none().then_some(id)
+}
+
+fn recreate_for_runtime_policy(ids: &[String], inspect: Option<&str>, spec: &SandboxSpec) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let Some(inspect) = inspect else {
+        return true;
+    };
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return true;
+    }
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return true;
+    };
+    let Some(containers) = containers.as_array() else {
+        return true;
+    };
+    containers.iter().any(|container| {
+        container
+            .get("State")
+            .and_then(|state| state.get("Running"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            || runtime_policy_matches(container, spec, None).is_err()
+    })
+}
+
 fn with_force_recreate(mut argv: Vec<String>) -> Vec<String> {
     if let Some(index) = argv
         .windows(2)
@@ -1648,30 +1944,74 @@ fn attest_runtime(
     compose: &ComposeSpec,
     project: &str,
     guard: &ComposeGuard,
-    expected_policy: &str,
+    spec: &SandboxSpec,
     mut report: EnsureReport,
 ) -> anyhow::Result<EnsureReport> {
     use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
     let inspection = inspect_project(target, compose, project);
-    if !inspection.ids.is_empty()
-        && !runtime_policy_labels_match(
+    let labels_match = inspection.ids.is_empty()
+        || runtime_policy_labels_match(
             &inspection.ids,
             inspection.inspect.as_deref().unwrap_or_default(),
-            expected_policy,
-        )
-    {
-        if report.compose_unverified.is_none() {
-            report.compose_unverified = Some(
-                "Compose runtime inspection did not confirm the expected policy label for every listed container".into(),
+            &crate::sandbox::expected_policy(spec),
+        );
+    if !labels_match && compose_hardening_required(spec) {
+        anyhow::bail!(
+            "Compose runtime inspection did not confirm the expected policy label for every listed container; refusing hardened launch"
+        );
+    }
+    if !inspection.ids.is_empty() && !labels_match {
+        report.compose_unverified = Some("Compose runtime inspection did not confirm the expected policy label for every listed container".into());
+    }
+    let policy_mismatch = inspection.inspect.as_deref().and_then(|inspect| {
+        let containers = serde_json::from_str::<serde_json::Value>(inspect).ok()?;
+        let containers = containers.as_array()?;
+        containers
+            .iter()
+            .find_map(|container| runtime_policy_matches(container, spec, None).err())
+    });
+    let service_id = spec
+        .compose_spec()
+        .and_then(|compose| compose.service)
+        .and_then(|service| {
+            inspection.inspect.as_deref().and_then(|inspect| {
+                runtime_service_container_id(&inspection.ids, inspect, &service)
+            })
+        });
+    if compose_hardening_required(spec) {
+        if let Some(reason) = policy_mismatch {
+            anyhow::bail!(
+                "Compose runtime policy is unverified or weaker ({reason}); refusing hardened launch"
             );
         }
+    } else if let Some(reason) = policy_mismatch {
+        report
+            .compose_unverified
+            .get_or_insert_with(|| format!("runtime policy could not be confirmed: {reason}"));
     }
     match runtime_attestation(inspection.ps, inspection.inspect, guard) {
-        RuntimeAttestation::Clean => Ok(report),
-        RuntimeAttestation::Unverified(reason) => {
-            if report.compose_unverified.is_none() {
-                report.compose_unverified = Some(format!("Compose runtime inspection {reason}"));
+        RuntimeAttestation::Clean(_) => {
+            if compose_hardening_required(spec)
+                && spec
+                    .compose_spec()
+                    .is_some_and(|compose| compose.has_service())
+                && service_id.is_none()
+            {
+                anyhow::bail!(
+                    "Compose runtime inspection did not identify exactly one running container for the requested service; refusing hardened launch"
+                );
             }
+            report.compose_container_id = service_id;
+            Ok(report)
+        }
+        RuntimeAttestation::Unverified(reason) => {
+            if compose_hardening_required(spec) {
+                anyhow::bail!("Compose runtime inspection {reason}; refusing hardened launch");
+            }
+            report.compose_container_id = None;
+            report
+                .compose_unverified
+                .get_or_insert_with(|| format!("Compose runtime inspection {reason}"));
             Ok(report)
         }
         RuntimeAttestation::Refused(refusal) => {
@@ -1796,6 +2136,13 @@ fn compose_hardening_required(spec: &SandboxSpec) -> bool {
         || spec.gpu.is_some()
         || spec.oci_runtime.is_some()
         || spec.vpn.is_some()
+        || spec.limits.cpu.is_some()
+        || spec.limits.memory.is_some()
+        || spec.limits.cpu_total.is_some()
+        || spec.limits.memory_total.is_some()
+        || crate::sandbox_cpucap::resolve_memory_high(&spec.limits).is_some()
+        || crate::sandbox_cpucap::resolve_memory_swap(&spec.limits).is_some()
+        || spec.limits.memory_swap_total.is_some()
 }
 
 fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
@@ -2214,6 +2561,7 @@ fn up_attested(
     launch_result?;
     Ok(EnsureReport {
         compose_unverified: verified,
+        compose_container_id: None,
     })
 }
 
@@ -2322,11 +2670,14 @@ pub(crate) fn up_and_verify(
             } else {
                 "open Compose profile uses user supplied policy at lower trust on a remote placement".into()
             }),
+            compose_container_id: None,
         });
     }
     let policy = crate::sandbox::expected_policy(spec);
     let pre = inspect_project(&target, &labelled, &project);
-    let force = recreate_for_policy(&pre.ids, pre.inspect.as_deref(), &policy);
+    let force = recreate_for_policy(&pre.ids, pre.inspect.as_deref(), &policy)
+        || (hardening_required
+            && recreate_for_runtime_policy(&pre.ids, pre.inspect.as_deref(), spec));
     if force {
         tracing::info!(target: "thegn::sandbox", project, "Compose services carry a stale sandbox policy; recreating");
     }
@@ -2380,9 +2731,10 @@ pub(crate) fn up_and_verify(
             compose_unverified: Some(
                 "open Compose profile uses user supplied policy at lower trust".into(),
             ),
+            compose_container_id: None,
         }
     };
-    attest_runtime(&target, &labelled, &project, guard, &policy, report)
+    attest_runtime(&target, &labelled, &project, guard, spec, report)
 }
 
 /// `docker compose … exec [-it] --index 1 [--workdir wd] <service> /bin/sh -lc <script>`.
@@ -2410,6 +2762,32 @@ pub(crate) fn exec_argv(
     v.push(service.clone());
     v.extend(["/bin/sh".into(), "-lc".into(), script.to_string()]);
     Some(v)
+}
+
+/// Build engine-level exec against the full container ID returned by inspect.
+/// A vanished container fails at exec and cannot redirect to another replica.
+pub(crate) fn exec_container_argv(
+    target: &ComposeTarget,
+    container_id: &str,
+    workdir: Option<&str>,
+    script: &str,
+    interactive: bool,
+) -> Option<Vec<String>> {
+    if container_id.is_empty() || target.engine.last().map(String::as_str) != Some("compose") {
+        return None;
+    }
+    let mut argv = target.engine[..target.engine.len() - 1].to_vec();
+    argv.push("exec".into());
+    if interactive {
+        argv.push("-it".into());
+    }
+    if let Some(workdir) = workdir {
+        argv.push("--workdir".into());
+        argv.push(workdir.to_owned());
+    }
+    argv.push(container_id.to_owned());
+    argv.extend(["/bin/sh".into(), "-lc".into(), script.to_owned()]);
+    Some(argv)
 }
 
 #[cfg(test)]
@@ -2921,8 +3299,7 @@ mod tests {
         let different = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp2"}}}]"#;
         let missing = r#"[{"Id":"one-full","Config":{"Labels":null}}]"#;
         let two_ids = ["one".into(), "two".into()];
-        let one_matching_one_missing =
-            r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}},{"Id":"two-full","Config":{"Labels":null}}]"#;
+        let one_matching_one_missing = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}},{"Id":"two-full","Config":{"Labels":null}}]"#;
         let cases = [
             (&[][..], None, false),
             (&ids[..], None, true),
@@ -2931,7 +3308,11 @@ mod tests {
             (&ids[..], Some(matching), false),
             (&ids[..], Some(different), true),
             (&ids[..], Some(missing), true),
-            (&ids[..], Some(r#"[{"Id":"one-full","Config":{"Labels":{}}}]"#), true),
+            (
+                &ids[..],
+                Some(r#"[{"Id":"one-full","Config":{"Labels":{}}}]"#),
+                true,
+            ),
             (
                 &ids[..],
                 Some(r#"[{"Id":"replacement","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#),
@@ -2972,6 +3353,68 @@ mod tests {
         for (inspect, expected) in cases {
             assert_eq!(runtime_policy_labels_match(&ids, inspect, "fp1"), expected);
         }
+    }
+
+    #[test]
+    fn inspected_service_id_is_required_and_entry_targets_that_full_id() {
+        let ids = ["short".to_owned()];
+        let inspect = r#"[{"Id":"short-full-id","State":{"Running":true},"Config":{"Labels":{"com.docker.compose.service":"web"}}}]"#;
+        assert_eq!(
+            runtime_service_container_id(&ids, inspect, "web").as_deref(),
+            Some("short-full-id")
+        );
+        assert_eq!(runtime_service_container_id(&ids, inspect, "db"), None);
+        let stopped = inspect.replace(r#""Running":true"#, r#""Running":false"#);
+        assert_eq!(runtime_service_container_id(&ids, &stopped, "web"), None);
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        assert_eq!(
+            exec_container_argv(&target, "short-full-id", Some("/work"), "true", false),
+            Some(
+                vec![
+                    "docker",
+                    "exec",
+                    "--workdir",
+                    "/work",
+                    "short-full-id",
+                    "/bin/sh",
+                    "-lc",
+                    "true"
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn strict_runtime_policy_drift_requires_recreation_and_fresh_evidence() {
+        let spec = SandboxSpec {
+            read_only_root: true,
+            ..SandboxSpec::default()
+        };
+        let ids = ["old".to_owned()];
+        let stopped = r#"[{"Id":"old-full","State":{"Running":false}}]"#;
+        assert!(recreate_for_runtime_policy(&ids, Some(stopped), &spec));
+        assert!(recreate_for_runtime_policy(&ids, None, &spec));
+        let running_but_unattested = r#"[{"Id":"old-full","State":{"Running":true}}]"#;
+        assert!(recreate_for_runtime_policy(
+            &ids,
+            Some(running_but_unattested),
+            &spec
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("old".into()),
+                Some(running_but_unattested.into()),
+                &ComposeGuard::default()
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
     }
 
     #[test]
@@ -3849,7 +4292,8 @@ mod tests {
             compose_reported_isolation(
                 base,
                 &EnsureReport {
-                    compose_unverified: Some("timeout".into())
+                    compose_unverified: Some("timeout".into()),
+                    ..EnsureReport::default()
                 }
             ),
             crate::capabilities::IsolationClass::HostProcess
@@ -3912,6 +4356,131 @@ mod tests {
     }
 
     #[test]
+    fn runtime_policy_comparison_checks_each_supported_group_and_missing_evidence() {
+        let spec = SandboxSpec {
+            network: crate::config::Network::Nat,
+            read_only_root: true,
+            no_new_privileges: true,
+            pids_limit: Some(128),
+            add_capabilities: vec!["NET_BIND_SERVICE".into()],
+            drop_capabilities: vec!["ALL".into()],
+            env: vec![("APP_MODE".into(), "safe".into())],
+            env_block: vec!["BLOCKED".into()],
+            limits: crate::sandbox::SandboxLimits {
+                memory: Some("512MiB".into()),
+                cpu: Some("1".into()),
+                ..Default::default()
+            },
+            mounts: vec![crate::sandbox::Mount {
+                host: "/work".into(),
+                dest: "/workspace".into(),
+                ro: false,
+                cache: false,
+            }],
+            ..SandboxSpec::default()
+        };
+        let baseline = serde_json::json!({
+            "HostConfig": {
+                "ReadonlyRootfs": true,
+                "Privileged": false,
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": "project_default",
+                "CapAdd": ["NET_BIND_SERVICE"],
+                "CapDrop": ["ALL"],
+                "PidsLimit": 128,
+                "Memory": 536870912,
+                "CpuQuota": 100000,
+                "CpuPeriod": 100000,
+                "PortBindings": {},
+                "Tmpfs": {"/tmp": "rw,noexec,nosuid"}
+            },
+            "Config": {"Env": ["APP_MODE=safe"], "User": "1000"},
+            "Mounts": [{"Type":"bind","Source":"/work","Destination":"/workspace","RW":true}]
+        });
+        assert_eq!(
+            runtime_policy_matches(&baseline, &spec, Some("1000")),
+            Ok(())
+        );
+        for group in [
+            "root",
+            "tmp",
+            "network",
+            "capabilities",
+            "privileged",
+            "privilege",
+            "pids",
+            "memory",
+            "cpu",
+            "environment",
+            "uid",
+            "ports",
+            "mounts",
+        ] {
+            let mut mismatch = baseline.clone();
+            match group {
+                "root" => mismatch["HostConfig"]["ReadonlyRootfs"] = serde_json::json!(false),
+                "tmp" => mismatch["HostConfig"]["Tmpfs"] = serde_json::json!({}),
+                "network" => mismatch["HostConfig"]["NetworkMode"] = serde_json::json!("host"),
+                "capabilities" => mismatch["HostConfig"]["CapDrop"] = serde_json::json!([]),
+                "privileged" => mismatch["HostConfig"]["Privileged"] = serde_json::json!(true),
+                "privilege" => mismatch["HostConfig"]["SecurityOpt"] = serde_json::json!([]),
+                "pids" => mismatch["HostConfig"]["PidsLimit"] = serde_json::json!(0),
+                "memory" => mismatch["HostConfig"]["Memory"] = serde_json::json!(1073741824_i64),
+                "cpu" => mismatch["HostConfig"]["CpuQuota"] = serde_json::json!(200000),
+                "environment" => {
+                    mismatch["Config"]["Env"] =
+                        serde_json::json!(["APP_MODE=safe", "BLOCKED=secret"])
+                }
+                "uid" => mismatch["Config"]["User"] = serde_json::json!("1001"),
+                "ports" => {
+                    mismatch["HostConfig"]["PortBindings"] = serde_json::json!({"80/tcp": []})
+                }
+                "mounts" => mismatch["Mounts"][0]["RW"] = serde_json::json!(false),
+                _ => unreachable!(),
+            }
+            assert!(
+                runtime_policy_matches(&mismatch, &spec, Some("1000")).is_err(),
+                "{group}"
+            );
+        }
+        for (group, remove) in [
+            ("root", "ReadonlyRootfs"),
+            ("tmp", "Tmpfs"),
+            ("network", "NetworkMode"),
+            ("capabilities", "CapDrop"),
+            ("privileged", "Privileged"),
+            ("privilege", "SecurityOpt"),
+            ("pids", "PidsLimit"),
+            ("memory", "Memory"),
+            ("cpu", "CpuQuota"),
+            ("ports", "PortBindings"),
+        ] {
+            let mut missing = baseline.clone();
+            missing["HostConfig"]
+                .as_object_mut()
+                .unwrap()
+                .remove(remove);
+            assert!(
+                runtime_policy_matches(&missing, &spec, Some("1000")).is_err(),
+                "{group}"
+            );
+        }
+        let mut missing_env = baseline.clone();
+        missing_env["Config"].as_object_mut().unwrap().remove("Env");
+        assert!(runtime_policy_matches(&missing_env, &spec, Some("1000")).is_err());
+        let mut missing_user = baseline.clone();
+        missing_user["Config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("User");
+        assert!(runtime_policy_matches(&missing_user, &spec, Some("1000")).is_err());
+        let mut missing_mounts = baseline;
+        missing_mounts.as_object_mut().unwrap().remove("Mounts");
+        assert!(runtime_policy_matches(&missing_mounts, &spec, Some("1000")).is_err());
+        assert!(runtime_policy_matches(&serde_json::json!({}), &spec, None).is_err());
+    }
+
+    #[test]
     fn runtime_attestation_fails_closed_for_missing_or_malformed_inspection() {
         let guard = ComposeGuard::default();
         assert!(matches!(
@@ -3933,10 +4502,10 @@ mod tests {
         assert_eq!(
             runtime_attestation(
                 Some("container-id".into()),
-                Some(r#"[{"Id":"container-id-full"}]"#.into()),
+                Some(r#"[{"Id":"container-id-full","State":{"Running":true}}]"#.into()),
                 &guard
             ),
-            RuntimeAttestation::Clean
+            RuntimeAttestation::Clean(vec!["container-id-full".into()])
         );
         assert!(matches!(
             runtime_attestation(

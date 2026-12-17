@@ -465,6 +465,9 @@ impl std::error::Error for SandboxHalt {}
 #[derive(Debug, Clone)]
 pub struct SandboxOutcome {
     pub spec: Option<sandbox::SandboxSpec>,
+    /// Full Compose container ID checked during preflight, used to prevent
+    /// entry from selecting a replacement service replica.
+    pub compose_container_id: Option<String>,
     pub backend_label: String,
     pub warnings: Vec<String>,
     /// The resolved env's sandbox shell override (`""` ⇒ host `$SHELL`).
@@ -824,6 +827,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         )? {
             return Ok(SandboxOutcome {
                 spec: None,
+                compose_container_id: None,
                 backend_label: "devcontainer".to_string(),
                 warnings,
                 shell: env_shell,
@@ -1002,6 +1006,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     let mut floor_miss: Option<thegn_core::sandbox_floor::FloorMiss> = None;
     // Same, for a sealed profile whose `$HOME` confidentiality no candidate met.
     let mut home_miss: Option<String> = None;
+    let mut compose_container_id: Option<String> = None;
     let mut compose_miss: Option<String> = None;
     let mut missing_backend_tools = Vec::new();
     let mut local_runtime_miss: Option<String> = None;
@@ -1116,6 +1121,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 return Ok(SandboxOutcome {
                     backend_label: spec.backend.label().to_string(),
                     spec: Some(spec),
+                    compose_container_id: None,
                     warnings,
                     shell: env_shell,
                     is_remote: env_is_remote,
@@ -1354,6 +1360,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // Keep final admission adjacent to every launch effect. Provider
             // sync transmits the worktree, so it must stay behind the same gate
             // as projection acquisition, VPN attachment and container entry.
+            compose_container_id = None;
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
                 for (host, _) in provider_home_mounts_from_env(provider_env) {
                     let _ = std::fs::create_dir_all(&host); // best-effort: mount reports the real failure
@@ -1387,6 +1394,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                         spec,
                         &thegn_core::sandbox_compose::ComposeGuard::for_host(&extra),
                     ).and_then(|report| {
+                        compose_container_id = report.compose_container_id.clone();
                         let isolation = thegn_core::sandbox_compose::compose_reported_isolation(
                             spec.capabilities().isolation,
                             &report,
@@ -1397,7 +1405,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                                 spec.backend.label(), isolation.as_str()
                             ));
                         }
-                        thegn_core::sandbox_preflight::preflight_exec(spec)
+                        thegn_core::sandbox_preflight::preflight_exec_with_container(
+                            spec,
+                            compose_container_id.as_deref(),
+                        )
                             // No prefix here: `preflight_exec` now owns its own error
                             // classing — a generic runtime failure still reads "exec
                             // probe failed: …", while a verified mount failure carries a
@@ -1418,6 +1429,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     return Ok(SandboxOutcome {
                         backend_label: spec.backend.label().to_string(),
                         spec: Some(spec),
+                        compose_container_id: compose_container_id.take(),
                         warnings,
                         shell: env_shell,
                         is_remote: env_is_remote,
@@ -1732,6 +1744,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     }
     Ok(SandboxOutcome {
         spec: None,
+        compose_container_id: None,
         backend_label: "host".to_string(),
         warnings,
         shell: env_shell,
@@ -8010,7 +8023,12 @@ pub fn compose_spec(
             if let Some(reason) = host_argv_refusal(sb) {
                 return Err(host_argv_halt(sb, reason));
             }
-            let entered = sandbox::enter_argv_guarded(spec, &cmd).map_err(|error| {
+            let entered = sandbox::enter_argv_guarded_with_compose_container(
+                spec,
+                sb.compose_container_id.as_deref(),
+                &cmd,
+            )
+            .map_err(|error| {
                 let hint = error.remediation_hint();
                 anyhow::Error::new(error).context(hint)
             })?;

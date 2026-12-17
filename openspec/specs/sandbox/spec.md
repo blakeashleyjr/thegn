@@ -781,11 +781,12 @@ comma-separated, trimmed, deduplicated, and passed explicitly to inspection
 and launch. The inspected JSON model SHALL be written to a private
 invocation-owned snapshot and used for launch so interpolation values resolved
 during inspection cannot drift before startup. For local Compose, runtime
-inspection SHALL attest every container ID returned by the project listing
-before the requested isolation class is reported; missing, extra, or mismatched
-inspected IDs SHALL downgrade the report to host-process isolation. The policy
-label SHALL be checked on those same inspected IDs before a project is reused
-or its requested isolation is reported. Runtime policy attestation SHALL
+inspection SHALL attest every listed container ID and confirm it is running
+before the requested isolation class is reported. Missing, extra, mismatched,
+or stopped inspected IDs SHALL refuse hardened and sealed launches; open
+launches SHALL report host-process isolation. The policy label SHALL be checked
+on those same inspected IDs before a project is reused or its requested
+isolation is reported. Runtime policy attestation SHALL
 compare root, temporary and runtime mounts, networking, capabilities,
 privilege, resource limits, environment, UID, ports, and required mounts with
 the resolved sandbox policy. Missing or unsupported inspect fields SHALL be
