@@ -16,39 +16,39 @@ spawn:
     repo="$XDG_STATE_HOME/repo"
     mkdir -p "$XDG_CONFIG_HOME/thegn/themes"
     cat > "$XDG_CONFIG_HOME/thegn/config.toml" <<'EOF'
-[theme]
-preset = "e2e-custom"
-EOF
+    [theme]
+    preset = "e2e-custom"
+    EOF
     cat > "$XDG_CONFIG_HOME/thegn/themes/e2e-custom.toml" <<'EOF'
-version = 1
+    version = 1
 
-[meta]
-name = "e2e-custom"
+    [meta]
+    name = "e2e-custom"
 
-[colors]
-bg0 = "#161821"
-bg1 = "#1c1f2a"
-panel = "#222633"
-panel2 = "#292e3d"
-raise = "#343a4b"
-border = "#454c60"
-text = "#e7eaf2"
-dim = "#b0b7c8"
-faint = "#8992a7"
-ghost = "#626b80"
-accent = "#82aaff"
-focus = "#c792ea"
+    [colors]
+    bg0 = "#161821"
+    bg1 = "#1c1f2a"
+    panel = "#222633"
+    panel2 = "#292e3d"
+    raise = "#343a4b"
+    border = "#454c60"
+    text = "#e7eaf2"
+    dim = "#b0b7c8"
+    faint = "#8992a7"
+    ghost = "#626b80"
+    accent = "#82aaff"
+    focus = "#c792ea"
 
-[hues]
-teal = "#89ddff"
-magenta = "#ff7ab2"
-purple = "#c792ea"
-green = "#c3e88d"
-amber = "#ffcb6b"
-red = "#ff5370"
-blue = "#82aaff"
-orange = "#f78c6c"
-EOF
+    [hues]
+    teal = "#89ddff"
+    magenta = "#ff7ab2"
+    purple = "#c792ea"
+    green = "#c3e88d"
+    amber = "#ffcb6b"
+    red = "#ff5370"
+    blue = "#82aaff"
+    orange = "#f78c6c"
+    EOF
     mkdir -p "$repo"; cd "$repo"
     git init -q -b main
     git config user.email e2e@example.invalid; git config user.name e2e
