@@ -504,13 +504,13 @@ fn ledger_projects(kind: EnvProviderKind, ssh: bool) -> Vec<String> {
             .join("x")
     } else {
         match kind {
-        EnvProviderKind::Sprites => sprites_job::AttemptStore::for_project("x")
-            .dir()
-            .to_path_buf(),
-        EnvProviderKind::Vercel => vercel_job::AttemptStore::for_project("x")
-            .dir()
-            .to_path_buf(),
-        _ => return Vec::new(),
+            EnvProviderKind::Sprites => sprites_job::AttemptStore::for_project("x")
+                .dir()
+                .to_path_buf(),
+            EnvProviderKind::Vercel => vercel_job::AttemptStore::for_project("x")
+                .dir()
+                .to_path_buf(),
+            _ => return Vec::new(),
         }
     };
     let Some(root) = probe.parent().map(PathBuf::from) else {
@@ -538,22 +538,21 @@ fn has_pending_work(kind: EnvProviderKind, project: &str, ssh: bool) -> bool {
             .join("thegn")
             .join("ssh-jobs")
             .join(project);
-        return std::fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .any(|entry| {
-                std::fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|value| {
-                        value
-                            .get("outcome")
-                            .map_or(true, serde_json::Value::is_null)
-                    })
-            });
+        let Ok(directory) = thegn_core::fsperm::open_private_dir(&dir) else {
+            return false;
+        };
+        return directory.file_names().ok().into_iter().flatten().any(|name| {
+            let Some(name) = name.to_str() else { return false };
+            if !name.ends_with(".json") {
+                return false;
+            }
+            directory
+                .read_regular(name, 64 * 1024)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|value| value.get("outcome").is_none_or(serde_json::Value::is_null))
+        });
     }
     match kind {
         EnvProviderKind::Sprites => sprites_job::AttemptStore::for_project(project)
@@ -575,7 +574,7 @@ fn has_pending_work(kind: EnvProviderKind, project: &str, ssh: bool) -> bool {
 }
 
 /// The envs a startup pass reconciles: the configured `[jobs] runner` first,
-/// then every other SSH placement or Sprites/Vercel env by name.
+/// then every SSH placement or Sprites/Vercel env by name.
 fn reconcile_targets(cfg: &Config) -> Vec<String> {
     let configured = cfg.jobs.runner.trim();
     if !configured.is_empty() && !cfg.env.contains_key(configured) {
@@ -636,8 +635,8 @@ fn reconcile_all(cfg: &Config, targets: &[String], handle: &tokio::runtime::Hand
     }
 }
 
-/// One pass over the ledgers of one env's provider kind, skipping ledgers in
-/// `done` and adding each one it settles.
+/// One pass over the ledgers owned by an env, retaining its provider recovery
+/// route even after the placement has changed to SSH.
 fn reconcile_configured(
     cfg: &Config,
     env_name: &str,
@@ -648,58 +647,71 @@ fn reconcile_configured(
         return;
     };
     let ssh = env.placement == thegn_core::config::PlacementMode::Ssh;
-    let kind = EnvProviderKind::of(&env.provider.provider);
-    for project in ledger_projects(kind, ssh) {
-        let ledger_kind = if ssh {
-            format!("ssh:{env_name}")
-        } else {
-            env.provider.provider.trim().to_ascii_lowercase()
-        };
-        let ledger = (ledger_kind, project.clone());
-        if done.contains(&ledger) || !has_pending_work(kind, &project, ssh) {
-            continue;
-        }
-        let runner = match build(cfg, env_name, &project, Path::new("."), handle.clone()) {
-            Ok(runner) => runner,
-            Err(error) => {
-                tracing::warn!(
-                    target: "thegn::jobs",
-                    env = env_name,
-                    project = project.as_str(),
-                    %error,
-                    "cannot build the selected runner; its pending attempts stay unsettled"
-                );
+    let provider_kind = EnvProviderKind::of(&env.provider.provider);
+    let mut ledgers = Vec::new();
+    if ssh {
+        ledgers.push((provider_kind, false));
+        ledgers.push((provider_kind, true));
+    } else {
+        ledgers.push((provider_kind, false));
+    }
+    for (kind, is_ssh) in ledgers {
+        for project in ledger_projects(kind, is_ssh) {
+            let ledger_kind = if is_ssh {
+                format!("ssh:{env_name}")
+            } else {
+                env.provider.provider.trim().to_ascii_lowercase()
+            };
+            let ledger = (ledger_kind, project.clone());
+            if done.contains(&ledger) || !has_pending_work(kind, &project, is_ssh) {
                 continue;
             }
-        };
-        done.insert(ledger);
-        // `reconcile_pending` is async; this is a blocking-pool thread, so
-        // blocking on the runtime handle is the sanctioned bridge. Reattach runs
-        // after it, on the rows it left unsettled.
-        let reconciled = handle.block_on(runner.reconcile_pending());
-        if let Err(error) = handle.block_on(runner.reattach_orphans()) {
-            tracing::warn!(
-                target: "thegn::jobs",
-                project = project.as_str(),
-                %error,
-                "selected-job reattach pass failed"
-            );
-        }
-        match reconciled {
-            Ok(settled) => tracing::info!(
-                target: "thegn::jobs",
-                project = project.as_str(),
-                alias = runner.alias(),
-                settled,
-                "reconciled pending selected-job attempts"
-            ),
-            Err(error) => tracing::warn!(
-                target: "thegn::jobs",
-                project = project.as_str(),
-                alias = runner.alias(),
-                %error,
-                "selected-job reconcile failed"
-            ),
+            let runner = match if is_ssh {
+                build(cfg, env_name, &project, Path::new("."), handle.clone())
+            } else {
+                build_from(env_name, &env.provider, &project, Path::new("."), handle.clone())
+            } {
+                Ok(runner) => runner,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::jobs",
+                        env = env_name,
+                        project = project.as_str(),
+                        %error,
+                        "cannot build the selected runner; its pending attempts stay unsettled"
+                    );
+                    continue;
+                }
+            };
+            done.insert(ledger);
+            // `reconcile_pending` is async; this is a blocking-pool thread, so
+            // blocking on the runtime handle is the sanctioned bridge. Reattach runs
+            // after it, on the rows it left unsettled.
+            let reconciled = handle.block_on(runner.reconcile_pending());
+            if let Err(error) = handle.block_on(runner.reattach_orphans()) {
+                tracing::warn!(
+                    target: "thegn::jobs",
+                    project = project.as_str(),
+                    %error,
+                    "selected-job reattach pass failed"
+                );
+            }
+            match reconciled {
+                Ok(settled) => tracing::info!(
+                    target: "thegn::jobs",
+                    project = project.as_str(),
+                    alias = runner.alias(),
+                    settled,
+                    "reconciled pending selected-job attempts"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "thegn::jobs",
+                    project = project.as_str(),
+                    alias = runner.alias(),
+                    %error,
+                    "selected-job reconcile failed"
+                ),
+            }
         }
     }
 }

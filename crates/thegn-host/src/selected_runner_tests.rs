@@ -268,11 +268,11 @@ fn no_error_message_carries_the_token_value() {
 fn an_idle_ledger_has_no_pending_work_and_no_projects() {
     let _state = crate::testenv::IsolatedState::new();
     for kind in [EnvProviderKind::Sprites, EnvProviderKind::Vercel] {
-        assert!(ledger_projects(kind).is_empty());
-        assert!(!has_pending_work(kind, "demo"));
+        assert!(ledger_projects(kind, false).is_empty());
+        assert!(!has_pending_work(kind, "demo", false));
     }
-    assert!(ledger_projects(EnvProviderKind::Fly).is_empty());
-    assert!(!has_pending_work(EnvProviderKind::Fly, "demo"));
+    assert!(ledger_projects(EnvProviderKind::Fly, false).is_empty());
+    assert!(!has_pending_work(EnvProviderKind::Fly, "demo", false));
 }
 
 #[test]
@@ -302,20 +302,25 @@ fn startup_reconcile_covers_every_job_env_with_the_configured_runner_first() {
             },
         );
     }
+    cfg.env.insert(
+        "rebound".into(),
+        thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            provider: sprites("retained-sprite", TOKEN_VAR),
+            ..Default::default()
+        },
+    );
     let names = |cfg: &Config| -> Vec<String> {
         reconcile_targets(cfg)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()
     };
     // No configured runner: every Sprites/Vercel env, by name; others are left out.
-    assert_eq!(names(&cfg), ["alpha", "beta", "gamma"]);
+    assert_eq!(names(&cfg), ["alpha", "beta", "gamma", "rebound"]);
     // The configured runner leads; the rest keep name order.
     cfg.jobs.runner = "gamma".into();
-    assert_eq!(names(&cfg), ["gamma", "alpha", "beta"]);
+    assert_eq!(names(&cfg), ["gamma", "alpha", "beta", "rebound"]);
     // A runner naming a missing env does not hide the other envs.
     cfg.jobs.runner = "ghost".into();
-    assert_eq!(names(&cfg), ["alpha", "beta", "gamma"]);
+    assert_eq!(names(&cfg), ["alpha", "beta", "gamma", "rebound"]);
 }
 
 #[test]
@@ -324,11 +329,17 @@ fn an_unresolvable_env_is_skipped_without_failing_the_pass() {
     let rt = runtime();
     // Neither env can resolve a token or a binding, and no ledger has pending
     // work: the pass must complete without building a runner or panicking.
-    let targets = vec![
-        ("broken".to_owned(), sprites("", MISSING_VAR)),
-        ("gone".to_owned(), vercel("", "", MISSING_VAR)),
-    ];
-    reconcile_all(&targets, rt.handle());
+    let mut cfg = Config::default();
+    cfg.env.insert("broken".to_owned(), thegn_core::config::EnvConfig {
+        provider: sprites("", MISSING_VAR),
+        ..Default::default()
+    });
+    cfg.env.insert("gone".to_owned(), thegn_core::config::EnvConfig {
+        provider: vercel("", "", MISSING_VAR),
+        ..Default::default()
+    });
+    let targets = reconcile_targets(&cfg);
+    reconcile_all(&cfg, &targets, rt.handle());
 }
 
 #[test]
