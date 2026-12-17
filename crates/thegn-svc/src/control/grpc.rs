@@ -138,7 +138,11 @@ fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
 }
 
 fn response_encoding_error() -> Status {
-    Status::internal("could not encode the response; retry the request")
+    let error = anyhow::anyhow!("could not encode the control response");
+    let request_id = super::http::log_internal_error(&error);
+    Status::internal(format!(
+        "could not encode the response; retry the request [request id: {request_id}]"
+    ))
 }
 
 impl From<ControlError> for Status {
@@ -152,7 +156,10 @@ impl From<ControlError> for Status {
             ControlError::ResourceExhausted(_) => Status::resource_exhausted(e.to_string()),
             ControlError::Unavailable(_) => Status::unavailable(e.to_string()),
             ControlError::Unimplemented(_) => Status::unimplemented(e.to_string()),
-            ControlError::Internal(_) => Status::internal(e.to_string()),
+            ControlError::Internal(error) => {
+                let request_id = super::http::log_internal_error(error);
+                Status::internal(format!("{} [request id: {request_id}]", e))
+            }
         }
     }
 }
@@ -210,7 +217,11 @@ impl GrpcControl {
                     return Err(Status::unauthenticated("invalid or revoked token"));
                 }
                 Ok(Err(())) | Err(_) => {
-                    return Err(Status::internal("control store is unavailable"));
+                    let error = anyhow::anyhow!("control store authentication lookup failed");
+                    let request_id = super::http::log_internal_error(&error);
+                    return Err(Status::internal(format!(
+                        "control store is unavailable [request id: {request_id}]"
+                    )));
                 }
             }
         };
@@ -1725,6 +1736,7 @@ mod tests {
             assert!(!status.message().contains(forbidden));
         }
         assert!(status.message().contains("retry"));
+        assert!(status.message().contains("request id:"));
     }
 
     #[test]

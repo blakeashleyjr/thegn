@@ -305,14 +305,46 @@ fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
 }
 
 fn error_json(status: StatusCode, code: ControlErrorCode, message: &str) -> Response {
+    error_json_with_request_id(status, code, message, None)
+}
+
+fn error_json_with_request_id(
+    status: StatusCode,
+    code: ControlErrorCode,
+    message: &str,
+    request_id: Option<String>,
+) -> Response {
     (
         status,
         axum::Json(super::ErrorBody {
             error: message.to_string(),
             code,
+            request_id,
         }),
     )
         .into_response()
+}
+
+static INTERNAL_REQUEST_SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+
+fn internal_request_id() -> String {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let sequence = INTERNAL_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{timestamp:x}-{sequence:x}")
+}
+
+pub(super) fn log_internal_error(error: &anyhow::Error) -> String {
+    let request_id = internal_request_id();
+    tracing::error!(
+        target: "thegn::daemon",
+        request_id = %request_id,
+        error = ?error,
+        "internal control request failed"
+    );
+    request_id
 }
 
 /// Maximum bytes read back from an in-process dispatch response body — the same
@@ -354,6 +386,7 @@ pub async fn dispatch_local(
             serde_json::to_value(super::ErrorBody {
                 error: "could not build request".into(),
                 code: ControlErrorCode::BadRequest,
+                request_id: None,
             })
             .expect("ErrorBody serialization is infallible"),
         );
@@ -369,11 +402,14 @@ pub async fn dispatch_local(
         // The router service is infallible (`Error = Infallible`); this arm is
         // unreachable but keeps the call total rather than panicking the daemon.
         Err(_) => {
+            let error = anyhow::anyhow!("in-process control dispatch failed");
+            let request_id = log_internal_error(&error);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_value(super::ErrorBody {
                     error: "dispatch failed".into(),
                     code: ControlErrorCode::Internal,
+                    request_id: Some(request_id),
                 })
                 .expect("ErrorBody serialization is infallible"),
             );
@@ -400,6 +436,15 @@ impl IntoResponse for ControlError {
             ControlError::Unimplemented(_) => StatusCode::NOT_IMPLEMENTED,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if let ControlError::Internal(error) = &self {
+            let request_id = log_internal_error(error);
+            return error_json_with_request_id(
+                status,
+                self.code(),
+                &self.to_string(),
+                Some(request_id),
+            );
+        }
         error_json(status, self.code(), &self.to_string())
     }
 }
@@ -3026,6 +3071,11 @@ mod error_tests {
             let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
+            if code == ControlErrorCode::Internal {
+                assert!(body.request_id.is_some());
+            } else {
+                assert_eq!(body.request_id, None);
+            }
         }
     }
 
@@ -3041,6 +3091,7 @@ mod error_tests {
             .unwrap();
         let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body.code, ControlErrorCode::Internal);
+        assert!(body.request_id.is_some());
         assert_eq!(
             body.error,
             "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
@@ -3055,6 +3106,7 @@ mod error_tests {
         ] {
             assert!(!emitted.contains(forbidden));
         }
+        assert!(emitted.contains("request_id"));
     }
 
     #[tokio::test]

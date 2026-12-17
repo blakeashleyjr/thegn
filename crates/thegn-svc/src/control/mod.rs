@@ -1276,6 +1276,9 @@ impl ControlError {
 pub struct ErrorBody {
     pub error: String,
     pub code: ControlErrorCode,
+    /// Correlates an internal HTTP error with the daemon log entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl std::fmt::Display for ControlError {

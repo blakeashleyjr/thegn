@@ -258,6 +258,26 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
+#[derive(Debug)]
+pub(crate) enum AgentNameError {
+    ConfiguredTool(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for AgentNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfiguredTool(name) => write!(
+                f,
+                "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+            ),
+            Self::Unknown(name) => write!(f, "unknown configured agent `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for AgentNameError {}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -267,12 +287,15 @@ pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let registered_default = !tool_name
         && thegn_core::harness::harness(name)
             .is_some_and(|harness| harness.headless_template().is_some());
-    anyhow::ensure!(
-        configured || registered_default,
-        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
-         started, restart the daemon to load it)"
-    );
-    Ok(())
+    if configured || registered_default {
+        return Ok(());
+    }
+    let error = if tool_name {
+        AgentNameError::ConfiguredTool(name.to_owned())
+    } else {
+        AgentNameError::Unknown(name.to_owned())
+    };
+    Err(anyhow::Error::new(error))
 }
 
 /// Resolve a native fork while preserving the harness selected by the source
@@ -1027,6 +1050,17 @@ mod tests {
         ensure_configured_agent(&cfg(), "pi").expect("registered harness default");
         assert!(ensure_configured_agent(&cfg(), "antigravity").is_err());
         assert!(ensure_configured_agent(&cfg(), "sh -c evil").is_err());
+    }
+
+    #[test]
+    fn configured_tool_name_has_a_typed_agent_refusal() {
+        let mut config = cfg();
+        config.tools.push(named("lazygit", "lazygit"));
+        let error = ensure_configured_agent(&config, "lazygit").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AgentNameError>(),
+            Some(AgentNameError::ConfiguredTool(name)) if name == "lazygit"
+        ));
     }
 
     #[test]
