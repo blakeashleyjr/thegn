@@ -75,6 +75,8 @@ pub struct QueueRowSnapshot {
     pub worktree: Option<String>,
     pub branch: String,
     pub checkout_gen: i64,
+    /// The row's status word when this pass loaded it.
+    pub status: String,
 }
 
 /// Revalidate the persisted queue authorization immediately before an effect.
@@ -94,11 +96,23 @@ pub fn attest_queue_row(
         || current.worktree != snapshot.worktree
         || current.branch != snapshot.branch
         || current.checkout_gen != snapshot.checkout_gen
-        || matches!(current.status.as_str(), "merged" | "closed")
     {
         return Err(format!(
             "queued PR identity or checkout changed; run `thegn pr queue rebind --pr {}`",
             current.number
+        ));
+    }
+    // A settled row is never authorized for a new effect. The callers filter
+    // settled snapshots before driving the queue; explicit re-watch reopens it.
+    if PrqStatus::parse(&current.status).is_some_and(PrqStatus::is_settled) {
+        let detail = current
+            .detail
+            .as_deref()
+            .map(|detail| format!(": {detail}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "queued PR row was moved to `{}` during this pass{detail}; not applying the effect",
+            current.status
         ));
     }
     Ok(())
@@ -1807,6 +1821,7 @@ mod tests {
             worktree: row.worktree.clone(),
             branch: row.branch.clone(),
             checkout_gen: row.checkout_gen,
+            status: row.status.clone(),
         };
         assert_eq!(attest_queue_row(&snapshot, Some(&row)), Ok(()));
         assert!(attest_queue_row(&snapshot, None).is_err());
@@ -1833,6 +1848,47 @@ mod tests {
             },
         ] {
             assert!(attest_queue_row(&snapshot, Some(&changed)).is_err());
+        }
+        // A row held needs_human refuses the effect and keeps the other
+        // dispatcher's reason visible.
+        let held = crate::db::PrQueueRow {
+            status: "needs_human".into(),
+            detail: Some("two active rows on one worktree".into()),
+            ..row.clone()
+        };
+        let refusal = attest_queue_row(&snapshot, Some(&held)).unwrap_err();
+        assert!(
+            refusal.contains("`needs_human` during this pass"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("two active rows on one worktree"),
+            "{refusal}"
+        );
+        // A non-settled status change mid-pass is not a refusal.
+        let blocked = crate::db::PrQueueRow {
+            status: "blocked_ci".into(),
+            ..row.clone()
+        };
+        assert_eq!(attest_queue_row(&snapshot, Some(&blocked)), Ok(()));
+        // A row already held on load is refused too; explicit re-watch is the
+        // path back into the queue.
+        let loaded_held = QueueRowSnapshot {
+            status: "needs_human".into(),
+            ..snapshot.clone()
+        };
+        assert!(attest_queue_row(&loaded_held, Some(&held)).is_err());
+        // Merged and closed stay refused however the pass loaded them.
+        for terminal in ["merged", "closed"] {
+            let current = crate::db::PrQueueRow {
+                status: terminal.into(),
+                ..row.clone()
+            };
+            let loaded = QueueRowSnapshot {
+                status: terminal.into(),
+                ..snapshot.clone()
+            };
+            assert!(attest_queue_row(&loaded, Some(&current)).is_err());
         }
     }
 

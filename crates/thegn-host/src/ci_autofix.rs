@@ -747,13 +747,22 @@ fn consider_candidate_with_forge(
     if let Err(refusal) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
         let detail = refusal.detail("agent dispatch");
         let moved = matches!(refusal, crate::pr_driver::ReattestRefusal::HeadMoved);
+        // A settled row (a hold that arrived mid-pass) keeps its own status
+        // (THE-3524).
+        let held = matches!(refusal, crate::pr_driver::ReattestRefusal::Held { .. });
         let status = if moved {
             PrqStatus::Watching
         } else {
             PrqStatus::NeedsHuman
         };
-        if let Err(error) =
-            db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
+        if !held
+            && let Err(error) = db.update_pr_status_if_unsettled(
+                &item.key,
+                status.as_str(),
+                None,
+                Some(&detail),
+                None,
+            )
         {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist pre-dispatch attestation hold");
         }

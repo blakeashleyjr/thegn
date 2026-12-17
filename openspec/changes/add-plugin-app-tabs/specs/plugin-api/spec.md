@@ -86,9 +86,10 @@ automatically.
 App views SHALL be validated before replacement: at most 12 nesting levels,
 2048 widgets, 4096 rows, 64 fields, a 512x256 grid with at most 32768 cells,
 and an encoded frame under 1 MiB. Grid text MUST NOT contain terminal control
-sequences. The shared UI SHALL preserve editing state only within a matching
-state scope and form instance and bound field size, undo history and recovery
-storage (8 records, 8 MiB).
+sequences. A grid cell's optional `Span.slot` MUST be at most 128 UTF-8 bytes
+and MUST NOT contain control characters. The shared UI SHALL preserve editing
+state only within a matching state scope and form instance and bound field
+size, undo history and recovery storage (8 records, 8 MiB).
 
 #### Scenario: A refresh removes a dirty form
 

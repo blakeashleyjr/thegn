@@ -96,6 +96,10 @@ at a different head, or one not requested by thegn, is recorded as merged on
 the forge but is not counted as a thegn merge. Server merge-queue acceptance
 appears under `queued`; an ambiguous response appears under `merge_unknown`.
 Neither is included in `merged`, which contains confirmed completions only.
+If the PR was closed without merging while the request ran, the row is recorded
+`closed` ("closed on the forge without merging") and `thegn pr merge` reports
+that nothing was merged. A row another task holds `needs_human` after the pass
+read it receives no merge, rerun or agent; its hold reason is kept.
 
 Before a merge, CI rerun or agent dispatch, the PR queue re-attests a bound
 checkout and distinguishes a missing checkout from one Git could not read. A
