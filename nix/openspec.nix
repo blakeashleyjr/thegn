@@ -39,7 +39,12 @@ stdenv.mkDerivation (finalAttrs: {
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     fetcherVersion = 4;
-    hash = "sha256-z0QBDoWTZzIgK/iWoGqkld6QG/ImcBeTPnfW7dI99aM=";
+    # pnpm includes host-specific optional packages in the fetched closure.
+    # Keep the fixed-output hash aligned with the host platform.
+    hash =
+      if stdenv.hostPlatform.isDarwin
+      then "sha256-BAVLKmZBCBPAIilBrvRG/cRcQtg62L8ZOI8cdGrUDEI="
+      else "sha256-z0QBDoWTZzIgK/iWoGqkld6QG/ImcBeTPnfW7dI99aM=";
   };
 
   # The postinstall script only prints a shell-completions tip; CI=1 +

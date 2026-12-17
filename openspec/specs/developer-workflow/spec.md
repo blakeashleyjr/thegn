@@ -26,6 +26,21 @@ Git metadata inputs needed to invalidate that identity when HEAD changes.
 - **WHEN** Git metadata is unavailable
 - **THEN** the build succeeds with empty commit identity and no missing Git watches
 
+### Requirement: The default development shell provides OpenSpec on supported hosts
+
+The default development shell SHALL provide the pinned OpenSpec CLI on
+`x86_64-linux` and `aarch64-darwin` hosts.
+
+#### Scenario: Enter the default shell on Linux
+
+- **WHEN** a developer enters the default shell on `x86_64-linux`
+- **THEN** the pinned OpenSpec CLI is available on `PATH`
+
+#### Scenario: Enter the default shell on Apple silicon
+
+- **WHEN** a developer enters the default shell on `aarch64-darwin`
+- **THEN** the pinned OpenSpec CLI is available on `PATH`
+
 ### Requirement: The mobile development shell provides a pinned Android SDK
 
 The `.#mobile` development shell SHALL provide the pinned Android SDK and NDK
