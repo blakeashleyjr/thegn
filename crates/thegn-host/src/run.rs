@@ -25304,6 +25304,21 @@ async fn event_loop<T: Terminal>(
                     let agents =
                         crate::search_sources::agent_pane_ids(&srcs, &panes, &current_config);
                     ov.set_agent_panes(&agents);
+                    let need_commands = ov.needs_command_snapshot_for_key(&k.key, k.modifiers);
+                    let commands_available = crate::search_sources::command_capture_available(
+                        ov.scope(),
+                        &session,
+                        &panes,
+                    );
+                    ov.set_command_availability(commands_available);
+                    if need_commands && commands_available {
+                        let commands = crate::search_sources::build_command_sources(
+                            ov.scope(),
+                            &session,
+                            &panes,
+                        );
+                        ov.set_command_snapshot(commands);
+                    }
                     match ov.handle_key_async(&k.key, k.modifiers, &srcs_ref) {
                         crate::search::SearchOutcome::Pending => {
                             ov.start_pending_search(&srcs_ref, waker.clone());
@@ -25325,6 +25340,19 @@ async fn event_loop<T: Terminal>(
                                 &current_config,
                             );
                             ov.set_agent_panes(&agents);
+                            let commands_available =
+                                crate::search_sources::command_capture_available(
+                                    scope, &session, &panes,
+                                );
+                            ov.set_command_availability(commands_available);
+                            if ov.engine().filter() == thegn_core::search::SearchFilter::Commands
+                                && commands_available
+                            {
+                                let commands = crate::search_sources::build_command_sources(
+                                    scope, &session, &panes,
+                                );
+                                ov.set_command_snapshot(commands);
+                            }
                             ov.apply_scope_async(scope);
                             ov.start_pending_search(&srcs_ref, waker.clone());
                             dirty = true;
@@ -33204,6 +33232,13 @@ async fn event_loop<T: Terminal>(
                                     &current_config,
                                 );
                                 overlay.set_agent_panes(&agents);
+                                let commands_available =
+                                    crate::search_sources::command_capture_available(
+                                        overlay.scope(),
+                                        &session,
+                                        &panes,
+                                    );
+                                overlay.set_command_availability(commands_available);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
@@ -33237,6 +33272,13 @@ async fn event_loop<T: Terminal>(
                                     &current_config,
                                 );
                                 overlay.set_agent_panes(&agents);
+                                let commands_available =
+                                    crate::search_sources::command_capture_available(
+                                        overlay.scope(),
+                                        &session,
+                                        &panes,
+                                    );
+                                overlay.set_command_availability(commands_available);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
