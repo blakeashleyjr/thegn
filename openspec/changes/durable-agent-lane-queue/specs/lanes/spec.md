@@ -107,6 +107,35 @@ processing, a bounded line count, and a 16 KiB byte ceiling.
 - **WHEN** the same review is recorded during a live claim or after completion
 - **THEN** the claim or stored result remains unchanged
 
+### Requirement: Exact-head verifier builder admission
+
+Lane verifier admission SHALL send the claimed head SHA, operator-configured
+command, and configured test scope (`none`, `affected`, or `all`) through the
+remote builder contract. The command and scope SHALL come only from trusted
+verifier configuration. A completed builder result SHALL preserve its
+authoritative job id and exit code; a nonzero exit SHALL fail regardless of
+output text. An unreachable builder SHALL return a typed unreachable result.
+
+#### Scenario: Configured command and test scope reach the builder
+
+- **WHEN** a claim is admitted with verifier settings and any supported test
+  scope
+- **THEN** the builder receives the configured command, scope, and claimed
+  head SHA unchanged
+
+#### Scenario: Nonzero exit is authoritative
+
+- **WHEN** the builder returns a nonzero exit code with output that says the
+  command succeeded
+- **THEN** the verifier result is failed and retains the builder job id and
+  exit code
+
+#### Scenario: Unreachable builder remains typed
+
+- **WHEN** the builder cannot be reached during admission
+- **THEN** admission returns the typed unreachable result for the lane worker
+  to handle
+
 ### Requirement: Lane queue CLI reads and writes durable rows
 
 `thegn fleet lanes add`, `list`, and `show` SHALL read or write the durable lane

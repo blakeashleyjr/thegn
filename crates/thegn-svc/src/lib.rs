@@ -34,6 +34,7 @@ pub mod iroh_reach;
 #[path = "iroh_reach_off.rs"]
 pub mod iroh_reach;
 pub mod issue;
+pub mod lane_verification;
 pub mod log;
 pub mod lsp;
 pub mod machine0;
