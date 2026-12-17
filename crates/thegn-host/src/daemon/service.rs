@@ -5131,8 +5131,8 @@ impl ControlApi for DaemonService {
                         }
                     };
                     let source = note.source.as_deref().unwrap_or("api");
-                    // `thegn agent hook` carries its worktree as
-                    // `agent-hook:<agent>@<path>`: the wire note has no field.
+                    // Legacy agent-hook notes encode their worktree in the
+                    // source; explicit worktree fields take precedence.
                     let worktree = note
                         .worktree
                         .as_deref()

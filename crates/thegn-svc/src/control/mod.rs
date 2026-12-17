@@ -840,8 +840,8 @@ pub struct PushedNote {
 
 /// Extract the worktree encoded in an agent-hook notification source.
 ///
-/// The source format is `agent-hook:<agent>@<worktree>` because the wire note
-/// has no separate worktree field.
+/// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
+/// do not provide the separate worktree field.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
     source
         .strip_prefix("agent-hook:")
