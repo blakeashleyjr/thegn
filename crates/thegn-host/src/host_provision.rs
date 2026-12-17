@@ -2099,10 +2099,22 @@ mod tests {
         let worker_dir = dir.path().to_path_buf();
         let worker_gate = Arc::clone(&gate);
         let worker_release = Arc::clone(&release);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let lease = acquire_container_lease_in(&worker_dir, "smoke-env", "smoke-box")
-                .unwrap()
-                .expect("first open owns the container lease");
+            let lease = match acquire_container_lease_in(&worker_dir, "smoke-env", "smoke-box") {
+                Ok(Some(lease)) => {
+                    acquired_tx.send(Ok(())).unwrap();
+                    lease
+                }
+                Ok(None) => {
+                    acquired_tx.send(Err("lease unexpectedly unavailable".to_string())).unwrap();
+                    return;
+                }
+                Err(error) => {
+                    acquired_tx.send(Err(error)).unwrap();
+                    return;
+                }
+            };
             worker_gate.wait();
             worker_release.wait();
 
@@ -2120,6 +2132,7 @@ mod tests {
             drop(lease);
         });
 
+        acquired_rx.recv().expect("worker acquisition result").unwrap();
         gate.wait();
         assert!(
             acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
@@ -2226,12 +2239,12 @@ mod tests {
             container: container.clone(),
             engine: runtime.kind.as_str(),
         };
-        eprintln!(
+        thegn_core::msg::info(&format!(
             "host-provision OCI smoke: engine={} version={} runner=thegn_svc::host::OciRunner placement=Local image={}",
             runtime.kind.as_str(),
             runtime.version,
             image
-        );
+        ));
 
         let home =
             container_home(runner.exec_in_container(&container, "printf %s \"$HOME\"", secs(30)))
@@ -2263,8 +2276,9 @@ mod tests {
         );
         overlap.join().unwrap();
 
-        let failed = stage_and_push(&runner, &container, &home, false, |_| {
-            Err("injected delivery failure before transfer".into())
+        let failed = stage_and_push(&runner, &container, &home, false, |staging| {
+            stage_selected_file(staging, &selected, &staging.join(".fixture-dotfile"), false)?;
+            Err("injected post-staging delivery failure".into())
         });
         assert!(
             failed.is_err(),
@@ -2293,6 +2307,10 @@ mod tests {
             "failed delivery must not publish the generation marker"
         );
 
+        drop(lease);
+        let lease = acquire_container_lease_in(&lock_dir, "smoke-env", &container)
+            .expect("reacquire lease for retry")
+            .expect("retry owns released lease");
         stage_and_push(&runner, &container, &home, false, |staging| {
             stage_selected_file(staging, &selected, &staging.join(".fixture-dotfile"), false)
         })
@@ -2306,6 +2324,20 @@ mod tests {
             .expect("read transferred dotfile");
         assert!(content.0, "read transferred dotfile: {}", content.2);
         assert_eq!(content.1, "synthetic host-provision smoke\n");
+        let attested = runner
+            .exec_in_container(
+                &container,
+                &attestation_script(&home, &[".fixture-dotfile".into()]),
+                secs(30),
+            )
+            .expect("independently inspect extracted file");
+        thegn_core::msg::info(&format!(
+            "host-provision OCI smoke extraction: success={} stdout={} stderr={}",
+            attested.0, attested.1.trim(), attested.2.trim()
+        ));
+        assert!(attested.0, "file attestation: {}", attested.2);
+        check_delivery(&attested.1, &[".fixture-dotfile".into()])
+            .expect("regular file, mode 0600, and container ownership");
         let published = runner
             .exec_in_container(
                 &container,
