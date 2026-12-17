@@ -141,6 +141,18 @@ or absolute filesystem paths.
 - **THEN** HTTP and gRPC return the internal-error status and code with a
   recovery hint, without exposing database paths or the underlying error chain
 
+#### Scenario: A configured tool name is used as an agent
+
+- **WHEN** an agent launch names a configured `[[tools]]` entry
+- **THEN** the daemon returns a typed bad-request error explaining that the
+  name is a tool and does not report an internal failure
+
+#### Scenario: A control request fails internally
+
+- **WHEN** an HTTP or gRPC control request returns an internal error
+- **THEN** the daemon logs the cause with a request ID and includes that ID in
+  the response so the caller can show it to the user
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat

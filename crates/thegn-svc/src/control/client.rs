@@ -210,6 +210,7 @@ pub struct ControlRequestError {
     status: u16,
     message: String,
     code: Option<ControlErrorCode>,
+    request_id: Option<String>,
 }
 
 impl ControlRequestError {
@@ -218,6 +219,7 @@ impl ControlRequestError {
             status,
             message: message.into(),
             code: None,
+            request_id: None,
         }
     }
 
@@ -226,10 +228,21 @@ impl ControlRequestError {
         message: impl Into<String>,
         code: Option<ControlErrorCode>,
     ) -> Self {
+        Self::with_code_and_request_id(status, message, code, None)
+    }
+
+    /// Construct an HTTP error with its machine-readable code and correlation ID.
+    pub fn with_code_and_request_id(
+        status: u16,
+        message: impl Into<String>,
+        code: Option<ControlErrorCode>,
+        request_id: Option<String>,
+    ) -> Self {
         Self {
             status,
             message: message.into(),
             code,
+            request_id,
         }
     }
 
@@ -243,11 +256,26 @@ impl ControlRequestError {
     pub fn code(&self) -> Option<ControlErrorCode> {
         self.code
     }
+
+    /// The server's message. Callers should use this only for explicitly
+    /// recognized protocol responses; arbitrary remote text is untrusted.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The daemon's correlation id for an internal error, when supplied.
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
 }
 
 impl std::fmt::Display for ControlRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (http {})", self.message, self.status)
+        write!(f, "{} (http {})", self.message, self.status)?;
+        if let Some(request_id) = &self.request_id {
+            write!(f, " [request id: {request_id}]")?;
+        }
+        Ok(())
     }
 }
 
@@ -286,7 +314,11 @@ fn request_error(status: u16, value: &Value) -> ControlRequestError {
     let code = value
         .get("code")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
-    ControlRequestError::with_code(status, message, code)
+    let request_id = value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    ControlRequestError::with_code_and_request_id(status, message, code, request_id)
 }
 
 fn required_field<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
@@ -4700,6 +4732,17 @@ mod tests {
             &serde_json::json!({ "error": "not found", "code": "not_found" }),
         );
         assert_eq!(current.code(), Some(ControlErrorCode::NotFound));
+
+        let internal = request_error(
+            500,
+            &serde_json::json!({
+                "error": "internal failure",
+                "code": "internal",
+                "request_id": "abc-123"
+            }),
+        );
+        assert_eq!(internal.request_id(), Some("abc-123"));
+        assert!(internal.to_string().contains("request id: abc-123"));
 
         let future = request_error(
             500,

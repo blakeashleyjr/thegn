@@ -274,6 +274,26 @@ pub(crate) fn ensure_configured_tool(cfg: &Config, name: &str) -> Result<()> {
     configured_tool_command(cfg, name).map(|_| ())
 }
 
+#[derive(Debug)]
+pub(crate) enum AgentNameError {
+    ConfiguredTool(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for AgentNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfiguredTool(name) => write!(
+                f,
+                "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+            ),
+            Self::Unknown(name) => write!(f, "unknown configured agent `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for AgentNameError {}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -283,12 +303,15 @@ pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let registered_default = !tool_name
         && thegn_core::harness::harness(name)
             .is_some_and(|harness| harness.headless_template().is_some());
-    anyhow::ensure!(
-        configured || registered_default,
-        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
-         started, restart the daemon to load it)"
-    );
-    Ok(())
+    if configured || registered_default {
+        return Ok(());
+    }
+    let error = if tool_name {
+        AgentNameError::ConfiguredTool(name.to_owned())
+    } else {
+        AgentNameError::Unknown(name.to_owned())
+    };
+    Err(anyhow::Error::new(error))
 }
 
 /// Resolve a native fork while preserving the harness selected by the source
@@ -1075,6 +1098,17 @@ mod tests {
     }
 
     #[test]
+    fn configured_tool_name_has_a_typed_agent_refusal() {
+        let mut config = cfg();
+        config.tools.push(named("lazygit", "lazygit"));
+        let error = ensure_configured_agent(&config, "lazygit").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AgentNameError>(),
+            Some(AgentNameError::ConfiguredTool(name)) if name == "lazygit"
+        ));
+    }
+
+    #[test]
     fn ordinary_resolver_rejects_a_configured_tool_name_before_resolution() {
         let mut c = cfg();
         c.tools.push(named("tool-only", "codex"));
@@ -1095,7 +1129,10 @@ mod tests {
         };
         let err = resolve(&c, &db, &OpenSpec::default(), &launch, None, None)
             .expect_err("tool names are not native agents");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
         launch.agent = "claude".into();
         assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
     }
@@ -1708,7 +1745,10 @@ mod tests {
             None,
         )
         .expect_err("a configured tool is not a native agent");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
     }
 
     #[test]
@@ -2165,10 +2205,10 @@ mod tests {
         };
         let error =
             resolve(&config, &db, &spec, &launch, None, None).expect_err("unknown agent refuses");
-        assert_eq!(
-            error.to_string(),
-            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
-             added to config.toml after the daemon started, restart the daemon to load it)"
+        assert!(
+            error
+                .to_string()
+                .contains("unknown configured agent `pipeline-smoke-agent-that-is-not-configured`")
         );
     }
 

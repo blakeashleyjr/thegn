@@ -1200,7 +1200,7 @@
       "properties": {
         "agent": {
           "type": "string",
-          "description": "An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a\nprovider id from thegn's provider registry (`claude`, `codex`), so a\nsupervisor need not know the operator's entry names. Anything else is\nan error rather than a guess."
+          "description": "An `[[agents]]` name, or — when no entry is named that — a\nprovider id from thegn's provider registry (`claude`, `codex`), so a\nsupervisor need not know the operator's entry names. Anything else is\nan error rather than a guess."
         },
         "backend": {
           "type": [
@@ -2300,13 +2300,20 @@
         },
         "code": {
           "$ref": "#/definitions/ControlErrorCode"
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Correlates an internal HTTP error with the daemon log entry."
         }
       },
       "required": [
         "error",
         "code"
       ],
-      "description": "The additive HTTP error envelope. `error` retains the existing human\nmessage; `code` is stable for machine-readable branching."
+      "description": "The additive HTTP error envelope. `error` retains the existing human\nmessage; `code` is stable for machine-readable branching. Internal errors\ninclude an optional request ID for daemon log correlation."
     },
     "ControlErrorCode": {
       "type": "string",

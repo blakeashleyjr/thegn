@@ -550,7 +550,7 @@ thegn session open --agent coder --worktree "$wt" \
 thegn session open --agent coder --stage code --worktree "$wt" --prompt "…"
 ```
 
-`--agent` is an `[[agents]]`/`[[tools]]` name or a bare harness id
+`--agent` is an `[[agents]]` name or a bare harness id
 (`claude`, `codex`, `pi`); a prompt makes the launch headless. `--stage`
 layers a `[[pipeline.stages]]` entry's `model` / `env` / `permissions`
 over the agent — see [[configuration]]. The daemon composes the same

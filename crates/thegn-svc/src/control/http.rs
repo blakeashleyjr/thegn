@@ -308,14 +308,117 @@ fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
 }
 
 fn error_json(status: StatusCode, code: ControlErrorCode, message: &str) -> Response {
+    error_json_with_request_id(status, code, message, None)
+}
+
+fn error_json_with_request_id(
+    status: StatusCode,
+    code: ControlErrorCode,
+    message: &str,
+    request_id: Option<String>,
+) -> Response {
     (
         status,
         axum::Json(super::ErrorBody {
             error: message.to_string(),
             code,
+            request_id,
         }),
     )
         .into_response()
+}
+
+static INTERNAL_REQUEST_SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+
+fn internal_request_id() -> String {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let sequence = INTERNAL_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{timestamp:x}-{sequence:x}")
+}
+
+pub(super) fn valid_internal_request_id(value: &str) -> bool {
+    let Some((timestamp, sequence)) = value.split_once('-') else {
+        return false;
+    };
+    !timestamp.is_empty()
+        && !sequence.is_empty()
+        && value.len() <= 64
+        && timestamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && sequence.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn log_internal_error(error: &anyhow::Error) -> String {
+    log_internal_error_with_sink(error, |line| {
+        thegn_core::msg::write_stderr_line(line);
+    })
+}
+
+pub(super) fn log_internal_error_with_sink(
+    error: &anyhow::Error,
+    write_line: impl FnOnce(&str),
+) -> String {
+    let request_id = internal_request_id();
+    let line = internal_error_log_line(&request_id, error);
+    tracing::error!(
+        target: "thegn::daemon",
+        request_id = %request_id,
+        error = ?error,
+        "internal control request failed"
+    );
+    write_line(&thegn_core::msg::terminal_safe(&line));
+    request_id
+}
+
+pub(super) fn internal_error_log_line(request_id: &str, error: &anyhow::Error) -> String {
+    let safe_cause = thegn_core::log_redact::redact_text(&format!("{error:?}"))
+        .replace('\n', " ")
+        .replace('\r', " ");
+    format!(
+        "thegn daemon internal control request failed request_id={request_id} cause={safe_cause}"
+    )
+}
+
+fn correlated_internal_response(error: anyhow::Error, message: &str) -> Response {
+    let request_id = log_internal_error(&error);
+    error_json_with_request_id(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        ControlErrorCode::Internal,
+        message,
+        Some(request_id),
+    )
+}
+
+fn correlated_internal_input_failure(
+    error: anyhow::Error,
+    message: &str,
+) -> (Response, super::idempotency::ReplayResponse) {
+    correlated_internal_input_failure_with_logger(error, message, log_internal_error)
+}
+
+fn correlated_internal_input_failure_with_logger(
+    error: anyhow::Error,
+    message: &str,
+    log: impl FnOnce(&anyhow::Error) -> String,
+) -> (Response, super::idempotency::ReplayResponse) {
+    let request_id = log(&error);
+    let code = ControlErrorCode::Internal;
+    let body = json!({ "error": message, "code": code, "request_id": request_id.clone() });
+    let response = error_json_with_request_id(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        code,
+        message,
+        Some(request_id),
+    );
+    (
+        response,
+        super::idempotency::ReplayResponse {
+            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            body,
+        },
+    )
 }
 
 /// Maximum bytes read back from an in-process dispatch response body — the same
@@ -357,6 +460,7 @@ pub async fn dispatch_local(
             serde_json::to_value(super::ErrorBody {
                 error: "could not build request".into(),
                 code: ControlErrorCode::BadRequest,
+                request_id: None,
             })
             .expect("ErrorBody serialization is infallible"),
         );
@@ -372,11 +476,14 @@ pub async fn dispatch_local(
         // The router service is infallible (`Error = Infallible`); this arm is
         // unreachable but keeps the call total rather than panicking the daemon.
         Err(_) => {
+            let error = anyhow::anyhow!("in-process control dispatch failed");
+            let request_id = log_internal_error(&error);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_value(super::ErrorBody {
                     error: "dispatch failed".into(),
                     code: ControlErrorCode::Internal,
+                    request_id: Some(request_id),
                 })
                 .expect("ErrorBody serialization is infallible"),
             );
@@ -403,6 +510,15 @@ impl IntoResponse for ControlError {
             ControlError::Unimplemented(_) => StatusCode::NOT_IMPLEMENTED,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if let ControlError::Internal(error) = &self {
+            let request_id = log_internal_error(error);
+            return error_json_with_request_id(
+                status,
+                self.code(),
+                &self.to_string(),
+                Some(request_id),
+            );
+        }
         error_json(status, self.code(), &self.to_string())
     }
 }
@@ -530,17 +646,15 @@ async fn authed_with(
         let verified = match verified {
             Ok(Ok(verified)) => verified,
             Ok(Err(())) => {
-                return Err(error_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ControlErrorCode::Internal,
+                return Err(correlated_internal_response(
+                    anyhow::anyhow!("control store mutex was poisoned during authentication"),
                     "control store is unavailable",
                 ));
             }
             Err(join) => {
-                return Err(error_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    ControlErrorCode::Internal,
-                    &format!("authentication task failed: {join}"),
+                return Err(correlated_internal_response(
+                    anyhow::Error::new(join).context("authentication task failed"),
+                    "control store is unavailable",
                 ));
             }
         };
@@ -1762,11 +1876,25 @@ pub(super) async fn send_input(
             let status = control_error_status(&error);
             let code = error.code();
             let message = error.to_string();
+            let (response, body) = if code == ControlErrorCode::Internal {
+                let (response, replay) = correlated_internal_input_failure(error, &message);
+                return if let Some(reservation) = idempotency_key {
+                    reservation.finish(replay.clone());
+                    replay_response(replay)
+                } else {
+                    response
+                };
+            } else {
+                (
+                    error_json(status, code, &message),
+                    json!({ "error": message, "code": code }),
+                )
+            };
             (
-                error_json(status, code, &message),
+                response,
                 super::idempotency::ReplayResponse {
                     status: status.as_u16(),
-                    body: json!({ "error": message, "code": code }),
+                    body,
                 },
             )
         }
@@ -3262,6 +3390,11 @@ mod error_tests {
             let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
+            if code == ControlErrorCode::Internal {
+                assert!(body.request_id.is_some());
+            } else {
+                assert_eq!(body.request_id, None);
+            }
         }
     }
 
@@ -3277,6 +3410,7 @@ mod error_tests {
             .unwrap();
         let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body.code, ControlErrorCode::Internal);
+        assert!(body.request_id.is_some());
         assert_eq!(
             body.error,
             "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
@@ -3291,6 +3425,38 @@ mod error_tests {
         ] {
             assert!(!emitted.contains(forbidden));
         }
+        assert!(emitted.contains("request_id"));
+    }
+
+    #[tokio::test]
+    async fn correlated_internal_input_failure_keeps_id_in_response_and_replay() {
+        let error = anyhow::anyhow!("database failed TOKEN=live-secret");
+        let mut captured = String::new();
+        let (response, replay) = correlated_internal_input_failure_with_logger(
+            error,
+            "the daemon could not complete the request; check daemon health and retry",
+            |error| log_internal_error_with_sink(error, |line| captured = line.to_string()),
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        let request_id = body
+            .request_id
+            .expect("internal response has correlation id");
+        assert_eq!(replay.status, StatusCode::INTERNAL_SERVER_ERROR.as_u16());
+        assert_eq!(replay.body["request_id"], request_id);
+        assert_eq!(replay.body["code"], "internal");
+        let replayed = replay_response(replay);
+        let bytes = axum::body::to_bytes(replayed.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let replayed: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(replayed.request_id.as_deref(), Some(request_id.as_str()));
+        assert!(captured.contains(&format!("request_id={request_id}")));
+        assert!(captured.contains("database failed"));
+        assert!(captured.contains("TOKEN=***redacted***"));
+        assert!(!captured.contains("live-secret"));
     }
 
     #[tokio::test]

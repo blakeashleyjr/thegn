@@ -1458,10 +1458,11 @@ fn map_with_db_error(error: anyhow::Error) -> ControlError {
 
 /// Resolution errors can contain paths, SQL, or provider details. Keep the
 /// public control error internal and expose a stable recovery hint only.
-fn map_launch_resolution_error(_: anyhow::Error) -> ControlError {
-    ControlError::Internal(anyhow::anyhow!(
-        "agent launch could not be resolved; check daemon logs and retry"
-    ))
+fn map_launch_resolution_error(error: anyhow::Error) -> ControlError {
+    if let Some(name_error) = error.downcast_ref::<super::agent_open::AgentNameError>() {
+        return ControlError::InvalidArgument(name_error.to_string());
+    }
+    ControlError::Internal(error.context("agent launch could not be resolved"))
 }
 
 /// Branch inventory for a creation door. Fails closed: when git cannot list
@@ -6502,6 +6503,19 @@ mod tests {
                 .to_string()
                 .contains("check daemon health with `thegn doctor` and retry")
         );
+    }
+
+    #[test]
+    fn configured_tool_name_is_a_typed_agent_launch_refusal() {
+        let error = map_launch_resolution_error(anyhow::Error::new(
+            crate::daemon::agent_open::AgentNameError::ConfiguredTool("lazygit".into()),
+        ));
+        assert_eq!(
+            error.code(),
+            thegn_svc::control::ControlErrorCode::BadRequest
+        );
+        assert!(matches!(error, ControlError::InvalidArgument(_)));
+        assert!(error.to_string().contains("configured as a tool"));
     }
 
     #[cfg(unix)]
