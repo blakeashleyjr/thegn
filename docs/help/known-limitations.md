@@ -73,6 +73,26 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 
 - **After a crash or forced kill, the restored active tab may be one switch
   stale.** A clean quit persists the layout again; see [[daemon-and-sessions]].
+- **Relaunch can reattach a live daemon-backed pane** when its daemon and saved session survive. A fallback may say
+  “could not reattach a saved pane session”; it opens a fresh pane without the previous process or scrollback. See
+  [[daemon-and-sessions]].
+- **A remote exec stream that cannot reattach has lost its process.** The agent notice says “the remote exec stream was
+  lost and could not be reattached (the sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
+- **Provider sandboxes can remain billable after a worktree is gone.** A kept notice says `sandbox <name> kept (thegn
+land --release-sandbox, or env reap, removes it)`; an unreadable ledger also prevents cleanup. Sprites dry runs report
+  unrecorded instances but never delete them; owners can remove theirs in the Sprites dashboard. `--apply` destroys only
+  eligible recorded, unbound, over-lifetime instances and clears stale ledger records. Vercel dry runs list
+  controller-tagged instances absent from the ledger; `--apply` reaps them. A post-land `kept` notice alone does not
+  establish eligibility; review the dry run before applying. Doctor's **Remote live readiness** is a local ledger and
+  readiness report; use the reap dry run for live listings.
+- **Worktree removal can leave SSH processes or sockets behind.** Cleanup is bounded and may report “could not reap
+  remote SSH sessions for <path>: <error>”. After connectivity returns, check that worktree on its host and
+  `$HOME/.cache/thegn/dtach/` or `$XDG_RUNTIME_DIR/thegn/dtach/`. Provider SSH connections using the VPS SSH shim may
+  report “Host key verification failed.”; per-instance pins are under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`.
+- **A configured fleet budget can refuse new sandboxes when usage is unknown.** The message starts `cannot verify fleet
+budget for <provider>` and says a new sandbox is refused while `[placement.fleet_budget.<provider>] max_hourly` is
+  set. Restore provider inventory access or adjust that budget setting. A separate cap refusal says the provider's burn
+  “is at its max_hourly”; use `thegn fleet list` to identify a sandbox to stop or destroy, or raise the cap.
 
 ## Remote serving
 
