@@ -75,8 +75,11 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    ```
 
    Do not tag unless both `release-smoke-linux` and `macos` completed
-   successfully and `headSha` equals the commit being tagged. A missing or
-   failed result on either platform blocks the release. `just smoke` remains
+   successfully and `headSha` equals the commit being tagged. The release
+   workflow independently checks for a successful `macos` job from a
+   `workflow_dispatch` CI run on its resolved commit before admitting any
+   release operation, so a missing or failed Darwin result also blocks release
+   admission. `just smoke` remains
    the ordinary local and pre-push gate; the container-only release check is
    run by this pre-tag workflow so ordinary Linux development does not require
    Docker.

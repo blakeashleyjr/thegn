@@ -74,6 +74,7 @@ jobs:
     environment: release-admission
     permissions:
       contents: read
+      actions: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
@@ -134,6 +135,26 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
           echo "workflow_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Require the pre-tag Darwin candidate gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          runs="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&per_page=100" \
+            --jq '.workflow_runs[] | select(.conclusion == "success") | .id')"
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq 'any(.jobs[]; .name == "macos" and .conclusion == "success")' \
+              | grep -qx true; then
+              echo "Found successful macos job for $RELEASE_SHA in CI run $run_id."
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "::error::no successful macos job for $RELEASE_SHA; dispatch ci.yml with extras=true before tagging" >&2
+          exit 1
   # Create the draft before the read-only build legs start. The trusted upload
   # broker publishes verified artifacts here after every build leg succeeds.
   # Draft so a maintainer writes notes by hand before the protected
