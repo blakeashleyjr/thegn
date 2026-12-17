@@ -1364,8 +1364,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // as projection acquisition, VPN attachment and container entry.
             compose_container_id = None;
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
-                for (host, _) in provider_home_mounts_from_env(provider_env) {
-                    let _ = std::fs::create_dir_all(&host); // best-effort: mount reports the real failure
+                if spec.placement.is_local() {
+                    for (host, _) in provider_home_mounts_from_env(provider_env) {
+                        let _ = std::fs::create_dir_all(host); // best-effort: mount reports the real failure
+                    }
                 }
                 upload_provider_sync_once(
                     cfg,
@@ -8054,7 +8056,10 @@ pub fn compose_spec(
             extras.widen_permissions,
         )
     {
-        env.extend(expand_agent_provider_home_env(eff.expanded_env()));
+        env.extend(provider_home_env_for_placement(
+            !sb.is_remote,
+            &expand_agent_provider_home_env(eff.expanded_env()),
+        ));
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
@@ -8883,14 +8888,16 @@ fn launch_spec_full_with_db_impl(
         // unmounted, and codex dies before its first turn with
         // `failed to initialize in-process app-server client: Read-only file
         // system`. Carve whichever home the entry actually names.
-        for (host, dir) in &provider_mounts {
-            if !sandbox_spec.mounts.iter().any(|m| m.dest == *dir) {
-                sandbox_spec.mounts.push(sandbox::Mount {
-                    dest: dir.clone(),
-                    host: host.clone(),
-                    ro: false,
-                    cache: false,
-                });
+        if sandbox_spec.placement.is_local() {
+            for (host, dir) in &provider_mounts {
+                if !sandbox_spec.mounts.iter().any(|m| m.dest == *dir) {
+                    sandbox_spec.mounts.push(sandbox::Mount {
+                        dest: dir.clone(),
+                        host: host.clone(),
+                        ro: false,
+                        cache: false,
+                    });
+                }
             }
         }
         let cache = crate::build_cache::apply_sandbox_compiler_cache(
@@ -9121,6 +9128,9 @@ fn provider_home_mounts_from_env(env: &[(String, String)]) -> Vec<(String, Strin
 }
 
 fn apply_agent_provider_home_env(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
+    if !spec.placement.is_local() {
+        return;
+    }
     apply_agent_provider_home_exports(spec, env);
     for (host, dest) in provider_home_mounts_from_env(env) {
         if !spec.mounts.iter().any(|mount| mount.dest == dest) {
@@ -9140,11 +9150,23 @@ fn apply_agent_provider_home_exports(spec: &mut sandbox::SandboxSpec, env: &[(St
         .map(|provider| provider.home_env)
         .filter(|key| !key.is_empty())
         .collect();
-    for (key, value) in env {
-        if homes.contains(&key.as_str()) {
+    if spec.placement.is_local() {
+        for (key, value) in env.iter().filter(|(key, _)| homes.contains(&key.as_str())) {
             spec.env_overrides.insert(key.clone(), value.clone());
         }
     }
+}
+
+fn provider_home_env_for_placement(local: bool, env: &[(String, String)]) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.iter()
+        .filter(|(key, _)| local || !homes.contains(&key.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Expand leading tildes only for provider-home variables; other agent env
