@@ -131,20 +131,20 @@ impl WorkerRuntime {
             .await
             .map_err(|_| ProviderError::Transient("set budget timed out".into()))??;
         }
-        if row.state == WorkerState::PausedBudget && !budget_reached(row.cost_usd, Some(new_budget))
+        if row.state == WorkerState::PausedBudget
+            && !budget_reached(row.cost_usd, Some(new_budget))
+            && !caps.contains(WorkerCaps::HARD_BUDGET)
         {
-            if !caps.contains(WorkerCaps::HARD_BUDGET) {
-                if !caps.contains(WorkerCaps::SEND_MESSAGE) {
-                    return Err(WorkerOpError::Unsupported(verb::SEND));
-                }
-                if let Some(reference) = reference.as_ref() {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        self.provider.send(reference, RESUME_MESSAGE),
-                    )
-                    .await
-                    .map_err(|_| ProviderError::Transient("resume timed out".into()))??;
-                }
+            if !caps.contains(WorkerCaps::SEND_MESSAGE) {
+                return Err(WorkerOpError::Unsupported(verb::SEND));
+            }
+            if let Some(reference) = reference.as_ref() {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    self.provider.send(reference, RESUME_MESSAGE),
+                )
+                .await
+                .map_err(|_| ProviderError::Transient("resume timed out".into()))??;
             }
         }
         let committed = self.ledger.raise_budget(id, by_usd).await?;

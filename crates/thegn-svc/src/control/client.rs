@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use thegn_core::control_wire::{
-    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutApplyReply, LayoutDelta,
+    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutApplyReply,
     MAX_WIRE_FRAME, PROTO_VERSION, SessionModel,
 };
 use thegn_core::store::ControlStore;
@@ -2880,7 +2880,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+    use thegn_core::control_wire::{LayoutDelta, MAX_WIRE_PAYLOAD};
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
 

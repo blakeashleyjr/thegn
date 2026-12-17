@@ -2544,9 +2544,12 @@ mod tests {
         issues: Vec<Issue>,
     }
 
+    /// Recorded `(limit, cursor)` pairs from each page request.
+    type PageCalls = Arc<std::sync::Mutex<Vec<(usize, Option<String>)>>>;
+
     struct NativePageBackend {
         page: IssuePage,
-        calls: Arc<std::sync::Mutex<Vec<(usize, Option<String>)>>>,
+        calls: PageCalls,
     }
 
     impl IssueBackend for NativePageBackend {

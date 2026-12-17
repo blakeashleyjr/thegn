@@ -243,7 +243,7 @@ impl FakeWorkerProvider {
     }
 
     /// The server-side cap the fake holds for `worker`.
-    pub fn budget_of(&self, worker: &str) -> Option<f64> {
+    pub fn hard_budget_of(&self, worker: &str) -> Option<f64> {
         self.lock().workers.get(worker).and_then(|w| w.budget)
     }
 

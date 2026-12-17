@@ -1149,7 +1149,9 @@ fn sprites2_missing_operations_are_typed_and_send_no_request() {
     let p = SpritesProvider::new(&mock.base_url, "tok", "unused").with_api_version(2);
     let errors = [
         rt().block_on(p.delete("tgtest1", "/tmp/file")).unwrap_err(),
+        // ProxyStream is not Debug, so map the success arm away first.
         rt().block_on(p.open_proxy("tgtest1", "127.0.0.1", 22))
+            .map(|_| ())
             .unwrap_err(),
     ];
     for error in errors {

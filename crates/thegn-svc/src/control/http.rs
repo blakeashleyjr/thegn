@@ -339,6 +339,7 @@ fn internal_request_id() -> String {
     format!("{timestamp:x}-{sequence:x}")
 }
 
+#[cfg(test)]
 pub(super) fn valid_internal_request_id(value: &str) -> bool {
     let Some((timestamp, sequence)) = value.split_once('-') else {
         return false;
@@ -373,9 +374,8 @@ pub(super) fn log_internal_error_with_sink(
 }
 
 pub(super) fn internal_error_log_line(request_id: &str, error: &anyhow::Error) -> String {
-    let safe_cause = thegn_core::log_redact::redact_text(&format!("{error:?}"))
-        .replace('\n', " ")
-        .replace('\r', " ");
+    let safe_cause =
+        thegn_core::log_redact::redact_text(&format!("{error:?}")).replace(['\n', '\r'], " ");
     format!(
         "thegn daemon internal control request failed request_id={request_id} cause={safe_cause}"
     )
@@ -1877,7 +1877,8 @@ pub(super) async fn send_input(
             let code = error.code();
             let message = error.to_string();
             let (response, body) = if code == ControlErrorCode::Internal {
-                let (response, replay) = correlated_internal_input_failure(error, &message);
+                let (response, replay) =
+                    correlated_internal_input_failure(anyhow::Error::new(error), &message);
                 return if let Some(reservation) = idempotency_key {
                     reservation.finish(replay.clone());
                     replay_response(replay)
@@ -3817,6 +3818,7 @@ async fn refuse_observer_upstream(
     let body = super::ErrorBody {
         error: OBSERVER_REFUSAL.to_owned(),
         code: ControlErrorCode::NoScope,
+        request_id: None,
     };
     let text = serde_json::to_string(&body).unwrap_or_else(|_| OBSERVER_REFUSAL.to_owned());
     socket.send(Message::Text(text.into())).await.is_ok()

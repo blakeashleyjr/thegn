@@ -979,7 +979,7 @@ impl ManagedClient {
             if !resp.status().is_success() {
                 return Err(self.status_error(op, resp).await.into());
             }
-            Ok(resp)
+            Ok::<_, anyhow::Error>(resp)
         })
         .await
         .map_err(|_| anyhow!("{PROVIDER}: {op}: stream handshake timed out"))?;

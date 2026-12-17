@@ -362,6 +362,8 @@ fn cat_append_with_limit(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // The transfer closure runs on a supervised thread, so it owns the path.
+    let tar = tar.to_path_buf();
     supervise_transfer_command(
         &mut command,
         stall_limit,
@@ -370,7 +372,7 @@ fn cat_append_with_limit(
         progress,
         "transfer: remote append",
         move |mut stdin, _stdout, sent, cancelled| {
-            let mut f = std::fs::File::open(tar)
+            let mut f = std::fs::File::open(&tar)
                 .map_err(|e| ClassifiedErr::permanent(format!("transfer: open: {e}")))?;
             f.seek(SeekFrom::Start(offset))
                 .map_err(|e| ClassifiedErr::permanent(format!("transfer: seek: {e}")))?;
@@ -445,6 +447,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise_transfer_command_with_deadline_hook<F, H>(
     command: &mut std::process::Command,
     stall_limit: Duration,

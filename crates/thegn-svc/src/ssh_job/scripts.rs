@@ -247,14 +247,14 @@ case $pid in
         ;;
 esac
 [ "$pid" -gt 1 ] || exit 4
-members() {
+members() {{
     ps_output=$(ps -eo pid=,pgid=,sid= 2>/dev/null) || return 1
-    printf '%s\n' "$ps_output" | awk -v id="$pid" '$2 == id && $3 == id { print $1 }'
-}
-current=$(ps -o pgid=,sid= -p "$pid" 2>/dev/null | awk 'NF { print $1 " " $2 }')
+    printf '%s\n' "$ps_output" | awk -v id="$pid" '$2 == id && $3 == id {{ print $1 }}'
+}}
+current=$(ps -o pgid=,sid= -p "$pid" 2>/dev/null | awk 'NF {{ print $1 " " $2 }}')
 if [ -n "$current" ]; then
-    current_pgid=${current%% *}
-    current_sid=${current#* }
+    current_pgid=${{current%% *}}
+    current_sid=${{current#* }}
     [ "$current_pgid" = "$pid" ] && [ "$current_sid" = "$pid" ] || exit 4
 fi
 group=$(members) || exit 4

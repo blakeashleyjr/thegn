@@ -102,7 +102,7 @@ async fn configured_default_budget_is_applied_before_metered_admission() {
     );
     let id = spawn(&rt, spec(BillingClass::Metered, None)).await.unwrap();
     assert_eq!(row(&rt, &id).await.budget_usd, Some(3.5));
-    assert_eq!(fake.budget_of(&reference(&rt, &id).await), None);
+    assert_eq!(fake.hard_budget_of(&reference(&rt, &id).await), None);
 }
 
 #[tokio::test]
@@ -116,7 +116,7 @@ async fn thegn_interrupts_at_the_cap_and_a_raise_resumes() {
     assert_eq!(row(&rt, &id).await.state, WorkerState::Running);
     let remote = reference(&rt, &id).await;
     assert_eq!(
-        fake.budget_of(&remote),
+        fake.hard_budget_of(&remote),
         None,
         "no hard cap without the capability"
     );
@@ -161,7 +161,7 @@ async fn hard_budget_goes_to_the_provider_and_budget_reached_pauses() {
         .await
         .unwrap();
     let remote = reference(&rt, &id).await;
-    assert_eq!(fake.budget_of(&remote), Some(1.0));
+    assert_eq!(fake.hard_budget_of(&remote), Some(1.0));
     rt.poll_once(&id).await.unwrap();
     // Spend at the cap alone does not make thegn interrupt a hard-budget worker.
     fake.emit(&remote, EventKind::Cost(1.5));
@@ -175,7 +175,7 @@ async fn hard_budget_goes_to_the_provider_and_budget_reached_pauses() {
     rt.raise_budget_by(&id, 2.0, RaiseOrigin::Http)
         .await
         .unwrap();
-    assert_eq!(fake.budget_of(&remote), Some(3.0));
+    assert_eq!(fake.hard_budget_of(&remote), Some(3.0));
     assert_eq!(
         fake.remote_state(&super::super::ProviderRef(remote)),
         Some(WorkerState::Running)
@@ -281,7 +281,7 @@ async fn concurrent_raises_and_failed_resume_do_not_double_apply() {
     assert_eq!(left.unwrap(), 3.0);
     assert_eq!(right.unwrap(), 4.0);
     assert_eq!(row(&rt, &id).await.budget_usd, Some(4.0));
-    assert_eq!(fake.budget_of(&remote), None);
+    assert_eq!(fake.hard_budget_of(&remote), None);
 }
 
 #[tokio::test]

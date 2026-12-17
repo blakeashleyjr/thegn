@@ -11,7 +11,6 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Context as _;
 use axum::extract::ConnectInfo;
 use futures_util::Stream;
 use tonic::{Request, Response, Status};

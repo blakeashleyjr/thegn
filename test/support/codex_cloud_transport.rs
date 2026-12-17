@@ -291,6 +291,7 @@ fn read_failure_syncs_and_retains_bytes_already_received() {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_fake_cli(
     binary: &Path,
     calls: &Path,

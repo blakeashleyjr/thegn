@@ -327,32 +327,37 @@ async fn handle(
 ) -> Response {
     let path = uri.path().to_string();
     let query = uri.query().unwrap_or_default().to_string();
-    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-    guard.requests.push(Recorded {
-        method: method.to_string(),
-        path: path.clone(),
-        query: query.clone(),
-        headers: headers
+    // Record the request and take any injected failure under a lock that is
+    // released before a stall awaits: a held std MutexGuard is not Send.
+    let failure = {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.requests.push(Recorded {
+            method: method.to_string(),
+            path: path.clone(),
+            query: query.clone(),
+            headers: headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
+                .collect(),
+            body: body.to_vec(),
+        });
+        guard
+            .failures
             .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
-            .collect(),
-        body: body.to_vec(),
-    });
-    if let Some(pos) = guard
-        .failures
-        .iter()
-        .position(|(m, p, _)| *m == method.as_str() && path.starts_with(p.as_str()))
-        && let Some((_, _, failure)) = guard.failures.remove(pos)
-    {
+            .position(|(m, p, _)| *m == method.as_str() && path.starts_with(p.as_str()))
+            .and_then(|pos| guard.failures.remove(pos))
+            .map(|(_, _, failure)| failure)
+    };
+    if let Some(failure) = failure {
         return match failure {
             Failure::Stall(delay) => {
-                drop(guard);
                 tokio::time::sleep(delay).await;
                 error(500, "api_error", "fake handshake stall elapsed")
             }
             other => failure_response(other),
         };
     }
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
     let q = query_map(&query);
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();

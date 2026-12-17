@@ -3783,7 +3783,9 @@ impl SpritesProvider {
             "sprites: malformed directory listing under {path}"
         );
         fields
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|entry| {
                 let kind = entry[0];
                 let size = std::str::from_utf8(entry[1])
@@ -5263,7 +5265,10 @@ impl SpritesProvider {
             dropped == 0,
             "sprites: exec output exceeded the {output_limit}-byte collection limit"
         );
-        let output = crate::vps::ssh_shim::render_capped_output(&output, dropped);
+        let output = crate::vps::ssh_shim::render_capped_output(
+            &output,
+            u64::try_from(dropped).unwrap_or(u64::MAX),
+        );
         Ok((code, output))
     }
 

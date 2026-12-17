@@ -1007,8 +1007,11 @@ pub fn remove_locked_at(
 /// Whether a readable `record` counts toward a cap under `scope` and `account`
 /// (the `occupied_at` rule; an unreadable record always counts).
 fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> bool {
-    !(matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
-        || (!account.is_empty() && !record.account.is_empty() && record.account != account))
+    let other_provider =
+        matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
+    let other_account =
+        !account.is_empty() && !record.account.is_empty() && record.account != account;
+    !other_provider && !other_account
 }
 
 fn occupied_at(

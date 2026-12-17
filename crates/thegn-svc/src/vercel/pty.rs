@@ -116,9 +116,9 @@ pub(super) fn ws_url_with_token(ticket: &url::Url, token: &str) -> Result<url::U
         .filter(|component| !component.is_empty())
         .filter(|component| {
             let raw_key = component.split_once('=').map_or(*component, |(key, _)| key);
-            !url::form_urlencoded::parse(format!("{raw_key}=").as_bytes())
+            url::form_urlencoded::parse(format!("{raw_key}=").as_bytes())
                 .next()
-                .is_some_and(|(key, _)| key == "token")
+                .is_none_or(|(key, _)| key != "token")
         })
         .collect();
     let mut query = kept.join("&");

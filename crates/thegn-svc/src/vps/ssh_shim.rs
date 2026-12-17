@@ -669,10 +669,7 @@ fn control_socket_path_in_scoped(
         });
         return None;
     }
-    let Some(template) = control_template_scoped(dir, key_path, scope) else {
-        return None;
-    };
-    Some(template)
+    control_template_scoped(dir, key_path, scope)
 }
 
 fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option<PathBuf> {

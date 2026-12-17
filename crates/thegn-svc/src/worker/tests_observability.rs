@@ -76,6 +76,8 @@ fn spec(prompt: &str) -> WorkerSpec {
         bundle_ref: None,
         output_branch: None,
         billing: BillingClass::Included,
+        max_turns: None,
+        timeout_secs: None,
     }
 }
 
@@ -456,6 +458,11 @@ fn row(id: &str, state: WorkerState) -> CloudWorkerRow {
         note: None,
         created_ms: 0,
         updated_ms: 1_000,
+        billing: BillingClass::Included,
+        budget_usd: None,
+        max_turns: None,
+        timeout_ms: None,
+        cost_reported_ms: None,
     }
 }
 
@@ -602,8 +609,10 @@ async fn reap_archives_only_idle_unbound_collected_workers() {
     let registered: HashSet<String> = ["/wt/bound".to_string()].into_iter().collect();
     let later = thegn_core::util::now_ms() + 120_000;
     let plan = rt.reap_plan(&registered, 60, later).await.unwrap();
-    let decisions: std::collections::HashMap<_, _> =
-        plan.iter().map(|row| (row.id.as_str(), row.decision)).collect();
+    let decisions: std::collections::HashMap<_, _> = plan
+        .iter()
+        .map(|row| (row.id.as_str(), row.decision))
+        .collect();
     assert_eq!(decisions[ids[0].as_str()], ReapDecision::Archive);
     assert_eq!(
         decisions[ids[1].as_str()],
@@ -615,7 +624,10 @@ async fn reap_archives_only_idle_unbound_collected_workers() {
     );
     let outcomes = rt.reap_apply(&plan, &registered, 60, later).await;
     assert_eq!(outcomes.len(), 1);
-    let outcome = outcomes.iter().find(|outcome| outcome.id == ids[0]).unwrap();
+    let outcome = outcomes
+        .iter()
+        .find(|outcome| outcome.id == ids[0])
+        .unwrap();
     assert!(outcome.archived, "{outcomes:?}");
     let rows = rt.ledger().list(None).await.unwrap();
     let rows: std::collections::HashMap<_, _> =
@@ -664,7 +676,15 @@ fn status_report_is_built_from_ledger_rows() {
 async fn status_report_loads_unresolved_intents_from_the_ledger_only() {
     let ledger = WorkerLedger::in_memory().unwrap();
     ledger
-        .begin("status-intent", "w", "fake-worker", "default", "/wt/status", "abc", "i")
+        .begin(
+            "status-intent",
+            "w",
+            "fake-worker",
+            "default",
+            "/wt/status",
+            "abc",
+            "i",
+        )
         .await
         .unwrap();
     let report = WorkerStatusReport::load(&ledger, None).await.unwrap();

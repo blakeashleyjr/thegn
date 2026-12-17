@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use http_body_util::BodyExt as _;
 use tower::ServiceExt;
 
-use thegn_core::control::{RouteToHostTokenBinding, Scope, ScopeSet, TokenKind};
+use thegn_core::control::{RouteToHostTokenBinding, ScopeSet, TokenKind};
 use thegn_core::control_wire::EventFrame;
 use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
