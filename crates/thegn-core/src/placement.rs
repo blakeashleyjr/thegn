@@ -70,13 +70,23 @@ fn dtach_session_id(ssh: &SshPlacement, raw_command: &str) -> String {
         .collect()
 }
 
+/// Start of every line the remote launch script prints when it refuses to
+/// start an SSH pane. `agent run --wait` reads it in the output tail, because
+/// the transport can lose the script's exit code (THE-3121).
+pub const PANE_REFUSED_PREFIX: &str = "thegn: refusing to start this ssh pane";
+
+/// Exit code of the remote launch script when it refuses to start a pane.
+pub const PANE_REFUSED_EXIT: i32 = 125;
+
 /// Warning printed when an SSH pane cannot launch because the host has no
-/// usable dtach (missing, or its socket dir can't be made safe).
+/// usable dtach (missing, or its socket dir can't be made safe). Starts with
+/// [`PANE_REFUSED_PREFIX`].
 pub fn dtach_missing_warning() -> &'static str {
     concat!(
         "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
         "Install dtach (brew install dtach / apt install dtach), or install mosh-server ",
-        "and use mosh transport to keep it alive."
+        "and use mosh transport to keep it alive. ",
+        "Ensure dtach is on the non-interactive SSH PATH."
     )
 }
 
@@ -85,7 +95,10 @@ pub fn dtach_missing_warning() -> &'static str {
 /// not need dtach. A fallback from mosh to SSH uses this refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
     let fallback = match kind {
-        TransportKind::Ssh => format!("printf '%s\\n' '{}' >&2; exit 125", dtach_missing_warning()),
+        TransportKind::Ssh => format!(
+            "printf '%s\\n' '{}' >&2; exit {PANE_REFUSED_EXIT}",
+            dtach_missing_warning()
+        ),
         TransportKind::Mosh => format!("exec {raw}"),
     };
     format!(
@@ -1485,6 +1498,8 @@ mod tests {
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
         assert!(script.contains("; else printf '%s\\n' 'thegn: refusing to start this ssh pane"));
         assert!(script.contains("; exit 125; fi"));
+        assert_eq!(PANE_REFUSED_EXIT, 125);
+        assert!(dtach_missing_warning().starts_with(PANE_REFUSED_PREFIX));
         assert!(!script.contains("else exec echo hello"));
         assert_eq!(
             *cmd,
@@ -1602,6 +1617,7 @@ mod tests {
         assert!(w.contains("brew install dtach"));
         assert!(w.contains("apt install dtach"));
         assert!(w.contains("install mosh-server and use mosh transport"));
+        assert!(w.contains("dtach is on the non-interactive SSH PATH"));
         assert!(!w.contains('\''), "must stay safe inside single quotes");
     }
 

@@ -303,8 +303,10 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
   env is not configured to use an available `mosh-server`
 - **THEN** doctor warns that the SSH pane will be refused and names
-  `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
-  setting `transport = "mosh"` as fixes
+  `brew install dtach`, `apt install dtach` with `dtach` on the non-interactive
+  SSH PATH as fixes; when mosh is already configured, it also mentions the
+  local mosh client and remote `mosh-server`, and gives generic `dtach` and
+  PATH guidance
 
 #### Scenario: SSH pane refuses when neither persistence tool is available
 

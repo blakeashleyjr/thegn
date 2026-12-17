@@ -512,6 +512,16 @@ include raw provider text in the diagnostic.
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
 
+#### Scenario: A pane that refused to start is a failed run
+
+- **WHEN** `thegn agent run --wait` observes its session exit and the last
+  output line, apart from ssh's `Connection to … closed.` notices, is the SSH
+  pane's `thegn: refusing to start this ssh pane` refusal
+- **THEN** the run is reported as failed even if the transport reported exit 0
+  or no code: the exit code is 125 (or the non-zero code that did arrive), the
+  process exits 1, a tracked row closes `failed`, and `--json` adds
+  `"error": "pane_refused"` with the refusal line in `message`
+
 ### Requirement: The roster is writable from the CLI, pipeline columns included
 
 The CLI SHALL append a dispatch row — issue, worktree, agent — and SHALL accept

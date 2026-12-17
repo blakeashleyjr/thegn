@@ -5047,13 +5047,20 @@ fn ssh_persistence_report(report: &serde_json::Value) {
             row["mosh_server"].as_str().unwrap_or("unknown"),
         );
         if row["status"] == "not_persistent" {
-            let remedy = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let remedy = ssh_persistence_remedy(row["transport"] == "mosh");
             outln!("    next step: {remedy}");
         }
+    }
+}
+
+fn ssh_persistence_remedy(mosh_transport: bool) -> &'static str {
+    if mosh_transport {
+        concat!(
+            "install dtach on the remote host and ensure it is on the non-interactive SSH PATH, ",
+            "or install the local mosh client and remote mosh-server"
+        )
+    } else {
+        "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
     }
 }
 
@@ -5223,11 +5230,7 @@ fn strict_violations(
         if row["status"] == "not_persistent" {
             let name = row["name"].as_str().unwrap_or("unknown");
             let source = row["source"].as_str().unwrap_or("SSH target");
-            let next_step = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let next_step = ssh_persistence_remedy(row["transport"] == "mosh");
             violations.push(StrictViolation {
                 check: "ssh_persistence",
                 detail: format!("SSH {source} `{name}` has no usable persistence path for its configured transport"),
@@ -5619,11 +5622,7 @@ fn ssh_env_lines(
         out.push("    refusing to start this ssh pane; no usable persistence path".into());
         out.push(format!(
             "    next step: {}",
-            if mosh_transport {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            }
+            ssh_persistence_remedy(mosh_transport)
         ));
     }
     for (bin, probe) in runtimes {
@@ -9763,7 +9762,13 @@ mod tests {
         assert!(text.contains("dtach       absent"), "{text}");
         assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(
-            text.contains("install dtach, or install the local mosh client and remote mosh-server"),
+            text.contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("or install the local mosh client and remote mosh-server"),
             "{text}"
         );
 
@@ -9780,6 +9785,12 @@ mod tests {
             plain_ssh_with_mosh_server
                 .join("\n")
                 .contains("refusing to start this ssh pane"),
+            "{plain_ssh_with_mosh_server:?}"
+        );
+        assert!(
+            plain_ssh_with_mosh_server.join("\n").contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
             "{plain_ssh_with_mosh_server:?}"
         );
 

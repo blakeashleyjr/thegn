@@ -25,7 +25,8 @@ verified, an SSH pane has no persistence path for its configured transport, or
 a remote launch requires an unavailable resident bridge. Unreachable SSH
 targets and daemon identities that cannot be checked are marked unverified.
 Mosh persistence requires a local `mosh` client and remote `mosh-server`; if
-either is missing, the SSH fallback needs remote `dtach`. An available update
+either is missing, the SSH fallback needs remote `dtach` on the non-interactive
+SSH PATH; the doctor hint includes that requirement. An available update
 and optional features that are off do not fail strict mode. With `--json`, the
 `strict` object lists each violation and its next step, plus daemon and bridge
 claim states.
