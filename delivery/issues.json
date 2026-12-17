@@ -1991,6 +1991,13 @@
       ]
     },
     {
+      "issue": "THE-3131",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-relay-capable-iroh-control"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [
