@@ -4941,6 +4941,78 @@ mod tests {
         assert!(discover(&db, "/scope/a", now).is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phone_code_over_unix_is_401_and_ordinary_code_still_redeems() {
+        use crate::control::tests::rig;
+        use crate::ipc::IpcListener;
+        use thegn_core::control::{ScopeSet, TokenKind};
+        use thegn_core::store::ControlStore;
+
+        let r = rig(false);
+        let phone_code = super::super::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let mut phone_row = phone_code.row.clone();
+        phone_row.device_kind = Some("phone".into());
+        phone_row.device_policy =
+            Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+        let ordinary_code = super::super::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        {
+            let db = r.db.lock().unwrap();
+            db.put_pairing(&phone_row).unwrap();
+            db.put_pairing(&ordinary_code.row).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = IpcListener::Unix(unix_listener);
+        let app = super::super::http::router(r.state.clone())
+            .into_make_service_with_connect_info::<crate::ipc::IpcConnectInfo>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ControlClient::new(ControlAddr::Unix(socket));
+
+        let error = client
+            .pair(&phone_code.token, "phone")
+            .await
+            .expect_err("Unix cannot redeem a phone code");
+        assert_eq!(
+            error
+                .downcast_ref::<ControlRequestError>()
+                .map(ControlRequestError::status),
+            Some(401)
+        );
+        assert_eq!(
+            r.db.lock()
+                .unwrap()
+                .pairing_by_id(&phone_code.row.pairing_id)
+                .unwrap()
+                .unwrap()
+                .redeemed_at,
+            None
+        );
+
+        let ordinary_reply = client
+            .pair(&ordinary_code.token, "desktop")
+            .await
+            .expect("Unix ordinary code redeems");
+        assert_eq!(ordinary_reply["approved"], true);
+        server.abort();
+    }
+
     #[test]
     #[cfg(unix)]
     fn discover_ignores_a_symlinked_registry_endpoint() {

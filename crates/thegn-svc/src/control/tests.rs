@@ -1044,13 +1044,13 @@ async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope(
     assert!(r.api.calls().is_empty());
 }
 
-struct Rig {
+pub(super) struct Rig {
     api: Arc<FakeApi>,
-    state: ControlState,
-    db: Arc<Mutex<Db>>,
+    pub(super) state: ControlState,
+    pub(super) db: Arc<Mutex<Db>>,
 }
 
-fn rig(local_admin: bool) -> Rig {
+pub(super) fn rig(local_admin: bool) -> Rig {
     let api = Arc::new(FakeApi::default());
     let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
     let state = ControlState {
@@ -4123,6 +4123,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         .pair(&code.token, "direct test peer")
         .await
         .unwrap();
+    assert_eq!(pairing["approved"], true);
     let pairing_id = pairing["pairing_id"].as_str().unwrap().to_owned();
     let token = pairing["token"].as_str().unwrap().to_owned();
     assert_eq!(pairing["scopes"].as_str(), Some("read"));
@@ -4340,6 +4341,110 @@ async fn relay_policy_custom_rejects_empty_url_list() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("at least one relay URL"), "{err}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
+    use super::client::{ControlAddr, ControlClient};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false); // server approval is disabled; phone codes still park.
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut device_row = code.row.clone();
+    device_row.device_kind = Some("phone".into());
+    device_row.device_policy =
+        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    r.db.lock().unwrap().put_pairing(&device_row).unwrap();
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock()
+        .unwrap()
+        .put_pairing(&ordinary_code.row)
+        .unwrap();
+
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_state = r.state.clone();
+    let tcp_server = tokio::spawn(async move {
+        let _ = axum::serve(tcp_listener, router(tcp_state)).await;
+    });
+    let http_client = crate::reqwest_client_builder().no_proxy().build().unwrap();
+    let tcp_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &code.token, "label": "phone" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tcp_response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&device_row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at,
+        None,
+        "TCP refusal must leave the device code redeemable"
+    );
+    let ordinary_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &ordinary_code.token, "label": "desktop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ordinary_response.status(), StatusCode::OK);
+    let ordinary_reply: serde_json::Value = ordinary_response.json().await.unwrap();
+    assert_eq!(ordinary_reply["approved"], true);
+    tcp_server.abort();
+
+    let mut events = r.api.subscribe();
+    let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        token: String::new(),
+    });
+    let reply = client.pair(&code.token, "phone").await.unwrap();
+    assert_eq!(reply["approved"], false);
+    let pairing_id = reply["pairing_id"].as_str().unwrap();
+    let requested = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        requested.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Requested,
+            ..
+        } if id == pairing_id
+    ));
+    let parked =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(pairing_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parked.approved_at, None);
+    assert_eq!(parked.device_kind.as_deref(), Some("phone"));
+    assert_eq!(parked.device_policy, device_row.device_policy);
+    assert!(parked.bound_peer.is_some());
+    server.abort();
 }
 
 /// The pairing lifecycle must be visible on the event feed: redeem announces
