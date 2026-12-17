@@ -1802,9 +1802,34 @@ pub(crate) fn upload_agent_accounts(
     let mut failures = Vec::new();
     for p in thegn_core::account::providers() {
         for acct in thegn_core::account::list(cfg, &db, p.id) {
-            // Only ship accounts that are actually logged in (auth marker present)
-            // and whose dir exists — an un-authed managed dir would just 401 too.
-            if !acct.authed || !acct.dir.is_dir() {
+            // Only ship logged-in accounts, after resolving the name through the
+            // same checked ownership boundary used by local launch.
+            if !acct.authed {
+                continue;
+            }
+            let Some(source_dir) = thegn_core::account::account_dir(cfg, &db, p.id, &acct.name)
+            else {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "source account resolution refused",
+                ));
+                continue;
+            };
+            if source_dir != acct.dir {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "resolved source does not match the listed account home",
+                ));
+                continue;
+            }
+            if !source_dir.is_dir() {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "resolved source directory is missing",
+                ));
                 continue;
             }
             let identity = thegn_core::account::home_component(&acct.name);
@@ -1824,7 +1849,7 @@ pub(crate) fn upload_agent_accounts(
             let is_claude = p.id == "claude";
             let mut files = Vec::new();
             let mut read_failure = None;
-            for (abs, rel, exec) in collect_agent_config_files(&acct.dir) {
+            for (abs, rel, exec) in collect_agent_config_files(&source_dir) {
                 match std::fs::read(&abs) {
                     Ok(data) => {
                         // Account settings have a bare rel; normalize before stripping
@@ -2059,6 +2084,12 @@ fn account_exports_for(
         else {
             continue;
         };
+        anyhow::ensure!(
+            thegn_core::account::account_dir(cfg, db, p.id, &name).is_some(),
+            "active coding-agent account {}/{} could not be resolved to an owned home",
+            p.id,
+            name
+        );
         out.push_str(&account_export(p.home_env, p.id, &name));
     }
     Ok(out)
@@ -2393,8 +2424,52 @@ mod tests {
         )
         .unwrap();
 
-        let out = account_exports_for(&thegn_core::config::Config::default(), &db, "/wt").unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "work".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-work".into()),
+        });
+        let out = account_exports_for(&cfg, &db, "/wt").unwrap();
         assert!(out.contains("$HOME/.thegn/accounts/claude/work"));
+    }
+
+    #[test]
+    fn account_exports_refuse_nfc_aliases_and_removed_bindings() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "caf\u{e9}".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-nfc".into()),
+        });
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "cafe\u{301}".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-nfd".into()),
+        });
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/wt",
+            None,
+            "claude",
+            "caf\u{e9}",
+        )
+        .unwrap();
+        assert!(account_exports_for(&cfg, &db, "/wt").is_err());
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/wt",
+            None,
+            "claude",
+            "removed",
+        )
+        .unwrap();
+        assert!(account_exports_for(&thegn_core::config::Config::default(), &db, "/wt").is_err());
     }
 
     #[test]

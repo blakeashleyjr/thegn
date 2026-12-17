@@ -25993,6 +25993,7 @@ async fn event_loop<T: Terminal>(
                                     run_pending_db::queue_account_add(
                                         focused,
                                         provider.to_string(),
+                                        current_config.clone(),
                                         &pending_db_tx,
                                         &waker,
                                     );
