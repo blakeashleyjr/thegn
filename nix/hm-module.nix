@@ -442,6 +442,7 @@ self: {
     palette.file_max_results = cfg.paletteFileMaxResults;
     palette.symbol_max_results = cfg.paletteSymbolMaxResults;
     palette.content_search_hidden = cfg.paletteContentSearchHidden;
+    palette.atuin_history = cfg.paletteAtuinHistory;
     session.scrollback_lines = cfg.sessionScrollbackLines;
     session.restore_grace_secs = cfg.sessionRestoreGraceSecs;
     session.focus_on_create = cfg.sessionFocusOnCreate;
@@ -1145,6 +1146,12 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Include dotfiles in content search while honoring ignore rules. Unset (null) = the binary's default.";
+    };
+
+    paletteAtuinHistory = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Enable the local Atuin history source in Search Everywhere. Unset (null) = the binary's default.";
     };
 
     sessionScrollbackLines = lib.mkOption {

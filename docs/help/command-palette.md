@@ -53,23 +53,24 @@ Type a prefix at the start of the query, or press `Tab` to cycle through modes.
 The no-prefix mode searches across sections. Pressing `Esc` with an empty mode
 prefix clears it and returns to All before the palette is dismissed.
 
-| Prefix   | Mode            | Finds                                                   |
-| -------- | --------------- | ------------------------------------------------------- |
-| _(none)_ | All             | Actions and available matching sections                 |
-| `:`      | Actions         | Actions only                                            |
-| `~`      | Worktrees       | Workspaces and worktrees, ranked by use                 |
-| `>`      | Files           | File paths                                              |
-| `/`      | Content         | File contents in the focused worktree                   |
-| `@`      | Git             | Branches, commits, stashes and tags                     |
-| `#`      | Symbols         | Symbols in the focused worktree                         |
-| `!`      | Tasks           | Runnable tasks                                          |
-| `$`      | Problems        | Diagnostics and problems                                |
-| `%`      | Tests           | Discovered tests                                        |
-| `^`      | Pull requests   | Pull requests and CI (empty source slot for now)        |
-| `&`      | Issues          | Issues                                                  |
-| `=`      | Settings        | Documented configuration keys and sections                |
-| `?`      | Help            | Help topics only                                        |
-| `\|`     | Terminal output | Terminal output source (no rows in the current palette) |
+| Prefix   | Mode            | Finds                                                           |
+| -------- | --------------- | --------------------------------------------------------------- |
+| _(none)_ | All             | Actions and available matching sections                         |
+| `:`      | Actions         | Actions only                                                    |
+| `~`      | Worktrees       | Workspaces and worktrees, ranked by use                         |
+| `>`      | Files           | File paths                                                      |
+| `/`      | Content         | File contents in the focused worktree                           |
+| `@`      | Git             | Branches, commits, stashes and tags                             |
+| `#`      | Symbols         | Symbols in the focused worktree                                 |
+| `!`      | Tasks           | Runnable tasks                                                  |
+| `$`      | Problems        | Diagnostics and problems                                        |
+| `%`      | Tests           | Discovered tests                                                |
+| `^`      | Pull requests   | Pull requests and CI (empty source slot for now)                |
+| `&`      | Issues          | Issues                                                          |
+| `=`      | Settings        | Documented configuration keys and sections                      |
+| `?`      | Help            | Help topics only                                                |
+| `\|`     | Terminal output | Terminal output source (no rows in the current palette)         |
+| `h:`     | History         | Local Atuin history (requires `[palette] atuin_history = true`) |
 
 ## Ranking
 
@@ -96,6 +97,16 @@ only when the server has `[mcp] terminal_search = true` and the client has
 `read` scope. Results are redacted and bounded by the daemon. This MCP search
 is separate from the palette and terminal search overlays; see
 [[agent-integrations]] and [[search]].
+
+## Atuin history (experimental)
+
+Set `[palette] atuin_history = true` to enable `h:`. Search runs the local
+`atuin search` CLI with a 50-result cap and a short timeout. Results are limited
+to the active worktree path; type `h:*query` to search all local history. Press
+Enter to insert the selected single-line command into a local shell prompt. It
+is never submitted. History is unavailable for remote worktrees and stream
+panes, and the feature is off by default. This is a small experiment alongside
+Atuin's own `Ctrl-R` interface.
 
 ## Notable actions
 

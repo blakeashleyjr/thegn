@@ -5479,6 +5479,8 @@ pub struct PaletteConfig {
     /// Include dotfiles in content search (`/` mode). Gitignored paths and
     /// `.git` are skipped either way.
     pub content_search_hidden: bool,
+    /// Enable the opt-in Atuin history source in Search Everywhere.
+    pub atuin_history: bool,
 }
 
 impl Default for PaletteConfig {
@@ -5488,6 +5490,7 @@ impl Default for PaletteConfig {
             file_max_results: 200,
             symbol_max_results: 100,
             content_search_hidden: false,
+            atuin_history: false,
         }
     }
 }
@@ -6215,6 +6218,7 @@ pub struct ConfigOverlay {
     pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
+    pub palette_atuin_history: Option<bool>,
     pub accent: Option<String>,
     pub focus_border: Option<String>,
     pub frame_border: Option<String>,
@@ -6317,6 +6321,7 @@ impl ConfigOverlay {
         );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
+        set!(base.palette.atuin_history, self.palette_atuin_history);
         set!(base.theme.accent, self.accent);
         set!(base.theme.focus_border, self.focus_border);
         set!(base.theme.color, self.theme_color);
@@ -6570,6 +6575,9 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
     }
     o.profile = env.get("THEGN_PROFILE");
+    if let Some(v) = env.get("THEGN_PALETTE_ATUIN_HISTORY") {
+        o.palette_atuin_history = parse_bool(&v, "THEGN_PALETTE_ATUIN_HISTORY");
+    }
     o.accent = env.get("THEGN_THEME_ACCENT");
     o.focus_border = env.get("THEGN_THEME_FOCUS_BORDER");
     o.frame_border = env.get("THEGN_THEME_BORDER");

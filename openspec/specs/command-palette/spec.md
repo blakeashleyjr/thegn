@@ -124,6 +124,25 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 - **AND** distinct paths with the same display label retain separate file
   frecency identities
 
+### Requirement: Opt-in local Atuin history source
+
+When `[palette] atuin_history = true`, Search Everywhere SHALL provide an `h:` source that searches history through the local public Atuin CLI with bounded arguments, a result limit, and a short timeout. Unless the query uses the all-history toggle, search SHALL be scoped to the active worktree path. Results SHALL contain only single-line commands without control characters; selecting one SHALL insert it into a local shell prompt without submitting it. The source SHALL be unavailable by default and disabled for remote worktrees or stream panes.
+
+- **WHEN** the setting is false, Atuin is unavailable, or the active worktree is remote
+- **THEN** the History mode shows one explanatory row and does not expose command history
+- **WHEN** a user selects a history result
+- **THEN** thegn pastes the command into the local pane and does not send Enter
+
+#### Scenario: Disabled History states
+
+- **WHEN** History is disabled, Atuin is unavailable, or the target pane is remote or sealed
+- **THEN** the History mode shows one explanatory row and exposes no commands
+
+#### Scenario: Safe History insertion
+
+- **WHEN** a user selects a History result for the same eligible local shell pane and worktree
+- **THEN** thegn inserts the command at an idle shell prompt without submitting it
+
 ### Requirement: Bounded file provider work
 
 File search SHALL run outside the event loop. If a focused-worktree file query

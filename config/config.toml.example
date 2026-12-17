@@ -2762,6 +2762,7 @@ max_results = 1000
 #   the new-worktree template picker (window commands → an even pane split);
 #   `[[worktree_templates]]` entries win name collisions. Read-only.
 [palette]
+# atuin_history = false       # enable the local Atuin history source (`h:`)
 # content_max_results = 500    # max grep matches before streaming stops
 # file_max_results    = 200    # max file-path fuzzy results
 # symbol_max_results  = 100    # max symbol grep results

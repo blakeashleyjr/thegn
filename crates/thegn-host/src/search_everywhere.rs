@@ -15,6 +15,7 @@
 //!   `^`     PRs / CI  — pull requests and CI only
 //!   `&`     Issues    — issues only
 //!   `|`     Terminal  — terminal output only
+//!   `h:`    History   — local Atuin history (opt-in)
 //!
 //! Tab cycles modes. A mode chip appears in the header.
 //!
@@ -28,6 +29,27 @@ use thegn_svc::lsp::CancelToken;
 
 /// Maximum visible rows for async-mode result lists (Files/Content/Git/Symbols).
 const MAX_ASYNC_ITEMS: usize = 8;
+
+fn history_has_status_row(has_hint: bool, commands_empty: bool, searching: bool) -> bool {
+    has_hint || (commands_empty && !searching)
+}
+
+fn history_command_rows(rows_avail: usize, has_status_row: bool) -> usize {
+    rows_avail.saturating_sub(usize::from(has_status_row))
+}
+
+fn async_range(offset: usize, rendered: usize, total: usize) -> String {
+    if rendered == 0 {
+        format!("0/{total}")
+    } else {
+        format!(
+            "{}-{}/{}",
+            offset + 1,
+            (offset + rendered).min(total),
+            total
+        )
+    }
+}
 const FILE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 use termwiz::surface::Surface;
@@ -68,6 +90,8 @@ pub enum PaletteMode {
     Issues,
     /// `|` — terminal output only.
     TerminalOutput,
+    /// `h:` — local Atuin history, inserted into the focused prompt.
+    History,
 }
 
 impl PaletteMode {
@@ -88,6 +112,7 @@ impl PaletteMode {
             Some('^') => (PaletteMode::PullRequests, raw[1..].trim_start()),
             Some('&') => (PaletteMode::Issues, raw[1..].trim_start()),
             Some('|') => (PaletteMode::TerminalOutput, raw[1..].trim_start()),
+            Some('h') if raw.starts_with("h:") => (PaletteMode::History, raw[2..].trim_start()),
             _ => (PaletteMode::All, raw),
         }
     }
@@ -109,6 +134,7 @@ impl PaletteMode {
             PaletteMode::PullRequests => "^",
             PaletteMode::Issues => "&",
             PaletteMode::TerminalOutput => "|",
+            PaletteMode::History => "h:",
         }
     }
 
@@ -151,6 +177,7 @@ impl PaletteMode {
                 " {} ",
                 crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeTerminalOutput)
             ),
+            PaletteMode::History => " history ".into(),
             PaletteMode::All => " all ".into(),
             PaletteMode::Worktrees => " worktrees ".into(),
             PaletteMode::Files => " files ".into(),
@@ -198,7 +225,8 @@ impl PaletteMode {
             PaletteMode::Settings => PaletteMode::PullRequests,
             PaletteMode::PullRequests => PaletteMode::Issues,
             PaletteMode::Issues => PaletteMode::TerminalOutput,
-            PaletteMode::TerminalOutput => PaletteMode::All,
+            PaletteMode::TerminalOutput => PaletteMode::History,
+            PaletteMode::History => PaletteMode::All,
         }
     }
 }
@@ -326,6 +354,12 @@ pub enum AsyncSearchResult {
         sg: u64,
         matches: Vec<SymbolMatch>,
     },
+    HistoryMatches {
+        sg: u64,
+        commands: Vec<String>,
+        hint: Option<String>,
+        known_busy: bool,
+    },
 }
 
 // ── AsyncResults — collected results per mode ─────────────────────────────────
@@ -345,6 +379,9 @@ pub struct AsyncResults {
     pub tests: Vec<TestMatch>,
     /// Synchronous: filled from the palette's own item list (`~` mode).
     pub worktrees: Vec<WorktreeNavMatch>,
+    pub history: Vec<String>,
+    pub history_hint: Option<String>,
+    pub history_known_busy: bool,
 }
 
 impl AsyncResults {
@@ -360,6 +397,9 @@ impl AsyncResults {
         self.problems.clear();
         self.tests.clear();
         self.worktrees.clear();
+        self.history.clear();
+        self.history_hint = None;
+        self.history_known_busy = false;
     }
 }
 
@@ -388,6 +428,8 @@ pub struct PaletteSession {
     pub(crate) file_search: CancelOnDrop,
     /// Cancels the in-flight content grep when a newer query supersedes it.
     pub(crate) content_search: CancelOnDrop,
+    pub(crate) history_search: CancelOnDrop,
+    pub(crate) history_target: Option<(u32, PathBuf)>,
     pub searching: bool,
     pub(crate) db_pending: bool,
     pub(crate) db_key: Option<String>,
@@ -462,6 +504,8 @@ impl PaletteSession {
             symbol_search: CancelOnDrop(CancelToken::new()),
             file_search: CancelOnDrop(CancelToken::new()),
             content_search: CancelOnDrop(CancelToken::new()),
+            history_search: CancelOnDrop(CancelToken::new()),
+            history_target: None,
             searching: false,
             db_pending: false,
             db_key: None,
@@ -519,13 +563,21 @@ impl PaletteSession {
 
     /// Remove the last character, re-detect mode.
     pub fn backspace(&mut self) -> (PaletteMode, String) {
-        self.raw_query.pop();
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+        } else {
+            self.raw_query.pop();
+        }
         self.apply_query()
     }
 
     pub fn escape_empty_prefix(&mut self) -> Option<(PaletteMode, String)> {
-        (self.mode != PaletteMode::All && self.raw_query == self.mode.prefix())
-            .then(|| self.backspace())
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+            Some(self.apply_query())
+        } else {
+            None
+        }
     }
 
     /// Cycle to the next mode, updating the raw_query prefix.
@@ -554,7 +606,9 @@ impl PaletteSession {
 
     fn apply_query(&mut self) -> (PaletteMode, String) {
         let (parsed_mode, parsed_inner) = PaletteMode::parse(&self.raw_query);
-        let (mode, inner) = if parsed_mode.source().is_some() && !self.palette.is_main() {
+        let (mode, inner) = if !self.palette.is_main()
+            && (parsed_mode.source().is_some() || parsed_mode == PaletteMode::History)
+        {
             (PaletteMode::All, self.raw_query.as_str())
         } else {
             (parsed_mode, parsed_inner)
@@ -570,6 +624,9 @@ impl PaletteSession {
         self.selected = 0;
         self.scroll_offset = 0;
         self.search_gen += 1;
+        self.async_results.history.clear();
+        self.async_results.history_hint = None;
+        self.async_results.history_known_busy = false;
         self.async_results.files.clear();
         self.async_results
             .partial_sources
@@ -577,6 +634,7 @@ impl PaletteSession {
         self.file_search.0.cancel();
         // Every keystroke supersedes the previous content grep.
         self.content_search.0.cancel();
+        self.history_search.0.cancel();
         self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
         // here; the local providers (tasks/tests/problems) resolve synchronously
@@ -614,7 +672,7 @@ impl PaletteSession {
             self.selected = self.palette.selected_idx();
         } else {
             self.selected = self.selected.saturating_sub(1);
-            self.clamp_scroll(MAX_ASYNC_ITEMS);
+            self.clamp_scroll(self.async_visible_rows());
         }
     }
 
@@ -627,7 +685,7 @@ impl PaletteSession {
             let total = self.visible_count();
             if total > 0 {
                 self.selected = (self.selected + 1).min(total - 1);
-                self.clamp_scroll(MAX_ASYNC_ITEMS);
+                self.clamp_scroll(self.async_visible_rows());
             }
         }
     }
@@ -640,6 +698,20 @@ impl PaletteSession {
         }
     }
 
+    fn async_visible_rows(&self) -> usize {
+        if self.mode == PaletteMode::History
+            && history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            )
+        {
+            MAX_ASYNC_ITEMS.saturating_sub(1)
+        } else {
+            MAX_ASYNC_ITEMS
+        }
+    }
+
     pub(crate) fn visible_count(&self) -> usize {
         match self.mode {
             PaletteMode::All
@@ -649,6 +721,11 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => self.palette.matches().len(),
+            PaletteMode::History => self
+                .async_results
+                .history
+                .len()
+                .max(usize::from(self.async_results.history_hint.is_some())),
             PaletteMode::Worktrees => self.async_results.worktrees.len(),
             PaletteMode::Files => self.async_results.files.len(),
             PaletteMode::Content => self.async_results.content.len(),
@@ -670,6 +747,11 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => self.palette.selected_item().map(|i| i.key.clone()),
+            PaletteMode::History => self
+                .async_results
+                .history
+                .get(self.selected)
+                .map(|_| format!("atuin-history:{}", self.selected)),
             PaletteMode::Worktrees => self
                 .async_results
                 .worktrees
@@ -832,6 +914,18 @@ impl PaletteSession {
                     self.searching = false;
                     dirty = true;
                 }
+                AsyncSearchResult::HistoryMatches {
+                    sg: g,
+                    commands,
+                    hint,
+                    known_busy,
+                } if g == sg => {
+                    self.async_results.history = commands;
+                    self.async_results.history_hint = hint;
+                    self.async_results.history_known_busy = known_busy;
+                    self.searching = false;
+                    dirty = true;
+                }
                 _ => {} // stale generation — discard
             }
         }
@@ -896,6 +990,11 @@ impl PaletteSession {
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
+            PaletteMode::History => shown.max(usize::from(history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            ))),
             PaletteMode::All if sectioned => shown + all_sections.len(),
             PaletteMode::Files
                 if self
@@ -1072,6 +1171,55 @@ impl PaletteSession {
                     );
                     row_y += 1;
                     rendered_hit_count += 1;
+                }
+            }
+            PaletteMode::History => {
+                let has_hint = history_has_status_row(
+                    self.async_results.history_hint.is_some(),
+                    self.async_results.history.is_empty(),
+                    self.searching,
+                );
+                let command_rows = history_command_rows(rows_avail, has_hint);
+                for (row, command) in self
+                    .async_results
+                    .history
+                    .iter()
+                    .enumerate()
+                    .skip(self.scroll_offset)
+                    .take(command_rows)
+                {
+                    let display = thegn_core::log_redact::redact_text_line(command);
+                    draw_single_line_item(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &display,
+                        row == self.selected,
+                    );
+                    row_y += 1;
+                    rendered_hit_count += 1;
+                }
+                if let Some(hint) = &self.async_results.history_hint {
+                    let hint = seg(Tok::Slot(S::Ghost2), hint.clone());
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), hint]),
+                        panel,
+                    );
+                } else if self.async_results.history.is_empty() && !self.searching {
+                    let msg = seg(Tok::Slot(S::Ghost2), "No history matches");
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), msg]),
+                        panel,
+                    );
                 }
             }
             PaletteMode::Worktrees => {
@@ -1347,15 +1495,14 @@ impl PaletteSession {
             let total = self.visible_count();
             let count_str = if sectioned {
                 let offset = all_offset;
-                let end = (offset + rendered_hit_count).min(total);
                 if rendered_hit_count == 0 {
                     if total == 0 {
                         "0 matches".to_string()
                     } else {
-                        format!("0/{total}")
+                        async_range(offset, 0, total)
                     }
                 } else {
-                    format!("{}-{}/{}", offset + 1, end, total)
+                    async_range(offset, rendered_hit_count, total)
                 }
             } else if total > MAX_ASYNC_ITEMS {
                 let offset = if self.mode == PaletteMode::All || self.mode.source().is_some() {
@@ -1363,8 +1510,7 @@ impl PaletteSession {
                 } else {
                     self.scroll_offset
                 };
-                let end = (offset + rendered_hit_count).min(total);
-                format!("{}-{}/{}", offset + 1, end, total)
+                async_range(offset, rendered_hit_count, total)
             } else if self.mode == PaletteMode::Content
                 && (!self.async_results.content_done || self.async_results.content_truncated)
             {
@@ -2119,6 +2265,10 @@ pub fn kick_palette_search(
     file_index: Option<&FileIndex>,
     worktree_root: PathBuf,
     cfg: &thegn_core::config::Config,
+    remote_or_stream: bool,
+    target_pane: u32,
+    foreground_pid: Option<u32>,
+    sealed: bool,
     lsp: std::sync::Arc<crate::lsp::LspInner>,
     panel: &crate::panel::PanelData,
     tests: &crate::panel::TestPanelState,
@@ -2145,6 +2295,9 @@ pub fn kick_palette_search(
     if mode != PaletteMode::Content {
         session.content_search.0.cancel();
     }
+    if mode != PaletteMode::History {
+        session.history_search.0.cancel();
+    }
 
     match mode {
         PaletteMode::All => {
@@ -2157,6 +2310,33 @@ pub fn kick_palette_search(
         | PaletteMode::Issues
         | PaletteMode::TerminalOutput => {
             // These modes filter the main palette's in-memory source snapshot.
+        }
+        PaletteMode::History => {
+            session.history_target = Some((target_pane, worktree_root.clone()));
+            let all_history = query.starts_with('*');
+            let query = query.strip_prefix('*').unwrap_or(&query).to_owned();
+            if let Some(hint) =
+                crate::atuin_history::state_hint(cfg.palette.atuin_history, false, true)
+            {
+                session.async_results.history_hint = Some(hint.to_owned());
+                session.searching = false;
+                return;
+            }
+            session.async_results.history_hint = None;
+            let cancel = session.history_search.replace();
+            crate::atuin_history::spawn_search(crate::atuin_history::SearchRequest {
+                query,
+                cwd: worktree_root,
+                all_history,
+                remote_or_stream,
+                sealed: sealed || cfg.sandbox.profile.hides_home(),
+                foreground_pid,
+                sg,
+                tx,
+                waker: waker.clone(),
+                cancel,
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(300),
+            });
         }
         // The frecency opener: filled synchronously from the palette's own
         // frecency-ordered item list — no I/O, no worker.
@@ -2356,6 +2536,32 @@ mod tests {
     }
 
     #[test]
+    fn history_prefix_reset_clears_both_characters() {
+        let mut session = PaletteSession::new(Vec::new());
+        session.push_char('h');
+        let (mode, query) = session.push_char(':');
+        assert_eq!(mode, PaletteMode::History);
+        assert!(query.is_empty());
+        let (mode, query) = session.backspace();
+        assert_eq!((mode, query.as_str()), (PaletteMode::All, ""));
+
+        session.push_char('h');
+        session.push_char(':');
+        let reset = session.escape_empty_prefix();
+        assert_eq!(reset, Some((PaletteMode::All, String::new())));
+    }
+
+    #[test]
+    fn history_hints_keep_a_row_and_scrolled_ranges_count_commands() {
+        assert!(history_has_status_row(true, true, false));
+        assert!(history_has_status_row(false, true, false));
+        assert!(!history_has_status_row(false, false, false));
+        assert_eq!(history_command_rows(8, true), 7);
+        assert_eq!(history_command_rows(8, false), 8);
+        assert_eq!(async_range(4, 8, 50), "5-12/50");
+    }
+
+    #[test]
     fn mode_parse_table_covers_all_prefixes_and_literal_leading_text() {
         let cases = [
             ("~value", PaletteMode::Worktrees, "value"),
@@ -2372,6 +2578,7 @@ mod tests {
             ("^value", PaletteMode::PullRequests, "value"),
             ("&value", PaletteMode::Issues, "value"),
             ("|value", PaletteMode::TerminalOutput, "value"),
+            ("h:value", PaletteMode::History, "value"),
         ];
         for (raw, expected_mode, expected_query) in cases {
             assert_eq!(
@@ -2416,6 +2623,7 @@ mod tests {
             PaletteMode::PullRequests,
             PaletteMode::Issues,
             PaletteMode::TerminalOutput,
+            PaletteMode::History,
         ];
         for mode in modes {
             let expected_prefix = match mode {
@@ -2434,6 +2642,7 @@ mod tests {
                 PaletteMode::PullRequests => "^",
                 PaletteMode::Issues => "&",
                 PaletteMode::TerminalOutput => "|",
+                PaletteMode::History => "h:",
             };
             let prefix = mode.prefix();
             assert_eq!(prefix, expected_prefix, "update this ratchet for {mode:?}");
@@ -2464,17 +2673,18 @@ mod tests {
         assert_eq!(PaletteMode::Tasks.cycle(), PaletteMode::Tests);
         assert_eq!(PaletteMode::Tests.cycle(), PaletteMode::Problems);
         assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::Help);
-        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::All);
+        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::History);
+        assert_eq!(PaletteMode::History.cycle(), PaletteMode::All);
         // The full cycle visits every mode exactly once and returns home.
         let mut seen = vec![PaletteMode::All];
         let mut m = PaletteMode::All;
-        for _ in 0..15 {
+        for _ in 0..16 {
             m = m.cycle();
             seen.push(m);
         }
         assert_eq!(seen.first(), seen.last());
-        assert_eq!(seen.len(), 16, "15 modes + wrap");
-        for (index, mode) in seen[..15].iter().enumerate() {
+        assert_eq!(seen.len(), 17, "16 modes + wrap");
+        for (index, mode) in seen[..16].iter().enumerate() {
             assert!(!seen[..index].contains(mode), "duplicate mode {mode:?}");
         }
     }

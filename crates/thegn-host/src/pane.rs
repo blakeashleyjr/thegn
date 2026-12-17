@@ -921,29 +921,16 @@ impl PtyPane {
     /// typing `claude` at a shell prompt, where the spawn argv says `zsh` — be
     /// recognized at all.
     pub fn foreground_program(&self) -> Option<String> {
-        /// Deep enough for `shell → wrapper → shell → agent` with room to spare;
-        /// shallow enough that a runaway tree can't cost a visible pause, and a
-        /// bound rather than a `while` so a pathological tree can't spin.
-        const MAX_DEPTH: usize = 8;
-
-        let mut pid = self.live_pid()?;
-        for _ in 0..MAX_DEPTH {
-            let child = proc::foreground_child(pid)?;
-            let name = program_stem(&proc::cmdline(child)?)?;
-            // Keep descending past a nested shell or a runtime shim: neither is
-            // the program the user is actually running.
-            if is_interactive_shell(&name) || is_runtime_wrapper(&name) {
-                pid = child;
-                continue;
-            }
-            return Some(name);
-        }
-        None
+        foreground_program_for_pid(self.live_pid()?)
     }
 
     /// The launched program's short name (keys per-program keybind overlays).
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    pub(crate) fn is_stream(&self) -> bool {
+        matches!(&self.io, PaneIo::Stream { .. })
     }
 
     /// Mark the output that is about to arrive as *solicited* — a repaint the
@@ -1625,6 +1612,25 @@ impl PtyPane {
     pub fn scroll_down(&mut self, n: usize) {
         self.emulator.scroll_down(n);
     }
+}
+
+/// Inspect a pane foreground process away from the event loop when possible.
+pub(crate) fn foreground_program_for_pid(mut pid: u32) -> Option<String> {
+    /// Deep enough for `shell → wrapper → shell → agent` with room to spare;
+    /// shallow enough that a runaway tree can't cost a visible pause, and a
+    /// bound rather than a `while` so a pathological tree can't spin.
+    const MAX_DEPTH: usize = 8;
+
+    for _ in 0..MAX_DEPTH {
+        let child = proc::foreground_child(pid)?;
+        let name = program_stem(&proc::cmdline(child)?)?;
+        if is_interactive_shell(&name) || is_runtime_wrapper(&name) {
+            pid = child;
+            continue;
+        }
+        return Some(name);
+    }
+    None
 }
 
 /// The `Stream` pane's relay task (runs on the host runtime): open or reattach the

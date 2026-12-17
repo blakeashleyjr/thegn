@@ -2133,6 +2133,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
+        ("THEGN_PALETTE_ATUIN_HISTORY", "yes"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
         ("THEGN_PR_TTL", "11"),
         ("THEGN_WATCH_PR_INTERVAL", "13"),
@@ -2229,6 +2230,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
+    assert!(c.palette.atuin_history);
     assert_eq!(c.theme.accent, "#abcdef");
     assert_eq!(c.pr.ttl_secs, 11);
     assert_eq!(c.watch.pr_interval_secs, 13);

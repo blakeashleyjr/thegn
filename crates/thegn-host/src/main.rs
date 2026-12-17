@@ -20,6 +20,7 @@ mod agent_teardown;
 mod alerts;
 mod apps;
 mod attention_status;
+mod atuin_history;
 mod automation_arming;
 mod automation_budget;
 mod automation_events;
