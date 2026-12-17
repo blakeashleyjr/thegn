@@ -405,10 +405,10 @@
       '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
-      # The tiered local gate. Generates the gitignored `.pre-commit-config.yaml`
-      # store symlink and installs the prek stubs into the effective hooks dir;
-      # `preCommit.shellHook` (wired into devShells.default below) does both on
-      # shell entry. Ported from devenv.nix — same upstream module, one nixpkgs.
+      # The tiered local gate. Generates the pre-commit config in the Nix store
+      # and provides the prek stubs. Hook installation is explicit:
+      # `install.enable = false` prevents shell entry from mutating `.git/hooks`.
+      # Ported from devenv.nix — same upstream module, one nixpkgs.
       #
       # NOT exposed in `checks`: git-hooks.nix's `run` derivation copies the whole
       # source tree, which is exactly the rebuild-on-any-file-change cost
@@ -417,9 +417,13 @@
       # `just ci` gates via `nix-build` (= `nix build .#thegn-nobridge`).
       preCommit = git-hooks.lib.${system}.run {
         src = ./.;
+        # Keep the generated config and hook tools, but never let shell entry
+        # rewrite the repository's shared .git/hooks directory. Install the
+        # generated hooks explicitly with `prek install` after reviewing them.
+        install.enable = false;
         # prek, not the Python `pre-commit` (which is the module's default and
         # what upstream now recommends migrating off). devenv selected prek, the
-        # installed stubs in .git/hooks are prek's, and PREK_ALLOW_NO_CONFIG in
+        # generated hook config uses prek, and PREK_ALLOW_NO_CONFIG in
         # `hookExtras` / crates/thegn-core/src/sandbox.rs only means anything to
         # prek — so this keeps the hooks byte-comparable across the migration.
         package = pkgs.prek;
@@ -588,6 +592,7 @@
       # CARGO_BUILD_JOBS headroom, pinned yazi, OpenSpec seeding). Used by BOTH the
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
+        export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
         # NOTE: this puts the DEBUG build on PATH, while `just live` runs a
         # release build of the dev instance. The two age independently and both print the same
         # `thegn --version` (the crate version rarely moves), so "I rebuilt it"
@@ -961,7 +966,8 @@
       devShells.mobile = pkgs.mkShell (
         {
           name = "thegn-mobile";
-          packages = [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+          packages =
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
             ++ pkgs.lib.optionals androidSupported [androidSdk];
         }
         // pkgs.lib.optionalAttrs androidSupported {
@@ -1044,14 +1050,13 @@
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap]
           # Exact idle child-process counting for the Linux soak harness.
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.strace]
-          # prek + the hook binaries (see `preCommit` above). ONLY the default
-          # shell installs git hooks — sandbox/sprite panes run inside a
-          # read-only /nix with PREK_ALLOW_NO_CONFIG already injected, and must
-          # never reach out to install hooks in the host's shared hooks dir.
+          # prek + the hook binaries (see `preCommit` above). The shell provides
+          # hook setup tools; sandbox/sprite panes run inside a read-only /nix
+          # with PREK_ALLOW_NO_CONFIG already injected.
           ++ preCommit.enabledPackages;
         # hookExtras runs AFTER preCommit.shellHook so its read-only legacy
-        # diagnostic sees the final generated-hook configuration. It does not
-        # install a checkout hook or inspect custom/shared hooksPath targets.
+        # diagnostic sees the final generated-hook configuration. The upstream
+        # installer is disabled above; shell entry never writes `.git/hooks`.
         shellHook = devShellHook + mingwCrossEnv + preCommit.shellHook + hookExtras;
       };
 
