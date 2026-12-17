@@ -284,8 +284,24 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    `git ls-remote`. The per-target job summary reports the committed old and
    new OIDs, an unchanged tip, or a failure and the observed remote state, so a
    Homebrew success and AUR failure are visible separately.
-   Re-dispatching the same tag makes no commit when the repositories already
-   contain identical output.
+   Re-dispatching the same tag resumes an approved candidate only while the
+   target still has its stored old tip. A tip already at the candidate is
+   verified; any other tip is reported as divergent and left untouched.
+   Reconciliation can be invoked independently after a lost push response or
+   receipt:
+
+   ```sh
+   ledger_remote="https://x-access-token:${RELEASE_LEDGER_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+   python3 packaging/release.py publication-reconcile \
+     --remote "$ledger_remote" --tag "v<version>" \
+     --homebrew-remote "git@github.com:<owner>/homebrew-thegn.git" \
+     --aur-remote "ssh://aur@aur.archlinux.org/thegn-bin.git"
+   ```
+
+   Run it with read access to both registries and write access to the
+   publication ledger. It verifies exact registry tips and metadata before
+   recording receipts; a pending target remains eligible for a later
+   `publish-external` dispatch.
 
    Publication remains visibly pending until this one-time checklist is done:
    - Configure the `release-publication-ledger/*` ruleset for creation,

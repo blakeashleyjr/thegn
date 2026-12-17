@@ -27,6 +27,61 @@ def read_workflow(name: str) -> dict:
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_publication_broker_and_target_credentials_are_isolated(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        broker = jobs["upload"]
+        self.assertEqual(
+            {"contents": "write", "id-token": "write", "attestations": "write"},
+            broker["permissions"],
+        )
+        broker_text = "\n".join(
+            json.dumps(step, sort_keys=True) for step in broker["steps"]
+        )
+        for credential in (
+            "HOMEBREW_TAP_DEPLOY_KEY",
+            "AUR_DEPLOY_KEY",
+            "RELEASE_LEDGER_TOKEN",
+        ):
+            self.assertNotIn(credential, broker_text)
+
+        publishers = {
+            "publish-homebrew": "HOMEBREW_TAP_DEPLOY_KEY",
+            "publish-aur": "AUR_DEPLOY_KEY",
+        }
+        for job_name, target_credential in publishers.items():
+            job = jobs[job_name]
+            with self.subTest(job=job_name):
+                self.assertEqual("read", job["permissions"]["contents"])
+                self.assertNotIn("id-token", job["permissions"])
+                self.assertNotIn("attestations", job["permissions"])
+                steps_text = "\n".join(
+                    json.dumps(step, sort_keys=True) for step in job["steps"]
+                )
+                other_credential = (
+                    "AUR_DEPLOY_KEY"
+                    if target_credential == "HOMEBREW_TAP_DEPLOY_KEY"
+                    else "HOMEBREW_TAP_DEPLOY_KEY"
+                )
+                self.assertIn(target_credential, steps_text)
+                self.assertNotIn(other_credential, steps_text)
+
+    def test_external_publication_completion_requires_both_targets(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        saga = jobs["publication-saga"]
+        self.assertCountEqual(["publish-homebrew", "publish-aur"], saga["needs"])
+        writer = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Write read-only cross-target saga ledger"
+        )
+        self.assertIn("needs.publish-homebrew.result", str(writer["env"]))
+        self.assertIn("needs.publish-aur.result", str(writer["env"]))
+        fail_closed = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Fail on incomplete or ambiguous publication state"
+        )
+        self.assertIn('[ "$state" = complete ]', fail_closed["run"])
+        self.assertIn("inspect the saga ledger and reconcile both targets", fail_closed["run"])
+
     def test_release_reads_retry_transient_github_failures_only(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1687,6 +1742,11 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("--target-repository", script)
                 self.assertIn("--target-ref", script)
                 self.assertIn("--candidate-bundle", script)
+                self.assertIn("prior_old=", script)
+                self.assertIn("candidate_bundle", script)
+                self.assertIn("resuming=true", script)
+                self.assertIn("--force-with-lease=refs/heads/$branch:$approved_old", script)
+                self.assertIn("diverged from the approved old tip and candidate", script)
                 self.assertLess(
                     script.index("cat-file blob HEAD:"),
                     script.index("publication-ledger-intent"),
@@ -1700,6 +1760,13 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn(
                     "before the target was cloned; remote state unknown", summary_script
                 )
+
+    def test_reconciliation_has_an_explicit_documented_cli_invocation(self) -> None:
+        documentation = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
+        self.assertIn("publication-reconcile", documentation)
+        self.assertIn("--homebrew-remote", documentation)
+        self.assertIn("--aur-remote", documentation)
+        self.assertIn("--remote \"$ledger_remote\"", documentation)
 
     def test_external_publication_receipts_are_pinned_credential_free_artifacts(self) -> None:
         jobs = read_workflow("release.yml")["jobs"]
@@ -1911,6 +1978,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             *,
             content: str,
             wrapper_path: Path | None = None,
+            ledger_path: Path | None = None,
+            push_failure: str | None = None,
         ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], dict[str, object]]:
             root = parent / f"run-{len(list(parent.glob('run-*')))}"
             publish_root = root / "root"
@@ -1929,8 +1998,9 @@ class WorkflowPolicyTests(unittest.TestCase):
             (runner_temp / "release-workflow-run.json").write_text(
                 '{"run_attempt":1}', encoding="utf-8"
             )
-            ledger = root / "ledger.git"
-            subprocess.run([real_git, "init", "--bare", str(ledger)], check=True, capture_output=True)
+            ledger = ledger_path or root / "ledger.git"
+            if not ledger.exists():
+                subprocess.run([real_git, "init", "--bare", str(ledger)], check=True, capture_output=True)
             companion = "aur" if "homebrew" in url else "homebrew"
             companion_bundle = root / "companion.bundle"
             companion_bundle.write_bytes(b"companion candidate")
@@ -1999,6 +2069,28 @@ class WorkflowPolicyTests(unittest.TestCase):
             }
             environment = os.environ.copy()
             environment.update(git_config)
+            if push_failure is not None:
+                failure_wrapper = root / "bin" / "git"
+                failure_wrapper.parent.mkdir(parents=True)
+                failure_wrapper.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, subprocess, sys\n"
+                    "real = os.environ['REAL_GIT']\n"
+                    "args = sys.argv[1:]\n"
+                    "target_ref = 'refs/heads/' + os.environ['TARGET_BRANCH']\n"
+                    "if 'push' in args and any(arg.endswith(target_ref) for arg in args):\n"
+                    "    if os.environ['PUSH_FAILURE'] == 'before':\n"
+                    "        sys.exit(1)\n"
+                    "    result = subprocess.run([real, *args])\n"
+                    "    if os.environ['PUSH_FAILURE'] == 'after' and result.returncode == 0:\n"
+                    "        sys.exit(1)\n"
+                    "    sys.exit(result.returncode)\n"
+                    "os.execv(real, [real, *args])\n",
+                    encoding="utf-8",
+                )
+                failure_wrapper.chmod(0o755)
+                wrapper_path = failure_wrapper
+                environment["PUSH_FAILURE"] = push_failure
             if wrapper_path is not None:
                 environment["PATH"] = f"{wrapper_path.parent}:{environment['PATH']}"
                 environment["REAL_GIT"] = real_git or "git"
@@ -2099,9 +2191,65 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertNotEqual(0, concurrent.returncode)
                     self.assertEqual(changed_values.get("new"), concurrent_values.get("old"))
                     self.assertEqual(concurrent_values.get("observed"), remote_tip)
-                    self.assertEqual("conflict", concurrent_ledger["targets"][own_target]["outcome"])
+                    self.assertEqual(
+                        "conflict", concurrent_ledger["targets"][own_target]["outcome"]
+                    )
                     self.assertNotEqual(concurrent_values.get("old"), remote_tip)
                     self.assertNotEqual(concurrent_values.get("new"), remote_tip)
+
+                    for failure_mode in ("before", "after"):
+                        with self.subTest(job=job_name, push_failure=failure_mode):
+                            failure_root = parent / f"push-{failure_mode}"
+                            failure_root.mkdir()
+                            failure_bare, failure_old = make_remote(failure_root, branch)
+                            durable_ledger = failure_root / "ledger.git"
+                            failed, failed_values, failed_ledger = run_publisher(
+                                failure_root,
+                                step["run"],
+                                url,
+                                failure_bare,
+                                content="resumable candidate\n",
+                                ledger_path=durable_ledger,
+                                push_failure=failure_mode,
+                            )
+                            self.assertNotEqual(0, failed.returncode)
+                            approved_candidate = failed_values.get("new")
+                            self.assertTrue(approved_candidate)
+                            failure_target = failed_ledger["targets"][own_target]
+                            self.assertEqual(failure_old, failure_target["old_oid"])
+                            self.assertEqual(approved_candidate, failure_target["candidate_oid"])
+                            expected_after_failure = (
+                                failure_old if failure_mode == "before" else approved_candidate
+                            )
+                            self.assertEqual(
+                                expected_after_failure,
+                                git(
+                                    "--git-dir", str(failure_bare), "rev-parse",
+                                    f"refs/heads/{branch}",
+                                ),
+                            )
+
+                            resumed, resumed_values, resumed_ledger = run_publisher(
+                                failure_root,
+                                step["run"],
+                                url,
+                                failure_bare,
+                                content="resumable candidate\n",
+                                ledger_path=durable_ledger,
+                            )
+                            self.assertEqual(0, resumed.returncode, resumed.stderr)
+                            self.assertEqual(approved_candidate, resumed_values.get("new"))
+                            self.assertEqual(
+                                approved_candidate,
+                                git(
+                                    "--git-dir", str(failure_bare), "rev-parse",
+                                    f"refs/heads/{branch}",
+                                ),
+                            )
+                            self.assertEqual(
+                                "committed",
+                                resumed_ledger["targets"][own_target]["outcome"],
+                            )
 
     def test_sandbox_publication_is_serialized(self) -> None:
         workflow = read_workflow("sandbox-image.yml")

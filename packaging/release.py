@@ -3303,7 +3303,16 @@ def publication_reconcile(
                 }
         except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
             states[target] = {"state": "unreadable", "reason": str(error)}
-    return {"tag": tag, "generation": generation, "targets": states}
+    complete = all(
+        states[target].get("state") == "verified"
+        for target in PUBLICATION_LEDGER_TARGETS
+    )
+    return {
+        "tag": tag,
+        "generation": generation,
+        "state": "complete" if complete else "partial",
+        "targets": states,
+    }
 
 
 def check_release_asset_sizes(document: Any, patterns: Sequence[str]) -> list[str]:
@@ -3444,7 +3453,7 @@ def plan_release_asset_uploads(document: Any, assets: Sequence[Path]) -> list[Pa
     return upload
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> int | None:
     if args.command == "require-draft":
         require_draft(args.is_draft)
         return
@@ -3710,7 +3719,7 @@ def _run(args: argparse.Namespace) -> None:
             aur_remote=args.aur_remote,
         )
         print(json.dumps(result, sort_keys=True))
-        return
+        return 0 if result["state"] == "complete" else 1
     if args.command == "publication-ledger-ready":
         ledger = read_publication_ledger(args.remote, tag=args.tag)
         ready = ledger["generation"] == args.manifest_sha256 and all(
@@ -4082,10 +4091,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        _run(args)
+        status = _run(args)
     except ReleaseError as error:
         parser.error(str(error))
-    return 0
+    return 0 if status is None else status
 
 
 if __name__ == "__main__":
