@@ -1357,7 +1357,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
                 if spec.placement.is_local() {
                     for (host, _) in provider_home_mounts_from_env(provider_env) {
-                        let _ = std::fs::create_dir_all(&host); // best-effort: mount reports the real failure
+                        let _ = std::fs::create_dir_all(host); // best-effort: mount reports the real failure
                     }
                 }
                 upload_provider_sync_once(
@@ -8982,9 +8982,15 @@ fn apply_agent_provider_home_env(spec: &mut sandbox::SandboxSpec, env: &[(String
 }
 
 fn apply_agent_provider_home_exports(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
-    let env = provider_home_env_for_placement(spec.placement.is_local(), env);
-    for (key, value) in env {
-        spec.env_overrides.insert(key, value);
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    if spec.placement.is_local() {
+        for (key, value) in env.iter().filter(|(key, _)| homes.contains(&key.as_str())) {
+            spec.env_overrides.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -8992,16 +8998,13 @@ fn provider_home_env_for_placement(
     local: bool,
     env: &[(String, String)],
 ) -> Vec<(String, String)> {
-    if !local {
-        return Vec::new();
-    }
     let homes: Vec<&str> = thegn_core::account::providers()
         .iter()
         .map(|provider| provider.home_env)
         .filter(|key| !key.is_empty())
         .collect();
     env.iter()
-        .filter(|(key, _)| homes.contains(&key.as_str()))
+        .filter(|(key, _)| local || !homes.contains(&key.as_str()))
         .cloned()
         .collect()
 }

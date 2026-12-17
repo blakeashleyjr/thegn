@@ -153,7 +153,9 @@ an `env` option may alter the executable or clear the injected credential home.
 An agent entry's provider-home env override (such as `CODEX_HOME`) SHALL be
 applied only to local panes, where the host path can be mounted read-write.
 Remote panes SHALL omit that host-expanded override and use the agent's
-sandbox default or a separately staged remote account home.
+sandbox default or a separately staged remote account home. Other agent-entry
+environment variables SHALL remain in the pane environment on both local and
+remote placements.
 
 #### Scenario: A remote Codex pane uses a sandbox-local home
 
@@ -161,6 +163,7 @@ sandbox default or a separately staged remote account home.
   a host path
 - **THEN** the remote pane does not receive that host path as `CODEX_HOME`
 - **AND** the pane can use Codex's sandbox default or a staged account home
+- **AND** ordinary agent-entry variables such as `RUST_LOG` remain available
 
 #### Scenario: A local pane keeps its configured provider home
 

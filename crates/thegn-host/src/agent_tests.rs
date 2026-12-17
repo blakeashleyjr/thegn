@@ -3743,26 +3743,81 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
 
 #[test]
 fn remote_agent_pane_does_not_receive_a_host_provider_home() {
-    let env = vec![
-        (
-            "CODEX_HOME".to_string(),
-            "/home/u/.thegn/codex-pipeline".to_string(),
-        ),
-        ("RUST_LOG".to_string(), "debug".to_string()),
-    ];
+    let host_home = "/home/u/.thegn/codex-pipeline";
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.agents[0]
+        .env
+        .insert("CODEX_HOME".into(), host_home.into());
+    cfg.agents[0].env.insert("RUST_LOG".into(), "debug".into());
+    let effective =
+        thegn_core::agent_task::effective_agent_with(&cfg, "codex", None, &[], false)
+            .expect("configured agent resolves");
+    let agent_env = expand_agent_provider_home_env(effective.expanded_env());
+    let mut remote_sandbox = provider_spec_with_transport();
+    remote_sandbox
+        .env_overrides
+        .insert("CODEX_HOME".into(), host_home.into());
+    reserve_sandbox_overrides(&mut remote_sandbox.env_overrides, Some(&effective.env));
+    apply_agent_provider_home_exports(&mut remote_sandbox, &agent_env);
 
-    assert!(
-        provider_home_env_for_placement(false, &env).is_empty(),
-        "remote panes use the sandbox default or their separately staged login home"
-    );
+    assert!(!remote_sandbox.env_overrides.contains_key("CODEX_HOME"));
+    assert!(remote_sandbox
+        .mounts
+        .iter()
+        .all(|mount| mount.dest != host_home));
+    let remote = outcome_for(Some(remote_sandbox), true, None);
+    let remote_spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &GitLoc::from_db("/wt/x", None),
+        &remote,
+        LaunchExtras::default(),
+    )
+    .expect("remote pane composes");
+    let remote_argv = remote_spec.argv.join(" ");
+    assert!(!remote_argv.contains(host_home), "remote argv: {remote_argv}");
+    assert!(!remote_spec.env.iter().any(|(key, _)| key == "CODEX_HOME"));
+    assert!(remote_spec.env.contains(&("RUST_LOG".into(), "debug".into())));
+
+    let mut local_sandbox = provider_spec_without_transport();
+    local_sandbox.placement = thegn_core::placement::Placement::Local;
+    local_sandbox
+        .env_overrides
+        .insert("CODEX_HOME".into(), host_home.into());
+    reserve_sandbox_overrides(&mut local_sandbox.env_overrides, Some(&effective.env));
+    apply_agent_provider_home_exports(&mut local_sandbox, &agent_env);
     assert_eq!(
-        provider_home_env_for_placement(true, &env),
-        vec![(
-            "CODEX_HOME".to_string(),
-            "/home/u/.thegn/codex-pipeline".to_string(),
-        )],
-        "local panes keep the configured provider home"
+        local_sandbox.env_overrides.get("CODEX_HOME").map(String::as_str),
+        Some(host_home)
     );
+    let local_mounts = provider_home_mounts_from_env(&agent_env);
+    for (host, dest) in local_mounts {
+        local_sandbox.mounts.push(thegn_core::sandbox::Mount {
+            host,
+            dest,
+            ro: false,
+            cache: false,
+        });
+    }
+    let local = outcome_for(Some(local_sandbox), false, None);
+    let local_spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &GitLoc::from_db("/wt/x", None),
+        &local,
+        LaunchExtras::default(),
+    )
+    .expect("local pane composes");
+    assert!(local_spec.env.contains(&("CODEX_HOME".into(), host_home.into())));
+    assert!(local_spec.env.contains(&("RUST_LOG".into(), "debug".into())));
+    assert!(local
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.mounts.iter().any(|mount| mount.dest == host_home)));
 }
 
 #[test]
