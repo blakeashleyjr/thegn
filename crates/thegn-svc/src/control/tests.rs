@@ -1919,13 +1919,23 @@ async fn device_token_allowed_verbs_pass() {
     );
 
     // Policy permission does not grant the read scope required by `me`.
-    let under_scoped = device_token_with_scopes(&r, "phone-readless", "git", Some(&policy));
+    let under_scoped =
+        device_token_with_scopes(&r, "phone-readless", "merge_add", Some(&policy));
     assert_eq!(
-        call(&r, "GET", "/v1/me", Some(&under_scoped)).await,
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&under_scoped),
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
         StatusCode::FORBIDDEN
     );
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(
-        captured.records()[0].get("outcome").map(String::as_str),
+        records[0].get("outcome").map(String::as_str),
         Some("no_scope")
     );
 
@@ -2003,29 +2013,33 @@ async fn device_token_kill_session_is_403() {
 
 #[tokio::test]
 async fn device_token_with_admin_scope_still_cannot_issue_pairings() {
+    use thegn_core::store::ControlStore;
+
     let r = rig(false);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .to_json()
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
+    let pairings_before = r.db.lock().unwrap().pairings().unwrap();
 
     assert_eq!(
         call(&r, "POST", "/v1/pairings", Some(&token)).await,
         StatusCode::FORBIDDEN
     );
     assert!(r.api.calls().is_empty());
+    assert_eq!(r.db.lock().unwrap().pairings().unwrap(), pairings_before);
 }
 
 #[tokio::test]
 async fn device_token_input_over_cap_is_403() {
     let r = rig(false);
-    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json()
-        .unwrap();
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    policy.max_input_bytes = 512;
+    let policy = policy.to_json().unwrap();
     let token = device_token(&r, "phone", Some(&policy));
 
     // Enter is appended as one carriage-return byte and counts toward the cap.
-    let at_cap = serde_json::json!({"text": "x".repeat(4095), "enter": true}).to_string();
+    let at_cap = serde_json::json!({"text": "x".repeat(511), "enter": true}).to_string();
     assert_eq!(
         call_response(
             &r,
@@ -2039,7 +2053,7 @@ async fn device_token_input_over_cap_is_403() {
         StatusCode::OK
     );
 
-    let over_cap = serde_json::json!({"text": "x".repeat(4096), "enter": true}).to_string();
+    let over_cap = serde_json::json!({"text": "x".repeat(512), "enter": true}).to_string();
     let response = call_response(
         &r,
         "POST",
@@ -2057,13 +2071,15 @@ async fn device_token_input_over_cap_is_403() {
     .unwrap();
     assert_eq!(
         error.error,
-        "device-policy: sessions.input: input is 4097 bytes; this device's limit is 4096"
+        "device-policy: sessions.input: input is 513 bytes; this device's limit is 512"
     );
     assert_eq!(r.api.calls(), ["send_input"]);
 }
 
 #[tokio::test]
 async fn device_refusal_is_audited_with_device_policy_outcome() {
+    use thegn_core::store::ControlStore;
+
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
@@ -2072,6 +2088,7 @@ async fn device_refusal_is_audited_with_device_policy_outcome() {
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
     let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    let pairings_before = r.db.lock().unwrap().pairings().unwrap();
 
     assert_eq!(
         call(&r, "POST", "/v1/pairings", Some(&token)).await,
@@ -2093,6 +2110,7 @@ async fn device_refusal_is_audited_with_device_policy_outcome() {
         Some("device_policy")
     );
     assert!(r.api.calls().is_empty());
+    assert_eq!(r.db.lock().unwrap().pairings().unwrap(), pairings_before);
 }
 
 #[tokio::test]
