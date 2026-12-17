@@ -3,8 +3,8 @@
 //! Every byte a pane emits already funnels through the single `PtyPane::feed`
 //! (`pane.rs`) call — the natural recording tap. A [`Recording`] is a third sink
 //! there, alongside the emulator and the ANSI-stripped history ring: it appends
-//! each output chunk as a timestamped [`Event`] into a bounded ring, plus a
-//! periodic [`Keyframe`] marker into the byte log so the scrubber has a timeline.
+//! each output chunk as a timestamped `Event` into a bounded ring, plus a
+//! periodic `Keyframe` marker into the byte log so the scrubber has a timeline.
 //!
 //! Seeking to a time T reconstructs the pane's grid by spinning up a **fresh**
 //! [`AlacrittyEmulator`] and re-feeding the retained byte slice up to T — the
@@ -18,13 +18,16 @@
 //!
 //! When `[replay] enabled = false` no [`Recording`] is allocated and `feed` does
 //! a single null check — recording is free when off. This is distinct from the
-//! whole-session asciinema [`crate::recorder::Recorder`] (`Ctrl+Alt+r`), which
+//! whole-session asciinema `Recorder` (`Ctrl+Alt+r`), which
 //! writes a `.cast` file for external playback.
 
 use std::collections::VecDeque;
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use thegn_core::config::ReplayConfig;
 
 use crate::emulator::{AlacrittyEmulator, PaneEmulator};
@@ -44,7 +47,18 @@ const SEARCH_MAX_GRID_CELLS: usize = 2_000_000;
 /// Deterministic worker-side cell ceiling. This covers a default-sized retained
 /// ring at ordinary pane geometries while still bounding resize floods.
 const SEARCH_SCAN_MAX_CELLS: usize = 2_000_000_000;
+/// Disk representation ceiling, including JSON's byte-array expansion.
+const REPLAY_STORE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const REPLAY_SNAPSHOT_VERSION: u32 = 1;
 static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(1);
+
+fn replay_snapshot_size_bound(payload_bytes: u64, events: usize, keyframes: usize) -> u64 {
+    payload_bytes
+        .saturating_mul(4)
+        .saturating_add((events as u64).saturating_mul(128))
+        .saturating_add((keyframes as u64).saturating_mul(96))
+        .saturating_add(1024)
+}
 
 fn replay_grid_cells(rows: u16, cols: u16) -> usize {
     usize::from(rows)
@@ -76,6 +90,358 @@ enum EventKind {
     Bytes(Box<[u8]>),
     /// A resize, replayed so the scratch emulator matches the pane's geometry.
     Resize { rows: u16, cols: u16 },
+}
+
+/// A bounded, versioned copy of a pane's retained replay window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaySnapshot {
+    version: u32,
+    /// Wall-clock time at which this snapshot was captured, in Unix ms.
+    pub captured_at_unix_ms: u64,
+    /// Wall-clock start of the recording epoch, in Unix ms.
+    pub started_at_unix_ms: u64,
+    base_rows: u16,
+    base_cols: u16,
+    events: Vec<SnapshotEvent>,
+    keyframes: Vec<SnapshotKeyframe>,
+    history_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotEvent {
+    at_ms: u64,
+    kind: SnapshotEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum SnapshotEventKind {
+    Bytes(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct SnapshotKeyframe {
+    at_ms: u64,
+    event_index: usize,
+}
+
+/// Owner-only persistent replay data under `<profile replay root>/<session>/<pane>.tgr`.
+/// The root is supplied by the active-profile owner so roots never mix profiles.
+#[derive(Debug, Clone)]
+pub struct ReplayStore {
+    root: PathBuf,
+}
+
+/// A validated single-component key used for durable replay paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayKey(String);
+
+impl ReplayKey {
+    /// Validate a durable session or pane path component.
+    pub fn new(value: impl Into<String>) -> io::Result<Self> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 128
+            || value == "."
+            || value == ".."
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid replay key",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl ReplaySnapshot {
+    /// Copy the retained recording into a portable snapshot.
+    pub fn capture(recording: &Recording, captured_at: SystemTime) -> io::Result<Self> {
+        if replay_snapshot_size_bound(
+            recording.payload_bytes_used,
+            recording.events.len(),
+            recording.keyframes.len(),
+        ) > REPLAY_STORE_MAX_FILE_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replay snapshot exceeds file bound",
+            ));
+        }
+        let captured_at_unix_ms = captured_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+            .as_millis()
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "timestamp is too large"))?;
+        let started_at_unix_ms =
+            captured_at_unix_ms.saturating_sub(recording.elapsed_ms(Instant::now()));
+        let events: Vec<_> = recording
+            .events
+            .iter()
+            .map(|event| SnapshotEvent {
+                at_ms: event.at_ms,
+                kind: match &event.kind {
+                    EventKind::Bytes(bytes) => SnapshotEventKind::Bytes(bytes.to_vec()),
+                    EventKind::Resize { rows, cols } => SnapshotEventKind::Resize {
+                        rows: *rows,
+                        cols: *cols,
+                    },
+                },
+            })
+            .collect();
+        let first_seq = recording
+            .events
+            .front()
+            .map_or(recording.next_seq, |event| event.seq);
+        let keyframes = recording
+            .keyframes
+            .iter()
+            .filter_map(|frame| {
+                let event_index = usize::try_from(frame.event_seq.checked_sub(first_seq)?).ok()?;
+                recording
+                    .events
+                    .get(event_index)
+                    .filter(|event| event.seq == frame.event_seq)
+                    .map(|_| SnapshotKeyframe {
+                        at_ms: frame.at_ms,
+                        event_index,
+                    })
+            })
+            .collect();
+        Ok(Self {
+            version: REPLAY_SNAPSHOT_VERSION,
+            captured_at_unix_ms,
+            started_at_unix_ms,
+            base_rows: recording.base_rows,
+            base_cols: recording.base_cols,
+            events,
+            keyframes,
+            history_truncated: recording.history_truncated,
+        })
+    }
+
+    fn validate(&self, cfg: &ReplayConfig) -> io::Result<()> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid replay snapshot");
+        if self.version != REPLAY_SNAPSHOT_VERSION
+            || self.started_at_unix_ms > self.captured_at_unix_ms
+            || self.base_rows == 0
+            || self.base_cols == 0
+            || replay_grid_cells(self.base_rows, self.base_cols) > SEARCH_MAX_GRID_CELLS
+        {
+            return Err(invalid());
+        }
+        let max_events = usize::try_from(cfg.max_bytes_per_pane / REPLAY_ENTRY_OVERHEAD_BYTES)
+            .unwrap_or(usize::MAX);
+        if self.events.len() > max_events {
+            return Err(invalid());
+        }
+        let mut logical_bytes = 0u64;
+        let mut previous_ms = 0;
+        for (index, event) in self.events.iter().enumerate() {
+            if index > 0 && event.at_ms < previous_ms {
+                return Err(invalid());
+            }
+            previous_ms = event.at_ms;
+            logical_bytes = logical_bytes.saturating_add(REPLAY_ENTRY_OVERHEAD_BYTES);
+            match &event.kind {
+                SnapshotEventKind::Bytes(bytes) if !bytes.is_empty() => {
+                    logical_bytes = logical_bytes.saturating_add(bytes.len() as u64);
+                }
+                SnapshotEventKind::Bytes(_) => return Err(invalid()),
+                SnapshotEventKind::Resize { rows, cols }
+                    if replay_grid_cells(*rows, *cols) <= SEARCH_MAX_GRID_CELLS => {}
+                SnapshotEventKind::Resize { .. } => return Err(invalid()),
+            }
+        }
+        if cfg.max_duration_secs > 0
+            && previous_ms.saturating_sub(self.events.first().map_or(0, |event| event.at_ms))
+                > cfg.max_duration_secs.saturating_mul(1000)
+        {
+            return Err(invalid());
+        }
+        if previous_ms
+            > self
+                .captured_at_unix_ms
+                .saturating_sub(self.started_at_unix_ms)
+                .saturating_add(1_000)
+        {
+            return Err(invalid());
+        }
+        if self.keyframes.len() > max_events {
+            return Err(invalid());
+        }
+        let mut previous_index = None;
+        for keyframe in &self.keyframes {
+            if keyframe.event_index >= self.events.len()
+                || self.events[keyframe.event_index].at_ms != keyframe.at_ms
+                || previous_index.is_some_and(|index| keyframe.event_index <= index)
+            {
+                return Err(invalid());
+            }
+            previous_index = Some(keyframe.event_index);
+            logical_bytes = logical_bytes.saturating_add(REPLAY_ENTRY_OVERHEAD_BYTES);
+        }
+        if logical_bytes > cfg.max_bytes_per_pane {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Rebuild an in-memory recording after validating it against the active budget.
+    pub fn into_recording(self, cfg: &ReplayConfig) -> io::Result<Recording> {
+        self.validate(cfg)?;
+        let events: VecDeque<_> = self
+            .events
+            .into_iter()
+            .enumerate()
+            .map(|(seq, event)| Event {
+                seq: seq as u64,
+                at_ms: event.at_ms,
+                kind: match event.kind {
+                    SnapshotEventKind::Bytes(bytes) => EventKind::Bytes(bytes.into_boxed_slice()),
+                    SnapshotEventKind::Resize { rows, cols } => EventKind::Resize { rows, cols },
+                },
+            })
+            .collect();
+        let keyframes: Vec<Keyframe> = self
+            .keyframes
+            .into_iter()
+            .map(|frame| Keyframe {
+                at_ms: frame.at_ms,
+                event_seq: frame.event_index as u64,
+            })
+            .collect();
+        let last_keyframe_ms = keyframes.last().map_or(0, |frame| frame.at_ms);
+        let payload_bytes_used = events
+            .iter()
+            .map(|event| match &event.kind {
+                EventKind::Bytes(bytes) => bytes.len() as u64,
+                EventKind::Resize { .. } => 0,
+            })
+            .sum();
+        let bytes_used = payload_bytes_used.saturating_add(
+            (events.len() as u64 + keyframes.len() as u64) * REPLAY_ENTRY_OVERHEAD_BYTES,
+        );
+        let bytes_since_keyframe = events
+            .iter()
+            .rev()
+            .take_while(|event| {
+                keyframes
+                    .last()
+                    .is_none_or(|frame| event.seq > frame.event_seq)
+            })
+            .filter_map(|event| match &event.kind {
+                EventKind::Bytes(bytes) => Some(bytes.len() as u64),
+                EventKind::Resize { .. } => None,
+            })
+            .sum();
+        Ok(Recording {
+            identity: NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+            epoch: Instant::now(),
+            next_seq: events.len() as u64,
+            evicted: 0,
+            events,
+            keyframes,
+            budget: Budget {
+                max_bytes: cfg.max_bytes_per_pane,
+                max_duration_ms: cfg.max_duration_secs.saturating_mul(1000),
+                keyframe_interval_ms: cfg.keyframe_interval_ms.max(1),
+                keyframe_interval_bytes: cfg.keyframe_interval_bytes.max(1),
+            },
+            payload_bytes_used,
+            bytes_used,
+            bytes_since_keyframe,
+            last_keyframe_ms,
+            base_rows: self.base_rows,
+            base_cols: self.base_cols,
+            history_truncated: self.history_truncated,
+        })
+    }
+}
+
+impl ReplayStore {
+    /// Resolve the replay directory beneath the active profile's state root.
+    pub fn for_active_profile() -> Self {
+        Self::new(thegn_core::util::xdg_state_home().join("thegn/replay"))
+    }
+
+    /// Use the replay directory belonging to one active profile.
+    pub fn new(profile_replay_root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: profile_replay_root.into(),
+        }
+    }
+
+    /// Persist a snapshot with an atomic owner-only write.
+    pub fn save(
+        &self,
+        session: &ReplayKey,
+        pane: &ReplayKey,
+        snapshot: &ReplaySnapshot,
+    ) -> io::Result<()> {
+        let payload_bytes = snapshot
+            .events
+            .iter()
+            .map(|event| match &event.kind {
+                SnapshotEventKind::Bytes(bytes) => bytes.len() as u64,
+                SnapshotEventKind::Resize { .. } => 0,
+            })
+            .sum();
+        if replay_snapshot_size_bound(
+            payload_bytes,
+            snapshot.events.len(),
+            snapshot.keyframes.len(),
+        ) > REPLAY_STORE_MAX_FILE_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replay snapshot exceeds file bound",
+            ));
+        }
+        let bytes = serde_json::to_vec(snapshot)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if bytes.len() as u64 > REPLAY_STORE_MAX_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replay snapshot exceeds file bound",
+            ));
+        }
+        thegn_core::fsperm::ensure_private_dir(&self.root)?;
+        let root = thegn_core::fsperm::open_private_dir(&self.root)?;
+        let session_dir = root.ensure_private_child_dir(&session.0)?;
+        session_dir.write_owner_only_atomic(&format!("{}.tgr", pane.0), &bytes)?;
+        Ok(())
+    }
+
+    /// Load a bounded owner-owned snapshot, returning `None` when no file exists.
+    pub fn load(
+        &self,
+        session: &ReplayKey,
+        pane: &ReplayKey,
+        cfg: &ReplayConfig,
+    ) -> io::Result<Option<ReplaySnapshot>> {
+        let root = match thegn_core::fsperm::open_private_dir(&self.root) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(session_dir) = root.open_child_nofollow(&session.0)? else {
+            return Ok(None);
+        };
+        let file_name = format!("{}.tgr", pane.0);
+        let Some(bytes) = session_dir.read_regular(&file_name, REPLAY_STORE_MAX_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        let snapshot: ReplaySnapshot = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        snapshot.validate(cfg)?;
+        Ok(Some(snapshot))
+    }
 }
 
 /// A byte-log marker (not a grid dump): "at `at_ms`, the ring was at `event_seq`".
@@ -1313,5 +1679,159 @@ mod tests {
         // Documents the contract: when disabled the caller holds `None` and never
         // constructs a Recording. Here we just assert the default is enabled.
         assert!(ReplayConfig::default().enabled);
+    }
+
+    #[test]
+    fn replay_store_round_trips_output_resize_timestamps_and_truncation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ReplayStore::new(temp.path().join("replay"));
+        let session = ReplayKey::new("session-1").unwrap();
+        let pane = ReplayKey::new("42").unwrap();
+        let mut recording = Recording::from_config(&cfg(), 24, 80);
+        let epoch = recording.epoch();
+        recording.push_bytes(b"before\r\n", epoch + Duration::from_millis(10));
+        recording.record_resize(10, 40, epoch + Duration::from_millis(20));
+        recording.push_bytes(b"after\r\n", epoch + Duration::from_millis(35));
+        let snapshot = ReplaySnapshot::capture(
+            &recording,
+            UNIX_EPOCH + Duration::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(snapshot.captured_at_unix_ms, 1_800_000_000_000);
+        store.save(&session, &pane, &snapshot).unwrap();
+
+        let loaded = store.load(&session, &pane, &cfg()).unwrap().unwrap();
+        let restored = loaded.into_recording(&cfg()).unwrap();
+        assert_eq!(restored.start_ms(), 10);
+        assert_eq!(restored.end_ms(), 35);
+        assert_eq!(restored.reconstruct(35).size(), (10, 40));
+        let grid = grid_text(&restored.reconstruct(35));
+        assert!(grid.contains("before"));
+        assert!(grid.contains("after"));
+
+        let mut truncated = Recording::from_config(&replay_cfg(140), 24, 80);
+        let truncated_epoch = truncated.epoch();
+        truncated.push_bytes(b"discarded", truncated_epoch);
+        truncated.push_bytes(b"retained", truncated_epoch + Duration::from_millis(1));
+        let truncated_snapshot = ReplaySnapshot::capture(
+            &truncated,
+            UNIX_EPOCH + Duration::from_millis(1_800_000_000_001),
+        )
+        .unwrap();
+        store
+            .save(
+                &session,
+                &ReplayKey::new("43").unwrap(),
+                &truncated_snapshot,
+            )
+            .unwrap();
+        let loaded = store
+            .load(&session, &ReplayKey::new("43").unwrap(), &replay_cfg(140))
+            .unwrap()
+            .unwrap();
+        assert!(loaded.history_truncated);
+        assert!(
+            loaded
+                .into_recording(&replay_cfg(140))
+                .unwrap()
+                .history_truncated()
+        );
+    }
+
+    #[test]
+    fn replay_store_rejects_bad_keys_oversized_and_malformed_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ReplayStore::new(temp.path().join("replay"));
+        assert!(ReplayKey::new("../escape").is_err());
+        assert!(ReplayKey::new(".").is_err());
+
+        let session = ReplayKey::new("session").unwrap();
+        let pane = ReplayKey::new("1").unwrap();
+        let mut recording = Recording::from_config(
+            &ReplayConfig {
+                max_bytes_per_pane: 128,
+                ..ReplayConfig::default()
+            },
+            24,
+            80,
+        );
+        let epoch = recording.epoch();
+        recording.push_bytes(b"x", epoch);
+        let mut snapshot = ReplaySnapshot::capture(&recording, UNIX_EPOCH).unwrap();
+        snapshot.events.push(SnapshotEvent {
+            at_ms: 1,
+            kind: SnapshotEventKind::Bytes(vec![b'x'; 128]),
+        });
+        store.save(&session, &pane, &snapshot).unwrap();
+        assert!(
+            store
+                .load(
+                    &session,
+                    &pane,
+                    &ReplayConfig {
+                        max_bytes_per_pane: 128,
+                        ..ReplayConfig::default()
+                    }
+                )
+                .is_err()
+        );
+
+        let session_dir = temp.path().join("replay/session");
+        std::fs::write(session_dir.join("2.tgr"), b"not-json").unwrap();
+        assert!(
+            store
+                .load(&session, &ReplayKey::new("2").unwrap(), &cfg())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn replay_store_is_private_and_profile_roots_are_independent() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let key = ReplayKey::new("same-session").unwrap();
+        let pane = ReplayKey::new("1").unwrap();
+        let mut recording = Recording::from_config(&cfg(), 24, 80);
+        let epoch = recording.epoch();
+        recording.push_bytes(b"first profile", epoch);
+        let snapshot = ReplaySnapshot::capture(&recording, UNIX_EPOCH).unwrap();
+
+        let first_store = ReplayStore::new(first.path().join("replay"));
+        let second_store = ReplayStore::new(second.path().join("replay"));
+        first_store.save(&key, &pane, &snapshot).unwrap();
+        let mut other_recording = Recording::from_config(&cfg(), 24, 80);
+        let other_epoch = other_recording.epoch();
+        other_recording.push_bytes(b"second profile", other_epoch);
+        let other_snapshot = ReplaySnapshot::capture(&other_recording, UNIX_EPOCH).unwrap();
+        second_store.save(&key, &pane, &other_snapshot).unwrap();
+        let first_loaded = first_store
+            .load(&key, &pane, &cfg())
+            .unwrap()
+            .unwrap()
+            .into_recording(&cfg())
+            .unwrap();
+        let second_loaded = second_store
+            .load(&key, &pane, &cfg())
+            .unwrap()
+            .unwrap()
+            .into_recording(&cfg())
+            .unwrap();
+        assert!(
+            grid_text(&first_loaded.reconstruct(first_loaded.end_ms())).contains("first profile")
+        );
+        assert!(
+            grid_text(&second_loaded.reconstruct(second_loaded.end_ms()))
+                .contains("second profile")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = first.path().join("replay/same-session/1.tgr");
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

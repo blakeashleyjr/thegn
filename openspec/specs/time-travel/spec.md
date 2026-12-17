@@ -51,6 +51,29 @@ that history has expired. A zero duration continues to disable age eviction.
 - **THEN** replay reports expired history and does not present the old tail as
   current
 
+### Requirement: Replay snapshots are bounded and profile-local
+
+Replay snapshots SHALL use a versioned representation with wall-clock capture
+and recording-epoch timestamps and relative event times, and SHALL preserve
+resize events and the history-truncated indicator. The replay store SHALL
+accept only validated single-component session and pane keys, read only bounded
+owner-owned regular files, and publish snapshots with atomic owner-only writes
+beneath the active profile's replay root. A snapshot that exceeds the active
+replay budget, has an unsupported version, malformed data, or unsafe geometry
+SHALL be rejected.
+
+#### Scenario: Replay snapshot round trip
+
+- **WHEN** a retained recording is saved and loaded beneath one profile's replay
+  root
+- **THEN** output, resize events, relative timestamps, and the truncation
+  indicator are preserved
+
+#### Scenario: Replay data stays within profile roots
+
+- **WHEN** two profile replay roots store the same session and pane keys
+- **THEN** each store reads only the snapshot beneath its own root
+
 ### Requirement: Seek discloses history loss
 
 When no history has been evicted or truncated, seeking to a time T SHALL
