@@ -92,6 +92,21 @@ fn admit_tombstone_search_hit(
     Ok(true)
 }
 
+fn remote_split_spec(
+    mut sibling: OpenSpec,
+    requested: OpenSpec,
+    launch: crate::agent::LaunchSpec,
+) -> OpenSpec {
+    sibling.argv = launch.argv;
+    sibling.env = launch.env;
+    sibling.cwd = requested
+        .cwd
+        .or_else(|| launch.cwd.map(|cwd| cwd.to_string_lossy().into_owned()));
+    sibling.env.extend(requested.env);
+    sibling.already_capped = true;
+    sibling
+}
+
 /// Normal actor teardown needs about 300 ms of PTY TERM grace, 2 s for
 /// recording finish, and 500 ms of output drain; the rest is scheduling slack.
 const SHUTDOWN_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3077,6 +3092,68 @@ impl DaemonService {
 }
 
 impl ControlApi for DaemonService {
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: thegn_svc::control::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        Box::pin(async move {
+            let target = self
+                .list_sessions()
+                .await?
+                .into_iter()
+                .find(|info| info.id == session && info.exited_at_ms.is_none())
+                .ok_or_else(|| ControlError::NotFound(format!("session {session}")))?;
+            let mut sibling = thegn_svc::control::split_spec(spec.clone(), target.clone());
+
+            // A bare sessions.open runs argv on the daemon host. Resolve the
+            // worktree's ordinary shell first so a split in an SSH/provider
+            // placement gets the same transport and target-side workdir as a
+            // center pane. Local splits keep the long-standing raw argv path.
+            if let Some(worktree) = target.worktree.as_deref() {
+                let cfg = self.config.clone();
+                let worktree = worktree.to_string();
+                let command = (!spec.argv.is_empty()).then(|| {
+                    format!(
+                        "exec {}",
+                        spec.argv
+                            .iter()
+                            .map(|arg| thegn_core::util::sh_quote(arg))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                });
+                let launch = tokio::task::spawn_blocking(move || {
+                    crate::agent::launch_spec_center_with(
+                        &cfg,
+                        &worktree,
+                        None,
+                        "shell",
+                        crate::agent::LaunchExtras {
+                            cmd_override: command.as_deref(),
+                            suppress_agent_record: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    ControlError::Internal(anyhow::anyhow!(
+                        "split launch resolution task failed: {error}"
+                    ))
+                })?
+                .map_err(|error| ControlError::Unavailable(error.to_string()))?;
+
+                if launch.remote {
+                    return self.open(remote_split_spec(sibling, spec, launch)).await;
+                }
+            }
+
+            self.open(sibling).await
+        })
+    }
+
     fn admit_layout<'a>(
         &'a self,
         ctx: &'a thegn_svc::control::auth::AuthCtx,
@@ -6262,6 +6339,56 @@ fn redact_session_search_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_split_uses_the_resolved_transport_and_target_workdir() {
+        let requested = OpenSpec {
+            argv: vec!["bash".into()],
+            env: vec![("SPLIT_TEST".into(), "1".into())],
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        };
+        let sibling = thegn_svc::control::split_spec(
+            OpenSpec::default(),
+            SessionInfo {
+                id: "target".into(),
+                worktree: Some("/remote/worktree".into()),
+                cwd: Some("/home/build/worktree".into()),
+                rows: 40,
+                cols: 120,
+                ..Default::default()
+            },
+        );
+        let launch = crate::agent::LaunchSpec {
+            argv: vec!["ssh".into(), "remote-shell-command".into()],
+            cwd: None,
+            env: vec![("REMOTE_ENV".into(), "yes".into())],
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: true,
+            provider_sandbox: false,
+        };
+
+        let split = remote_split_spec(sibling, requested, launch);
+
+        assert_eq!(
+            split.argv,
+            vec!["ssh".to_string(), "remote-shell-command".to_string()]
+        );
+        assert_eq!(split.cwd, None);
+        assert_eq!(split.worktree.as_deref(), Some("/remote/worktree"));
+        assert_eq!((split.rows, split.cols), (40, 120));
+        assert_eq!(
+            split.env,
+            vec![
+                ("REMOTE_ENV".into(), "yes".into()),
+                ("SPLIT_TEST".into(), "1".into())
+            ]
+        );
+        assert!(split.already_capped);
+    }
 
     const FORK_WRITER_MARKER: &str = "the-3410-controlled-handoff";
 
