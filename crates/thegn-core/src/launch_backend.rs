@@ -117,6 +117,31 @@ pub fn candidates(sb: &SandboxConfig) -> Vec<SandboxConfig> {
     out
 }
 
+/// Put a previously proven backend first when it is already present in an
+/// automatic chain. The remaining candidates retain their configured order,
+/// including the implicit host tail. This is only an ordering hint: callers
+/// must still resolve, admit, and prove every launch through the normal path.
+pub fn candidates_with_hint(sb: &SandboxConfig, hinted: Option<Backend>) -> Vec<SandboxConfig> {
+    let mut candidates = candidates(sb);
+    if !sb.enabled || sb.backend != SandboxBackend::Auto {
+        return candidates;
+    }
+    let Some(hinted) = hinted.filter(|backend| *backend != Backend::None && !backend.is_reserved())
+    else {
+        return candidates;
+    };
+    let Some(index) = candidates.iter().position(|candidate| {
+        Backend::from_config(candidate.backend) == Some(hinted)
+    }) else {
+        return candidates;
+    };
+    if index > 0 {
+        let candidate = candidates.remove(index);
+        candidates.insert(0, candidate);
+    }
+    candidates
+}
+
 /// Whether an enabled `auto` sandbox's configured `backend_chain` explicitly
 /// lists the host (`host`/`none`). Only the user's own chain counts — the
 /// implicit host tail `candidates` appends is not consent.
@@ -361,6 +386,63 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn candidate_hint_hits_then_retains_full_fallback_chain() {
+        let mut sb = sandbox(SandboxBackend::Auto);
+        sb.backend_chain = vec![PODMAN_PICK.into(), "docker".into(), "bwrap".into()];
+
+        let hinted_failure = candidates_with_hint(&sb, Some(Backend::Bwrap));
+        assert_eq!(
+            hinted_failure
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![
+                SandboxBackend::Bwrap,
+                SandboxBackend::Podman,
+                SandboxBackend::Docker,
+                SandboxBackend::None,
+            ]
+        );
+
+        // A failure of the first (hinted) attempt leaves the exact original
+        // walk behind it, so the resolver can continue without reconstructing
+        // or truncating the configured chain.
+        assert_eq!(
+            hinted_failure[1..]
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            candidates(&sb)[..2]
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn candidate_hint_does_not_override_explicit_backend_or_add_candidates() {
+        let mut explicit = sandbox(SandboxBackend::Docker);
+        explicit.backend_chain = vec![PODMAN_PICK.into(), "bwrap".into()];
+        assert_eq!(
+            candidates_with_hint(&explicit, Some(Backend::Bwrap))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Docker]
+        );
+
+        let mut automatic = sandbox(SandboxBackend::Auto);
+        automatic.backend_chain = vec![PODMAN_PICK.into()];
+        assert_eq!(
+            candidates_with_hint(&automatic, Some(Backend::Docker))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Podman, SandboxBackend::None]
+        );
     }
 
     #[test]
