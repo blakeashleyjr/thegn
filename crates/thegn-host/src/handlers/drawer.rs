@@ -26,7 +26,7 @@ pub(crate) struct Context<'a> {
 }
 
 /// Drain every available cold result. Results are matched by both scope key
-/// and occupant ID inside [`DrawerRuntime::apply_result`]; stale picker/cycle
+/// and occupant ID inside `DrawerRuntime::apply_result`; stale picker/cycle
 /// results are therefore harmless.
 pub(crate) fn drain(rx: &mut UnboundedReceiver<DrawerRegistryMsg>, ctx: Context<'_>) {
     while let Ok((request, result)) = rx.try_recv() {
@@ -34,8 +34,7 @@ pub(crate) fn drain(rx: &mut UnboundedReceiver<DrawerRegistryMsg>, ctx: Context<
             ctx.cfg,
             request,
             result,
-            ctx.active_dir,
-            ctx.active_identity,
+            (ctx.active_dir, ctx.active_identity),
             ctx.panes,
             ctx.rect,
         );

@@ -266,7 +266,10 @@ pub(crate) fn activate_row_target(
         refresh_tab_model(model, session, sb);
     }
     if let Some(dir) = crate::run::active_cwd(session) {
-        drawer_runtime.reconcile(cfg, &dir, panes, center);
+        let identity = session
+            .active_group()
+            .and_then(|group| group.git_identity.as_ref());
+        drawer_runtime.reconcile_with_identity(cfg, &dir, identity, panes, center);
     }
     // Persist the new active worktree/tab so it survives a non-graceful exit.
     // Only a structural change (the terminal-materialize arm, which pushes a
