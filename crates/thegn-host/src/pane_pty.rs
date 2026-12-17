@@ -68,6 +68,8 @@ struct PtyProcessState {
     complete: bool,
     suspended: bool,
     exit_code: Option<i32>,
+    #[cfg(test)]
+    before_signal: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Why an exact PTY process could not be suspended or resumed.
@@ -92,18 +94,34 @@ impl PtyProcessOwner {
             complete: false,
             suspended: false,
             exit_code: None,
+            #[cfg(test)]
+            before_signal: None,
         })))
     }
 
-    /// Stop the owned process group while retaining its child handle, PTY and
-    /// reader. A missing group is not a proven resumable transport.
-    pub(crate) fn suspend(&self, expected_pid: u32) -> Result<(), PtyProcessRefusal> {
-        self.set_suspended(expected_pid, true)
+    pub(crate) async fn suspend_off_runtime(
+        &self,
+        expected_pid: u32,
+    ) -> Result<(), PtyProcessRefusal> {
+        self.set_suspended_off_runtime(expected_pid, true).await
     }
 
-    /// Continue the same owned process group after a successful suspend.
-    pub(crate) fn resume(&self, expected_pid: u32) -> Result<(), PtyProcessRefusal> {
-        self.set_suspended(expected_pid, false)
+    pub(crate) async fn resume_off_runtime(
+        &self,
+        expected_pid: u32,
+    ) -> Result<(), PtyProcessRefusal> {
+        self.set_suspended_off_runtime(expected_pid, false).await
+    }
+
+    async fn set_suspended_off_runtime(
+        &self,
+        expected_pid: u32,
+        suspend: bool,
+    ) -> Result<(), PtyProcessRefusal> {
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || owner.set_suspended(expected_pid, suspend))
+            .await
+            .map_err(|error| PtyProcessRefusal::Failed(error.to_string()))?
     }
 
     fn set_suspended(&self, expected_pid: u32, suspend: bool) -> Result<(), PtyProcessRefusal> {
@@ -114,32 +132,66 @@ impl PtyProcessOwner {
         if state.pid != Some(expected_pid) {
             return Err(PtyProcessRefusal::StaleIdentity);
         }
-        let Some(group) = state.group.as_ref() else {
+        #[cfg(test)]
+        let PtyProcessState {
+            child,
+            group,
+            suspended,
+            before_signal,
+            ..
+        } = &mut *state;
+        #[cfg(not(test))]
+        let PtyProcessState {
+            child,
+            group,
+            suspended,
+            ..
+        } = &mut *state;
+        let Some(group) = group.as_ref() else {
             return Err(PtyProcessRefusal::UnsupportedTransport);
         };
-        if !crate::platform::pty_group_suspend_supported() {
+        if !crate::platform::pty_group_suspend_supported() || child.is_none() {
             return Err(PtyProcessRefusal::UnsupportedTransport);
         }
-        if state.suspended == suspend {
+        let child = child.as_deref_mut().ok_or(PtyProcessRefusal::Exited)?;
+        if crate::platform::pty_child_exited(child)
+            .map_err(|error| PtyProcessRefusal::Failed(error.to_string()))?
+        {
+            return Err(PtyProcessRefusal::Exited);
+        }
+        if *suspended == suspend {
             return Ok(());
         }
-        let child = state.child.as_deref_mut().ok_or(PtyProcessRefusal::Exited)?;
-        if crate::platform::pty_child_exited(child).map_err(|error| {
-            PtyProcessRefusal::Failed(error.to_string())
-        })? {
-            return Err(PtyProcessRefusal::Exited);
+        #[cfg(test)]
+        if let Some(before_signal) = before_signal.take() {
+            before_signal();
         }
         let result = if suspend {
             crate::platform::suspend_pty_group(group)
         } else {
             crate::platform::resume_pty_group(group)
         };
-        result.map_err(|error| match error.kind() {
-            std::io::ErrorKind::Unsupported => PtyProcessRefusal::UnsupportedTransport,
-            std::io::ErrorKind::NotFound => PtyProcessRefusal::Exited,
-            _ => PtyProcessRefusal::Failed(error.to_string()),
-        })?;
-        state.suspended = suspend;
+        if let Err(error) = result {
+            if crate::platform::pty_child_exited(child)
+                .map_err(|probe| PtyProcessRefusal::Failed(probe.to_string()))?
+            {
+                return Err(PtyProcessRefusal::Exited);
+            }
+            return Err(match error.kind() {
+                std::io::ErrorKind::Unsupported => PtyProcessRefusal::UnsupportedTransport,
+                std::io::ErrorKind::NotFound => PtyProcessRefusal::Exited,
+                _ => PtyProcessRefusal::Failed(error.to_string()),
+            });
+        }
+        if crate::platform::pty_child_exited(child)
+            .map_err(|error| PtyProcessRefusal::Failed(error.to_string()))?
+        {
+            if suspend {
+                let _ = crate::platform::resume_pty_group(group);
+            }
+            return Err(PtyProcessRefusal::Exited);
+        }
+        *suspended = suspend;
         Ok(())
     }
 
@@ -149,6 +201,24 @@ impl PtyProcessOwner {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .complete
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_exited(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state
+            .child
+            .as_deref_mut()
+            .and_then(|child| crate::platform::pty_child_exited(child).ok())
+            .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_signal_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .before_signal = Some(Box::new(hook));
     }
 
     /// Bounded tree teardown. A completed child skips the TERM grace, while
@@ -629,7 +699,14 @@ pub(crate) fn open_pty(
     // Capture the pid before `child` moves into the reader thread below —
     // it's the handle we use to read the pane's live cwd for persistence.
     let pid = child.process_id();
-    let group = crate::platform::pty_group(&*child);
+    // A process group is a resumable ownership boundary only when the PTY
+    // launches a direct local shell. SSH, sandbox and other wrapper transports
+    // can leave the actual shell outside the launcher's group.
+    let group = if is_direct_local_shell(&argv) {
+        crate::platform::pty_group(&*child)
+    } else {
+        None
+    };
     let process = PtyProcessOwner::new(child, group);
     // Drop the slave so the master sees EOF when the child exits.
     drop(pair.slave);
@@ -728,6 +805,16 @@ pub(crate) fn open_pty(
         process,
         reader: PtyReaderJoin::new(reader),
     })
+}
+
+fn is_direct_local_shell(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    matches!(
+        program.rsplit('/').next(),
+        Some("sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "tcsh")
+    )
 }
 
 /// Sandbox configuration belongs to the launching thegn process, never to a
@@ -1414,13 +1501,13 @@ mod tests {
 
     #[test]
     fn owned_group_suspend_resume_keeps_the_same_live_process() {
-        if !cfg!(unix) {
+        if !cfg!(target_os = "linux") {
             return;
         }
         let (owner, pid) = live_grouped_test_owner();
-        owner.suspend(pid).expect("suspend owned group");
+        owner.set_suspended(pid, true).expect("suspend owned group");
         assert!(owner.0.lock().unwrap().suspended);
-        owner.resume(pid).expect("resume same owned group");
+        owner.set_suspended(pid, false).expect("resume same owned group");
         let state = owner.0.lock().unwrap();
         assert_eq!(state.pid, Some(pid));
         assert!(!state.complete);
@@ -1434,7 +1521,7 @@ mod tests {
         let owner = live_test_owner();
         let pid = owner.0.lock().unwrap().pid.expect("test child pid");
         assert_eq!(
-            owner.suspend(pid),
+            owner.set_suspended(pid, true),
             Err(PtyProcessRefusal::UnsupportedTransport)
         );
         owner.terminate_and_reap();
@@ -1447,8 +1534,92 @@ mod tests {
         }
         let (owner, pid) = live_grouped_test_owner();
         assert_eq!(
-            owner.suspend(pid.saturating_add(1)),
+            owner.set_suspended(pid.saturating_add(1), true),
             Err(PtyProcessRefusal::StaleIdentity)
+        );
+        let mut state = owner.0.lock().unwrap();
+        assert!(!crate::platform::pty_child_exited(
+            state.child.as_deref_mut().expect("owned test child")
+        )
+        .expect("probe original child"));
+        drop(state);
+        owner.terminate_and_reap();
+    }
+
+    #[test]
+    fn non_shell_transport_with_live_pid_is_not_resumable() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (tx, _rx) = tokio_mpsc::channel(8);
+        let argv = vec!["sleep".to_string(), "10".to_string()];
+        assert!(!is_direct_local_shell(&argv));
+        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None).expect("open pty");
+        let pid = handle.pid.expect("local transport pid");
+        assert_eq!(
+            handle.process.set_suspended(pid, true),
+            Err(PtyProcessRefusal::UnsupportedTransport)
+        );
+        handle.process.terminate_and_reap();
+        handle.reader.join();
+    }
+
+    #[test]
+    fn idempotent_resume_still_reports_a_waitable_shell_exit() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open test PTY");
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", "exit 0"]);
+        let child = pair.slave.spawn_command(command).expect("spawn test child");
+        let pid = child.process_id().expect("test child pid");
+        let group = crate::platform::pty_group(&*child);
+        drop(pair.slave);
+        drop(pair.master);
+        let owner = PtyProcessOwner::new(child, group);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(
+            owner.set_suspended(pid, false),
+            Err(PtyProcessRefusal::Exited)
+        );
+        owner.terminate_and_reap();
+    }
+
+    #[test]
+    fn descendant_outside_launcher_group_makes_transport_unsupported() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open test PTY");
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", "setsid sleep 0.3 & wait"]);
+        let child = pair.slave.spawn_command(command).expect("spawn test shell");
+        let pid = child.process_id().expect("test shell pid");
+        let group = crate::platform::pty_group(&*child);
+        drop(pair.slave);
+        drop(pair.master);
+        let owner = PtyProcessOwner::new(child, group);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            owner.set_suspended(pid, true),
+            Err(PtyProcessRefusal::UnsupportedTransport)
         );
         owner.terminate_and_reap();
     }
@@ -1460,7 +1631,10 @@ mod tests {
         }
         let (owner, pid) = live_grouped_test_owner();
         owner.terminate_and_reap();
-        assert_eq!(owner.suspend(pid), Err(PtyProcessRefusal::Exited));
+        assert_eq!(
+            owner.set_suspended(pid, true),
+            Err(PtyProcessRefusal::Exited)
+        );
     }
 
     #[test]

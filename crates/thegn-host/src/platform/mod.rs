@@ -541,7 +541,7 @@ pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::
 /// Suspend a PTY process group only on transports with an owned, signalable
 /// group. Other platforms fail closed instead of claiming resumability.
 pub(crate) const fn pty_group_suspend_supported() -> bool {
-    cfg!(unix)
+    cfg!(target_os = "linux")
 }
 
 pub(crate) fn suspend_pty_group(group: &GroupHandle) -> std::io::Result<()> {
