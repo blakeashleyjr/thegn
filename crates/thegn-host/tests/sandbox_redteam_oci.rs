@@ -52,7 +52,8 @@ fn selected_backends() -> (Vec<SelectedBackend>, Vec<String>) {
     if cfg!(target_os = "macos")
         && std::env::var_os("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET").is_some()
     {
-        let endpoint = std::env::var("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET").ok();
+        let endpoint = std::env::var_os("THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET")
+            .and_then(|endpoint| endpoint.into_string().ok());
         let usable = endpoint
             .as_deref()
             .is_some_and(|endpoint| runtime_usable("docker", Some(endpoint)));

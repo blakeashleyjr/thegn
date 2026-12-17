@@ -148,7 +148,7 @@ impl FakeApi {
 
     /// A client for this fake that ignores ambient proxy settings.
     pub fn client(&self, credential: Credential) -> ManagedClient {
-        let http = reqwest::Client::builder()
+        let http = crate::reqwest_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))

@@ -2992,7 +2992,7 @@ mod tests {
         use super::pane_refused_outcome;
         use thegn_core::placement::{PANE_REFUSED_EXIT, dtach_missing_warning};
         let raw = format!(
-            "\x1b[0m{}\r\nConnection to ws-mac-1 closed.\r\n",
+            "\x1b[0m{}\r\nConnection to build-host-1 closed.\r\n",
             dtach_missing_warning()
         );
         let tail = output_tail(raw.as_bytes());

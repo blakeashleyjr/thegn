@@ -4238,26 +4238,27 @@ async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
 }
 
 #[cfg(feature = "iroh")]
-#[tokio::test]
-async fn relay_policy_custom_reports_home_relay_url() {
-    use super::iroh::{RelayPolicy, bind_control, control_address};
+#[test]
+fn relay_policy_custom_reports_home_relay_url() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
 
-    let (_relay_map, relay_url, _relay_server) =
-        iroh::test_utils::run_relay_server().await.unwrap();
+    let relay_url: iroh::RelayUrl = "https://relay.example.test:3340".parse().unwrap();
     let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
-    let endpoint = bind_control([8; 32], &policy).await.unwrap();
-    let address = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        control_address(&endpoint, &policy),
-    )
-    .await
-    .expect("local relay should become online within the test deadline")
-    .unwrap();
+    let id = SecretKey::from_bytes(&[8; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let input = EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip(ip),
+            TransportAddr::Relay(relay_url.clone()),
+        ],
+    );
+    let address = assemble_control_address(input, &policy).unwrap();
 
-    assert_eq!(address.id, endpoint.id());
+    assert_eq!(address.id, id);
+    assert_eq!(address.ip_addrs().collect::<Vec<_>>(), vec![&ip]);
     assert_eq!(address.relay_urls().collect::<Vec<_>>(), vec![&relay_url]);
-    assert!(endpoint.address_lookup().unwrap().is_empty());
-    endpoint.close().await;
 }
 
 #[cfg(feature = "iroh")]

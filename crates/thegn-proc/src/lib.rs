@@ -405,7 +405,8 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
     if std::thread::Builder::new()
         .name("thegn-reader-reaper".to_owned())
         .spawn(move || {
-            let _ = done_tx.send(reader.join().is_ok());
+            // The receiver may have given up waiting; nothing to report then.
+            let _sent = done_tx.send(reader.join().is_ok());
         })
         .is_err()
     {
