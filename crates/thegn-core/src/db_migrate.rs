@@ -3852,6 +3852,34 @@ pub(crate) fn verify_v137_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v138: shared invalidation epoch for sandbox backend hints (THE-3109).
+pub(crate) fn migrate_v138(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_recheck_epoch (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           epoch INTEGER NOT NULL CHECK(epoch >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_recheck_epoch (id, epoch) VALUES (1, 0);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v138_schema(conn: &Connection) -> Result<()> {
+    let epoch: i64 = conn
+        .query_row(
+            "SELECT epoch FROM sandbox_backend_recheck_epoch WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v138 sandbox backend recheck epoch is unusable ({error})")
+        })?;
+    if epoch < 0 {
+        bail!("schema v138 sandbox backend recheck epoch is negative");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
