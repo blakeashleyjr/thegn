@@ -109,19 +109,22 @@ processing, a bounded line count, and a 16 KiB byte ceiling.
 
 ### Requirement: Exact-head verifier builder admission
 
-Lane verifier admission SHALL send the claimed head SHA, operator-configured
-command, and configured test scope (`none`, `affected`, or `all`) through the
-remote builder contract. The command and scope SHALL come only from trusted
-verifier configuration. A completed builder result SHALL preserve its
-authoritative job id and exit code; a nonzero exit SHALL fail regardless of
-output text. An unreachable builder SHALL return a typed unreachable result.
+Lane verifier admission SHALL send the exact-commit source bound to the claimed
+head SHA, the operator-configured command, the configured test scope (`none`,
+`affected`, or `all`), and the `lanes` execution slice through the remote
+builder contract. The command and scope SHALL come only from trusted verifier
+configuration. A completed builder result SHALL preserve its authoritative
+attempt id and exit code; a nonzero exit SHALL fail regardless of output text.
+An unreachable builder SHALL return a typed unreachable result. A runner that
+loses contact after launch SHALL remain indeterminate and SHALL NOT be reported
+as an unreachable admission failure.
 
 #### Scenario: Configured command and test scope reach the builder
 
 - **WHEN** a claim is admitted with verifier settings and any supported test
   scope
-- **THEN** the builder receives the configured command, scope, and claimed
-  head SHA unchanged
+- **THEN** the builder receives the pinned source, configured command, scope,
+  `lanes` slice, and claimed head SHA unchanged
 
 #### Scenario: Nonzero exit is authoritative
 
@@ -135,6 +138,12 @@ output text. An unreachable builder SHALL return a typed unreachable result.
 - **WHEN** the builder cannot be reached during admission
 - **THEN** admission returns the typed unreachable result for the lane worker
   to handle
+
+#### Scenario: Lost contact after launch remains indeterminate
+
+- **WHEN** the runner loses contact while the verifier job may still be running
+- **THEN** admission preserves the runner attempt id and reports an indeterminate
+  result rather than an unreachable builder
 
 ### Requirement: Lane queue CLI reads and writes durable rows
 

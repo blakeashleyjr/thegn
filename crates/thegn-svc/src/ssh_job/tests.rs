@@ -582,7 +582,7 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
 
     let source = crate::selected_job::ExactCommitSource::new(&rig.work, &claimed);
     let digest = source.capture().unwrap().digest().unwrap();
-    let runner = rig.runner().with_exact_commit_source(source);
+    let runner = rig.runner().with_exact_commit_source(source.clone());
     let result = runner
         .submit(
             runner.alias(),
@@ -594,6 +594,20 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
         .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Exited(0));
     assert_eq!(result.log_tail, "committed bytes\n");
+
+    let verifier = runner
+        .submit_verifier(
+            &source,
+            crate::lane_verification::VerifierSlice::Lanes,
+            "printf 'slice=%s scope=%s\\n' \"$THEGN_JOB_SLICE\" \"$THEGN_TEST_SCOPE\"; exit 7",
+            crate::lane_verification::TestScope::Affected,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+        .unwrap();
+    assert_eq!(verifier.completion, SelectedCompletion::Exited(7));
+    assert_eq!(verifier.log_tail, "slice=lanes scope=affected\n");
+    assert!(verifier.attempt_id.is_some());
 }
 
 #[test]
