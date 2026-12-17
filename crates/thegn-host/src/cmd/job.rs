@@ -446,6 +446,9 @@ fn render_receipt(
     if let Some(summary) = summary {
         writeln!(out, "attempt: {}", summary.attempt).expect("write to String");
     }
+    if let Some(attempt_id) = &result.attempt_id {
+        writeln!(out, "attempt id: {attempt_id}").expect("write to String");
+    }
     writeln!(
         out,
         "completion: {}",

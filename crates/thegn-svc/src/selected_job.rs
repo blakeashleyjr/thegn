@@ -193,6 +193,7 @@ mod tests {
                 .unwrap()
                 .push((recipe, source.clone(), deadline));
             Ok(SelectedJobResult {
+                attempt_id: None,
                 runner: runner_alias.to_owned(),
                 recipe,
                 source: source.clone(),

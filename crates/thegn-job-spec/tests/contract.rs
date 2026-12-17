@@ -29,6 +29,7 @@ impl SelectedRunner for FixtureRunner {
             Recipe::CargoTest => assert_eq!(recipe.argv(), ["cargo", "test"]),
         }
         Ok(SelectedJobResult {
+            attempt_id: None,
             runner: runner_alias.to_owned(),
             recipe,
             source: source.clone(),
@@ -180,6 +181,51 @@ fn typed_selected_recipe_refuses_source_mismatch_and_missing_runner_without_fall
             "fixture-linux".into()
         )))
     );
+}
+
+#[test]
+fn an_indeterminate_receipt_with_attempt_identity_survives_the_route() {
+    struct Pending;
+    impl SelectedRunner for Pending {
+        fn submit(
+            &self,
+            runner_alias: &str,
+            recipe: Recipe,
+            source: &Digest,
+            _deadline: Duration,
+            _cancel: &SelectedCancel,
+        ) -> Result<SelectedJobResult, RunnerRefusal> {
+            Ok(SelectedJobResult {
+                attempt_id: Some("attempt-1".into()),
+                runner: runner_alias.to_owned(),
+                recipe,
+                source: source.clone(),
+                completion: SelectedCompletion::Indeterminate,
+                log_tail: "recovery pending".into(),
+                truncated: false,
+            })
+        }
+    }
+    struct Directory(Pending);
+    impl RunnerDirectory for Directory {
+        fn resolve(&self, alias: &str) -> Option<&dyn SelectedRunner> {
+            (alias == "fixture-linux").then_some(&self.0)
+        }
+    }
+
+    let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
+    let result = submit_selected(
+        &spec,
+        &Digest::of(b""),
+        &Directory(Pending),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.attempt_id.as_deref(), Some("attempt-1"));
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let readback = selected_job_readback("pending", Ok(result));
+    assert!(matches!(readback.status, JobStatus::Indeterminate { .. }));
+    assert_eq!(readback.log_tail, "recovery pending");
 }
 
 #[test]
@@ -355,6 +401,7 @@ fn typed_selected_recipe_forwards_the_deadline_and_refuses_unhonoured_fields() {
             assert_eq!(runner_alias, "fixture-linux");
             assert_eq!(deadline, Duration::from_secs(5 * 60));
             Ok(SelectedJobResult {
+                attempt_id: None,
                 runner: runner_alias.to_owned(),
                 recipe: Recipe::CargoBuild,
                 source: source.clone(),
@@ -451,6 +498,7 @@ fn selected_readback_reports_a_bounded_and_truncated_log_tail() {
     let mut log_tail = String::new();
     log_tail.push_str(&"\u{20ac}".repeat(MAX_SELECTED_LOG_BYTES / 3 + 1));
     let result = SelectedJobResult {
+        attempt_id: None,
         runner: "fixture-linux".into(),
         recipe: Recipe::CargoBuild,
         source: source.clone(),
@@ -464,6 +512,7 @@ fn selected_readback_reports_a_bounded_and_truncated_log_tail() {
     assert!(readback.log_tail.chars().all(|glyph| glyph == '\u{20ac}'));
 
     let complete = SelectedJobResult {
+        attempt_id: None,
         runner: "fixture-linux".into(),
         recipe: Recipe::CargoBuild,
         source,
@@ -541,6 +590,7 @@ fn a_cancel_during_the_runner_call_reaches_its_hook_and_reads_back_as_cancelled(
                 SelectedCompletion::Exited(0)
             };
             Ok(SelectedJobResult {
+                attempt_id: None,
                 runner: runner_alias.to_owned(),
                 recipe,
                 source: source.clone(),
@@ -678,9 +728,7 @@ fn restore_keys_are_literal_prefixes() {
         assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
     }
     for key in ["' '", "' playwright-1'", "pw-", "pw-$"] {
-        let valid = format!(
-            "{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [{key}]}}]"
-        );
+        let valid = format!("{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [{key}]}}]");
         JobSpec::parse_yaml(&valid).unwrap();
     }
 }
@@ -718,8 +766,7 @@ fn secondary_panic_payload_drop_does_not_skip_hooks_or_replace_first_panic() {
     let flag = ran.clone();
     cancel.on_cancel(move || flag.store(true, Ordering::SeqCst));
 
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()));
     let payload = result.expect_err("cancel rethrows the first hook panic");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"first hook panic"));
     assert!(ran.load(Ordering::SeqCst));

@@ -7,7 +7,7 @@
 //!
 //! - `repos/<project>.git`: the bare repo the pinned commit is pushed to;
 //! - `queue/<job>`: one file per queued or running heavy job (FIFO by name);
-//! - `runs/<project>/<job>/`: `pid`, `log`, `exit`;
+//! - `runs/<project>/<job>/`: `pid`, `log`, and `exit` or `cancelled` evidence;
 //! - `work/<project>-<runner>/`: the checkout, reused job after job with its
 //!   own index (`work/<project>-<runner>.index`) so unchanged files keep their
 //!   timestamps, guarded by the `work/<project>-<runner>.lock` directory;
@@ -190,6 +190,7 @@ pub fn poll() -> String {
 [ -d "$run" ] || {{ echo "STATE missing"; exit 0; }}
 state=starting
 if [ -s "$run/exit" ]; then state=exited
+elif [ -e "$run/cancelled" ]; then state=cancelled
 elif [ -s "$run/pid" ]; then
     read -r pid <"$run/pid"
     if kill -0 "$pid" 2>/dev/null; then state=running
@@ -217,10 +218,11 @@ exit 0
     )
 }
 
-/// Stop the job's process group: TERM, ten seconds of grace, then KILL. It
-/// signals the recorded group only when that pid still leads its own group, so
-/// a reused pid is never hit. Exit 0: the group is gone; 3: it survived KILL;
-/// 4: no usable pid. Arguments: project, job id.
+/// Stop the job's process group: TERM, ten seconds of grace, then KILL. The
+/// detached process group also has its own session id, which lets us recognize
+/// surviving children after the original leader exits. Exit 0: group is gone;
+/// 3: it survived KILL; 4: identity or liveness could not be established.
+/// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
         r#"{PRELUDE}run="$base/runs/$1/$2"
@@ -245,23 +247,35 @@ case $pid in
         ;;
 esac
 [ "$pid" -gt 1 ] || exit 4
-pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
-if [ "$pg" = "$pid" ]; then
+members() {
+    ps_output=$(ps -eo pid=,pgid=,sid= 2>/dev/null) || return 1
+    printf '%s\n' "$ps_output" | awk -v id="$pid" '$2 == id && $3 == id { print $1 }'
+}
+current=$(ps -o pgid=,sid= -p "$pid" 2>/dev/null | awk 'NF { print $1 " " $2 }')
+if [ -n "$current" ]; then
+    current_pgid=${current%% *}
+    current_sid=${current#* }
+    [ "$current_pgid" = "$pid" ] && [ "$current_sid" = "$pid" ] || exit 4
+fi
+group=$(members) || exit 4
+if [ -n "$group" ]; then
     kill -TERM "-$pid" 2>/dev/null
     n=0
-    while [ "$n" -lt 10 ] && kill -0 "-$pid" 2>/dev/null; do
+    while [ "$n" -lt 10 ] && [ -n "$(members)" ]; do
         sleep 1
         n=$((n + 1))
     done
-    if kill -0 "-$pid" 2>/dev/null; then
+    if [ -n "$(members)" ]; then
         kill -KILL "-$pid" 2>/dev/null
         sleep 1
     fi
 fi
-if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
+group=$(members) || exit 4
+[ -z "$group" ] || exit 3
 if [ -e "$run/running" ] && [ ! -s "$run/exit" ]; then exit 3; fi
 rm -f "$base/queue/$2" "$run/running"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
+: >"$run/cancelled"
 for l in "$base"/work/*.lock; do
     [ -d "$l" ] || continue
     h=
@@ -280,7 +294,11 @@ pub fn clean() -> String {
         r#"{PRELUDE}repo="$base/repos/$1.git"
 rm -f "$base/queue/$2"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
-find "$base/runs/$1" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {{}} + 2>/dev/null
+for run in "$base/runs/$1"/*; do
+    [ -d "$run" ] || continue
+    [ -e "$run/exit" ] || [ -e "$run/cancelled" ] || continue
+    find "$run" -maxdepth 0 -type d -mtime +3 -exec rm -rf {{}} + 2>/dev/null
+done
 echo cleaned
 exit 0
 "#
