@@ -538,6 +538,43 @@ pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::
     child.try_wait().map(|status| status.is_some())
 }
 
+/// Suspend a PTY process group only on transports with an owned, signalable
+/// group. Other platforms fail closed instead of claiming resumability.
+pub(crate) const fn pty_group_suspend_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+pub(crate) fn suspend_pty_group(group: &GroupHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::set_pty_group_stopped(group, true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PTY process-group suspension is unsupported on this transport",
+        ))
+    }
+}
+
+/// Resume a PTY process group previously stopped by this owner.
+pub(crate) fn resume_pty_group(group: &GroupHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::set_pty_group_stopped(group, false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PTY process-group resume is unsupported on this transport",
+        ))
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
     child.try_wait().map(|status| status.is_some())

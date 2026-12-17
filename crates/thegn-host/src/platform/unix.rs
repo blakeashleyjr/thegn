@@ -1426,6 +1426,116 @@ impl GroupHandle {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let _ = (group, stopped);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PTY process-tree suspension requires Linux procfs ownership checks",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let signal = if stopped {
+        nix::sys::signal::Signal::SIGSTOP
+    } else {
+        nix::sys::signal::Signal::SIGCONT
+    };
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group.pgid), signal).map_err(|error| {
+        if error == nix::errno::Errno::ESRCH {
+            io::Error::new(io::ErrorKind::NotFound, error)
+        } else {
+            io::Error::from(error)
+        }
+    })?;
+    if stopped && !linux_process_tree_stays_in_group(group.pgid) {
+        // The shell is now stopped, so it cannot fork while we verify that
+        // every live descendant is covered by the same signal boundary.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group.pgid),
+            nix::sys::signal::Signal::SIGCONT,
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY shell has descendants outside its owned process group",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_tree_stays_in_group(pgid: i32) -> bool {
+    if linux_proc_mount_hides_processes().unwrap_or(true) {
+        return false;
+    }
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut rows = Vec::new();
+    for process in processes {
+        let Ok(process) = process else {
+            return false;
+        };
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(process.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let Some((parent, process_group, state)) = linux_process_parent_group(&stat) else {
+            return false;
+        };
+        if state != 'Z' && state != 'X' {
+            rows.push((pid, parent, process_group));
+        }
+    }
+    let Some((leader, _, _)) = rows
+        .iter()
+        .find(|(pid, _, process_group)| *pid == pgid && *process_group == pgid)
+    else {
+        return false;
+    };
+    let mut descendants = vec![*leader];
+    let mut index = 0;
+    while index < descendants.len() {
+        let parent = descendants[index];
+        for (pid, ppid, process_group) in &rows {
+            if *ppid == parent {
+                if *process_group != pgid {
+                    return false;
+                }
+                if !descendants.contains(pid) {
+                    descendants.push(*pid);
+                }
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_parent_group(stat: &[u8]) -> Option<(i32, i32, char)> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = stat
+        .get(close + 1..)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>();
+    Some((
+        std::str::from_utf8(*fields.get(1)?).ok()?.parse().ok()?,
+        std::str::from_utf8(*fields.get(2)?).ok()?.parse().ok()?,
+        *fields.first()?.first()? as char,
+    ))
+}
+
 /// `killpg(..., 0)` includes zombies, which may remain after their parent was
 /// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
 /// distinguish those dead members from processes that can still use the group.
@@ -2362,8 +2472,8 @@ mod paste_image_process_tests {
         cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
         let started = Instant::now();
 
-        let outcome = drive_child(cmd, b"png", Duration::from_secs(15), 4096)
-            .expect("child completes");
+        let outcome =
+            drive_child(cmd, b"png", Duration::from_secs(15), 4096).expect("child completes");
         let elapsed = started.elapsed();
 
         assert!(outcome.success, "stderr: {}", outcome.stderr);
@@ -2410,7 +2520,10 @@ mod paste_image_process_tests {
         let outcome = drive_child(cmd, payload, Duration::from_secs(20), 4096)
             .expect("transport process status is returned");
 
-        assert!(!outcome.success, "a truncated remote file must not be pasted");
+        assert!(
+            !outcome.success,
+            "a truncated remote file must not be pasted"
+        );
         assert!(outcome.stdout.trim().is_empty(), "no path on failure");
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
     }

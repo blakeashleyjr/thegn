@@ -129,7 +129,68 @@ pub(crate) enum SessionMsg {
     ReapExpiredLease {
         reply: oneshot::Sender<bool>,
     },
+
+    /// Stop the exact actor-owned PTY process tree without dropping its PTY.
+    Suspend {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
+    /// Continue the same actor-owned PTY process tree after suspension.
+    Resume {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
     Kill,
+}
+
+/// Request reversible suspension through the session actor mailbox.
+#[expect(
+    dead_code,
+    reason = "the idle-worktree lane wires this actor entry point"
+)]
+pub(crate) async fn suspend_session(
+    msg_tx: &mpsc::Sender<SessionMsg>,
+    session_id: String,
+    pid: u32,
+) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+    let (reply, result) = oneshot::channel();
+    msg_tx
+        .send(SessionMsg::Suspend {
+            session_id,
+            pid,
+            reply,
+        })
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?;
+    result
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?
+}
+
+/// Resume the exact suspended session through its actor mailbox.
+#[expect(
+    dead_code,
+    reason = "the idle-worktree lane wires this actor entry point"
+)]
+pub(crate) async fn resume_session(
+    msg_tx: &mpsc::Sender<SessionMsg>,
+    session_id: String,
+    pid: u32,
+) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+    let (reply, result) = oneshot::channel();
+    msg_tx
+        .send(SessionMsg::Resume {
+            session_id,
+            pid,
+            reply,
+        })
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?;
+    result
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?
 }
 
 /// Test-only: flood PTY turn counter plus (service, flood turns) samples for the quiet actor.
@@ -587,6 +648,15 @@ impl SessionActor {
                             break (None, false);
                         }
                     }
+
+                    Some(SessionMsg::Suspend { session_id, pid, reply }) => {
+                        let result = self.on_suspend(&session_id, pid).await;
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
+                    Some(SessionMsg::Resume { session_id, pid, reply }) => {
+                        let result = self.on_resume(&session_id, pid).await;
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
                     Some(SessionMsg::Kill) | None => break (None, false),
                 },
             }
@@ -756,6 +826,28 @@ impl SessionActor {
             }),
         );
         tracing::debug!(target: "thegn::daemon", session = %self.meta.id, code = ?exit_code, "session ended");
+    }
+
+    async fn on_suspend(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        if session_id != self.meta.id || self.meta.pid != Some(pid) {
+            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
+        }
+        self.pty.process.suspend_off_runtime(pid).await
+    }
+
+    async fn on_resume(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        if session_id != self.meta.id || self.meta.pid != Some(pid) {
+            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
+        }
+        self.pty.process.resume_off_runtime(pid).await
     }
 
     /// Send the terminal `SessionExit` frame to every subscriber.
@@ -1476,6 +1568,9 @@ impl SessionActor {
                     );
                 }
             }
+            SessionMsg::Suspend { reply, .. } | SessionMsg::Resume { reply, .. } => {
+                let _ = reply.send(Err(crate::pane_pty::PtyProcessRefusal::Exited));
+            }
             _ => {}
         }
     }
@@ -2061,6 +2156,111 @@ mod tests {
         let live = built.harness.live.lock().unwrap();
         assert!(live.agent);
         assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_suspend_resume_preserves_live_shell_and_rejects_stale_identity() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut built = build_actor_cfg(
+            "printf 'shell-sentinel\\n'; while :; do sleep 1; done",
+            None,
+            "sh",
+            Config::default(),
+        );
+        let pid = built.actor.pty.pid.expect("test shell pid");
+        built.actor.meta.pid = Some(pid);
+        let session_id = built.actor.meta.id.clone();
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+
+        let tail = async {
+            loop {
+                let (reply, result) = oneshot::channel();
+                h.msg_tx
+                    .send(SessionMsg::HistoryTail { reply })
+                    .await
+                    .expect("history request");
+                if result
+                    .await
+                    .expect("history reply")
+                    .contains("shell-sentinel")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), tail)
+            .await
+            .expect("shell sentinel should reach actor history");
+
+        assert_eq!(
+            suspend_session(&h.msg_tx, "stale-session".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity)
+        );
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid.saturating_add(1)).await,
+            Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity)
+        );
+        suspend_session(&h.msg_tx, "s1".into(), pid)
+            .await
+            .expect("suspend live shell");
+        resume_session(&h.msg_tx, "s1".into(), pid)
+            .await
+            .expect("resume same shell");
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::HistoryTail { reply })
+            .await
+            .expect("history request");
+        assert!(
+            result
+                .await
+                .expect("history reply")
+                .contains("shell-sentinel")
+        );
+        assert_eq!(session_id, "s1");
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_reports_exit_during_suspend_signal() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut built = build_actor_cfg("while :; do sleep 1; done", None, "sh", Config::default());
+        let pid = built.actor.pty.pid.expect("test shell pid");
+        built.actor.meta.pid = Some(pid);
+        built.actor.pty.process.set_before_signal_hook(move || {
+            // SAFETY: pid is the still-owned PTY child in this test.
+            let result = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            assert_eq!(result, 0, "kill shell at the suspend signal boundary");
+        });
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::Exited)
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_refuses_unsupported_transport_without_signaling_live_pid() {
+        let mut built = build_actor_cfg("sleep 10", None, "sleep", Config::default());
+        let pid = built.actor.pty.pid.expect("test launcher pid");
+        built.actor.meta.pid = Some(pid);
+        let process = built.actor.pty.process.clone();
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::UnsupportedTransport)
+        );
+        assert!(!process.child_exited(), "unsupported launcher was signaled");
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
     }
 
     #[test]
