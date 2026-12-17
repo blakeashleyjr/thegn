@@ -418,6 +418,31 @@ pub fn known_hosts_path(name: &str) -> Result<PathBuf> {
     Ok(dir().join("known_hosts.d").join(safe))
 }
 
+/// The host-key pin for one complete provider identity. The opaque digest keeps
+/// equal resource names in different provider accounts/controllers isolated.
+pub fn scoped_known_hosts_path(key: &ScopedKey) -> Result<PathBuf> {
+    validate_scoped_key(key)?;
+    let bytes = serde_json::to_vec(key)?;
+    let digest = Sha256::digest(bytes);
+    let name = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(dir().join("known_hosts.d").join(format!("scoped-{name}")))
+}
+
+fn validate_scoped_key(key: &ScopedKey) -> Result<()> {
+    let checked = ScopedKey::new(
+        &key.provider,
+        &key.authority,
+        &key.account,
+        &key.controller,
+        &key.name,
+    )?;
+    anyhow::ensure!(&checked == key, "vps registry: malformed scoped identity");
+    Ok(())
+}
+
 /// Accept only a single provider name component using the RFC 1123 hostname
 /// subset used by VPS admission.
 pub fn checked_name(name: &str) -> Result<&str> {

@@ -774,6 +774,7 @@ pub const CATALOG: &[Slot] = &[
     slot("env test", "name", SourceKind::Env),
     slot("fleet list", "env", SourceKind::Env),
     slot("fleet inspect", "env", SourceKind::Env),
+    slot("vps-ssh", "provider_env", SourceKind::Env),
     slot(
         "fleet remotes",
         "filter",

@@ -938,7 +938,7 @@ pub fn claim_spare(
     // prefix is the implicit `thegn vps-ssh` self-bridge — rebind too.
     let prefix: Vec<String> = env
         .provider
-        .control_command_template()
+        .control_command_template_for_env(env_name)
         .iter()
         .map(|s| s.replace("{id}", &name))
         .collect();

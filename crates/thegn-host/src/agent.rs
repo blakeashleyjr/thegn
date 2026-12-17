@@ -8181,6 +8181,17 @@ fn provider_sandbox_vm_target(placement: Option<&thegn_core::placement::Placemen
         | thegn_core::config_env_tables::EnvProviderKind::DigitalOcean => "vps-ssh",
         _ => return false,
     };
+    if bridge == "vps-ssh" {
+        let prefix = &provider.control_prefix;
+        return provider.interactive_prefix.as_slice() == prefix.as_slice()
+            && prefix.len() == 6
+            && prefix[0].as_str() == thegn_core::util::self_exe_str().as_str()
+            && prefix[1].as_str() == bridge
+            && prefix[2].as_str() == "--provider-env"
+            && !prefix[3].is_empty()
+            && prefix[4].as_str() == provider.id.as_str()
+            && prefix[5].as_str() == "--";
+    }
     let expected = vec![
         thegn_core::util::self_exe_str(),
         bridge.to_string(),

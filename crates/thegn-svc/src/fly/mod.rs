@@ -611,7 +611,8 @@ impl FlyProvider {
         })
         .await
         .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
-        if let Some(rec) = record.as_ref()
+        if let Some(rec) = record
+            .as_ref()
             .filter(|r| r.provider == LEDGER_PROVIDER && r.state == "ready" && !r.ip.is_empty())
         {
             self.ips
@@ -641,7 +642,9 @@ impl FlyProvider {
                 // The GraphQL result may race with create/destroy. Never
                 // resurrect a retired row or overwrite a newer lifecycle row.
                 if existing != snapshot
-                    || existing.as_ref().is_some_and(|record| record.state != "ready")
+                    || existing
+                        .as_ref()
+                        .is_some_and(|record| record.state != "ready")
                 {
                     return Ok(None);
                 }
@@ -680,6 +683,15 @@ impl FlyProvider {
         Ok(ip)
     }
 
+    /// Resolve a machine from this configured Fly account without consulting
+    /// or updating the shared name-only IP cache.
+    pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
+        registry::checked_name(name)?;
+        let app = app_name(name);
+        graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
+            .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))
+    }
+
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
         let ip = self.resolve_ip(name).await?;
         Ok(ssh_shim::SshShim {
@@ -687,6 +699,7 @@ impl FlyProvider {
             ip,
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -769,6 +782,7 @@ impl FlyProvider {
             ip: ip.to_string(),
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let probe = vec!["true".to_string()];
         let budget = crate::op_budget::OpBudget::start(BUDGET);
@@ -948,7 +962,7 @@ impl FlyProvider {
             thegn_core::managed_ssh::read("fly", &custody_account, &custody_name)
         })
         .await
-            .context("fly: validate managed SSH custody before destroy")?;
+        .context("fly: validate managed SSH custody before destroy")?;
         let base = self.spec.api_base()?;
         let url = machines::app_url(&base, &app_name(id));
         const ATTEMPTS: u32 = 3;
@@ -1556,7 +1570,10 @@ mod tests {
             ..spec()
         });
 
-        assert_eq!(provider.resolve_ip("tg-fly-cache").await.unwrap(), "203.0.113.7");
+        assert_eq!(
+            provider.resolve_ip("tg-fly-cache").await.unwrap(),
+            "203.0.113.7"
+        );
         let record = registry::read("tg-fly-cache").expect("resolved record is persisted");
         assert_eq!(record.provider, LEDGER_PROVIDER);
         assert_eq!(record.state, "ready");
@@ -2464,8 +2481,8 @@ mod tests {
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let get_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let get_counter = get_count.clone();
-        let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
-            match (method, path) {
+        let (base, _srv) =
+            routed_fly_server(hits.clone(), move |method, path, _| match (method, path) {
                 ("GET", p) if p.contains("/apps/") => {
                     if get_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                         (404, r#"{"error":"not found"}"#.into())
@@ -2477,9 +2494,8 @@ mod tests {
                     (409, r#"{"error":"conflict"}"#.into())
                 }
                 _ => (200, "{}".into()),
-            }
-        })
-        .await;
+            })
+            .await;
         let provider = FlyProvider::new(FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -2492,12 +2508,17 @@ mod tests {
         assert!(error.to_string().contains("failed (503"), "{error:#}");
         let seen = hits.lock().unwrap().clone();
         assert_eq!(seen.iter().filter(|hit| hit.starts_with("GET ")).count(), 2);
-        assert!(!seen.iter().any(|hit| hit.starts_with("POST / ")), "{seen:?}");
+        assert!(
+            !seen.iter().any(|hit| hit.starts_with("POST / ")),
+            "{seen:?}"
+        );
         assert!(registry::read("tg-fly-inconclusive").is_some());
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
-        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-inconclusive")
-            .unwrap()
-            .is_some());
+        assert!(
+            thegn_core::managed_ssh::read("fly", &account, "tg-fly-inconclusive")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2506,8 +2527,8 @@ mod tests {
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let get_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let get_counter = get_count.clone();
-        let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
-            match (method, path) {
+        let (base, _srv) =
+            routed_fly_server(hits.clone(), move |method, path, _| match (method, path) {
                 ("GET", p) if p.contains("/apps/") => {
                     if get_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                         (404, r#"{"error":"not found"}"#.into())
@@ -2519,9 +2540,8 @@ mod tests {
                     (409, r#"{"error":"conflict"}"#.into())
                 }
                 _ => (200, "{}".into()),
-            }
-        })
-        .await;
+            })
+            .await;
         let provider = FlyProvider::new(FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -2536,12 +2556,20 @@ mod tests {
                 .downcast_ref::<crate::provider::ProviderAuthExpired>()
                 .is_some()
         );
-        assert!(!hits.lock().unwrap().iter().any(|hit| hit.starts_with("POST / ")));
+        assert!(
+            !hits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|hit| hit.starts_with("POST / "))
+        );
         assert!(registry::read("tg-fly-auth-confirm").is_some());
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
-        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-confirm")
-            .unwrap()
-            .is_some());
+        assert!(
+            thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-confirm")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2574,8 +2602,14 @@ mod tests {
             .unwrap();
         create.abort();
         assert!(create.await.unwrap_err().is_cancelled());
-        assert!(provider.create().await.is_err(), "same-name retry must be held by the reservation");
-        assert!(hits.lock().unwrap().is_empty(), "retry must not reach Fly before custody completes");
+        assert!(
+            provider.create().await.is_err(),
+            "same-name retry must be held by the reservation"
+        );
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "retry must not reach Fly before custody completes"
+        );
 
         resume.wait();
         tokio::task::spawn_blocking(move || finished.wait())
@@ -2586,9 +2620,11 @@ mod tests {
         let intent = registry::read(name).expect("cancelled create remains reconcilable");
         assert_eq!(intent.state, "creating");
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
-        assert!(thegn_core::managed_ssh::read("fly", &account, name)
-            .unwrap()
-            .is_some());
+        assert!(
+            thegn_core::managed_ssh::read("fly", &account, name)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// A 409/422 counts as "already exists" only once a follow-up GET sees the
@@ -2715,8 +2751,8 @@ mod tests {
 
     #[tokio::test]
     async fn wait_started_deadline_includes_control_gate_wait() {
-        let (base, seen, _srv) = scripted_server(vec![(200, r#"{"id":"m1","state":"started"}"#)])
-            .await;
+        let (base, seen, _srv) =
+            scripted_server(vec![(200, r#"{"id":"m1","state":"started"}"#)]).await;
         let authority = crate::provider::authority_key(&base).unwrap();
         let mut permits = Vec::new();
         for _ in 0..crate::provider::CONTROL_PER_AUTHORITY_CONCURRENCY {
@@ -2740,7 +2776,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not started"), "{error:#}");
-        assert!(seen.lock().unwrap().is_empty(), "deadline must cancel before GET");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "deadline must cancel before GET"
+        );
         drop(permits);
     }
 
@@ -2804,7 +2843,10 @@ mod tests {
         assert!(ops.contains(&"record_revoked"), "{ops:?}");
         assert!(ops.contains(&"registry_remove"), "{ops:?}");
         let on_runtime = ledger_io_on("tg-fly-leak", std::thread::current().id());
-        assert!(on_runtime.is_empty(), "rollback local I/O ran on runtime: {on_runtime:?}");
+        assert!(
+            on_runtime.is_empty(),
+            "rollback local I/O ran on runtime: {on_runtime:?}"
+        );
     }
 
     #[tokio::test]
@@ -2844,9 +2886,11 @@ mod tests {
             "creating"
         );
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
-        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-refusal")
-            .unwrap()
-            .is_some());
+        assert!(
+            thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-refusal")
+                .unwrap()
+                .is_some()
+        );
         assert!(server.await.unwrap().starts_with("GET "));
     }
 

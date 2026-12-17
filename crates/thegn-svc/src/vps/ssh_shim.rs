@@ -40,6 +40,8 @@ pub struct SshShim {
     pub ip: String,
     pub user: String,
     pub key_path: PathBuf,
+    /// Full provider identity used to isolate the known-hosts pin when known.
+    pub scope: Option<registry::ScopedKey>,
 }
 
 /// A remote command result whose output retains only the tail of each stream.
@@ -235,12 +237,15 @@ impl SshShim {
     /// The shared ssh option set (control plane): batch, safe multiplexing,
     /// pinned per-instance host key, quiet. Pure over `self` (unit-tested).
     pub fn base_argv(&self) -> Result<Vec<String>> {
-        let control = control_socket_path_for(&self.key_path);
+        let control = control_socket_path_for_scoped(&self.key_path, self.scope.as_ref());
         self.base_argv_with(control.as_deref())
     }
 
     fn base_argv_with(&self, control: Option<&std::path::Path>) -> Result<Vec<String>> {
-        let kh = registry::known_hosts_path(&self.name)?;
+        let kh = match &self.scope {
+            Some(scope) => registry::scoped_known_hosts_path(scope)?,
+            None => registry::known_hosts_path(&self.name)?,
+        };
         // The identity is part of the multiplexing namespace. This is
         // load-bearing for managed-key rotation: a connection made with the
         // old key must never satisfy the replacement-key connectivity proof by
@@ -529,6 +534,26 @@ pub fn control_socket_path_for(key_path: &std::path::Path) -> Option<PathBuf> {
     control_socket_path_for_on(thegn_core::sandbox_backend::host_os(), key_path)
 }
 
+fn control_socket_path_for_scoped(
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    if scope.is_none() {
+        return control_socket_path_for(key_path);
+    }
+    if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
+        return None;
+    }
+    let dir = control_dir_candidate(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::temp_dir(),
+        std::env::var_os("HOME"),
+        crate::ipc::effective_uid(),
+        std::path::Path::new("/tmp"),
+    );
+    control_socket_path_in_scoped(&dir, key_path, scope)
+}
+
 /// [`control_socket_path_for`] with the host OS explicit: Win32-OpenSSH has no
 /// ControlMaster, so Windows connects without multiplexing (and creates no
 /// directory).
@@ -629,12 +654,50 @@ pub fn control_socket_path_in(
     Some(template)
 }
 
+fn control_socket_path_in_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    let Some(scope) = scope else {
+        return control_socket_path_in(dir, key_path);
+    };
+    if let Err(error) = thegn_core::fsperm::ensure_private_dir(dir) {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            tracing::warn!(target: "thegn::ssh", dir = %dir.display(), error = %error, "ControlMaster directory refused; connecting without multiplexing");
+        });
+        return None;
+    }
+    let Some(template) = control_template_scoped(dir, key_path, scope) else {
+        return None;
+    };
+    Some(template)
+}
+
 fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option<PathBuf> {
     let template = dir.join(format!("cm-{}-%C", control_identity(key_path)));
     if template.as_os_str().len() - 2 + 40 > 100 {
         return None;
     }
     Some(template)
+}
+
+fn control_template_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: &registry::ScopedKey,
+) -> Option<PathBuf> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn/ssh-control-scoped-identity/v1\0");
+    hasher.update(key_path.as_os_str().as_encoded_bytes());
+    hasher.update(serde_json::to_vec(scope).ok()?);
+    let digest = hasher.finalize()[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let template = dir.join(format!("cm-{digest}-%C"));
+    (template.as_os_str().len() - 2 + 40 <= 100).then_some(template)
 }
 
 /// Parse NUL-delimited `find -printf '%y\t%s\t%f\0'` output into entries. Pure (unit-tested).
@@ -718,6 +781,7 @@ mod tests {
             ip: "192.0.2.1".into(),
             user: "root".into(),
             key_path: "/tmp/fake-ssh-key".into(),
+            scope: None,
         }
     }
 
@@ -797,6 +861,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.prepare_known_hosts().is_err());
@@ -1028,6 +1093,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/sprite_ed25519".into(),
+            scope: None,
         };
         let control = control_template(std::path::Path::new("/r/tg-ssh"), &shim.key_path).unwrap();
         let argv = shim.base_argv_with(Some(&control)).unwrap();
@@ -1055,6 +1121,63 @@ mod tests {
             "per-instance known_hosts pinned: {expected:?}"
         );
         assert_eq!(argv.last().unwrap(), "root@203.0.113.7");
+    }
+
+    #[test]
+    fn scoped_provider_accounts_use_distinct_known_hosts_pins() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let first = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-a",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let second = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-b",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let first_pin = registry::scoped_known_hosts_path(&first).unwrap();
+        let second_pin = registry::scoped_known_hosts_path(&second).unwrap();
+        assert_ne!(first_pin, second_pin);
+
+        let shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(first),
+        };
+        let argv = shim.base_argv().unwrap();
+        let expected = thegn_core::hostkey::host_key_args(
+            thegn_core::hostkey::HostKeyClass::ManagedFresh,
+            &thegn_core::hostkey::HostKeyContext {
+                known_hosts: Some(first_pin.display().to_string()),
+                ..Default::default()
+            },
+        );
+        for token in expected {
+            assert!(
+                argv.contains(&token),
+                "missing scoped host pin {token}: {argv:?}"
+            );
+        }
+        let second_shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(second),
+        };
+        assert_ne!(
+            control_socket_path_for_scoped(&shim.key_path, shim.scope.as_ref()),
+            control_socket_path_for_scoped(&second_shim.key_path, second_shim.scope.as_ref()),
+        );
     }
 
     #[test]
@@ -1095,6 +1218,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(
@@ -1116,6 +1240,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.base_argv_with(None).is_err());
@@ -1336,7 +1461,10 @@ mod tests {
     #[test]
     fn write_script_decodes_and_chmods_a_same_directory_temporary_before_rename() {
         let script = write_script("/remote dir/script", b"echo safe", "700");
-        assert!(script.contains("mktemp '/remote dir/.thegn-write.XXXXXXXXXX'"), "{script}");
+        assert!(
+            script.contains("mktemp '/remote dir/.thegn-write.XXXXXXXXXX'"),
+            "{script}"
+        );
         assert!(script.contains("trap 'rm -f -- \"$tmp\"' EXIT"));
         assert!(script.contains("base64 -d > \"$tmp\" && chmod 700 \"$tmp\""));
         assert!(script.contains("&& mv -fT -- \"$tmp\" '/remote dir/script'"));
@@ -1352,7 +1480,11 @@ mod tests {
         let target = temp.path().join("sub dir").join("script");
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(write_script(target.to_str().unwrap(), b"echo safe\n", "700"))
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"echo safe\n",
+                "700",
+            ))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1361,7 +1493,10 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[cfg(unix)]
@@ -1371,7 +1506,11 @@ mod tests {
         let target = temp.path().join("n".repeat(240));
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(write_script(target.to_str().unwrap(), b"long name\n", "600"))
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"long name\n",
+                "600",
+            ))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1387,7 +1526,11 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(write_script(target.to_str().unwrap(), b"must not appear", "600"))
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"must not appear",
+                "600",
+            ))
             .status()
             .unwrap();
         assert!(!status.success());

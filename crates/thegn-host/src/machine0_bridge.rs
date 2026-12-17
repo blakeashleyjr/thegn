@@ -460,6 +460,7 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
         ip,
         user,
         key_path: key,
+        scope: None,
     };
     shim.prepare_known_hosts()
         .context("machine0-ssh: prepare the per-instance known_hosts pin")?;
@@ -623,6 +624,7 @@ mod tests {
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
         // Interactive: -tt injected right after "ssh"; host trails.
         let argv = ssh_argv(&shim, &[], true).unwrap();
@@ -653,6 +655,7 @@ mod tests {
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
         let argv = mosh_argv(&shim, &[]).unwrap();
         assert_eq!(argv[0], "mosh");
@@ -781,6 +784,7 @@ mod tests {
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
 
         assert!(ssh_argv(&shim, &[], true).is_err());

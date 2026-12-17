@@ -316,7 +316,8 @@ pub(crate) fn build_env_placement(
             // `exec = cli`), else the thegn self-bridge for the kind
             // (`vps-ssh`/`machine0-ssh`/`sprite-exec`) — see
             // `EnvProviderConfig::control_command_template`.
-            let control_prefix = sub(&envc.provider.control_command_template());
+            let control_template = envc.provider.control_command_template_for_env(environment);
+            let control_prefix = sub(&control_template);
             // Interactive (pane) prefix:
             // - WSS-native kinds (sprites) in `exec = auto|api` use the
             //   `sprite-exec` self-bridge — the SAME argv as the control
@@ -380,10 +381,12 @@ mod tests {
         };
         // The control prefix is the self-bridge with the RESOLVED id baked in —
         // panes, git reads, and the persisted location all route through it.
-        assert_eq!(pp.control_prefix.len(), 4, "{:?}", pp.control_prefix);
+        assert_eq!(pp.control_prefix.len(), 6, "{:?}", pp.control_prefix);
         assert_eq!(pp.control_prefix[1], "vps-ssh");
-        assert_eq!(pp.control_prefix[2], pp.id);
-        assert_eq!(pp.control_prefix[3], "--");
+        assert_eq!(pp.control_prefix[2], "--provider-env");
+        assert_eq!(pp.control_prefix[3], "dev");
+        assert_eq!(pp.control_prefix[4], pp.id);
+        assert_eq!(pp.control_prefix[5], "--");
         assert_eq!(pp.interactive_prefix, pp.control_prefix);
         // A configured exec_command still wins (no silent override).
         let mut with_cli = envc.clone();
@@ -450,10 +453,12 @@ mod tests {
     fn fly_provider_routes_both_prefixes_over_vps_ssh() {
         let pp = provider_placement(&provider_env("fly"));
         for prefix in [&pp.control_prefix, &pp.interactive_prefix] {
-            assert_eq!(prefix.len(), 4, "{prefix:?}");
+            assert_eq!(prefix.len(), 6, "{prefix:?}");
             assert_eq!(prefix[1], "vps-ssh");
-            assert_eq!(prefix[2], pp.id);
-            assert_eq!(prefix[3], "--");
+            assert_eq!(prefix[2], "--provider-env");
+            assert_eq!(prefix[3], "dev");
+            assert_eq!(prefix[4], pp.id);
+            assert_eq!(prefix[5], "--");
         }
         assert!(Placement::Provider(pp).transport_refusal().is_none());
     }
