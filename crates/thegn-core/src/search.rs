@@ -20,8 +20,17 @@ use std::time::SystemTime;
 use crate::history::HistoryBuffer;
 
 /// One flattened source line plus the metadata ranking and rows need:
-/// `(pane_id, idx, line, label, from_tail, captured_at, optional command run ID)`.
-type FlatLine<'a> = (u32, usize, &'a str, &'a str, usize, SystemTime, Option<u64>);
+/// `(pane_id, idx, line, label, from_tail, captured_at, command run ID, pane instance)`.
+type FlatLine<'a> = (
+    u32,
+    usize,
+    &'a str,
+    &'a str,
+    usize,
+    SystemTime,
+    Option<u64>,
+    u64,
+);
 
 /// Lines between cancellation polls inside a scan. Small enough that a stale
 /// search stops within a frame, large enough that the atomic load disappears
@@ -92,6 +101,8 @@ impl SearchScope {
 pub struct SearchMatch {
     /// The pane that owns this line.
     pub pane_id: u32,
+    /// Process-local pane incarnation; distinguishes a closed pane from its replacement.
+    pub pane_instance: u64,
     /// Index within that pane's `HistoryBuffer` (0 = oldest surviving line).
     pub line_idx: usize,
     /// The plain-text line content (already ANSI-stripped by the buffer).
@@ -119,6 +130,8 @@ pub struct SearchMatch {
 pub struct SearchCommand {
     /// Pane that owns this run.
     pub pane_id: u32,
+    /// Process-local pane incarnation; checked before a confirmed rerun.
+    pub pane_instance: u64,
     /// Stable per-pane identity assigned to this captured run.
     pub run_id: u64,
     /// History row at which the run began, when it has entered retained history.
@@ -574,7 +587,7 @@ impl SearchEngine {
                     // to `now` rather than skipping keeps a real line from
                     // vanishing out of the results.
                     let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at, None))
+                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at, None, 0))
                 })
             })
             .collect();
@@ -591,6 +604,7 @@ impl SearchEngine {
                         command.from_tail.unwrap_or(0),
                         command.captured_at,
                         Some(command.run_id),
+                        command.pane_instance,
                     )
                 })
                 .collect();
@@ -598,6 +612,7 @@ impl SearchEngine {
 
         let mk = |f: &FlatLine<'_>, score: u32, span, repeat| SearchMatch {
             pane_id: f.0,
+            pane_instance: f.7,
             line_idx: f.1,
             line: f.2.to_string(),
             score,
@@ -862,6 +877,7 @@ mod tests {
         let commands = [
             SearchCommand {
                 pane_id: 7,
+                pane_instance: 1,
                 run_id: 1,
                 line_idx: Some(0),
                 from_tail: Some(2),
@@ -871,6 +887,7 @@ mod tests {
             },
             SearchCommand {
                 pane_id: 7,
+                pane_instance: 1,
                 run_id: 3,
                 line_idx: Some(0),
                 from_tail: Some(2),
@@ -908,12 +925,13 @@ mod tests {
                 let n = buf.len();
                 buf.iter().enumerate().map(move |(idx, line)| {
                     let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    (pane_id, idx, line, label, n - 1 - idx, captured_at, None)
+                    (pane_id, idx, line, label, n - 1 - idx, captured_at, None, 0)
                 })
             })
             .collect();
         let mk = |f: &FlatLine<'_>, score: u32, span, repeat| SearchMatch {
             pane_id: f.0,
+            pane_instance: f.7,
             line_idx: f.1,
             line: f.2.to_string(),
             score,

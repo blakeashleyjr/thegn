@@ -195,6 +195,13 @@ including the originating pane and stable run identity. Ordinary output that
 mentions the same text SHALL NOT create a command result. When no pane in scope
 has reported OSC 133 prompt marks, the commands chip SHALL remain visibly
 unavailable and name `OSC 133` as the missing capability.
+Pressing Enter on a command result SHALL offer copy and rerun choices. Copy
+SHALL send the exact captured command to the existing clipboard action. Rerun
+SHALL require a separate Enter confirmation and SHALL write the command only to
+the originating pane when that pane still exists, still reports command capture,
+and still holds the same complete run and pane incarnation. Closing the overlay
+or losing or replacing that pane or run SHALL cancel the rerun without writing
+input.
 
 #### Scenario: Error filter finds failed build lines
 
@@ -223,6 +230,17 @@ unavailable and name `OSC 133` as the missing capability.
 
 - **WHEN** at least one pane in the current scope has reported the OSC 133 `B` input-boundary mark
 - **THEN** the commands chip is enabled
+
+#### Scenario: Command result can be copied or deliberately rerun
+
+- **WHEN** the user presses Enter on a captured command result
+- **THEN** the overlay offers copy and rerun choices without sending pane input
+- **WHEN** the user chooses copy
+- **THEN** the exact captured command is sent to the clipboard
+- **WHEN** the user chooses rerun and confirms with Enter
+- **THEN** the command is sent only to its originating eligible pane
+- **AND** a closed overlay, removed or replaced pane, changed run, or unavailable capture
+  cancels the rerun without writing input
 
 ### Requirement: Search feedback explains empty and capped results
 

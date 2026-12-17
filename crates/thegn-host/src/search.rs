@@ -86,6 +86,12 @@ pub enum SearchOutcome {
     Pending,
     /// User confirmed a result — jump to this match.
     Jump(SearchMatch),
+    /// A command result is selected; the overlay now offers copy or rerun.
+    ChooseCommand,
+    /// Copy the selected captured command to the clipboard.
+    CopyCommand(SearchMatch),
+    /// Rerun the selected captured command after an explicit confirmation.
+    RerunCommand(SearchMatch),
     /// The scope changed; the caller must rebuild sources and apply it.
     Rescope(SearchScope),
     /// User dismissed (Esc / Ctrl+g) — close the overlay.
@@ -125,6 +131,10 @@ pub struct SearchOverlay {
     pending_jump: bool,
     /// An outcome produced while draining (a deferred Enter), for the loop to act on.
     ready: Option<SearchOutcome>,
+    /// Command result awaiting a copy or rerun choice.
+    command_choice: Option<SearchMatch>,
+    /// The user selected rerun and must confirm it with Enter.
+    confirm_command_rerun: bool,
     agent_panes: Vec<u32>,
     commands: Vec<SearchCommand>,
     commands_available: bool,
@@ -164,6 +174,8 @@ impl SearchOverlay {
             worker_stopped: false,
             pending_jump: false,
             ready: None,
+            command_choice: None,
+            confirm_command_rerun: false,
             agent_panes: Vec::new(),
             commands: Vec::new(),
             commands_available: false,
@@ -226,6 +238,9 @@ impl SearchOverlay {
     /// Whether this key can start a command-filter scan that needs a fresh
     /// command snapshot. Navigation and category exits reuse existing results.
     pub fn needs_command_snapshot_for_key(&self, key: &KeyCode, mods: Modifiers) -> bool {
+        if self.command_choice.is_some() {
+            return false;
+        }
         if matches!(key, KeyCode::Char('d' | 'D')) && mods == Modifiers::ALT {
             return true;
         }
@@ -303,10 +318,31 @@ impl SearchOverlay {
             return SearchOutcome::Dismiss;
         }
 
+        if let Some(command) = self.command_choice.as_ref() {
+            match key {
+                KeyCode::Char('c' | 'C') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    return SearchOutcome::CopyCommand(command.clone());
+                }
+                KeyCode::Char('r' | 'R') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    self.confirm_command_rerun = true;
+                }
+                KeyCode::Enter if self.confirm_command_rerun => {
+                    return SearchOutcome::RerunCommand(command.clone());
+                }
+                _ => {}
+            }
+            return SearchOutcome::Pending;
+        }
+
         match key {
             KeyCode::Enter => {
                 if let Some(m) = self.engine.selected() {
                     record_recent(self.engine.query());
+                    if m.command_run.is_some() {
+                        self.command_choice = Some(m.clone());
+                        self.confirm_command_rerun = false;
+                        return SearchOutcome::ChooseCommand;
+                    }
                     return SearchOutcome::Jump(m.clone());
                 }
                 if self.searching {
@@ -567,8 +603,7 @@ impl SearchOverlay {
         self.ready.take()
     }
 
-    /// Resolve an Enter that arrived before any result: jump to the best hit
-    /// once there is one, dismiss if the finished query matched nothing.
+    /// Resolve an Enter that arrived before any result once the scan completes.
     fn settle_pending_jump(&mut self) {
         if !self.pending_jump {
             return;
@@ -576,7 +611,13 @@ impl SearchOverlay {
         if let Some(m) = self.engine.selected() {
             self.pending_jump = false;
             record_recent(self.engine.query());
-            self.ready = Some(SearchOutcome::Jump(m.clone()));
+            self.ready = Some(if m.command_run.is_some() {
+                self.command_choice = Some(m.clone());
+                self.confirm_command_rerun = false;
+                SearchOutcome::ChooseCommand
+            } else {
+                SearchOutcome::Jump(m.clone())
+            });
         } else if !self.searching {
             self.pending_jump = false;
             record_recent(self.engine.query());
@@ -971,20 +1012,30 @@ impl SearchOverlay {
                 count_str
             };
             let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
+            let actions = match (self.command_choice.is_some(), self.confirm_command_rerun) {
+                (true, true) => Some("Enter confirm rerun   Esc cancel"),
+                (true, false) => Some("c copy   r rerun…   Esc cancel"),
+                (false, _) => None,
+            };
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
                 min_l: 42,
-                l: vec![
-                    seg(Tok::Slot(S::Ghost2), "↑↓"),
-                    seg(Tok::Slot(S::Ghost), " move   "),
-                    seg(Tok::Slot(S::Ghost2), "↵"),
-                    seg(Tok::Slot(S::Ghost), " jump   "),
-                    seg(Tok::Slot(S::Ghost2), "Tab"),
-                    seg(Tok::Slot(S::Ghost), " scope   "),
-                    seg(Tok::Slot(S::Ghost2), "esc"),
-                    seg(Tok::Slot(S::Ghost), " dismiss"),
-                ],
+                l: actions.map_or_else(
+                    || {
+                        vec![
+                            seg(Tok::Slot(S::Ghost2), "↑↓"),
+                            seg(Tok::Slot(S::Ghost), " move   "),
+                            seg(Tok::Slot(S::Ghost2), "↵"),
+                            seg(Tok::Slot(S::Ghost), " jump   "),
+                            seg(Tok::Slot(S::Ghost2), "Tab"),
+                            seg(Tok::Slot(S::Ghost), " scope   "),
+                            seg(Tok::Slot(S::Ghost2), "esc"),
+                            seg(Tok::Slot(S::Ghost), " dismiss"),
+                        ]
+                    },
+                    |hint| vec![seg(Tok::Slot(S::Accent), hint)],
+                ),
                 r: vec![
                     seg(Tok::Slot(S::Ghost3), count_str),
                     sp(2),
@@ -2008,6 +2059,7 @@ mod tests {
         let commands = [
             SearchCommand {
                 pane_id: 1,
+                pane_instance: 1,
                 run_id: 1,
                 line_idx: Some(0),
                 from_tail: Some(2),
@@ -2017,6 +2069,7 @@ mod tests {
             },
             SearchCommand {
                 pane_id: 1,
+                pane_instance: 1,
                 run_id: 2,
                 line_idx: Some(0),
                 from_tail: Some(2),
@@ -2073,6 +2126,89 @@ mod tests {
         drop(ov);
     }
 
+    fn command_result_overlay() -> SearchOverlay {
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 2, 100);
+        ov.set_commands(
+            &[SearchCommand {
+                pane_id: 41,
+                pane_instance: 0,
+                run_id: 7,
+                line_idx: Some(0),
+                from_tail: Some(0),
+                command: "cargo test --lib".into(),
+                pane_label: "build-host-1 · tab 1 · zsh".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            }],
+            true,
+        );
+        ov.handle_key(&KeyCode::Char('d'), Modifiers::ALT, &srcs);
+        ov
+    }
+
+    #[test]
+    fn command_result_copy_returns_exact_command_and_origin() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        let copied = ov.handle_key(&KeyCode::Char('c'), Modifiers::NONE, &srcs);
+        let SearchOutcome::CopyCommand(copied) = copied else {
+            panic!("copy choice should return the selected command");
+        };
+        assert_eq!(copied.pane_id, 41);
+        assert_eq!(copied.command_run, Some(7));
+        assert_eq!(copied.line, "cargo test --lib");
+    }
+
+    #[test]
+    fn command_result_rerun_waits_for_confirmation_and_keeps_origin() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('r'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        let confirmed = ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs);
+        let SearchOutcome::RerunCommand(confirmed) = confirmed else {
+            panic!("rerun requires a second Enter confirmation");
+        };
+        assert_eq!(confirmed.pane_id, 41);
+        assert_eq!(confirmed.command_run, Some(7));
+        assert_eq!(confirmed.line, "cargo test --lib");
+    }
+
+    #[test]
+    fn closing_command_choice_cancels_rerun() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Escape, Modifiers::NONE, &srcs),
+            SearchOutcome::Dismiss
+        ));
+    }
+
     #[test]
     fn async_command_filter_falls_back_when_narrowed_scope_lacks_marks() {
         let integrated = buf_from(&["$ cargo test"]);
@@ -2084,6 +2220,7 @@ mod tests {
         let tab = vec![(2, "plain shell", &unintegrated)];
         let commands = [SearchCommand {
             pane_id: 1,
+            pane_instance: 1,
             run_id: 1,
             line_idx: Some(0),
             from_tail: Some(0),

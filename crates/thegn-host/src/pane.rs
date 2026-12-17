@@ -15,6 +15,7 @@
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,6 +35,11 @@ const STREAM_STDIN_CHUNK: usize = 32 << 10;
 const STREAM_STDIN_MAX_CHUNKS: usize = 64;
 const COMMAND_HISTORY_CAPACITY: usize = 1_000;
 const MAX_CAPTURED_COMMAND_BYTES: usize = 4096;
+static NEXT_PANE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_pane_instance_id() -> u64 {
+    NEXT_PANE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Osc133Mark {
@@ -351,6 +357,8 @@ pub struct FallbackRestore {
 }
 
 pub struct PtyPane {
+    /// Process-local identity that changes when a numeric pane id is reused.
+    instance_id: u64,
     io: PaneIo,
     emulator: Box<dyn PaneEmulator>,
     rows: u16,
@@ -686,6 +694,7 @@ impl PtyPane {
         )?;
 
         Ok(Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Pty {
                 master: Some(pty.master),
                 stdin: crate::pane_writer::spawn_stdin_writer(
@@ -821,6 +830,7 @@ impl PtyPane {
         ));
         spawn_phase.finish();
         Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Stream {
                 control: ctrl_tx,
                 provider: provider_name,
@@ -1216,6 +1226,11 @@ impl PtyPane {
         &self.command_history
     }
 
+    /// Process-local incarnation identity for stale command-result checks.
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     /// Route this pane's grid parsing back onto the event loop (the corner
     /// overlay: the kitty relay must feed text pieces at exact cursor
     /// positions). One-way in practice — a loop-fed pane stays loop-fed.
@@ -1502,6 +1517,7 @@ impl PtyPane {
         cols: u16,
     ) -> Self {
         Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Stream {
                 control,
                 provider: "sprites".into(),
