@@ -181,12 +181,15 @@ session.
 Before `up`, the pinned CLI checks the merged configuration using the same
 snapshot, local OCI endpoint, workspace and allowlisted environment. After
 `up`, thegn captures at most 1 MiB of stdout, resolves the reported container
-ID, and inspects that ID through the same OCI endpoint. The CLI session is
-accepted only when inspection identifies that exact container and its
-privileges pass the same refusal checks. A mismatch removes the attributable
-container with `rm -f` and uses native OCI. If the ID cannot be resolved or
-cleanup cannot be confirmed, startup stays held so a second container is not
-started while the CLI-created one may still exist.
+ID, and inspects that ID through the same OCI endpoint. An invocation-specific
+engine label provides ownership evidence if the CLI report is malformed or
+truncated. The CLI session is accepted only when inspection identifies the
+full exact ID, returns complete privilege fields, and passes the same refusal
+checks. Entry commands keep using that inspected ID. A mismatch or failed
+`up` removes only the uniquely attributable container with `rm -f`; native OCI
+fallback follows confirmed cleanup or verified absence. If ownership or
+inspection cannot be established, or cleanup cannot be confirmed, startup
+stays held with the reason recorded.
 
 `thegn doctor` shows the `Devcontainer support` block: mode, repo, candidates,
 selected file or selection error, provider, status, trust counts, and backend

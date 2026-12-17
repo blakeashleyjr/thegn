@@ -29,10 +29,10 @@
       retaining the repo trust, sandbox, mount, and endpoint checks.
 - [ ] Pin reported image and feature digests in the snapshot passed to `up`
       wherever the pinned CLI exposes a digest reference.
-- [x] Host wiring: bounded `up` stdout capture, exact created-ID resolution,
-      same-endpoint post-`up` inspection, cleanup with `rm -f` on mismatch,
-      native OCI fallback after confirmed cleanup; document under "CLI
-      provider checks".
+- [x] Host wiring: bounded `up` stdout capture, invocation-label attribution,
+      full exact-ID inspection, entry bound to the inspected ID, cleanup with
+      `rm -f` after mismatch or failed `up`, and native fallback after confirmed
+      cleanup; document under "CLI provider checks".
 - [x] Retain startup custody and refuse native fallback when the created ID
       cannot be resolved or container cleanup cannot be confirmed.
   - [x] Resolve and carry one supported local OCI executable/context through

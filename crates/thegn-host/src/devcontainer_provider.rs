@@ -21,6 +21,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_DEVCONTAINER_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DEVCONTAINER_REFERENCE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DEVCONTAINER_CLOSURE_BYTES: u64 = 64 * 1024 * 1024;
+static START_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[path = "devcontainer_startup.rs"]
 pub(crate) mod startup;
@@ -32,7 +33,7 @@ pub(crate) struct PreparedStartup {
 }
 
 pub(crate) enum StartupVerification {
-    Verified,
+    Verified(String),
     Rejected(String),
     CleanupFailed(String),
 }
@@ -313,6 +314,9 @@ pub(crate) struct DevcontainerHandle {
     /// CLI receives these values for `${localEnv:...}` expansion; all other
     /// host variables are deliberately absent from its environment.
     env: Vec<(String, String)>,
+    engine_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ownership_label: String,
+    container_id: Option<String>,
 }
 
 impl std::fmt::Debug for DevcontainerHandle {
@@ -332,11 +336,12 @@ pub(crate) trait DevcontainerProvider: Send + Sync {
     fn prepare_start(&self, input: ProviderStartInput<'_>) -> anyhow::Result<PreparedStartup>;
     fn verify_start(
         &self,
-        _handle: &DevcontainerHandle,
+        _handle: &mut DevcontainerHandle,
         _stdout: &[u8],
         _oversized: bool,
+        _failed_up: bool,
     ) -> StartupVerification {
-        StartupVerification::Verified
+        StartupVerification::CleanupFailed("provider did not verify startup".into())
     }
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>>;
 }
@@ -476,6 +481,9 @@ pub(crate) fn install_failing_test_session(
         config_digest: digest,
         config_snapshot: snapshot,
         env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
     };
     sessions()
         .lock()
@@ -809,8 +817,17 @@ impl DevcontainerProvider for CliProvider {
             version.ready() && version.version.as_deref() == Some(SUPPORTED_CLI_VERSION),
             "unsupported `{CLI_NAME}` version; expected {SUPPORTED_CLI_VERSION}"
         );
-        let allowlisted_env = env.to_vec();
         let provider_env = provider_env(env);
+        let invocation_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ownership_label = format!(
+            "thegn-start-{}-{}-{}",
+            std::process::id(),
+            invocation_time,
+            START_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         preflight_merged_configuration(
             &executable,
             endpoint,
@@ -826,6 +843,8 @@ impl DevcontainerProvider for CliProvider {
             .arg(workspace_folder)
             .args(["--config"])
             .arg(&provider_config_path)
+            .args(["--id-label"])
+            .arg(format!("thegn.owner={ownership_label}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -857,24 +876,35 @@ impl DevcontainerProvider for CliProvider {
                 config_identity: config_identity.clone(),
                 config_digest: *config_digest,
                 config_snapshot: snapshot,
-                env: {
-                    let mut env = allowlisted_env;
-                    env.extend(endpoint.context.env_for(endpoint));
-                    env
+                env: env.to_vec(),
+                engine_env: {
+                    let mut engine_env = provider_env;
+                    engine_env.extend(
+                        endpoint
+                            .context
+                            .env_for(endpoint)
+                            .into_iter()
+                            .map(|(key, value)| (key.into(), value.into())),
+                    );
+                    engine_env
                 },
+                ownership_label,
+                container_id: None,
             },
         })
     }
 
     fn verify_start(
         &self,
-        handle: &DevcontainerHandle,
+        handle: &mut DevcontainerHandle,
         stdout: &[u8],
         oversized: bool,
+        failed_up: bool,
     ) -> StartupVerification {
-        let Some(container_id) = parse_up_container_id(stdout) else {
+        let reported_id = (!oversized).then(|| parse_up_container_id(stdout)).flatten();
+        let Some(container_id) = self.attribute_container(handle, reported_id.as_deref()) else {
             return StartupVerification::CleanupFailed(
-                "up output had no valid container ID; created container cleanup could not be verified".into(),
+                "could not uniquely attribute a full container ID to this devcontainer invocation".into(),
             );
         };
         let mut inspect = Command::new(&handle.endpoint.executable);
@@ -886,7 +916,11 @@ impl DevcontainerProvider for CliProvider {
             ..thegn_proc::Limits::silent(START_TIMEOUT)
         };
         let output = thegn_proc::run(&mut inspect, &inspect_limits, &AtomicBool::new(false));
-        if !output.success() || output.stdout.truncated {
+        if !output.success()
+            || output.stdout.truncated
+            || !output.stdout.eof
+            || output.error().is_some()
+        {
             return self.remove_rejected_container(
                 handle,
                 &container_id,
@@ -908,24 +942,31 @@ impl DevcontainerProvider for CliProvider {
             .filter(|items| items.len() == 1)
             .and_then(|items| items[0].get("Id"))
             .and_then(serde_json::Value::as_str);
-        if !inspected_id.is_some_and(|id| {
-            id.get(..container_id.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&container_id))
-        }) {
+        if !inspected_id.is_some_and(|id| id.eq_ignore_ascii_case(&container_id)) {
             return self.remove_rejected_container(
                 handle,
                 &container_id,
                 "container inspect did not identify the created container",
             );
         }
+        if failed_up {
+            return self.remove_rejected_container(handle, &container_id, "devcontainer up exited unsuccessfully");
+        }
+        let env_value = |name: &str| {
+            handle
+                .engine_env
+                .iter()
+                .find(|(key, _)| key == std::ffi::OsStr::new(name))
+                .map(|(_, value)| value.clone())
+        };
+        let home = env_value("HOME");
+        let runtime = env_value("XDG_RUNTIME_DIR");
         let mut sockets = thegn_core::sandbox_runtime_escape::engine_socket_paths(
-            std::env::var_os("HOME").as_deref().map(Path::new),
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .as_deref()
-                .map(Path::new),
+            home.as_deref().map(Path::new),
+            runtime.as_deref().map(Path::new),
         );
         sockets.push(thegn_core::util::xdg_state_home().join("thegn"));
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if let Some(runtime_dir) = runtime {
             sockets.push(PathBuf::from(runtime_dir).join("thegn"));
         }
         let verification =
@@ -934,7 +975,7 @@ impl DevcontainerProvider for CliProvider {
                     if thegn_core::devcontainer_privilege::compare(&requests, &[])
                         == thegn_core::devcontainer_privilege::PrivilegeVerdict::Allowed =>
                 {
-                    StartupVerification::Verified
+                    StartupVerification::Verified(container_id.clone())
                 }
                 _ => self.remove_rejected_container(
                     handle,
@@ -942,14 +983,52 @@ impl DevcontainerProvider for CliProvider {
                     "created container requested disallowed privileges",
                 ),
             };
-        if oversized && matches!(&verification, StartupVerification::Verified) {
+        if oversized && matches!(&verification, StartupVerification::Verified(_)) {
             return self.remove_rejected_container(
                 handle,
                 &container_id,
                 "devcontainer up output exceeded 1 MiB",
             );
         }
+        if reported_id.is_none() && matches!(&verification, StartupVerification::Verified(_)) {
+            return self.remove_rejected_container(
+                handle,
+                &container_id,
+                "devcontainer up output did not report a valid full container ID",
+            );
+        }
         verification
+    }
+
+    fn attribute_container(
+        &self,
+        handle: &DevcontainerHandle,
+        reported_id: Option<&str>,
+    ) -> Option<String> {
+        let mut list = Command::new(&handle.endpoint.executable);
+        list.args(["ps", "-aq", "--filter"])
+            .arg(format!("label=thegn.owner={}", handle.ownership_label));
+        apply_endpoint_command(handle, &mut list);
+        let limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::HeadOrFail { cap: 16 * 1024 },
+            stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+            ..thegn_proc::Limits::silent(START_TIMEOUT)
+        };
+        let result = thegn_proc::run(&mut list, &limits, &AtomicBool::new(false));
+        if !result.success() || result.error().is_some() || result.stdout.truncated {
+            return None;
+        }
+        let ids: Vec<_> = String::from_utf8(result.stdout.bytes)
+            .ok()?
+            .lines()
+            .map(str::trim)
+            .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if ids.len() != 1 || reported_id.is_some_and(|id| !id.eq_ignore_ascii_case(&ids[0])) {
+            return None;
+        }
+        Some(ids[0].clone())
     }
 
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>> {
@@ -965,6 +1044,9 @@ impl DevcontainerProvider for CliProvider {
         // The CLI accepts the command after the workspace/config options. Keep
         // it as one shell command so the core's normalized command semantics
         // and init hooks remain unchanged.
+        let id = handle.container_id.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("devcontainer session has no verified container ID")
+        })?;
         Ok(vec![
             cli_path_string(&handle.executable)?,
             "exec".into(),
@@ -974,6 +1056,8 @@ impl DevcontainerProvider for CliProvider {
             cli_path_string(&handle.workspace_folder)?,
             "--config".into(),
             cli_path_string(handle.config_snapshot.path())?,
+            "--container-id".into(),
+            id.clone(),
             "sh".into(),
             "-lc".into(),
             command.into(),
@@ -1002,7 +1086,7 @@ impl CliProvider {
         } else {
             StartupVerification::CleanupFailed(format!(
                 "{reason}; `rm -f` failed with {}",
-                output.status
+                output.error().map(|error| error.to_string()).unwrap_or_else(|| "unknown process error".into())
             ))
         }
     }
@@ -1010,7 +1094,7 @@ impl CliProvider {
 
 fn apply_endpoint_command(handle: &DevcontainerHandle, command: &mut Command) {
     command.env_clear();
-    for (key, value) in &handle.env {
+    for (key, value) in &handle.engine_env {
         command.env(key, value);
     }
     handle
@@ -1022,7 +1106,7 @@ fn apply_endpoint_command(handle: &DevcontainerHandle, command: &mut Command) {
 fn parse_up_container_id(stdout: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     let id = value.get("containerId")?.as_str()?;
-    if (12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Some(id.to_ascii_lowercase())
     } else {
         None
@@ -1354,7 +1438,10 @@ fn probe_command(executable: &Path, command: Command, timeout: Duration) -> Prob
             version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
             reason: Some(format!(
                 "`{CLI_NAME} --version` exited with {}",
-                output.status
+                output
+                    .error()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "unknown process error".into())
             )),
         },
         Err(error) => ProbeReport {
@@ -1485,8 +1572,8 @@ mod tests {
     #[test]
     fn up_container_id_parser_rejects_missing_and_malformed_ids() {
         assert_eq!(
-            parse_up_container_id(br#"{"containerId":"0123456789abcdef"}"#),
-            Some("0123456789abcdef".into())
+            parse_up_container_id(br#"{"containerId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into())
         );
         assert_eq!(parse_up_container_id(br#"{"remoteUser":"dev"}"#), None);
         assert_eq!(
@@ -1501,10 +1588,27 @@ mod tests {
         let (_dir, handle, provider, _engine) = verification_fixture("#!/bin/sh\nexit 99\n");
         for output in [br#"{}"#.as_slice(), br#"{"containerId":"bad-id"}"#] {
             assert!(matches!(
-                provider.verify_start(&handle, output, false),
+                provider.verify_start(&mut handle.clone(), output, false, false),
                 StartupVerification::CleanupFailed(_)
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_reported_id_is_never_removed() {
+        let owned = "0123456789abcdef".repeat(4);
+        let foreign = "fedcba9876543210".repeat(4);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = ps ]; then echo {owned}; exit 0; fi\nif [ \"$1\" = rm ]; then printf '%s' \"$*\" > \"$0.log\"; exit 0; fi\nexit 1\n"
+        );
+        let (_dir, mut handle, provider, engine) = verification_fixture(&script);
+        let report = format!("{{\"containerId\":\"{foreign}\"}}");
+        assert!(matches!(
+            provider.verify_start(&mut handle, report.as_bytes(), false, false),
+            StartupVerification::CleanupFailed(_)
+        ));
+        assert!(!engine.with_extension("log").exists());
     }
 
     #[cfg(unix)]
@@ -1534,6 +1638,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         (
             dir,
@@ -1546,13 +1653,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn created_container_is_inspected_on_the_selected_engine_before_acceptance() {
-        let (dir, handle, provider, engine) = verification_fixture(
-            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{},\\\"Mounts\\\":[]}]'; exit 0; fi\nexit 1\n",
+        let id = "0123456789abcdef".repeat(4);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = ps ]; then echo {id}; exit 0; fi\nif [ \"$1\" = container ]; then printf '%s' '[{{\"Id\":\"{id}\",\"HostConfig\":{{\"Privileged\":false,\"CapAdd\":[],\"SecurityOpt\":[],\"Devices\":[],\"DeviceRequests\":[],\"DeviceCgroupRules\":[],\"Init\":null,\"PidMode\":\"\",\"IpcMode\":\"private\",\"NetworkMode\":\"bridge\",\"UsernsMode\":\"\",\"UTSMode\":\"\"}},\"Mounts\":[]}}]'; exit 0; fi\nexit 1\n"
         );
+        let (dir, mut handle, provider, engine) = verification_fixture(&script);
+        let report = format!("{{\"containerId\":\"{id}\"}}");
         assert!(matches!(
-            provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, false),
-            StartupVerification::Verified
+            provider.verify_start(&mut handle, report.as_bytes(), false, false),
+            StartupVerification::Verified(ref actual) if actual == &id
         ));
+        handle.container_id = Some(id.clone());
+        let entry = provider.exec_argv(&handle, "true").unwrap();
+        assert!(entry
+            .windows(2)
+            .any(|pair| pair[0] == "--container-id" && pair[1] == id));
         assert!(dir.path().exists());
         assert!(engine.exists());
     }
@@ -1560,31 +1675,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oversized_up_output_removes_attributable_container() {
-        let (dir, handle, provider, engine) = verification_fixture(
-            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{},\\\"Mounts\\\":[]}]'; exit 0; fi\nif [ \"$1\" = rm ]; then printf '%s' \"$*\" > \"$0.log\"; exit 0; fi\nexit 1\n",
+        let id = "0123456789abcdef".repeat(4);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = ps ]; then echo {id}; exit 0; fi\nif [ \"$1\" = container ]; then printf '%s' '[{{\"Id\":\"{id}\",\"HostConfig\":{{\"Privileged\":false,\"CapAdd\":[],\"SecurityOpt\":[],\"Devices\":[],\"DeviceRequests\":[],\"DeviceCgroupRules\":[],\"Init\":null,\"PidMode\":\"\",\"IpcMode\":\"private\",\"NetworkMode\":\"bridge\",\"UsernsMode\":\"\",\"UTSMode\":\"\"}},\"Mounts\":[]}}]'; exit 0; fi\nif [ \"$1\" = rm ]; then printf '%s' \"$*\" > \"$0.log\"; exit 0; fi\nexit 1\n"
         );
+        let (_dir, mut handle, provider, engine) = verification_fixture(&script);
         let log = engine.with_extension("log");
-        let result = provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, true);
+        let result = provider.verify_start(&mut handle, b"truncated", true, false);
         assert!(matches!(result, StartupVerification::Rejected(_)));
-        assert_eq!(
-            std::fs::read_to_string(log).unwrap(),
-            "rm -f 0123456789abcdef"
-        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), format!("rm -f {id}"));
         assert!(engine.exists());
     }
 
     #[cfg(unix)]
     #[test]
     fn privilege_mismatch_removes_container_and_reports_cleanup_failure() {
-        let (dir, handle, provider, _engine) = verification_fixture(
-            "#!/bin/sh\nif [ \"$1\" = container ]; then printf '[{\\\"Id\\\":\\\"0123456789abcdef\\\",\\\"HostConfig\\\":{\\\"Privileged\\\":true},\\\"Mounts\\\":[]}]'; exit 0; fi\nif [ \"$1\" = rm ]; then exit 37; fi\nexit 1\n",
+        let id = "0123456789abcdef".repeat(4);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = ps ]; then echo {id}; exit 0; fi\nif [ \"$1\" = container ]; then printf '%s' '[{{\"Id\":\"{id}\",\"HostConfig\":{{\"Privileged\":true,\"CapAdd\":[],\"SecurityOpt\":[],\"Devices\":[],\"DeviceRequests\":[],\"DeviceCgroupRules\":[],\"Init\":null,\"PidMode\":\"\",\"IpcMode\":\"private\",\"NetworkMode\":\"bridge\",\"UsernsMode\":\"\",\"UTSMode\":\"\"}},\"Mounts\":[]}}]'; exit 0; fi\nif [ \"$1\" = rm ]; then exit 37; fi\nexit 1\n"
         );
-        let result =
-            provider.verify_start(&handle, br#"{"containerId":"0123456789abcdef"}"#, false);
-        assert!(
-            matches!(result, StartupVerification::CleanupFailed(message) if message.contains("rm -f"))
-        );
-        assert!(dir.path().exists());
+        let (_dir, mut handle, provider, _engine) = verification_fixture(&script);
+        let report = format!("{{\"containerId\":\"{id}\"}}");
+        let result = provider.verify_start(&mut handle, report.as_bytes(), false, false);
+        assert!(matches!(result, StartupVerification::CleanupFailed(message) if message.contains("rm -f")));
     }
 
     #[test]
@@ -1735,6 +1848,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         assert_eq!(
             provider.exec_argv(&handle, "printf ok").unwrap(),
@@ -1747,6 +1863,8 @@ mod tests {
                 dir.path().display().to_string(),
                 "--config".into(),
                 handle.config_snapshot.path().display().to_string(),
+                "--container-id".into(),
+                "0".repeat(64),
                 "sh".into(),
                 "-lc".into(),
                 "printf ok".into(),
@@ -1945,6 +2063,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         std::fs::write(&config_path, "{\"image\":\"changed\"}").unwrap();
 
@@ -1976,6 +2097,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         let outside = dir.path().join("outside");
         std::fs::rename(ws.join(".devcontainer"), &outside).unwrap();
@@ -2009,6 +2133,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         let outside = dir.path().join("outside.json");
         std::fs::write(&outside, content).unwrap();
@@ -3102,6 +3229,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
+        engine_env: Vec::new(),
+        ownership_label: "fixture".into(),
+        container_id: Some("0".repeat(64)),
         };
         let result =
             CliProvider::with_executable("/bin/devcontainer").exec_argv(&handle, "printf ok");

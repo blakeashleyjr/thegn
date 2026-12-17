@@ -708,6 +708,7 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
     };
     resources.stdout_reader = match resources.stdout.take() {
         Some(pipe) => thegn_core::thread_name::try_spawn_named("thegn-dc-stdout", move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             read_bounded_stdout(pipe)
         })
         .ok(),
@@ -760,35 +761,37 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
             return;
         }
     };
-    if status.success() {
-        match provider.verify_start(&prepared.handle, &stdout.bytes, stdout.overflow) {
-            super::StartupVerification::Verified => {}
+    {
+        match provider.verify_start(&mut prepared.handle, &stdout.bytes, stdout.overflow, !status.success()) {
+            super::StartupVerification::Verified(id) if status.success() => {
+                prepared.handle.container_id = Some(id);
+                if let Some(session) = operation.retained.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    session.handle = prepared.handle.clone();
+                }
+            }
+            super::StartupVerification::Verified(_) => {
+                operation.held(StartReason::Nonzero);
+                return;
+            }
             super::StartupVerification::Rejected(message) => {
-                operation
-                    .diagnostic
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .summarize(message.as_bytes());
-                if Instant::now() < operation.deadline
-                    && operation
-                        .state
-                        .compare_exchange(RUNNING, NOT_STARTED, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    *operation.reason.lock().unwrap_or_else(|e| e.into_inner()) =
-                        StartReason::Verification;
-                    operation.notify();
+                resources.read = match resources.reader.take().expect("retained stderr reader").join() {
+                    Ok(read) => Some(read),
+                    Err(payload) => { resources.panic = Some(payload); operation.held(StartReason::Panic); return; }
+                };
+                summarize_verification(operation, &message);
+                if Instant::now() < operation.deadline {
+                    operation.not_started(StartReason::Verification);
                 } else {
                     operation.held(StartReason::Deadline);
                 }
                 return;
             }
             super::StartupVerification::CleanupFailed(message) => {
-                operation
-                    .diagnostic
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .summarize(message.as_bytes());
+                resources.read = match resources.reader.take().expect("retained stderr reader").join() {
+                    Ok(read) => Some(read),
+                    Err(payload) => { resources.panic = Some(payload); operation.held(StartReason::Panic); return; }
+                };
+                summarize_verification(operation, &message);
                 operation.held(StartReason::Verification);
                 return;
             }
@@ -824,6 +827,20 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
     {
         operation.notify();
     }
+}
+
+fn summarize_verification(operation: &Operation, message: &str) {
+    let mut diagnostic = operation
+        .diagnostic
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stderr = String::from_utf8_lossy(&diagnostic.bytes[..diagnostic.len]);
+    let combined = if stderr.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message}; stderr: {stderr}")
+    };
+    diagnostic.summarize(combined.as_bytes());
 }
 
 struct BoundedStdout {
