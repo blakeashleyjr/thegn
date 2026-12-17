@@ -4475,6 +4475,7 @@ mod tests {
             &spec,
             &thegn_core::sandbox_compose::EnsureReport {
                 compose_unverified: Some("timed out".into()),
+                ..thegn_core::sandbox_compose::EnsureReport::default()
             },
         )
         .unwrap();

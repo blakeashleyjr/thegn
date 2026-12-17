@@ -2215,6 +2215,7 @@ fn compose_spec_propagates_volume_refusal_without_host_fallback() {
     let cfg = Config::default();
     let loc = GitLoc::from_db("/wt/x", None);
     let outcome = SandboxOutcome {
+        compose_container_id: None,
         spec: Some(sandbox_with_invalid_volume()),
         backend_label: "podman".into(),
         warnings: Vec::new(),
@@ -2787,6 +2788,7 @@ fn compose_spec_host_fallback_is_login_shell() {
     let cfg = cfg_with(&[("claude", "claude --foo")], &[]);
     let loc = GitLoc::from_db("/wt/x", None);
     let host = SandboxOutcome {
+        compose_container_id: None,
         spec: None,
         backend_label: "host".into(),
         warnings: vec!["sandbox auto selected host".into()],
@@ -2922,6 +2924,7 @@ fn invalidated_devcontainer_exec_refuses_before_invoking_a_host_shell() {
         let cfg = Config::default();
         let loc = GitLoc::from_db(&worktree, None);
         let outcome = SandboxOutcome {
+            compose_container_id: None,
             spec: None,
             backend_label: "devcontainer".into(),
             warnings: Vec::new(),
@@ -3164,6 +3167,7 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
     let cfg = Config::default();
     let loc = GitLoc::from_db("/wt/x", None);
     let sb = SandboxOutcome {
+        compose_container_id: None,
         spec: None, // host fallback → `$SHELL -lc <cmd>`
         backend_label: "host".into(),
         warnings: vec![],
@@ -5182,6 +5186,7 @@ fn outcome_for(
     location: Option<String>,
 ) -> SandboxOutcome {
     SandboxOutcome {
+        compose_container_id: None,
         spec,
         backend_label: "none".into(),
         warnings: Vec::new(),

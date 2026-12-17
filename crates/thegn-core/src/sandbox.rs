@@ -1496,7 +1496,7 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
         "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \
          host or disabled networking, network filters, egress policy, oci_runtime, \
-         per-pane CPU/memory/high-water/swap limits, capability additions, \
+         per-pane and aggregate CPU/memory/high-water/swap limits, capability additions, \
          port mappings, GPU access, sandbox volumes, and VPN. \
          Remove the conflicting restriction or Compose config."
             .to_string()
@@ -1520,8 +1520,11 @@ fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
         || spec.oci_runtime.is_some()
         || spec.limits.cpu.is_some()
         || spec.limits.memory.is_some()
+        || spec.limits.cpu_total.is_some()
+        || spec.limits.memory_total.is_some()
         || crate::sandbox_cpucap::resolve_memory_high(&spec.limits).is_some()
         || crate::sandbox_cpucap::resolve_memory_swap(&spec.limits).is_some()
+        || spec.limits.memory_swap_total.is_some()
         || !spec.ports.is_empty()
         || spec.gpu.is_some()
         || !spec.volumes.is_empty()
@@ -5010,7 +5013,17 @@ pub fn enter_argv(spec: &SandboxSpec, inner: &str) -> Result<Vec<String>, EnterE
 /// secret env-file until the caller hands the argv to a spawned unit. Callers
 /// that may fail or decline to spawn after building should use this function.
 pub fn enter_argv_guarded(spec: &SandboxSpec, inner: &str) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, false)
+    enter_argv_guarded_with_compose_container(spec, None, inner)
+}
+
+/// Enter a Compose service by the exact full container ID inspected during
+/// preflight. If that container disappeared, engine-level exec fails closed.
+pub fn enter_argv_guarded_with_compose_container(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
+    inner: &str,
+) -> Result<EnterArgv, EnterError> {
+    enter_argv_guarded_role(spec, container_id, inner, false)
 }
 
 /// [`enter_argv_guarded`] for a sandboxed background job (sealed gate, stage
@@ -5020,11 +5033,12 @@ pub fn enter_argv_guarded_background(
     spec: &SandboxSpec,
     inner: &str,
 ) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, true)
+    enter_argv_guarded_role(spec, None, inner, true)
 }
 
 fn enter_argv_guarded_role(
     spec: &SandboxSpec,
+    container_id: Option<&str>,
     inner: &str,
     background: bool,
 ) -> Result<EnterArgv, EnterError> {
@@ -5041,14 +5055,23 @@ fn enter_argv_guarded_role(
             .map_err(|error| refusal(spec, RefusalClass::ComposeTarget, None, error.to_string()))?;
         let workdir = (spec.file_access != FileAccess::None)
             .then(|| spec.worktree.to_string_lossy().into_owned());
-        let argv = crate::sandbox_compose::exec_argv(
-            &target,
-            &crate::sandbox_compose::project_for(spec),
-            &compose,
-            workdir.as_deref(),
-            &script,
-            true,
-        )
+        let argv = match container_id {
+            Some(id) => crate::sandbox_compose::exec_container_argv(
+                &target,
+                id,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+            None => crate::sandbox_compose::exec_argv(
+                &target,
+                &crate::sandbox_compose::project_for(spec),
+                &compose,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+        }
         .ok_or_else(|| {
             refusal(
                 spec,
