@@ -1,11 +1,6 @@
 # remote-agent-handoff Specification
 
-## Purpose
-
-Define durable cloud ownership of worktree agent tasks, reconnectable progress,
-completion notifications, and safe read-only status sharing.
-
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Handoff preserves one task owner
 

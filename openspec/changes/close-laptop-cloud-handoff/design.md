@@ -86,3 +86,80 @@ applying or importing changes.
    revocation and security review.
 
 Each slice adds its own regression coverage and updates its relevant user help.
+
+## Required contract refinements
+
+### Existing worker substrate and admission
+
+Reuse `thegn_svc::worker::WorkerRuntime`, `WorkerProvider`, the worker ledger,
+event log, roster and `WorkerSpec` identity as the source of truth. Extend this
+contract for checkpoint/fencing, stable machine-independent worktree/run
+binding, durable inbox transitions and safe sharing; do not add a competing
+run ledger or admission decision. Preserve provider, account,
+environment/placement, repository, worktree, task source and base revision
+bindings through recovery. Existing intent-before-create,
+account/environment-scoped inventory, deduplicated event replay, approvals,
+roster and spend/concurrency admission remain authoritative. Map Sprites and
+Vercel transport IDs into `ProviderRef` and normalized worker events. Metered
+handoffs pass existing budget and concurrency admission. The Vercel slice must
+verify provider capabilities with provider conformance and doctor gates before
+advertising them.
+
+### Ownership transfer and recovery
+
+Atomically claim the original task identity so concurrent handoffs and a local
+queue consumer cannot both start it. For queued work, quiesce local dispatch
+before remote activation. For running work, require a supported checkpoint,
+quiesce the local owner, and persist the checkpoint before remote execution.
+Use a fencing token/epoch so only one owner can execute. Persist an explicit,
+recoverable uncertain state for ambiguous provider responses. A lost
+acknowledgement after remote acceptance does not permit local execution; restore
+local ownership only after authoritative evidence proves the remote cannot
+execute.
+
+### Independent service and durable inbox
+
+An independently reachable service owns the authoritative ledger, reconciler,
+owner/status endpoints and notification producer. It remains available while
+the originating machine and daemon are offline. Another client discovers it
+through configured service/tenant discovery, authenticates as the owner, and
+resolves the machine-independent run binding. The service reaches the
+configured push sink through existing notification routing; the local daemon
+may proxy while online but is never the sole owner or notification router.
+
+Commit each provider transition and its durable inbox outbox record atomically.
+Retry delivery from that record after restart, and preserve deduplication
+identity across provider-event pruning. Thus a crash between event commit and
+raising the notification cannot lose or duplicate an inbox notification.
+
+### Worktree input, collection and share safety
+
+Reuse existing bundle/sync and result-landing paths. Snapshot and validate the
+intended input including staged, unstaged and untracked task changes, or refuse
+before provider effects if it cannot be represented. Exclude credentials,
+secret environment values and other sensitive material. Bind each run to a
+machine-independent worktree identity and authorize it to the requesting owner
+even when that checkout is absent from the current machine.
+
+Collection verifies the intended target and preserved local state: repository,
+base revision, branch/target binding and captured local-change fingerprint. If
+local edits or branch advancement occurred, refuse or surface a conflict while
+retaining remote results; never collect over new edits merely because
+repository and base revision match.
+
+The existing output sanitizer is defense in depth, not proof of secrecy:
+arbitrary output may contain source, paths and environment values. Publish only
+an explicitly allowlisted shareable projection. Omit output or replace it with
+a safe summary when publication cannot be justified, and render included
+untrusted text inertly. Only the owner may create/revoke a link. Protect its
+bearer capability in transport, diagnostics and browser referrers with a
+restrictive referrer policy and no third-party resource leakage.
+
+Acceptance scenarios: origin host shutdown with service reconciliation still
+available; notifyable transition while origin is offline; shared link remains
+available offline; reattach from a second host; concurrent handoffs/local
+dispatch produce one claim; lost acknowledgement after remote acceptance stays
+uncertain and fenced; dirty input is snapshotted or refused; wrong owner/account/
+placement/worktree bindings are refused; local edits or branch advancement
+prevent collection; sensitive output is omitted or safely summarized;
+non-owner share management and expired/revoked access disclose no run data.

@@ -27,3 +27,12 @@ design.
   write through the shared status link.
 - A new notification delivery provider; use existing notification channels.
 - Provider-specific live verification.
+
+## Impact
+
+- Roadmap: J 128–129 and J 133 (durable remote worktree handoff and
+  cross-host recovery); AI 422 (push notification to phone).
+- Extends the existing cloud worker contract and adds authenticated owner and
+  unauthenticated share surfaces. Capability catalog/scope, owner authorization,
+  help-context mapping and help ratchets are required before those controls
+  ship.
