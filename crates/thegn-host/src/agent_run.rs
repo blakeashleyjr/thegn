@@ -2880,8 +2880,10 @@ mod tests {
         ));
         // The default [sandbox] floor is inherited and would still hold, so
         // the degrade case opts the sandbox floor out explicitly.
-        let mut degrade = thegn_core::config::SandboxConfig::default();
-        degrade.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        let degrade = thegn_core::config::SandboxConfig {
+            isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+            ..thegn_core::config::SandboxConfig::default()
+        };
         assert!(matches!(
             queue_agent_gate(
                 &degrade,

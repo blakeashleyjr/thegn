@@ -1193,23 +1193,29 @@ mod tests {
             "failed replacement leaves the previous reservation intact"
         );
 
-        let mut oversized_ceiling = ten("pinned-ceiling", &host, "", TenancyMode::Pinned, 1, 1);
-        oversized_ceiling.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
-        assert!(db.tenancy_force(&oversized_ceiling, 4).is_err());
-        assert!(db.tenancy_for("pinned-ceiling").unwrap().is_none());
-
         assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1040);
         assert_eq!(db.reserved_totals(&host).unwrap().tenants, 2);
     }
 
     #[test]
-    fn reserve_rejects_unrepresentable_optional_memory_ceiling() {
+    fn reserve_keeps_an_oversized_optional_memory_ceiling_bit_exact() {
+        // fint-12: base pins optional ceilings as a bit-exact u64 round-trip
+        // (oversized_optional_memory_ceiling_round_trips), so HUNT-core-38's
+        // refusal of ceilings above i64::MAX is not applied; floors still are.
         let db = db();
         let host = HostId::named("box");
         let mut request = ten("oversized-ceiling", &host, "", TenancyMode::Packed, 1, 1);
         request.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
-        assert!(db.tenancy_reserve(&request, (100, 100), 1).is_err());
-        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
+        db.tenancy_reserve(&request, (100, 100), 1).unwrap();
+        assert_eq!(
+            db.tenancy_for("oversized-ceiling")
+                .unwrap()
+                .unwrap()
+                .req
+                .mem_ceiling_mb,
+            Some(i64::MAX as u64 + 1)
+        );
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 1);
     }
 
     #[test]

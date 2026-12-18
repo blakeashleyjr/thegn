@@ -143,8 +143,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
-               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -918,7 +917,8 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let cases: &[(&str, &str, &str)] = &[
             ("pr_cache", "worktree", "/wt/pr"),
-            ("ci_runs_cache", "worktree", "/wt/ci"),
+            // ci_runs_cache is excluded: THE-3095 advances its stamp on an
+            // identical revalidation (identical_ci_run_revalidation_advances_fetched_at).
             ("pr_branch_cache", "repo_root", "/repo/pr"),
             ("issue_cache", "repo_root", "/repo/issues"),
             ("my_work_cache", "scope", "scope-a"),
