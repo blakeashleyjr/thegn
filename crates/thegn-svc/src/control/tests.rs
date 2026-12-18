@@ -4108,6 +4108,15 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         1_000,
     );
     r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let expired = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "expired direct invitation",
+        None,
+        Some(1),
+        1,
+    );
+    r.db.lock().unwrap().put_pairing(&expired.row).unwrap();
 
     let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
     let address = super::iroh::direct_address(&endpoint).unwrap();
@@ -4132,6 +4141,10 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         anonymous.me().await.is_err(),
         "Iroh peer identity must not imply local admin"
     );
+    assert!(
+        anonymous.pair(&expired.token, "expired direct peer").await.is_err(),
+        "expired direct invitation must be refused"
+    );
 
     let pairing = anonymous
         .pair(&code.token, "direct test peer")
@@ -4141,6 +4154,10 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     let pairing_id = pairing["pairing_id"].as_str().unwrap().to_owned();
     let token = pairing["token"].as_str().unwrap().to_owned();
     assert_eq!(pairing["scopes"].as_str(), Some("read"));
+    assert!(
+        anonymous.pair(&code.token, "replayed direct peer").await.is_err(),
+        "single-use direct invitation must reject replay"
+    );
 
     // A fresh ControlClient/QUIC connection proves the saved peer address and
     // minted bearer can reconnect through the existing scoped API.
@@ -4151,6 +4168,13 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     assert_eq!(
         reconnect.me().await.unwrap()["scopes"].as_str(),
         Some("read")
+    );
+    assert!(
+        reconnect
+            .call_raw("POST", "/v1/daemon/shutdown", None)
+            .await
+            .is_err(),
+        "read-only direct pairing must not authorize an admin operation"
     );
 
     let now = std::time::SystemTime::now()
