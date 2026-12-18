@@ -1,7 +1,7 @@
 //! Live end-to-end test of the machine0 provider against the real MCP endpoint.
 //!
 //! Ignored by default (the lifecycle case creates paid infra); run explicitly:
-//!   MACHINE0_API_KEY=... cargo test -p thegn-svc --test machine0_live -- --ignored --nocapture
+//!   MACHINE0_API_KEY=... cargo test -p thegn-svc --test machine0_live -- --ignored --nocapture machine0_tools_present
 //!
 //! The lifecycle case drives the full provider path; `machine0_tools_present`
 //! only lists tools. If `MACHINE0_API_KEY` is unset these tests no-op.

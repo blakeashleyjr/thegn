@@ -405,17 +405,8 @@ impl Mcp0Client {
                                 continue;
                             }
                         }
-                        let text = match crate::provider::response_text(
-                            resp,
-                            "machine0",
-                            "mcp tools/list",
-                        )
-                        .await
-                        {
-                            Ok(text) => error_body_snippet(&text),
-                            Err(error) => format!("(error body unavailable: {error})"),
-                        };
-                        last = format!("machine0 mcp tools/list: HTTP {status}: {text}");
+                        drop(resp);
+                        last = format!("machine0 mcp tools/list: HTTP {status}");
                         if transient_status(status) && this_attempt + 1 < ATTEMPTS {
                             drop(permit);
                             tokio::time::sleep(BACKOFF).await;
@@ -431,11 +422,10 @@ impl Mcp0Client {
                         .context("machine0 mcp tools/list: read response")?;
                     let rpc = parse_rpc_body(&content_type, &text, request_id)
                         .context("machine0 mcp tools/list: decode response")?;
-                    if let Some(error) = rpc.error {
-                        return Err(JsonRpcError(format!(
-                            "machine0 mcp tools/list: rpc error {}: {}",
-                            error.code, error.message
-                        ))
+                    if rpc.error.is_some() {
+                        return Err(JsonRpcError(
+                            "machine0 mcp tools/list: server returned a JSON-RPC error".to_string(),
+                        )
                         .into());
                     }
                     let result = rpc.result.ok_or_else(|| {
@@ -688,7 +678,13 @@ pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result
         .split_once(';')
         .map_or(content_type, |(media_type, _)| media_type);
     if !media_type.trim().eq_ignore_ascii_case("text/event-stream") {
-        return serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode");
+        let response =
+            serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode")?;
+        anyhow::ensure!(
+            rpc_id_matches(Some(&response.id), request_id),
+            "json-rpc response id did not match request id"
+        );
+        return Ok(response);
     }
     let events = sse_data_events(body);
     if events.is_empty() {
@@ -970,6 +966,67 @@ pub(super) mod tests {
 
         assert_eq!(names, vec!["vm_list".to_string(), "vm_stop".to_string()]);
         assert_eq!(server.await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn list_tools_rejects_a_mismatched_json_response_id() {
+        let (endpoint, server) = scripted_server(|request| {
+            if request.contains(r#""method":"initialize""#)
+                || request.contains("notifications/initialized")
+            {
+                return Some(http_response("202 Accepted", "", "application/json", ""));
+            }
+            let id = request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[{{"name":"vm_stop"}}]}}}}"#,
+                id + 1
+            );
+            Some(http_response("200 OK", "", "application/json", &body))
+        })
+        .await;
+
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .list_tools()
+            .await
+            .expect_err("tools/list must reject a response for a different request id");
+
+        assert!(format!("{error:#}").contains("response id did not match request id"));
+        assert_eq!(server.await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_tools_errors_do_not_expose_server_supplied_credentials() {
+        const CREDENTIAL: &str = "credential-sentinel-from-server";
+        for json_rpc_error in [false, true] {
+            let (endpoint, server) = scripted_server(move |request| {
+                if request.contains(r#""method":"initialize""#)
+                    || request.contains("notifications/initialized")
+                {
+                    return Some(http_response("202 Accepted", "", "application/json", ""));
+                }
+                if json_rpc_error {
+                    let id = request_rpc_id(request);
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"{CREDENTIAL}"}}}}"#
+                    );
+                    Some(http_response("200 OK", "", "application/json", &body))
+                } else {
+                    Some(http_response("400 Bad Request", "", "text/plain", CREDENTIAL))
+                }
+            })
+            .await;
+
+            let error = Mcp0Client::new(&endpoint, "test-api-key")
+                .list_tools()
+                .await
+                .expect_err("server error must fail tools/list");
+
+            assert!(
+                !format!("{error:#}").contains(CREDENTIAL),
+                "server-supplied text must not be rendered in diagnostics"
+            );
+            assert_eq!(server.await.unwrap(), 3);
+        }
     }
 
     #[tokio::test]
@@ -1323,6 +1380,18 @@ pub(super) mod tests {
         let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
         let r = parse_rpc_body("text/event-stream; charset=utf-8", sse, 1).unwrap();
         assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_json_rejects_a_mismatched_response_id() {
+        let body = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+        let error = parse_rpc_body("application/json", body, 1).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("response id did not match request id")
+        );
     }
 
     #[test]
