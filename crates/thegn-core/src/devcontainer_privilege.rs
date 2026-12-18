@@ -57,6 +57,8 @@ pub enum PrivilegeParseError {
     InvalidMergedConfiguration,
     /// `inspect` output is not exactly one object with a `HostConfig` object.
     MissingHostConfig,
+    /// A privilege-bearing field in `inspect` has an unsupported JSON type.
+    InvalidInspect,
 }
 
 /// Extract privilege requests from the CLI's
@@ -210,6 +212,89 @@ pub fn requests_from_inspect(
         .get("HostConfig")
         .filter(|value| value.is_object())
         .ok_or(PrivilegeParseError::MissingHostConfig)?;
+    // Docker-compatible engines report these fields in inspect responses.
+    // Privilege-bearing fields must be present so an incomplete capture cannot
+    // be mistaken for a safe default. Init is nullable on supported engines.
+    for key in [
+        "Privileged",
+        "CapAdd",
+        "SecurityOpt",
+        "Devices",
+        "DeviceRequests",
+        "DeviceCgroupRules",
+        "PidMode",
+        "IpcMode",
+        "NetworkMode",
+        "UsernsMode",
+        "UTSMode",
+    ] {
+        if host.get(key).is_none() {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    if host.get("Init").is_none() {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
+    if !host.get("Privileged").is_some_and(Value::is_boolean) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
+    for key in ["PidMode", "IpcMode", "NetworkMode", "UsernsMode", "UTSMode"] {
+        if !host.get(key).is_some_and(Value::is_string) {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    if !inspect.get("Mounts").is_some_and(Value::is_array) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
+    for key in ["Privileged", "Init"] {
+        if host
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    for key in [
+        "CapAdd",
+        "SecurityOpt",
+        "DeviceRequests",
+        "DeviceCgroupRules",
+    ] {
+        if host.get(key).is_some_and(|value| {
+            !value.is_null()
+                && !value.as_array().is_some_and(|items| match key {
+                    "DeviceRequests" => items.iter().all(Value::is_object),
+                    _ => items.iter().all(Value::is_string),
+                })
+        }) {
+            return Err(PrivilegeParseError::InvalidInspect);
+        }
+    }
+    if host.get("Devices").is_some_and(|value| {
+        !value.is_null()
+            && !value.as_array().is_some_and(|devices| {
+                devices.iter().all(|device| {
+                    device.is_object()
+                        && device
+                            .get("PathOnHost")
+                            .or_else(|| device.get("DevicePath"))
+                            .is_some_and(Value::is_string)
+                })
+            })
+    }) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
+    if inspect.get("Mounts").is_some_and(|value| {
+        !value.is_null()
+            && !value.as_array().is_some_and(|mounts| {
+                mounts.iter().all(|mount| {
+                    mount.is_object()
+                        && mount.get("Source").is_some_and(|source| source.is_string())
+                })
+            })
+    }) {
+        return Err(PrivilegeParseError::InvalidInspect);
+    }
     let mut requests = Vec::new();
     if host.get("Privileged").and_then(Value::as_bool) == Some(true) {
         requests.push(PrivilegeRequest::Privileged);
@@ -499,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn inspect_malformed_privilege_field_fails_closed() {
+        for inspect in [
+            json!([{
+                "Id": "0123456789abcdef",
+                "HostConfig": { "Privileged": "true" },
+                "Mounts": []
+            }]),
+            json!([{
+                "Id": "0123456789abcdef",
+                "HostConfig": { "Devices": [{}] },
+                "Mounts": []
+            }]),
+        ] {
+            assert_eq!(
+                requests_from_inspect(&inspect, &[]),
+                Err(PrivilegeParseError::InvalidInspect)
+            );
+        }
+    }
+
+    #[test]
     fn merged_docker_socket_mount_refused() {
         let socket = PathBuf::from("/run/docker.sock");
         let merged = json!({
@@ -638,7 +744,7 @@ mod tests {
 
     #[test]
     fn inspect_array_output_is_parsed_and_malformed_is_error() {
-        let inspect = json!([{ "HostConfig": { "Privileged": true } }]);
+        let inspect = json!([{ "HostConfig": { "Privileged": true, "CapAdd": [], "SecurityOpt": [], "Devices": [], "DeviceRequests": [], "DeviceCgroupRules": [], "Init": null, "PidMode": "", "IpcMode": "private", "NetworkMode": "bridge", "UsernsMode": "", "UTSMode": "" }, "Mounts": [] }]);
         assert_eq!(
             requests_from_inspect(&inspect, &[]),
             Ok(vec![PrivilegeRequest::Privileged])
@@ -652,11 +758,22 @@ mod tests {
     }
 
     #[test]
+    fn inspect_rejects_missing_security_fields_even_for_matching_identity() {
+        let incomplete = json!([{"Id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "HostConfig": {}, "Mounts": []}]);
+        assert_eq!(
+            requests_from_inspect(&incomplete, &[]),
+            Err(PrivilegeParseError::InvalidInspect)
+        );
+    }
+
+    #[test]
     fn inspect_privileged_and_device_requests_are_refused() {
         let inspect = json!({ "HostConfig": {
-            "Privileged": true,
-            "Devices": [{ "PathOnHost": "/dev/kvm" }]
-        }});
+            "Privileged": true, "CapAdd": [], "SecurityOpt": [],
+            "Devices": [{ "PathOnHost": "/dev/kvm" }],
+            "DeviceRequests": [], "DeviceCgroupRules": [], "Init": null, "PidMode": "", "IpcMode": "private", "NetworkMode": "bridge", "UsernsMode": "", "UTSMode": ""
+        }, "Mounts": [] });
         let requests = requests_from_inspect(&inspect, &[]).unwrap();
         assert!(requests.contains(&PrivilegeRequest::Privileged));
         assert!(requests.contains(&PrivilegeRequest::Device("/dev/kvm".into())));
@@ -666,6 +783,7 @@ mod tests {
     #[test]
     fn inspect_host_namespaces_and_device_requests_are_refused() {
         let inspect = json!({ "HostConfig": {
+            "Privileged": false, "CapAdd": [], "SecurityOpt": [], "Devices": [], "Init": null,
             "PidMode": "host",
             "IpcMode": "host",
             "NetworkMode": "host",
@@ -673,7 +791,7 @@ mod tests {
             "UTSMode": "host",
             "DeviceRequests": [{ "Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]] }],
             "DeviceCgroupRules": ["c 189:* rmw"]
-        }});
+        }, "Mounts": [] });
         let requests = requests_from_inspect(&inspect, &[]).unwrap();
         for arg in [
             "--pid=host",
@@ -703,13 +821,13 @@ mod tests {
 
     #[test]
     fn inspected_gpu_requests_match_csv_grants_and_preserve_driver_and_devices() {
-        let inspect = json!({"HostConfig": {"DeviceRequests": [{
+        let inspect = json!({"HostConfig": {"Privileged": false, "CapAdd": [], "SecurityOpt": [], "Devices": [], "DeviceCgroupRules": [], "Init": null, "PidMode": "", "IpcMode": "private", "NetworkMode": "bridge", "UsernsMode": "", "UTSMode": "", "DeviceRequests": [{
             "Driver": "nvidia",
             "DeviceIDs": ["GPU-0", "GPU-1"],
             "Count": 0,
             "Capabilities": [["gpu"]],
             "Options": {}
-        }]}});
+        }]}, "Mounts": []});
         let requests = requests_from_inspect(&inspect, &[]).unwrap();
         let merged_grant = |value: &str| {
             let merged = json!({
@@ -725,13 +843,13 @@ mod tests {
             PrivilegeVerdict::Allowed
         );
 
-        let automatic_driver = json!({"HostConfig": {"DeviceRequests": [{
+        let automatic_driver = json!({"HostConfig": {"Privileged": false, "CapAdd": [], "SecurityOpt": [], "Devices": [], "DeviceCgroupRules": [], "Init": null, "PidMode": "", "IpcMode": "private", "NetworkMode": "bridge", "UsernsMode": "", "UTSMode": "", "DeviceRequests": [{
             "Driver": "",
             "DeviceIDs": ["GPU-0", "GPU-1"],
             "Count": 0,
             "Capabilities": [["gpu"]],
             "Options": {}
-        }]}});
+        }]}, "Mounts": []});
         let changed_driver = requests_from_inspect(&automatic_driver, &[]).unwrap();
         assert_eq!(
             compare(&changed_driver, &requests),
@@ -748,13 +866,14 @@ mod tests {
     #[test]
     fn inspect_default_namespace_modes_are_not_requests() {
         let inspect = json!({ "HostConfig": {
+            "Privileged": false, "CapAdd": [], "SecurityOpt": [], "Devices": [], "Init": null,
             "PidMode": "",
             "IpcMode": "private",
             "NetworkMode": "bridge",
             "UsernsMode": "",
             "DeviceRequests": null,
             "DeviceCgroupRules": null
-        }});
+        }, "Mounts": [] });
         assert_eq!(requests_from_inspect(&inspect, &[]), Ok(vec![]));
     }
 
