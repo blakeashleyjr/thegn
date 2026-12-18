@@ -2109,12 +2109,11 @@ fn account_export(home_env: &str, provider_id: &str, name: &str) -> String {
 }
 
 /// Upload the present host dotfiles/dotdirs into the sandbox's `$HOME` (`/root`).
-/// A basename that's a FILE is uploaded via the fs `write`; a DIRECTORY (e.g.
-/// `.config/gcloud`, `.aws`) is uploaded recursively via `upload_dir` — so cloud
-/// creds and multi-file config carry over too. Missing host paths are skipped; a
-/// genuine upload failure aborts the step. Each transfer is bounded: a stalled/
-/// half-open fs endpoint would otherwise hang the loading screen forever (only
-/// `Exec` steps get a per-step ceiling from the caller).
+/// A basename is read only when it resolves to a regular file beneath the host
+/// home or `/nix/store`. Missing files are skipped; resolution and read failures
+/// are warned and best-effort. Each provider write is bounded: a stalled/half-open
+/// fs endpoint would otherwise hang the loading screen forever (only `Exec`
+/// steps get a per-step ceiling from the caller).
 pub(crate) fn upload_dotfiles(
     provider: &thegn_svc::provider::Provider,
     id: &str,
@@ -2124,17 +2123,18 @@ pub(crate) fn upload_dotfiles(
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let base = sandbox_home.trim_end_matches('/');
     for name in files {
-        let src = Path::new(&host_home).join(name);
+        let data = match crate::agent_home::load_dotfile(Path::new(&host_home), name) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            Err(error) => {
+                crate::agent_home::warn_dotfile_source(name, &error);
+                continue;
+            }
+        };
         let dest = format!("{base}/{name}");
-        if src.is_dir() {
-            with_provision_timeout("dotfiles upload", PROVISION_WRITE_TIMEOUT, || {
-                provider.upload_dir(id, &src, &dest)
-            })?;
-        } else if let Ok(data) = std::fs::read(&src) {
-            with_provision_timeout("dotfile write", PROVISION_WRITE_TIMEOUT, || {
-                provider.write(id, &dest, &data)
-            })?;
-        }
+        with_provision_timeout("dotfile write", PROVISION_WRITE_TIMEOUT, || {
+            provider.write(id, &dest, &data)
+        })?;
     }
     Ok(())
 }

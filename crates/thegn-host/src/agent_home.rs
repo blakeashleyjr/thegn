@@ -4,6 +4,7 @@
 //! `crate::agent` so call sites are unchanged.
 
 use std::path::Path;
+use std::{io, path::PathBuf};
 
 use crate::agent::default_dotfiles;
 
@@ -170,7 +171,7 @@ pub(crate) fn resolve_personal_dotfiles_selected(
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
-                if let Some(c) = &contents {
+                if let Some(c) = text {
                     for r in store_roots_in(c) {
                         if !roots.contains(&r) {
                             roots.push(r);
@@ -184,7 +185,7 @@ pub(crate) fn resolve_personal_dotfiles_selected(
             }
             ShellStrategy::Portable | ShellStrategy::ToolParity => {
                 if home.portable_dotfiles_only
-                    && let Some(c) = &contents
+                    && let Some(c) = text
                 {
                     let absent: Vec<String> = scan_dotfile(&name, c, &home.tools)
                         .into_iter()
@@ -248,6 +249,37 @@ fn select_dotfile_source_with_store(
         .strip_prefix(&root)
         .map_err(std::io::Error::other)?;
     crate::platform::open_beneath::select_regular_beneath(&root, relative).map(Some)
+}
+
+/// Read one host dotfile for a provider upload. Only a regular file whose
+/// resolved target lies beneath the canonical host home or `/nix/store` is
+/// read, through a handle whose identity is verified at open. Missing entries
+/// and non-files are `Ok(None)`; confinement and read failures are errors.
+pub(crate) fn load_dotfile(home_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    if !is_safe_dotfile_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe dotfile name",
+        ));
+    }
+    let canonical_home = home_dir.canonicalize()?;
+    let selected = match select_dotfile_source(&home_dir.join(name), Some(&canonical_home)) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut contents = Vec::new();
+    selected.open()?.read_to_end(&mut contents)?;
+    Ok(Some(contents))
+}
+
+pub(crate) fn warn_dotfile_source(name: &str, error: &io::Error) {
+    thegn_core::msg::warn(&format!(
+        "[sandbox.home] skipping dotfile {name:?}: source could not be read ({error})"
+    ));
 }
 
 /// Dotfile configuration names represent one item directly under HOME, never
@@ -469,5 +501,37 @@ mod tests {
             .read_to_string(&mut contents)
             .unwrap();
         assert_eq!(contents, "store config");
+    }
+
+    #[test]
+    fn dotfile_upload_refuses_symlink_escaping_home() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "hunter2").unwrap();
+        crate::platform::test_symlink(&secret, &home_dir.path().join(".gitconfig")).unwrap();
+        std::fs::write(home_dir.path().join(".vimrc"), "set nu\n").unwrap();
+
+        assert!(load_dotfile(home_dir.path(), ".gitconfig").is_err());
+        assert_eq!(
+            load_dotfile(home_dir.path(), ".vimrc").unwrap(),
+            Some(b"set nu\n".to_vec())
+        );
+        assert!(load_dotfile(home_dir.path(), "../x").is_err());
+        assert_eq!(load_dotfile(home_dir.path(), ".absent").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotfile_resolution_distinguishes_absence_from_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load_dotfile(home.path(), ".absent").unwrap(), None);
+        symlink(".loop", home.path().join(".loop")).unwrap();
+        assert!(load_dotfile(home.path(), ".loop").is_err());
     }
 }
