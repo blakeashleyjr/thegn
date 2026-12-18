@@ -427,7 +427,7 @@ async fn open_status(
 ) -> (Arc<ChaosLink>, Client, ViewStream) {
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, fault);
-    let client = Client::new(link.clone()).with_reconnect(policy);
+    let client = thegn_client::Client::new(link.clone()).with_reconnect(policy);
     let mut stream = client.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut stream).await, ViewEvent::Hello(_)));
     assert_eq!(next(&mut stream).await, ViewEvent::Updated(TopicId::Status));
@@ -439,7 +439,7 @@ async fn chaos_view_converges_after_lost_update_and_releases_slots() {
     let d = daemon().await;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, Fault::Latency(Duration::from_millis(1)));
-    let c = Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
+    let c = thegn_client::Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
 
     // The greeting advertises the feature and the subscribe reaches the service.
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
@@ -501,7 +501,7 @@ async fn repeated_malformed_snapshot_does_not_resubscribe_in_a_loop() {
     let d = daemon().await;
     d.api.state.lock().unwrap().malformed = true;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
-    let c = Client::new(transport).with_reconnect(ReconnectPolicy::never());
+    let c = thegn_client::Client::new(transport).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut s).await, ViewEvent::Hello(_)));
     assert_eq!(next(&mut s).await, ViewEvent::Updated(TopicId::Status));
@@ -552,7 +552,7 @@ async fn a_pending_malformed_retry_does_not_hold_up_a_good_update() {
     let d = daemon().await;
     d.api.state.lock().unwrap().malformed = true;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
-    let c = Client::new(transport).with_reconnect(ReconnectPolicy::never());
+    let c = thegn_client::Client::new(transport).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut s).await, ViewEvent::Hello(_)));
     assert_eq!(next(&mut s).await, ViewEvent::Updated(TopicId::Status));
@@ -630,7 +630,7 @@ async fn chaos_truncated_frame_is_a_typed_error_and_frees_the_subscription() {
     let d = daemon().await;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, Fault::HalfOpen);
-    let c = Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
+    let c = thegn_client::Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut s).await, ViewEvent::Hello(_)));
 

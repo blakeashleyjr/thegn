@@ -528,7 +528,7 @@ async fn chaos_half_open_holds_attach_frames_until_link_resumes() {
     .await;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, Fault::HalfOpen);
-    let mut s = Client::new(link.clone())
+    let mut s = thegn_client::Client::new(link.clone())
         .with_reconnect(ReconnectPolicy::never())
         .attach("s1", AttachKind::Observer, 24, 80)
         .await
@@ -571,7 +571,7 @@ async fn attach_via(
 ) -> (Arc<ChaosLink>, Client, thegn_client::LiveStream) {
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, fault);
-    let client = Client::new(link.clone()).with_reconnect(policy);
+    let client = thegn_client::Client::new(link.clone()).with_reconnect(policy);
     let mut stream = client
         .attach("s1", AttachKind::Interactive, 24, 80)
         .await
@@ -753,7 +753,7 @@ async fn chaos_a_mutation_retried_after_a_lost_response_runs_once() {
     let d = daemon(vec![]).await;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, Fault::DropResponse);
-    let c = Client::new(link.clone());
+    let c = thegn_client::Client::new(link.clone());
     let body = serde_json::json!({ "title": "deploy finished" });
     let options = thegn_client::CallOptions {
         idempotency_key: Some(Client::new_idempotency_key().unwrap()),
@@ -788,7 +788,7 @@ async fn chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried(
     let d = daemon(vec![]).await;
     let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
     let link = ChaosLink::new(transport, Fault::DropResponse);
-    let c = Client::new(link.clone());
+    let c = thegn_client::Client::new(link.clone());
     let body = serde_json::json!({ "title": "unkeyed" });
     let first = c
         .call_json_with(

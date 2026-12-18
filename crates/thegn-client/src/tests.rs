@@ -186,7 +186,7 @@ fn fast() -> ReconnectPolicy {
 }
 
 fn client(t: Arc<Scripted>, policy: ReconnectPolicy) -> Client {
-    Client::new(t).with_reconnect(policy)
+    crate::Client::new(t).with_reconnect(policy)
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn call_json_with_forwards_options_and_marks_mutation_timeouts_unknown() {
         timeout: Duration::from_secs(91),
     })]);
     block_on(async {
-        let result = Client::new(t)
+        let result = crate::Client::new(t)
             .call_json_with(
                 "POST",
                 "/v1/worktrees".into(),
@@ -224,7 +224,7 @@ fn a_read_timeout_remains_a_request_timeout() {
     let (t, _) = Scripted::http(vec![Err(ClientError::RequestTimeout {
         timeout: Duration::from_secs(12),
     })]);
-    let result = block_on(Client::new(t).call_json_with(
+    let result = block_on(crate::Client::new(t).call_json_with(
         "GET",
         "/v1/sessions".into(),
         None,
@@ -252,7 +252,7 @@ fn read_only_post_routes_keep_request_timeout_errors() {
         Err(timeout.clone()),
     ]);
     block_on(async {
-        let client = Client::new(t);
+        let client = crate::Client::new(t);
         for path in [
             "/v1/search/query?worktree=%2Fw",
             "/v1/sessions/s1/wait",
@@ -277,7 +277,7 @@ fn a_ticket_mint_timeout_is_a_plain_timeout() {
     let (t, _) = Scripted::http(vec![Err(ClientError::RequestTimeout {
         timeout: Duration::from_secs(5),
     })]);
-    let result = block_on(Client::new(t).call_json_with(
+    let result = block_on(crate::Client::new(t).call_json_with(
         "POST",
         "/v1/auth/ws-ticket".into(),
         None,
@@ -294,7 +294,7 @@ fn a_ticket_mint_timeout_is_a_plain_timeout() {
 #[test]
 fn an_invalid_idempotency_key_is_rejected_before_transport() {
     let (t, log) = Scripted::http(vec![]);
-    let result = block_on(Client::new(t).call_json_with(
+    let result = block_on(crate::Client::new(t).call_json_with(
         "POST",
         "/v1/worktrees".into(),
         None,
@@ -1062,7 +1062,7 @@ fn endpoint_debug_redacts_the_token() {
     assert!(default_transport(e).is_ok());
     assert!(Client::connect(Endpoint::Unix("/s".into())).is_ok());
     assert_eq!(
-        Client::new(Scripted::new(vec![]).0)
+        crate::Client::new(Scripted::new(vec![]).0)
             .with_reconnect(ReconnectPolicy::never())
             .reconnect_policy(),
         ReconnectPolicy::never()
@@ -1373,7 +1373,7 @@ fn cancelling_next_during_the_resubscribe_loses_neither_the_hello_nor_the_subscr
         gate: gate.clone(),
     });
     block_on(async {
-        let mut s = Client::new(transport)
+        let mut s = crate::Client::new(transport)
             .with_reconnect(fast())
             .subscribe_views(&[TopicId::Sessions])
             .await

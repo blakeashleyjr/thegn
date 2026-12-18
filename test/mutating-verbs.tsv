@@ -26,7 +26,6 @@ AutomationsRm	yes	none:no view carries automation rules	none:rule name; removing
 AutomationsRuns	no	none:read over POST, no state change	none:read over POST	naturally	no	no
 AutomationsTest	no	none:pure evaluation, writes nothing	none:read over POST	naturally	no	no
 BindingsSet	yes	none:no view topic carries bindings	none:last write wins; offline replay needs an expected value (R8 P1)	naturally	no	no
-CalendarIngest	yes	none:not implemented by the daemon (default answers unavailable)	none:disabled	naturally	no	no
 CiCancel	yes	panel:git	none:run id on the provider	naturally	no	yes
 CiRerun	yes	panel:git	none:run id only; a retry reruns again (R8 P1: needs a key)	by-key	no	yes
 ContainersControl	yes	none:no view carries containers	none:owned container name; restart repeats	by-key	no	no
