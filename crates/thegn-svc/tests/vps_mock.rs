@@ -18,7 +18,19 @@ use std::sync::{
 use std::thread;
 
 use thegn_svc::provider::RemoteProvider;
-use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, registry};
+use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, controller, registry};
+
+fn scoped_key(provider: &VpsProvider) -> registry::ScopedKey {
+    let spec = provider.spec();
+    registry::ScopedKey::new(
+        spec.kind.as_str(),
+        &thegn_svc::provider::authority_key(&spec.api_base).unwrap(),
+        &provider.account().unwrap(),
+        &controller::controller_id().unwrap(),
+        &spec.name,
+    )
+    .unwrap()
+}
 
 #[derive(Clone, Debug)]
 struct Recorded {
@@ -35,17 +47,24 @@ fn start_mock() -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let rec = recorded.clone();
     let instance_present = Arc::new(AtomicBool::new(true));
     let server_instance_present = instance_present.clone();
+    let controller_id = controller::controller_id().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let rec = rec.clone();
             let instance_present = server_instance_present.clone();
-            thread::spawn(move || handle(stream, rec, instance_present));
+            let controller_id = controller_id.clone();
+            thread::spawn(move || handle(stream, rec, instance_present, controller_id));
         }
     });
     (format!("http://127.0.0.1:{port}/v1"), recorded)
 }
 
-fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, instance_present: Arc<AtomicBool>) {
+fn handle(
+    stream: TcpStream,
+    rec: Arc<Mutex<Vec<Recorded>>>,
+    instance_present: Arc<AtomicBool>,
+    controller_id: String,
+) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -98,7 +117,7 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, instance_present: A
         }
         (m, p) if m == "GET" && p.starts_with("/v1/servers?") => {
             if instance_present.load(Ordering::Acquire) {
-                r#"{"servers":[{"id":101,"name":"tg-mock-1","status":"running","created":"2026-07-01T12:00:00+00:00","public_net":{"ipv4":{"ip":"203.0.113.9"}},"labels":{"managed-by":"thegn","tg-host":"h1"}}],"meta":{"pagination":{"page":1,"per_page":50,"previous_page":null,"next_page":null,"last_page":1,"total_entries":1}}}"#.to_string()
+                format!(r#"{{"servers":[{{"id":101,"name":"tg-mock-1","status":"running","created":"2026-07-01T12:00:00+00:00","public_net":{{"ipv4":{{"ip":"203.0.113.9"}}}},"labels":{{"managed-by":"thegn","tg-host":"h1","tg-ctl":"{controller_id}"}}}}],"meta":{{"pagination":{{"page":1,"per_page":50,"previous_page":null,"next_page":null,"last_page":1,"total_entries":1}}}}}}"#)
             } else {
                 r#"{"servers":[],"meta":{"pagination":{"page":1,"per_page":50,"previous_page":null,"next_page":null,"last_page":1,"total_entries":0}}}"#.to_string()
             }
@@ -240,7 +259,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         );
     }
 
-    let p = VpsProvider::new(spec(&base, tmp.path()));
+    let p = VpsProvider::new(spec(&base, tmp.path())).with_credential_ref("HCLOUD_TOKEN");
 
     // --- create: registers our key (the listed one differs), posts the server,
     // and finalizes the ledger record.
@@ -305,7 +324,11 @@ fn create_list_destroy_round_trip_with_ledger() {
         "Hetzner create: stock image installs docker"
     );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, but state is ready).
-    let rec = registry::read("tg-mock-1").expect("ledger record");
+    let key = scoped_key(&p);
+    let rec = registry::read_scoped_at(&registry::dir(), &key)
+        .unwrap()
+        .expect("scoped ledger record")
+        .record;
     assert_eq!(
         rec.state, "ready",
         "Hetzner create: ledger reaches ready state"
@@ -340,7 +363,11 @@ fn create_list_destroy_round_trip_with_ledger() {
         "Hetzner resolve_ip: returns public IPv4 address"
     );
     assert_eq!(
-        registry::read("tg-mock-1").unwrap().ip,
+        registry::read_scoped_at(&registry::dir(), &key)
+            .unwrap()
+            .unwrap()
+            .record
+            .ip,
         "203.0.113.9",
         "Hetzner resolve_ip: persists public IPv4 address"
     );
@@ -358,7 +385,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         "Hetzner destroy: confirms absence with a list after DELETE"
     );
     assert!(
-        registry::read("tg-mock-1").is_none(),
+        registry::read_scoped_at(&registry::dir(), &key).unwrap().is_none(),
         "Hetzner destroy: clears the ledger row"
     );
 
