@@ -1069,6 +1069,14 @@ and idle-exit policies below one minute SHALL display seconds rather than `0m`.
   durations below one minute
 - **THEN** both policy cells show their respective duration in seconds
 
+#### Scenario: A lagged waiter recovers a still-current state or a death
+
+- **WHEN** a waiter's event-feed receiver lags and the skipped frames include
+  its session's exit or an awaited activity transition
+- **THEN** the waiter re-checks the session before receiving again and
+  resolves with the tombstone's exit code, or with the awaited state when the
+  actor's current state still satisfies that wait
+
 ### Requirement: Issue and dispatch orchestration are catalog capabilities
 
 thegn SHALL expose orchestration operations as capability-catalog rows

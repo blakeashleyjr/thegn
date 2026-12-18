@@ -239,6 +239,7 @@ pub(crate) async fn spawn_session(
         request.id,
         SessionEntry {
             msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
             meta,
             live,
             recipe: request.recipe,
