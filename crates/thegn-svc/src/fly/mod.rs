@@ -42,6 +42,7 @@ const LEDGER_PROVIDER: &str = "fly";
 const FLY_USER: &str = "root";
 const FLY_DESTROY_CONFIRM_BUDGET: Duration = Duration::from_secs(30);
 const FLY_DESTROY_CONFIRM_POLL: Duration = Duration::from_secs(2);
+const FLY_ACCOUNT_KEY: &str = "tg-account";
 
 #[derive(Debug)]
 enum FlyGetError {
@@ -128,11 +129,47 @@ async fn off_runtime<T: Send + 'static>(
 /// dedicated IPv4 unambiguously addresses that machine (and destroy = delete the
 /// app, releasing the IP). Globally unique (Fly app names are), host- + name-
 /// scoped so two hosts never collide.
-fn app_name(sandbox: &str) -> String {
+pub fn app_name(sandbox: &str) -> String {
     format!(
         "tg-{}",
         thegn_core::util::short_hash(&format!("{}-{sandbox}", host_label()), 12)
     )
+}
+
+fn ledger_names_for(authority: &str, account: &str, controller: &str) -> Result<Vec<String>> {
+    Ok(scoped_fleet_targets_for(authority, account, controller)?
+        .into_iter()
+        .map(|row| row.id)
+        .collect())
+}
+
+fn scoped_fleet_targets_for(
+    authority: &str,
+    account: &str,
+    controller: &str,
+) -> Result<Vec<FleetTarget>> {
+    let scoped = registry::list_scoped_at(&registry::dir())?;
+    let legacy = registry::list_checked()?;
+    anyhow::ensure!(
+        legacy.unreadable.is_empty(),
+        "fly: legacy registry inventory contains unreadable evidence"
+    );
+    let mut rows = scoped
+        .into_iter()
+        .filter(|row| {
+            row.key.provider() == LEDGER_PROVIDER
+                && row.key.authority() == authority
+                && row.key.account() == account
+                && row.key.controller() == controller
+        })
+        .map(|row| FleetTarget {
+            id: row.record.name,
+            app: row.key.name().to_owned(),
+            ledgered: true,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(rows)
 }
 
 /// Everything needed to drive one named Fly machine.
@@ -361,7 +398,10 @@ impl FlyProvider {
     async fn scoped_key(&self, name: &str) -> Result<registry::ScopedKey> {
         registry::checked_name(name)?;
         let account = self.account()?;
-        anyhow::ensure!(!account.is_empty(), "fly: provider account identity is unavailable");
+        anyhow::ensure!(
+            !account.is_empty(),
+            "fly: provider account identity is unavailable"
+        );
         let api_base = self.spec.api_base()?;
         let authority = crate::provider::authority_key(&api_base)?;
         let controller = tokio::task::spawn_blocking(crate::vps::controller::controller_id)
@@ -400,13 +440,20 @@ impl FlyProvider {
                 "vps registry: sandbox name {legacy_name} is bound to a different worktree; refusing to reuse it"
             );
         }
-        if let (Some(row), Some(owner)) = (legacy.as_ref(), owner.as_deref()) {
+        let relevant_legacy = legacy.as_ref().filter(|record| {
+            record.provider == LEDGER_PROVIDER
+                && (record.account.is_empty() || record.account == key.account())
+        });
+        if let (Some(row), Some(owner)) = (relevant_legacy, owner.as_deref()) {
             anyhow::ensure!(
                 row.owner.is_empty() || row.owner == owner,
                 "vps registry: sandbox name {legacy_name} is bound to a different worktree; refusing to reuse it"
             );
         }
-        if legacy.is_some() {
+        if legacy.as_ref().is_some_and(|record| {
+            record.provider == LEDGER_PROVIDER
+                && (record.account.is_empty() || record.account == key.account())
+        }) {
             anyhow::bail!(
                 "fly: legacy ledger row for {legacy_name} has ambiguous provider scope; refusing to reuse it"
             );
@@ -416,7 +463,6 @@ impl FlyProvider {
 
     pub(crate) async fn ensure_exists_scoped(&self, name: &str) -> Result<(bool, String)> {
         let key = self.scoped_key(name).await?;
-        self.check_scoped_owner(&key, name, self.owner.as_deref()).await?;
         let read_key = key.clone();
         let legacy_name = name.to_owned();
         let (scoped, legacy) = off_runtime("ensure ownership read", move || {
@@ -426,15 +472,42 @@ impl FlyProvider {
             ))
         })
         .await?;
+        if let (Some(row), Some(owner)) = (scoped.as_ref(), self.owner.as_deref()) {
+            anyhow::ensure!(
+                row.record.owner.is_empty() || row.record.owner == owner,
+                "vps registry: sandbox name {name} is bound to a different worktree; refusing to reuse it"
+            );
+        }
+        let relevant_legacy = legacy.as_ref().filter(|record| {
+            record.provider == LEDGER_PROVIDER
+                && (record.account.is_empty() || record.account == key.account())
+        });
+        if let (Some(row), Some(owner)) = (relevant_legacy, self.owner.as_deref()) {
+            anyhow::ensure!(
+                row.owner.is_empty() || row.owner == owner,
+                "vps registry: sandbox name {name} is bound to a different worktree; refusing to reuse it"
+            );
+        }
         if let Some(row) = scoped {
             anyhow::ensure!(
                 row.record.state == "ready",
                 "fly: scoped create for {name} is unresolved; refusing duplicate creation"
             );
+            let machine = self
+                .verify_app_identity(&app_name(name), key.controller())
+                .await?;
+            anyhow::ensure!(
+                machine.id == row.record.instance_id,
+                "fly: scoped record for {name} does not match the live provider Machine"
+            );
             return Ok((false, name.to_owned()));
         }
+        let account = self.account()?;
         anyhow::ensure!(
-            legacy.is_none(),
+            legacy
+                .as_ref()
+                .is_none_or(|record| record.provider != LEDGER_PROVIDER
+                    || (!record.account.is_empty() && record.account != account)),
             "fly: legacy ledger row for {name} has ambiguous provider scope; refusing to reuse it"
         );
         anyhow::ensure!(
@@ -554,11 +627,11 @@ impl FlyProvider {
 
     /// Idempotently ensure the app exists (create on 404, tolerate a concurrent
     /// 409/422 uniqueness win once a follow-up GET confirms the app exists).
-    async fn ensure_app(&self, app: &str, org_slug: &str) -> Result<()> {
+    async fn ensure_app(&self, app: &str, org_slug: &str, controller: &str) -> Result<()> {
         let base = self.spec.api_base()?;
         let app_url = machines::app_url(&base, app);
         match self.get_json(&app_url).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return self.verify_app_identity(app, controller).await.map(|_| ()),
             Err(error) if crate::provider::is_provider_auth_expired(&error) => return Err(error),
             Err(_) => {}
         }
@@ -572,7 +645,7 @@ impl FlyProvider {
                 // A 422 also covers real rejections (an invalid org slug):
                 // only an app that now exists means a concurrent create won.
                 match self.get_json(&app_url).await {
-                    Ok(_) => Ok(()),
+                    Ok(_) => self.verify_app_identity(app, controller).await.map(|_| ()),
                     Err(error) if error.to_string().contains("failed (404") => {
                         Err(anyhow::Error::new(ConfirmedAppRejection(e)))
                     }
@@ -581,6 +654,29 @@ impl FlyProvider {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn verify_app_identity(
+        &self,
+        app: &str,
+        controller: &str,
+    ) -> Result<machines::FlyMachine> {
+        let machine = self.first_machine(app).await?.ok_or_else(|| {
+            anyhow!("fly: existing app {app} has no managed Machine proving controller ownership")
+        })?;
+        let account = self.account()?;
+        anyhow::ensure!(
+            machine
+                .metadata
+                .get(crate::vps::CONTROLLER_KEY)
+                .is_some_and(|value| value == controller)
+                && machine
+                    .metadata
+                    .get(FLY_ACCOUNT_KEY)
+                    .is_some_and(|value| value == &account),
+            "fly: existing app {app} belongs to a different or unknown provider identity"
+        );
+        Ok(machine)
     }
 
     /// Ensure the app has a dedicated IPv4 (reuse an existing one, else allocate).
@@ -596,12 +692,26 @@ impl FlyProvider {
     /// Typed provider inventory: the Fly inventory is the local ledger; the API
     /// is not listed. A misconfigured API base is `Unknown`; otherwise `Complete`.
     pub async fn list_inventory(&self) -> crate::vps::Inventory<String> {
-        match self.spec.api_base() {
-            Ok(_) => match self.ledger_names() {
-                Ok(names) => crate::vps::Inventory::Complete(names),
-                Err(error) => crate::vps::Inventory::Unknown(format!("{error:#}")),
-            },
-            Err(error) => crate::vps::Inventory::Unknown(format!("{error:#}")),
+        let api_base = match self.spec.api_base() {
+            Ok(api_base) => api_base,
+            Err(error) => return crate::vps::Inventory::Unknown(format!("{error:#}")),
+        };
+        let account = match self.account() {
+            Ok(account) => account,
+            Err(error) => return crate::vps::Inventory::Unknown(format!("{error:#}")),
+        };
+        match tokio::task::spawn_blocking(move || {
+            let authority = crate::provider::authority_key(&api_base)?;
+            let controller = crate::vps::controller::controller_id()?;
+            ledger_names_for(&authority, &account, &controller)
+        })
+        .await
+        {
+            Ok(Ok(names)) => crate::vps::Inventory::Complete(names),
+            Ok(Err(error)) => crate::vps::Inventory::Unknown(format!("{error:#}")),
+            Err(error) => {
+                crate::vps::Inventory::Unknown(format!("Fly inventory worker failed: {error}"))
+            }
         }
     }
 
@@ -616,6 +726,15 @@ impl FlyProvider {
     pub async fn sandbox_inventory(&self) -> Result<crate::provider::InventoryReport> {
         use crate::provider::{InventoryReport, SandboxInfo};
         let base = self.spec.api_base()?;
+        let account = self.account()?;
+        let inventory_base = base.clone();
+        let ledger = tokio::task::spawn_blocking(move || {
+            let authority = crate::provider::authority_key(&inventory_base)?;
+            let controller = crate::vps::controller::controller_id()?;
+            scoped_fleet_targets_for(&authority, &account, &controller)
+        })
+        .await
+        .context("fly: inventory ledger worker failed")??;
         let mut rows = Vec::new();
         let mut failed = Vec::new();
         let listed = match self.list_org_apps(&base).await {
@@ -625,7 +744,7 @@ impl FlyProvider {
                 Vec::new()
             }
         };
-        for target in fleet_targets(self.ledger_names()?, &listed) {
+        for target in fleet_targets_with_scoped_ledger(ledger, &listed) {
             let read = self
                 .get_json(&machines::machines_url(&base, &target.app))
                 .await
@@ -671,40 +790,15 @@ impl FlyProvider {
     fn ledger_names(&self) -> Result<Vec<String>> {
         let authority = crate::provider::authority_key(&self.spec.api_base()?)?;
         let account = self.account()?;
-        let mut names = registry::list_scoped_at(&registry::dir())?
-            .into_iter()
-            .filter(|row| {
-                row.key.provider() == LEDGER_PROVIDER
-                    && row.key.authority() == authority.as_str()
-                    && row.key.account() == account.as_str()
-            })
-            .map(|row| row.record.name)
-            .collect::<Vec<_>>();
-        names.extend(registry::list_checked()?.records.into_iter()
-            .filter(|record| {
-                record.provider == LEDGER_PROVIDER
-                    && (record.account.is_empty() || record.account == account)
-            })
-            .map(|record| record.name));
-        names.sort();
-        names.dedup();
-        Ok(names)
+        let controller = crate::vps::controller::controller_id()?;
+        ledger_names_for(&authority, &account, &controller)
     }
 
     /// Resolve the sandbox's public IPv4: cache → ledger → API (then persist).
     pub async fn resolve_ip(&self, name: &str) -> Result<String> {
         registry::checked_name(name)?;
         let key = self.scoped_key(name).await?;
-        if let Some(ip) = self
-            .ips
-            .lock()
-            .unwrap()
-            .get(name)
-            .filter(|ip| !ip.is_empty())
-            .cloned()
-        {
-            return Ok(ip);
-        }
+        let cache_key = serde_json::to_string(&key)?;
         let read_key = key.clone();
         let ledger_name = name.to_owned();
         let record = off_runtime("ledger read", move || {
@@ -713,6 +807,19 @@ impl FlyProvider {
         })
         .await
         .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
+        if let Some(row) = record.as_ref() {
+            anyhow::ensure!(
+                row.record.state == "ready",
+                "fly: scoped lifecycle for {name} is unresolved; refusing cached or remote resolution"
+            );
+        }
+        if let Some(ip) = self.ips.lock().unwrap().get(&cache_key).cloned()
+            && record
+                .as_ref()
+                .is_some_and(|row| row.record.state == "ready")
+        {
+            return Ok(ip);
+        }
         if let Some(rec) = record.as_ref().filter(|r| {
             r.record.provider == LEDGER_PROVIDER
                 && r.record.state == "ready"
@@ -721,19 +828,16 @@ impl FlyProvider {
             self.ips
                 .lock()
                 .unwrap()
-                .insert(name.to_string(), rec.record.ip.clone());
+                .insert(cache_key.clone(), rec.record.ip.clone());
             return Ok(rec.record.ip.clone());
         }
         let app = app_name(name);
         let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
             .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))?;
-        let cache_key = key.clone();
         let cache_note_name = name.to_owned();
         let cache_ip = ip.clone();
-        let cache_name = name.to_owned();
-        let cache_owner = self.owner.clone().unwrap_or_default();
-        let cache_account = self.account()?;
-        let cache_cap = self.spec.max_instances();
+        let cache_key_for_write = key.clone();
+        let should_cache = record.is_some();
         let snapshot = record;
         if let Err(error) = off_runtime("resolve cache write", move || {
             note_ledger_io(&cache_note_name, "resolve_cache_write");
@@ -744,28 +848,12 @@ impl FlyProvider {
                 }
                 let mut replacement = expected.clone();
                 replacement.record.ip = cache_ip;
-                registry::compare_update_scoped_at(&directory, &cache_key, &expected, &replacement)?;
-            } else {
-                if registry::read_checked_at(&directory, &cache_name)?.is_some() {
-                    return Ok(());
-                }
-                let ready = registry::ScopedRecord::new(
-                    cache_key.clone(),
-                    registry::VpsRecord {
-                        name: cache_name,
-                        provider: LEDGER_PROVIDER.into(),
-                        state: "ready".into(),
-                        instance_id: String::new(),
-                        ip: cache_ip,
-                        created_at: thegn_core::util::now(),
-                        intent_id: None,
-                        owner: cache_owner,
-                        account: cache_account,
-                        worktree: String::new(),
-                    },
+                registry::compare_update_scoped_at(
+                    &directory,
+                    &cache_key_for_write,
+                    &expected,
+                    &replacement,
                 )?;
-                registry::reserve_scoped_at(&directory, &ready, cache_cap)
-                    .map_err(anyhow::Error::new)?;
             }
             Ok(())
         })
@@ -773,10 +861,9 @@ impl FlyProvider {
         {
             tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
         }
-        self.ips
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), ip.clone());
+        if should_cache {
+            self.ips.lock().unwrap().insert(cache_key, ip.clone());
+        }
         Ok(ip)
     }
 
@@ -790,13 +877,25 @@ impl FlyProvider {
     }
 
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
+        let key = self.scoped_key(name).await?;
+        let read_key = key.clone();
+        let owned = off_runtime("ssh ownership read", move || {
+            registry::read_scoped_at(&registry::dir(), &read_key)
+        })
+        .await?;
+        anyhow::ensure!(
+            owned.as_ref().is_some_and(|row| {
+                row.record.state == "ready" && !row.record.instance_id.is_empty()
+            }),
+            "fly: scoped ready ownership is required before SSH access to {name}"
+        );
         let ip = self.resolve_ip(name).await?;
         Ok(ssh_shim::SshShim {
             name: name.to_string(),
             ip,
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
-            scope: None,
+            scope: Some(key),
         })
     }
 
@@ -879,7 +978,7 @@ impl FlyProvider {
             ip: ip.to_string(),
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
-            scope: None,
+            scope: Some(self.scoped_key(name).await?),
         };
         let probe = vec!["true".to_string()];
         let budget = crate::op_budget::OpBudget::start(BUDGET);
@@ -1051,24 +1150,45 @@ impl FlyProvider {
     /// this boundary so a later route-token revocation failure leaves enough
     /// durable state to retry the complete lifecycle safely.
     pub async fn destroy_remote_only(&self, id: &str) -> Result<()> {
+        self.destroy_remote_scoped(id).await.map(|_| ())
+    }
+
+    async fn destroy_remote_scoped(&self, id: &str) -> Result<registry::ScopedRecord> {
         registry::checked_name(id)?;
         let scope = self.scoped_key(id).await?;
-        self.check_scoped_owner(&scope, id, self.owner.as_deref()).await?;
         let read_scope = scope.clone();
-        let scoped = off_runtime("scoped ownership read", move || {
+        let expected = off_runtime("scoped ownership read", move || {
             registry::read_scoped_at(&registry::dir(), &read_scope)
-        }).await?;
-        anyhow::ensure!(
-            scoped.is_some(),
-            "fly: scoped ownership record is absent; refusing to destroy {id}"
-        );
+        })
+        .await?
+        .ok_or_else(|| {
+            anyhow!("fly: scoped ownership record is absent; refusing to destroy {id}")
+        })?;
         let legacy_name = id.to_owned();
         let legacy = off_runtime("legacy ownership check", move || {
             registry::read_checked(&legacy_name)
         })
         .await?;
+        if let Some(owner) = self.owner.as_deref() {
+            anyhow::ensure!(
+                expected.record.owner.is_empty() || expected.record.owner == owner,
+                "vps registry: sandbox name {id} is bound to a different worktree; refusing to destroy it"
+            );
+            if let Some(row) = legacy.as_ref().filter(|record| {
+                record.provider == LEDGER_PROVIDER
+                    && (record.account.is_empty() || record.account == scope.account())
+            }) {
+                anyhow::ensure!(
+                    row.owner.is_empty() || row.owner == owner,
+                    "vps registry: sandbox name {id} is bound to a different worktree; refusing to destroy it"
+                );
+            }
+        }
         anyhow::ensure!(
-            legacy.is_none(),
+            legacy
+                .as_ref()
+                .is_none_or(|record| record.provider != LEDGER_PROVIDER
+                    || (!record.account.is_empty() && record.account != scope.account())),
             "fly: ambiguous legacy ownership record exists for {id}; refusing to destroy"
         );
         let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
@@ -1079,6 +1199,41 @@ impl FlyProvider {
         })
         .await
         .context("fly: validate managed SSH custody before destroy")?;
+        let mut destroying = expected.clone();
+        anyhow::ensure!(
+            matches!(
+                destroying.record.state.as_str(),
+                "creating" | "ready" | "destroying"
+            ),
+            "fly: scoped record for {id} has an unsupported lifecycle state"
+        );
+        let machine = self
+            .verify_app_identity(&app_name(id), scope.controller())
+            .await?;
+        anyhow::ensure!(
+            expected.record.instance_id.is_empty() || machine.id == expected.record.instance_id,
+            "fly: scoped record for {id} does not match the live provider Machine"
+        );
+        if destroying.record.state != "destroying" {
+            destroying.record.state = "destroying".into();
+            let transition_key = scope.clone();
+            let transition_expected = expected.clone();
+            let transition_replacement = destroying.clone();
+            anyhow::ensure!(
+                off_runtime("destroy admission", move || {
+                    registry::compare_update_scoped_at(
+                        &registry::dir(),
+                        &transition_key,
+                        &transition_expected,
+                        &transition_replacement,
+                    )
+                })
+                .await?,
+                "fly: scoped ownership changed before destroy admission"
+            );
+        }
+        let cache_key = serde_json::to_string(&scope)?;
+        self.ips.lock().unwrap().remove(&cache_key);
         let base = self.spec.api_base()?;
         let url = machines::app_url(&base, &app_name(id));
         const ATTEMPTS: u32 = 3;
@@ -1100,13 +1255,11 @@ impl FlyProvider {
                     .status()
             };
             if status == reqwest::StatusCode::NOT_FOUND {
-                self.ips.lock().unwrap().remove(id);
-                return Ok(());
+                return Ok(destroying);
             }
             if status.is_success() {
                 self.confirm_app_gone(id, &url).await?;
-                self.ips.lock().unwrap().remove(id);
-                return Ok(());
+                return Ok(destroying);
             }
             last_status = Some(status);
             if !crate::provider::transient_status(status) {
@@ -1179,30 +1332,39 @@ impl FlyProvider {
     /// cleanup step owned by the caller succeeded.
     pub fn retire_destroyed(&self, id: &str) -> Result<()> {
         registry::checked_name(id)?;
-        let account = self.account()?;
-        anyhow::ensure!(!account.is_empty(), "fly: provider account identity is unavailable");
-        let authority = crate::provider::authority_key(&self.spec.api_base()?)?;
-        let controller = crate::vps::controller::controller_id()?;
-        let key = registry::ScopedKey::new(
-            LEDGER_PROVIDER,
-            &authority,
-            &account,
-            &controller,
-            &app_name(id),
-        )?;
-        let current = registry::read_scoped_at(&registry::dir(), &key)?;
+        anyhow::bail!("fly: retirement requires the scoped operation snapshot")
+    }
+
+    async fn retire_destroyed_expected(
+        &self,
+        id: &str,
+        expected: &registry::ScopedRecord,
+    ) -> Result<()> {
+        registry::checked_name(id)?;
+        let key = self.scoped_key(id).await?;
+        anyhow::ensure!(
+            expected.key == key && expected.record.state == "destroying",
+            "fly: destroy retirement requires its admitted scoped snapshot"
+        );
         let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
-        note_ledger_io(id, "record_revoked");
-        thegn_core::managed_ssh::record_revoked("fly", &custody_account, id)
-            .context("fly: retire managed SSH custody")?;
-        self.ips.lock().unwrap().remove(id);
-        note_ledger_io(id, "registry_remove");
-        if let Some(current) = current {
-            anyhow::ensure!(registry::compare_remove_scoped_at(&registry::dir(), &key, &current)?,
-                "fly: scoped ownership changed before retirement");
-        } else {
-            anyhow::bail!("fly: scoped ownership record is absent; refusing to retire {id}");
-        }
+        let name = id.to_owned();
+        let expected = expected.clone();
+        let retirement_key = key.clone();
+        off_runtime("custody and ledger retirement", move || {
+            note_ledger_io(&name, "registry_remove");
+            anyhow::ensure!(
+                registry::compare_remove_scoped_at(&registry::dir(), &retirement_key, &expected)?,
+                "fly: scoped ownership changed before retirement"
+            );
+            note_ledger_io(&name, "record_revoked");
+            thegn_core::managed_ssh::record_revoked("fly", &custody_account, &name)
+                .context("fly: retire managed SSH custody")
+        })
+        .await?;
+        self.ips
+            .lock()
+            .unwrap()
+            .remove(&serde_json::to_string(&key)?);
         Ok(())
     }
 
@@ -1211,30 +1373,29 @@ impl FlyProvider {
     async fn retire_destroyed_off_runtime(
         &self,
         id: &str,
-        scope: &registry::ScopedKey,
+        expected: &registry::ScopedRecord,
     ) -> Result<()> {
         registry::checked_name(id)?;
         let name = id.to_string();
         let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
-        let scope = scope.clone();
+        let scope = expected.key.clone();
+        let expected = expected.clone();
         off_runtime("custody and ledger retirement", move || {
+            note_ledger_io(&name, "registry_remove");
+            anyhow::ensure!(
+                registry::compare_remove_scoped_at(&registry::dir(), &scope, &expected)?,
+                "fly: scoped ownership changed before retirement"
+            );
             note_ledger_io(&name, "record_revoked");
             thegn_core::managed_ssh::record_revoked("fly", &account, &name)
                 .context("fly: retire managed SSH custody")?;
-            note_ledger_io(&name, "registry_remove");
-            let current = registry::read_scoped_at(&registry::dir(), &scope)?;
-            if let Some(current) = current {
-                anyhow::ensure!(
-                    registry::compare_remove_scoped_at(&registry::dir(), &scope, &current)?,
-                    "fly: scoped ownership changed before retirement"
-                );
-            } else {
-                anyhow::bail!("fly: scoped ownership record is absent; refusing to retire {name}");
-            }
             Ok(())
         })
         .await?;
-        self.ips.lock().unwrap().remove(id);
+        self.ips
+            .lock()
+            .unwrap()
+            .remove(&serde_json::to_string(&scope)?);
         Ok(())
     }
 }
@@ -1269,8 +1430,12 @@ impl RemoteProvider for FlyProvider {
             let admitted = self.spec.admit_static(&metadata)?;
             let name = self.spec.name.clone();
             let account = self.account()?;
-            anyhow::ensure!(!account.is_empty(), "fly: provider account identity is unavailable");
+            anyhow::ensure!(
+                !account.is_empty(),
+                "fly: provider account identity is unavailable"
+            );
             let authority = crate::provider::authority_key(&self.spec.api_base()?)?;
+            metadata.insert(FLY_ACCOUNT_KEY.into(), account.clone());
             let scope = registry::ScopedKey::new(
                 LEDGER_PROVIDER,
                 &authority,
@@ -1278,7 +1443,8 @@ impl RemoteProvider for FlyProvider {
                 &controller,
                 &app_name(&name),
             )?;
-            self.check_scoped_owner(&scope, &name, self.owner.as_deref()).await?;
+            self.check_scoped_owner(&scope, &name, self.owner.as_deref())
+                .await?;
             let body = machines::create_machine_body(
                 &name,
                 &admitted.region,
@@ -1314,8 +1480,7 @@ impl RemoteProvider for FlyProvider {
             let pubkey = self.spec.pubkey.clone();
             let reserve_intent = intent.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
-                registry::reserve_scoped_at(&registry::dir(), &reserve_intent, cap)
-                .and_then(|()| {
+                registry::reserve_scoped_at(&registry::dir(), &reserve_intent, cap).and_then(|()| {
                     note_ledger_io(&custody_name, "record_authorized");
                     thegn_core::managed_ssh::record_authorized(
                         "fly",
@@ -1393,20 +1558,23 @@ impl RemoteProvider for FlyProvider {
             // best-effort delete the app (cascading machine + IP) and only clear the
             // record if that delete succeeds; otherwise the record stays so destroy/
             // the reaper can reconcile the leak.
-            if let Err(e) = self.ensure_app(&app, &admitted.org_slug).await {
+            if let Err(e) = self.ensure_app(&app, &admitted.org_slug, &controller).await {
                 if e.downcast_ref::<ConfirmedAppRejection>().is_some() {
                     let (account, name) = (custody_account, name.clone());
                     let rejected_key = scope.clone();
                     let rejected_intent = intent.clone();
                     off_runtime("custody retire", move || {
                         note_ledger_io(&name, "retire_rejected");
+                        anyhow::ensure!(
+                            registry::compare_remove_scoped_at(
+                                &registry::dir(),
+                                &rejected_key,
+                                &rejected_intent,
+                            )?,
+                            "fly: rejected app reservation changed before cleanup"
+                        );
                         thegn_core::managed_ssh::record_revoked("fly", &account, &name)
                             .context("fly: retire SSH custody after app creation was rejected")?;
-                        registry::compare_remove_scoped_at(
-                            &registry::dir(),
-                            &rejected_key,
-                            &rejected_intent,
-                        )?;
                         Ok(())
                     })
                     .await?;
@@ -1438,8 +1606,8 @@ impl RemoteProvider for FlyProvider {
                     // best-effort and only clear the intent if the teardown landed.
                     // A failed teardown keeps the record so the leak stays visible.
                     let teardown = async {
-                        self.destroy_remote_only(&name).await?;
-                        self.retire_destroyed_off_runtime(&name, &scope).await
+                        let destroyed = self.destroy_remote_scoped(&name).await?;
+                        self.retire_destroyed_off_runtime(&name, &destroyed).await
                     }
                     .await;
                     if teardown.is_err() {
@@ -1469,13 +1637,22 @@ impl RemoteProvider for FlyProvider {
             let expected_intent = intent.clone();
             off_runtime("ledger write", move || {
                 note_ledger_io(&ready.record.name, "write_ready");
-                anyhow::ensure!(registry::compare_update_scoped_at(
-                    &registry::dir(), &ready_scope, &expected_intent, &ready)?,
-                    "fly: scoped reservation changed before ready publication");
+                anyhow::ensure!(
+                    registry::compare_update_scoped_at(
+                        &registry::dir(),
+                        &ready_scope,
+                        &expected_intent,
+                        &ready
+                    )?,
+                    "fly: scoped reservation changed before ready publication"
+                );
                 Ok(())
             })
             .await?;
-            self.ips.lock().unwrap().insert(name.clone(), ip.clone());
+            self.ips
+                .lock()
+                .unwrap()
+                .insert(serde_json::to_string(&scope)?, ip.clone());
             Ok(SandboxHandle {
                 id: name,
                 exec: ExecKind::Ssh(SshTarget::plain(ip, machines::SSH_PORT, false)),
@@ -1486,8 +1663,27 @@ impl RemoteProvider for FlyProvider {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let scope = self.scoped_key(id).await?;
-            self.destroy_remote_only(id).await?;
-            self.retire_destroyed_off_runtime(id, &scope).await
+            let read_scope = scope.clone();
+            let existing = off_runtime("destroy idempotence read", move || {
+                registry::read_scoped_at(&registry::dir(), &read_scope)
+            })
+            .await?;
+            if existing.is_none() {
+                let url = machines::app_url(&self.spec.api_base()?, &app_name(id));
+                return match self.get_json(&url).await {
+                    Err(error) if error.to_string().contains("failed (404") => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(_) => Err(anyhow!(
+                        "fly: scoped ownership record is absent; refusing to destroy {id}"
+                    )),
+                };
+            }
+            let destroyed = self.destroy_remote_scoped(id).await?;
+            anyhow::ensure!(
+                destroyed.key == scope,
+                "fly: destroy scope changed during lifecycle"
+            );
+            self.retire_destroyed_off_runtime(id, &destroyed).await
         })
     }
 
@@ -1556,19 +1752,29 @@ struct FleetTarget {
 }
 
 /// Union the ledger with the listed apps: every ledger sandbox (its app is
-/// [`app_name`]), then each thegn-named listed app no ledger sandbox maps to,
+/// `app_name`), then each thegn-named listed app no ledger sandbox maps to,
 /// once. Listed names that are not thegn-shaped are dropped.
 fn fleet_targets(ledger: Vec<String>, listed: &[String]) -> Vec<FleetTarget> {
+    let scoped = ledger
+        .into_iter()
+        .map(|name| FleetTarget {
+            app: app_name(&name),
+            id: name,
+            ledgered: true,
+        })
+        .collect();
+    fleet_targets_with_scoped_ledger(scoped, listed)
+}
+
+fn fleet_targets_with_scoped_ledger(
+    ledger: Vec<FleetTarget>,
+    listed: &[String],
+) -> Vec<FleetTarget> {
     let mut seen_apps = std::collections::HashSet::new();
     let mut targets = Vec::with_capacity(ledger.len() + listed.len());
-    for name in ledger {
-        let app = app_name(&name);
-        if seen_apps.insert(app.clone()) {
-            targets.push(FleetTarget {
-                id: name,
-                app,
-                ledgered: true,
-            });
+    for target in ledger {
+        if seen_apps.insert(target.app.clone()) {
+            targets.push(target);
         }
     }
     for app in listed {
@@ -1709,11 +1915,22 @@ mod tests {
             .unwrap()
             .insert("tg-fly-a".into(), "192.0.2.1".into());
         let key = provider.scoped_key("tg-fly-b").await.unwrap();
-        let ready = registry::ScopedRecord::new(key, registry::VpsRecord {
-            name: "tg-fly-b".into(), provider: LEDGER_PROVIDER.into(), state: "ready".into(),
-            instance_id: "machine-b".into(), ip: "198.51.100.2".into(), created_at: 1,
-            intent_id: None, owner: String::new(), account: provider.account().unwrap(), worktree: String::new(),
-        }).unwrap();
+        let ready = registry::ScopedRecord::new(
+            key,
+            registry::VpsRecord {
+                name: "tg-fly-b".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-b".into(),
+                ip: "198.51.100.2".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
         registry::reserve_scoped_at(&registry::dir(), &ready, 5).unwrap();
 
         assert_eq!(
@@ -1741,13 +1958,33 @@ mod tests {
             graphql_url: format!("{base}/"),
             ..spec()
         });
+        let unresolved = registry::ScopedRecord::new(
+            provider.scoped_key("tg-fly-cache").await.unwrap(),
+            registry::VpsRecord {
+                name: "tg-fly-cache".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-1".into(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &unresolved, 5).unwrap();
 
         assert_eq!(
             provider.resolve_ip("tg-fly-cache").await.unwrap(),
             "203.0.113.7"
         );
         let key = provider.scoped_key("tg-fly-cache").await.unwrap();
-        let record = registry::read_scoped_at(&registry::dir(), &key).unwrap().expect("resolved record is persisted").record;
+        let record = registry::read_scoped_at(&registry::dir(), &key)
+            .unwrap()
+            .expect("existing owned record remains persisted")
+            .record;
         assert_eq!(record.provider, LEDGER_PROVIDER);
         assert_eq!(record.state, "ready");
         assert_eq!(record.ip, "203.0.113.7");
@@ -1794,6 +2031,69 @@ mod tests {
         assert_eq!(record.state, "creating");
         assert!(record.instance_id.is_empty());
         assert!(record.ip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graphql_ip_lookup_preserves_a_scoped_pending_create_intent() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits.clone(), |_, _, _| (200, "{}".into())).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-pending-scoped".into(),
+            ..spec()
+        });
+        let pending = registry::ScopedRecord::new(
+            provider.scoped_key(&provider.spec.name).await.unwrap(),
+            registry::VpsRecord {
+                name: provider.spec.name.clone(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "creating".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: Some("pending".into()),
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &pending, 5).unwrap();
+        assert!(provider.resolve_ip(&provider.spec.name).await.is_err());
+        assert!(hits.lock().unwrap().is_empty());
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &pending.key).unwrap(),
+            Some(pending)
+        );
+    }
+
+    #[tokio::test]
+    async fn graphql_ip_without_scoped_ownership_does_not_publish_a_ready_row() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, |method, path, _| {
+            if method == "POST" && path == "/" {
+                (200, r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.18","type":"v4"}]}}}}"#.into())
+            } else { (404, "{}".into()) }
+        }).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "unproven-cache".into(),
+            ..spec()
+        });
+        assert_eq!(
+            provider.resolve_ip("unproven-cache").await.unwrap(),
+            "203.0.113.18"
+        );
+        let key = provider.scoped_key("unproven-cache").await.unwrap();
+        assert!(
+            registry::read_scoped_at(&registry::dir(), &key)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1848,6 +2148,57 @@ mod tests {
         assert_eq!(record.state, "ready");
         assert_eq!(record.instance_id, "new-machine");
         assert_eq!(record.ip, "203.0.113.10");
+    }
+
+    #[tokio::test]
+    async fn graphql_ip_cache_write_preserves_a_replaced_scoped_generation() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let replacement = std::sync::Arc::new(Mutex::new(None));
+        let replacement_hook = replacement.clone();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, move |method, path, _| {
+            if method == "POST" && path == "/" {
+                if let Some((key, old, new)) = replacement_hook.lock().unwrap().clone() {
+                    registry::compare_update_scoped_at(&registry::dir(), &key, &old, &new).unwrap();
+                }
+                (200, r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.19","type":"v4"}]}}}}"#.into())
+            } else { (404, "{}".into()) }
+        }).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-scoped-race".into(),
+            ..spec()
+        });
+        let original = registry::ScopedRecord::new(
+            provider.scoped_key(&provider.spec.name).await.unwrap(),
+            registry::VpsRecord {
+                name: provider.spec.name.clone(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-old".into(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &original, 5).unwrap();
+        let mut next = original.clone();
+        next.record.instance_id = "machine-new".into();
+        next.record.ip = "203.0.113.20".into();
+        *replacement.lock().unwrap() = Some((original.key.clone(), original.clone(), next.clone()));
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "203.0.113.19"
+        );
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &next.key).unwrap(),
+            Some(next)
+        );
     }
 
     #[tokio::test]
@@ -1906,17 +2257,30 @@ mod tests {
             TEST_PUBKEY,
         )
         .unwrap();
-        provider
-            .ips
-            .lock()
-            .unwrap()
-            .insert("tg-fly-destroy".into(), "192.0.2.80".into());
+        provider.ips.lock().unwrap().insert(
+            serde_json::to_string(&provider.scoped_key("tg-fly-destroy").await.unwrap()).unwrap(),
+            "192.0.2.80".into(),
+        );
 
-        provider
-            .destroy_remote_only("tg-fly-destroy")
+        let destroyed = provider
+            .destroy_remote_scoped("tg-fly-destroy")
             .await
             .unwrap();
-        assert!(!provider.ips.lock().unwrap().contains_key("tg-fly-destroy"));
+        assert!(
+            !provider
+                .ips
+                .lock()
+                .unwrap()
+                .contains_key(&serde_json::to_string(&destroyed.key).unwrap())
+        );
+        assert!(
+            provider.resolve_ip("tg-fly-destroy").await.is_err(),
+            "the destroying snapshot must block stale IP resolution before retirement"
+        );
+        provider
+            .retire_destroyed_expected("tg-fly-destroy", &destroyed)
+            .await
+            .unwrap();
         let seen = hits.lock().unwrap().clone();
         assert!(seen.iter().any(|hit| hit.starts_with("DELETE ")));
     }
@@ -1944,8 +2308,8 @@ mod tests {
         )
         .unwrap();
 
-        provider
-            .destroy_remote_only("tg-fly-confirm")
+        let _destroyed = provider
+            .destroy_remote_scoped("tg-fly-confirm")
             .await
             .unwrap();
         let seen = hits.lock().unwrap();
@@ -1984,7 +2348,12 @@ mod tests {
             error.to_string().contains("its record is kept"),
             "{error:#}"
         );
-        assert_eq!(registry::read_scoped_at(&registry::dir(), &scoped.key).unwrap(), Some(scoped));
+        let mut destroying = scoped.clone();
+        destroying.record.state = "destroying".into();
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &scoped.key).unwrap(),
+            Some(destroying)
+        );
     }
 
     #[tokio::test]
@@ -1994,7 +2363,7 @@ mod tests {
 
         for result in [
             provider.reaper_creation_time("../x", "machine-id").await,
-            provider.destroy_remote_only("../x").await.map(|()| 0),
+            provider.destroy_remote_only("../x").await.map(|_| 0),
         ] {
             assert!(
                 result
@@ -2131,7 +2500,9 @@ mod tests {
         let _state = thegn_core::testenv::IsolatedState::new();
         let provider = FlyProvider::new(spec());
         match provider.list_inventory().await {
-            crate::vps::Inventory::Complete(rows) => assert_eq!(rows, provider.ledger_names().unwrap()),
+            crate::vps::Inventory::Complete(rows) => {
+                assert_eq!(rows, provider.ledger_names().unwrap())
+            }
             other => panic!("expected Complete, got {other:?}"),
         }
     }
@@ -2225,28 +2596,65 @@ mod tests {
         }
     }
 
-    fn scoped_row(name: &str, authority: &str, account: &str, controller: &str) -> registry::ScopedRecord {
-        let key = registry::ScopedKey::new(LEDGER_PROVIDER, authority, account, controller, &app_name(name)).unwrap();
-        registry::ScopedRecord::new(key, registry::VpsRecord {
-            name: name.to_owned(), provider: LEDGER_PROVIDER.to_owned(), state: "ready".to_owned(),
-            instance_id: "machine-1".to_owned(), ip: "192.0.2.10".to_owned(), created_at: 1,
-            intent_id: None, owner: String::new(), account: account.to_owned(), worktree: String::new(),
-        }).unwrap()
+    fn scoped_row(
+        name: &str,
+        authority: &str,
+        account: &str,
+        controller: &str,
+    ) -> registry::ScopedRecord {
+        let key = registry::ScopedKey::new(
+            LEDGER_PROVIDER,
+            authority,
+            account,
+            controller,
+            &app_name(name),
+        )
+        .unwrap();
+        registry::ScopedRecord::new(
+            key,
+            registry::VpsRecord {
+                name: name.to_owned(),
+                provider: LEDGER_PROVIDER.to_owned(),
+                state: "ready".to_owned(),
+                instance_id: "machine-1".to_owned(),
+                ip: "192.0.2.10".to_owned(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: account.to_owned(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap()
     }
 
     async fn install_scoped_ready(provider: &FlyProvider, name: &str) -> registry::ScopedRecord {
-        let row = registry::ScopedRecord::new(provider.scoped_key(name).await.unwrap(), registry::VpsRecord {
-            name: name.to_owned(), provider: LEDGER_PROVIDER.to_owned(), state: "ready".to_owned(),
-            instance_id: "machine-1".to_owned(), ip: "192.0.2.10".to_owned(), created_at: 1,
-            intent_id: None, owner: String::new(), account: provider.account().unwrap(), worktree: String::new(),
-        }).unwrap();
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key(name).await.unwrap(),
+            registry::VpsRecord {
+                name: name.to_owned(),
+                provider: LEDGER_PROVIDER.to_owned(),
+                state: "ready".to_owned(),
+                instance_id: "machine-1".to_owned(),
+                ip: "192.0.2.10".to_owned(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
         registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
         row
     }
 
-    async fn read_scoped_record(provider: &FlyProvider, name: &str) -> Option<registry::VpsRecord> {
-        let key = provider.scoped_key(name).await.ok()?;
-        registry::read_scoped_at(&registry::dir(), &key).ok()?.map(|row| row.record)
+    async fn read_scoped_record(
+        provider: &FlyProvider,
+        name: &str,
+    ) -> Result<Option<registry::VpsRecord>> {
+        let key = provider.scoped_key(name).await?;
+        Ok(registry::read_scoped_at(&registry::dir(), &key)?.map(|row| row.record))
     }
 
     #[test]
@@ -2255,13 +2663,118 @@ mod tests {
         let first = scoped_row("same", "https://api.example", "acct-a", "controller-a");
         let second = scoped_row("same", "https://api.example", "acct-b", "controller-a");
         let third = scoped_row("same", "https://api.example", "acct-a", "controller-b");
-        let fourth = scoped_row("same", "https://other-api.example", "acct-a", "controller-a");
+        let fourth = scoped_row(
+            "same",
+            "https://other-api.example",
+            "acct-a",
+            "controller-a",
+        );
         for row in [&first, &second, &third, &fourth] {
             registry::reserve_scoped_at(&registry::dir(), row, 5).unwrap();
         }
         for row in [&first, &second, &third, &fourth] {
-            assert_eq!(registry::read_scoped_at(&registry::dir(), &row.key).unwrap(), Some(row.clone()));
+            assert_eq!(
+                registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+                Some(row.clone())
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_routes_same_name_by_scoped_account_and_owner() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = fake_fly_server(hits.clone()).await;
+        let first = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            token: "fly-account-a".into(),
+            name: "same-lifecycle".into(),
+            ..spec()
+        })
+        .with_owner("owner-a");
+        let second = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            token: "fly-account-b".into(),
+            name: "same-lifecycle".into(),
+            ..spec()
+        })
+        .with_owner("owner-b");
+        for (provider, ip) in [(&first, "192.0.2.11"), (&second, "192.0.2.22")] {
+            let row = registry::ScopedRecord::new(
+                provider.scoped_key("same-lifecycle").await.unwrap(),
+                registry::VpsRecord {
+                    name: "same-lifecycle".into(),
+                    provider: LEDGER_PROVIDER.into(),
+                    state: "ready".into(),
+                    instance_id: "machine-1".into(),
+                    ip: ip.into(),
+                    created_at: 1,
+                    intent_id: None,
+                    owner: provider.owner().unwrap().into(),
+                    account: provider.account().unwrap(),
+                    worktree: String::new(),
+                },
+            )
+            .unwrap();
+            registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        }
+        assert_eq!(
+            first.resolve_ip("same-lifecycle").await.unwrap(),
+            "192.0.2.11"
+        );
+        assert_eq!(
+            second.resolve_ip("same-lifecycle").await.unwrap(),
+            "192.0.2.22"
+        );
+        assert!(
+            !crate::provider::Provider::Fly(first)
+                .ensure_exists("same-lifecycle")
+                .await
+                .unwrap()
+                .0
+        );
+        assert!(
+            !crate::provider::Provider::Fly(second)
+                .ensure_exists("same-lifecycle")
+                .await
+                .unwrap()
+                .0
+        );
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .all(|hit| !hit.starts_with("POST ") && !hit.starts_with("DELETE "))
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_inventory_excludes_sibling_controller_and_marks_legacy_read_errors_unknown() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let provider = FlyProvider::new(FlySpec {
+            name: "inventory-owned".into(),
+            ..spec()
+        });
+        let owned = install_scoped_ready(&provider, "inventory-owned").await;
+        let sibling = scoped_row(
+            "inventory-sibling",
+            owned.key.authority(),
+            owned.key.account(),
+            "sibling-controller",
+        );
+        registry::reserve_scoped_at(&registry::dir(), &sibling, 5).unwrap();
+        assert_eq!(
+            provider.list_inventory().await.into_complete().unwrap(),
+            vec!["inventory-owned"]
+        );
+
+        std::fs::write(registry::dir().join("unreadable.json"), b"not-json").unwrap();
+        assert!(matches!(
+            provider.list_inventory().await,
+            crate::vps::Inventory::Unknown(_)
+        ));
     }
 
     #[tokio::test]
@@ -2270,19 +2783,36 @@ mod tests {
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (base, _server) = routed_fly_server(hits.clone(), |_, _, _| (500, "{}".into())).await;
         let provider = FlyProvider::new(FlySpec {
-            api_base: base.clone(), graphql_url: format!("{base}/"), name: "same-name".into(), ..spec()
-        }).with_credential_ref("fly-test-account");
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "same-name".into(),
+            ..spec()
+        });
         let key = provider.scoped_key("same-name").await.unwrap();
-        let row = registry::ScopedRecord::new(key, registry::VpsRecord {
-            name: "same-name".into(), provider: LEDGER_PROVIDER.into(), state: "creating".into(),
-            instance_id: String::new(), ip: String::new(), created_at: 1, intent_id: Some("reservation".into()),
-            owner: String::new(), account: provider.account().unwrap(), worktree: String::new(),
-        }).unwrap();
+        let row = registry::ScopedRecord::new(
+            key,
+            registry::VpsRecord {
+                name: "same-name".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "creating".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: Some("reservation".into()),
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
         registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
         assert!(registry::list_checked().unwrap().records.is_empty());
         assert!(provider.create().await.is_err());
         assert!(hits.lock().unwrap().is_empty());
-        assert_eq!(registry::read_scoped_at(&registry::dir(), &row.key).unwrap(), Some(row));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
+        );
     }
 
     #[tokio::test]
@@ -2291,25 +2821,153 @@ mod tests {
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (base, _server) = fake_fly_server(hits.clone()).await;
         let provider = FlyProvider::new(FlySpec {
-            api_base: base.clone(), graphql_url: format!("{base}/"), name: "retire-exact".into(), ..spec()
-        }).with_credential_ref("fly-test-account");
-        let row = registry::ScopedRecord::new(provider.scoped_key("retire-exact").await.unwrap(), registry::VpsRecord {
-            name: "retire-exact".into(), provider: LEDGER_PROVIDER.into(), state: "ready".into(),
-            instance_id: "machine-1".into(), ip: "192.0.2.10".into(), created_at: 1, intent_id: None,
-            owner: String::new(), account: provider.account().unwrap(), worktree: String::new(),
-        }).unwrap();
-        let sibling = scoped_row("retire-exact", &crate::provider::authority_key(&base).unwrap(),
-            "acct1-other-account", &crate::vps::controller::controller_id().unwrap());
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "retire-exact".into(),
+            ..spec()
+        });
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key("retire-exact").await.unwrap(),
+            registry::VpsRecord {
+                name: "retire-exact".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-1".into(),
+                ip: "192.0.2.10".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        let sibling = scoped_row(
+            "retire-exact",
+            &crate::provider::authority_key(&base).unwrap(),
+            "acct1-other-account",
+            &crate::vps::controller::controller_id().unwrap(),
+        );
         registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
         registry::reserve_scoped_at(&registry::dir(), &sibling, 5).unwrap();
+        let pins = registry::ensure_known_hosts_dir_at(&registry::dir()).unwrap();
+        let row_pin = registry::scoped_known_hosts_path(&row.key).unwrap();
+        let sibling_pin = registry::scoped_known_hosts_path(&sibling.key).unwrap();
+        assert_eq!(row_pin.parent(), Some(pins.as_path()));
+        std::fs::write(&row_pin, b"row pin").unwrap();
+        std::fs::write(&sibling_pin, b"sibling pin").unwrap();
         let custody_account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
-        thegn_core::managed_ssh::record_authorized("fly", &custody_account, "retire-exact",
-            &provider.spec.key_path, TEST_PUBKEY).unwrap();
-        provider.destroy_remote_only("retire-exact").await.unwrap();
-        provider.retire_destroyed("retire-exact").unwrap();
-        assert_eq!(registry::read_scoped_at(&registry::dir(), &row.key).unwrap(), None);
-        assert_eq!(registry::read_scoped_at(&registry::dir(), &sibling.key).unwrap(), Some(sibling));
-        assert!(hits.lock().unwrap().iter().any(|hit| hit.starts_with("DELETE ")));
+        thegn_core::managed_ssh::record_authorized(
+            "fly",
+            &custody_account,
+            "retire-exact",
+            &provider.spec.key_path,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+        let destroyed = provider
+            .destroy_remote_scoped("retire-exact")
+            .await
+            .unwrap();
+        provider
+            .retire_destroyed_expected("retire-exact", &destroyed)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            None
+        );
+        assert!(
+            !row_pin.exists(),
+            "confirmed retirement removes this scoped pin"
+        );
+        assert!(
+            sibling_pin.exists(),
+            "same-name sibling pin remains isolated"
+        );
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &sibling.key).unwrap(),
+            Some(sibling)
+        );
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .any(|hit| hit.starts_with("DELETE "))
+        );
+        let recreated = registry::ScopedRecord::new(
+            row.key.clone(),
+            registry::VpsRecord {
+                name: "retire-exact".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "creating".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: 2,
+                intent_id: Some("recreated".into()),
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &recreated, 5).unwrap();
+    }
+
+    #[tokio::test]
+    async fn destroy_confirmation_cannot_retire_a_replacement_generation() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let replacement = std::sync::Arc::new(Mutex::new(None));
+        let replacement_hook = replacement.clone();
+        let controller = crate::vps::controller::controller_id().unwrap();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, move |method, path, _| {
+            if method == "GET" && path.contains("/machines") {
+                (200, format!(r#"[{{"id":"machine-1","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"{}"}}}}}}]"#,
+                    crate::vps::CONTROLLER_KEY, controller))
+            } else if method == "DELETE" {
+                (200, "{}".into())
+            } else if method == "GET" && path.contains("/apps/") {
+                if let Some((key, expected, next)) = replacement_hook.lock().unwrap().clone() {
+                    registry::compare_update_scoped_at(&registry::dir(), &key, &expected, &next).unwrap();
+                }
+                (404, "{}".into())
+            } else {
+                (404, "{}".into())
+            }
+        }).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "destroy-race".into(),
+            ..spec()
+        })
+        .with_destroy_confirm(Duration::from_secs(1), Duration::from_millis(5));
+        let original = install_scoped_ready(&provider, "destroy-race").await;
+        let mut next = original.clone();
+        next.record.instance_id = "replacement-machine".into();
+        next.record.ip = "192.0.2.99".into();
+        *replacement.lock().unwrap() = Some((original.key.clone(), original.clone(), next.clone()));
+        let custody_account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        thegn_core::managed_ssh::record_authorized(
+            "fly",
+            &custody_account,
+            "destroy-race",
+            &provider.spec.key_path,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+
+        assert!(provider.destroy("destroy-race").await.is_err());
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &next.key).unwrap(),
+            Some(next)
+        );
+        assert!(
+            thegn_core::managed_ssh::read("fly", &custody_account, "destroy-race")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2319,17 +2977,64 @@ mod tests {
         let (base, _server) = routed_fly_server(hits.clone(), |_, _, _| (500, "{}".into())).await;
         let name = "ambiguous-legacy";
         registry::write(&registry::VpsRecord {
-            name: name.into(), provider: LEDGER_PROVIDER.into(), state: "creating".into(),
-            instance_id: String::new(), ip: String::new(), created_at: 1, intent_id: None,
-            owner: String::new(), account: String::new(), worktree: String::new(),
-        }).unwrap();
+            name: name.into(),
+            provider: LEDGER_PROVIDER.into(),
+            state: "creating".into(),
+            instance_id: String::new(),
+            ip: String::new(),
+            created_at: 1,
+            intent_id: None,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        })
+        .unwrap();
         let provider = FlyProvider::new(FlySpec {
-            api_base: base.clone(), graphql_url: format!("{base}/"), name: name.into(), ..spec()
-        }).with_credential_ref("fly-test-account");
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
         let error = provider.create().await.unwrap_err();
         assert!(error.to_string().contains("ambiguous provider scope"));
         assert!(hits.lock().unwrap().is_empty());
         assert_eq!(registry::read(name).unwrap().state, "creating");
+    }
+
+    #[tokio::test]
+    async fn existing_foreign_controller_app_is_not_reused_or_allocated() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits.clone(), |method, path, _| {
+            if method == "GET" && path.contains("/machines") {
+                (200, format!(r#"[{{"id":"foreign-machine","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"foreign-controller"}}}}}}]"#,
+                    crate::vps::CONTROLLER_KEY))
+            } else if method == "GET" && path.contains("/apps/") {
+                (200, r#"{"name":"foreign-app"}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        }).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-foreign-app".into(),
+            ..spec()
+        });
+        assert!(provider.create().await.is_err());
+        let requests = hits.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.starts_with("POST / ") && !request.ends_with("/machines")),
+            "foreign app identity must fail before IPv4 or Machine creation: {requests:?}"
+        );
+        let row = read_scoped_record(&provider, "tg-fly-foreign-app")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "creating");
+        assert!(row.instance_id.is_empty());
     }
 
     #[tokio::test]
@@ -2351,7 +3056,10 @@ mod tests {
         let mut fly_spec = spec();
         fly_spec.api_base = format!("http://{address}");
         let provider = FlyProvider::new(fly_spec);
-        let error = provider.ensure_app("tg-test-app", "org").await.unwrap_err();
+        let error = provider
+            .ensure_app("tg-test-app", "org", "controller-a")
+            .await
+            .unwrap_err();
         assert!(
             error
                 .downcast_ref::<crate::provider::ProviderAuthExpired>()
@@ -2484,14 +3192,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        let server_base = base.clone();
+        let controller = crate::vps::controller::controller_id().unwrap();
         let deleted = std::sync::Arc::new(Mutex::new((false, confirm_successes)));
         let handle = tokio::spawn(async move {
+            let server_base = server_base;
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
                 let hits = hits.clone();
                 let deleted = deleted.clone();
+                let controller = controller.clone();
+                let server_base = server_base.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -2499,6 +3212,16 @@ mod tests {
                     let first = req.lines().next().unwrap_or_default().to_string();
                     let method = first.split(' ').next().unwrap_or("");
                     let path = first.split(' ').nth(1).unwrap_or("");
+                    let token = req
+                        .lines()
+                        .find_map(|line| line.strip_prefix("authorization: Bearer "))
+                        .or_else(|| {
+                            req.lines()
+                                .find_map(|line| line.strip_prefix("Authorization: Bearer "))
+                        })
+                        .unwrap_or("t");
+                    let authority = crate::provider::authority_key(&server_base).unwrap();
+                    let account = registry::account_fingerprint(LEDGER_PROVIDER, &authority, token);
                     hits.lock().unwrap().push(first.clone());
                     let (code, body): (u16, String) = if path.contains("/machines")
                         && method == "POST"
@@ -2520,6 +3243,18 @@ mod tests {
                                 r#"{"data":{"app":{"ipAddresses":{"nodes":[]}}}}"#.into(),
                             )
                         }
+                    } else if method == "GET" && path.contains("/machines") {
+                        (
+                            200,
+                            format!(
+                                r#"[{{"id":"machine-1","name":"tg-app","state":"started","config":{{"metadata":{{"managed-by":"thegn","tg-host":"{}","{}":"{}","{}":"{}"}}}}}}]"#,
+                                host_label(),
+                                crate::vps::CONTROLLER_KEY,
+                                controller,
+                                FLY_ACCOUNT_KEY,
+                                account
+                            ),
+                        )
                     } else if method == "GET" && path.contains("/apps/") {
                         let mut state = deleted.lock().unwrap();
                         if !state.0 {
@@ -2647,7 +3382,10 @@ mod tests {
         });
         let handle = provider.create().await.expect("create succeeds");
         assert_eq!(handle.id, "tg-fly-offrt");
-        let record = read_scoped_record(&provider, "tg-fly-offrt").await.expect("ready record written");
+        let record = read_scoped_record(&provider, "tg-fly-offrt")
+            .await
+            .unwrap()
+            .expect("ready record written");
         assert_eq!(record.state, "ready");
         let ops = ledger_io_ops("tg-fly-offrt");
         assert!(ops.contains(&"record_authorized"), "{ops:?}");
@@ -2707,7 +3445,12 @@ mod tests {
             !seen.iter().any(|h| h.starts_with("DELETE")),
             "nothing was created, so no teardown; saw {seen:?}"
         );
-        assert!(read_scoped_record(&provider, "tg-fly-bad-org").await.is_none());
+        assert!(
+            read_scoped_record(&provider, "tg-fly-bad-org")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(ledger_io_ops("tg-fly-bad-org").contains(&"retire_rejected"));
         let on_runtime = ledger_io_on("tg-fly-bad-org", std::thread::current().id());
         assert!(
@@ -2753,7 +3496,12 @@ mod tests {
             !seen.iter().any(|hit| hit.starts_with("POST / ")),
             "{seen:?}"
         );
-        assert!(read_scoped_record(&provider, "tg-fly-inconclusive").await.is_some());
+        assert!(
+            read_scoped_record(&provider, "tg-fly-inconclusive")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
         assert!(
             thegn_core::managed_ssh::read("fly", &account, "tg-fly-inconclusive")
@@ -2804,7 +3552,12 @@ mod tests {
                 .iter()
                 .any(|hit| hit.starts_with("POST / "))
         );
-        assert!(read_scoped_record(&provider, "tg-fly-auth-confirm").await.is_some());
+        assert!(
+            read_scoped_record(&provider, "tg-fly-auth-confirm")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
         assert!(
             thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-confirm")
@@ -2858,7 +3611,10 @@ mod tests {
             .unwrap();
         *CUSTODY_RECORD_PAUSE.lock().unwrap() = None;
 
-        let intent = read_scoped_record(&provider, name).await.expect("cancelled create remains reconcilable");
+        let intent = read_scoped_record(&provider, name)
+            .await
+            .unwrap()
+            .expect("cancelled create remains reconcilable");
         assert_eq!(intent.state, "creating");
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
         assert!(
@@ -2891,7 +3647,9 @@ mod tests {
             let mut fly_spec = spec();
             fly_spec.api_base = base;
             let provider = FlyProvider::new(fly_spec);
-            let result = provider.ensure_app("tg-test-app", "org").await;
+            let result = provider
+                .ensure_app("tg-test-app", "org", "controller-a")
+                .await;
             assert_eq!(
                 result.is_ok(),
                 expect_ok,
@@ -3076,7 +3834,10 @@ mod tests {
         // Teardown succeeded ⇒ the intent record is cleared (destroy removes it),
         // so nothing is left orphaned AND invisible to list().
         assert!(
-            read_scoped_record(&provider, "tg-fly-leak").await.is_none(),
+            read_scoped_record(&provider, "tg-fly-leak")
+                .await
+                .unwrap()
+                .is_none(),
             "record must be gone after a successful teardown, not orphaned"
         );
         let ops = ledger_io_ops("tg-fly-leak");
@@ -3123,7 +3884,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            read_scoped_record(&provider, "tg-fly-auth-refusal").await.unwrap().state,
+            read_scoped_record(&provider, "tg-fly-auth-refusal")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             "creating"
         );
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
@@ -3214,6 +3979,44 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("bound to a different worktree"));
         assert!(hits.lock().unwrap().is_empty(), "no Fly request is allowed");
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_mismatch_refuses_ensure_exists_before_http() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-scoped-owner";
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = fake_fly_server(hits.clone()).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        })
+        .with_owner("owner-b");
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key(name).await.unwrap(),
+            registry::VpsRecord {
+                name: name.into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-1".into(),
+                ip: "192.0.2.1".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: registry::worktree_owner(b"/worktree/owner-a"),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        let error = crate::provider::Provider::Fly(provider)
+            .ensure_exists(name)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("different worktree"));
+        assert!(hits.lock().unwrap().is_empty());
     }
 
     const MACHINES_FIXTURE: &str = r#"[

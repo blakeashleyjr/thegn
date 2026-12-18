@@ -1525,9 +1525,14 @@ near-free (unlike a billing stopped VPS): an idle Fly sandbox is **stopped**
 (not destroyed), and start/stop MUST poll the Machine's real state so a
 still-transitioning machine is never treated as ready. The env's
 `max_lifetime_secs` remains the hard destroy ceiling. A dedicated Fly reaper
-(Fly is not a `VpsKind`) SHALL reconcile the `provider = "fly"` ledger records:
-destroy a record past `max_lifetime_secs`, and reap a stale-`creating` record
-whose create crashed between the intent write and finalize.
+(Fly is not a `VpsKind`) MAY inspect legacy name-keyed `provider = "fly"`
+records, but SHALL NOT destroy or retire a legacy-only row through scoped
+lifecycle operations. Legacy reconciliation requires an explicit migration
+or legacy cleanup path with fresh provider evidence. The name-only reaper
+SHALL NOT treat scoped Fly rows as candidates or remove in-flight scoped
+reservations. Scoped-row lifetime and stale-intent reconciliation require
+exact-key provider identity checks and remain assigned to the scoped Fly
+reaper lane.
 
 #### Scenario: An idle Fly sandbox stops instead of being destroyed
 
@@ -1543,13 +1548,13 @@ whose create crashed between the intent write and finalize.
   waiting for a control-plane permit, and succeeds if a later status reports
   `started`; a non-transient status failure is returned immediately
 
-#### Scenario: The Fly reaper enforces the spend ceiling
+#### Scenario: The legacy Fly reaper enforces the spend ceiling
 
 - **WHEN** a `provider = "fly"` ledger record exceeds `max_lifetime_secs`
 - **THEN** the Fly reaper destroys the app/Machine (a running machine bills) and
   clears the record
 
-#### Scenario: A crashed Fly create cannot leak
+#### Scenario: A crashed legacy Fly create cannot leak
 
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
