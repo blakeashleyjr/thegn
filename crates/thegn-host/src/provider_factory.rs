@@ -414,9 +414,9 @@ pub(crate) fn provider_for_inventory(
         }
         // Agent-only workers are not sandbox inventory providers.
         K::ClaudeCloud => Err("claude-cloud is an agent-only worker provider".to_string()),
-        K::CodexCloud | K::OpenaiAgents => Err(
-            "agent-only cloud workers do not have a sandbox inventory API".to_string(),
-        ),
+        K::CodexCloud | K::OpenaiAgents => {
+            Err("agent-only cloud workers do not have a sandbox inventory API".to_string())
+        }
         K::Custom => Err("custom provider has no inventory API".to_string()),
         K::ClaudeManaged => Err("claude-managed is an agent-only worker provider".to_string()),
     }

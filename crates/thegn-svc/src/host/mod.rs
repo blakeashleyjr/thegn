@@ -3027,7 +3027,7 @@ exit 9
         );
         assert_eq!(
             docker.exists_test("volume", "vol").unwrap(),
-            "docker volume inspect vol >/dev/null 2>&1"
+            "docker volume ls --filter name=vol --format '{{.Name}}'"
         );
 
         let pload = podman.load_archive_cmd("/a.tar", "localhost/x:t").unwrap();

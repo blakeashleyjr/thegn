@@ -3057,11 +3057,13 @@ mod stable_refusal_tests {
 
         let direct = Cli::try_parse_from(["thegn", "serve", "--iroh-direct", "--no-pair-url"])
             .expect("direct serve arguments parse");
-        assert!(command_channel_refusal(
-            direct.command.as_ref().expect("parsed direct command"),
-            Channel::Stable,
-        )
-        .is_none());
+        assert!(
+            command_channel_refusal(
+                direct.command.as_ref().expect("parsed direct command"),
+                Channel::Stable,
+            )
+            .is_none()
+        );
     }
 
     #[cfg(feature = "iroh")]

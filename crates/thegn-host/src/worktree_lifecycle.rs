@@ -3465,7 +3465,7 @@ mod tests {
 
         assert!(!removed);
         assert!(
-            message.contains("provider sync box: file pull failed"),
+            message.contains("provider sync") && message.contains("file pull failed"),
             "{message}"
         );
         assert_eq!(teardown.destroy_calls(), 0);

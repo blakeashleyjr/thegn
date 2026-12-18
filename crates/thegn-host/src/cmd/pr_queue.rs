@@ -146,7 +146,12 @@ fn list(json: bool) -> Result<()> {
         let detail = r
             .headless_hold_reason()
             .map(str::to_owned)
-            .or_else(|| r.detail.as_deref().filter(|s| !s.is_empty()).map(str::to_owned))
+            .or_else(|| {
+                r.detail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| r.admission_refusal.as_ref().map(ToString::to_string))
             .unwrap_or_default();
         let wt = match r.worktree.as_deref() {
@@ -166,7 +171,10 @@ fn list(json: bool) -> Result<()> {
                     .headless_hold_code()
                     .map(|code| format!("[{}] ", code.as_str()))
                     .unwrap_or_default();
-                format!(" — {code}{}", thegn_core::terminal_text::display_text(&detail))
+                format!(
+                    " — {code}{}",
+                    thegn_core::terminal_text::display_text(&detail)
+                )
             },
             outcome_suffix(entry.agent_outcome.as_ref())
         );
@@ -923,7 +931,10 @@ mod drain_json_tests {
             ..Default::default()
         };
         let reply = drain_json(&out);
-        assert_eq!(reply["unsupported_headless_platform"], serde_json::json!([8]));
+        assert_eq!(
+            reply["unsupported_headless_platform"],
+            serde_json::json!([8])
+        );
     }
 }
 

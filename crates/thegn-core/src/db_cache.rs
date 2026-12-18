@@ -573,7 +573,11 @@ mod tests {
 
         let (_, fetched_at) = db.get_ci_cache("/wt/ci").unwrap().unwrap();
         assert!(fetched_at > expired_at);
-        assert!(crate::time_policy::is_fresh(util::now(), Some(fetched_at), ttl_secs));
+        assert!(crate::time_policy::is_fresh(
+            util::now(),
+            Some(fetched_at),
+            ttl_secs
+        ));
     }
 
     #[test]

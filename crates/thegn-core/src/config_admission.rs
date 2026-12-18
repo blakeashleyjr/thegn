@@ -1095,13 +1095,122 @@ fn apply_layer_overlay(cfg: &mut Config, normalized: &str) -> Result<(), ConfigA
     let mut value = serde_json::to_value(&raw).map_err(|_| ConfigAdmissionError::ParseInvalid)?;
     normalize_metrics_aliases(&mut value);
     replace_non_finite_display_values(&mut value, &raw);
-    crate::config::apply_json_overlay(cfg, value).map_err(|_| ConfigAdmissionError::SchemaInvalid)?;
+    // `apply_json_overlay` round-trips the current config through JSON, which
+    // has no NaN/Infinity: park an earlier layer's non-finite display values,
+    // then put back the ones this layer does not set.
+    let inherited = take_inherited_non_finite_display_values(cfg, &raw);
+    let applied = crate::config::apply_json_overlay(cfg, value);
+    restore_non_finite_display_values(cfg, &inherited);
+    applied.map_err(|_| ConfigAdmissionError::SchemaInvalid)?;
     restore_non_finite_display_values(cfg, &raw);
     Ok(())
 }
 
+fn carry_non_finite(
+    carry: &mut toml::map::Map<String, toml::Value>,
+    raw: &toml::Value,
+    section: &str,
+    field: &str,
+    value: f64,
+) -> bool {
+    if value.is_finite() {
+        return false;
+    }
+    if raw
+        .get(section)
+        .and_then(|table| table.get(field))
+        .is_none()
+        && let toml::Value::Table(table) = carry
+            .entry(section.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+    {
+        table.insert(field.to_string(), toml::Value::Float(value));
+    }
+    true
+}
+
+/// Zero the non-finite display values already admitted from earlier layers
+/// and return the ones `raw` does not override, in `raw`'s TOML shape.
+fn take_inherited_non_finite_display_values(cfg: &mut Config, raw: &toml::Value) -> toml::Value {
+    let mut carry = toml::map::Map::new();
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "media",
+        "volume_step",
+        cfg.media.volume_step,
+    ) {
+        cfg.media.volume_step = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "usage",
+        "warn_percent",
+        f64::from(cfg.usage.warn_percent),
+    ) {
+        cfg.usage.warn_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "usage",
+        "crit_percent",
+        f64::from(cfg.usage.crit_percent),
+    ) {
+        cfg.usage.crit_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "activity",
+        "cpu_percent",
+        cfg.activity.cpu_percent,
+    ) {
+        cfg.activity.cpu_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "activity",
+        "runaway_core_fraction",
+        cfg.activity.runaway_core_fraction,
+    ) {
+        cfg.activity.runaway_core_fraction = 0.0;
+    }
+    if cfg.stats.refresh_rates.iter().any(|rate| !rate.is_finite()) {
+        if raw
+            .get("stats")
+            .and_then(|table| table.get("refresh_rates"))
+            .is_none()
+        {
+            let rates = cfg
+                .stats
+                .refresh_rates
+                .iter()
+                .map(|rate| toml::Value::Float(*rate))
+                .collect();
+            let mut stats = toml::map::Map::new();
+            stats.insert("refresh_rates".to_string(), toml::Value::Array(rates));
+            carry.insert("stats".to_string(), toml::Value::Table(stats));
+        }
+        for rate in cfg
+            .stats
+            .refresh_rates
+            .iter_mut()
+            .filter(|rate| !rate.is_finite())
+        {
+            *rate = 0.0;
+        }
+    }
+    toml::Value::Table(carry)
+}
+
 fn normalize_metrics_aliases(value: &mut serde_json::Value) {
-    let Some(metrics) = value.get_mut("metrics").and_then(serde_json::Value::as_object_mut) else {
+    let Some(metrics) = value
+        .get_mut("metrics")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return;
     };
     for (alias, canonical) in [
@@ -1115,12 +1224,13 @@ fn normalize_metrics_aliases(value: &mut serde_json::Value) {
     }
 }
 
-pub(crate) fn replace_non_finite_display_values(
-    value: &mut serde_json::Value,
-    raw: &toml::Value,
-) {
-    let Some(object) = value.as_object_mut() else { return };
-    let Some(raw_object) = raw.as_table() else { return };
+pub(crate) fn replace_non_finite_display_values(value: &mut serde_json::Value, raw: &toml::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(raw_object) = raw.as_table() else {
+        return;
+    };
     for (section, fields) in [
         ("media", &["volume_step"][..]),
         ("usage", &["warn_percent", "crit_percent"][..]),

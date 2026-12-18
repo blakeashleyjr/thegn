@@ -9497,14 +9497,16 @@ mod tests {
                 [row_id],
             )
             .unwrap();
-        assert!(upgraded
-            .conn()
-            .execute(
-                "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
+        assert!(
+            upgraded
+                .conn()
+                .execute(
+                    "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
                  dispatched_at_ms, status, stage_launch_id) \
                  VALUES ('linear:THE-273', '/wt/other', 'codex', 1, 'queued', 'launch-1')",
-                [],
-            )
-            .is_err());
+                    [],
+                )
+                .is_err()
+        );
     }
 }

@@ -2956,7 +2956,9 @@ pub(crate) fn reap_plan_rows(
             || r.exited_at_ms.is_some()
             || (r.status == AgentDispatchStatus::WaitingHuman
                 && r.stage.is_none()
-                && r.session_id.as_deref().is_some_and(|session| !session.is_empty())
+                && r.session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty())
                 && live_ids.is_some())
         {
             pipeline_reap::WorkerLiveness::Exited

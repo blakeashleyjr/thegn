@@ -1840,14 +1840,14 @@
             "string",
             "null"
           ],
-          "description": "Explicit notification kind. When absent, the daemon keeps the legacy urgency mapping for existing API clients."
+          "description": "Explicit notification kind. When absent, the daemon keeps the legacy\nurgency mapping for existing API clients."
         },
         "worktree": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Worktree authorized for this notification. The daemon derives it from `source` for legacy agent-hook notes when this is absent."
+          "description": "Worktree authorized for this notification. The daemon derives it from\n`source` for legacy agent-hook notes when this is absent."
         },
         "automation_origin": {
           "anyOf": [

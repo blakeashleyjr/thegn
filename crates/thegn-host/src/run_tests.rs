@@ -5935,8 +5935,8 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     ] {
         let key = key_from_bytes(bytes);
         let input = crate::sequence::Key::modified(key.key, key.modifiers);
-        let Matched(action) = crate::keymap::default_keymap()
-            .dispatch(crate::keymap::Mode::Normal, input)
+        let Matched(action) =
+            crate::keymap::default_keymap().dispatch(crate::keymap::Mode::Normal, input)
         else {
             panic!("terminal input did not dispatch an Alt bracket split action");
         };

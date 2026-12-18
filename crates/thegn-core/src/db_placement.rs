@@ -1176,14 +1176,19 @@ mod tests {
         )
         .unwrap();
 
-        assert!(db
-            .tenancy_force(
+        assert!(
+            db.tenancy_force(
                 &ten("pinned-floor", &host, "", TenancyMode::Pinned, 1, u64::MAX),
                 3,
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
-            db.tenancy_for("pinned-floor").unwrap().unwrap().req.mem_floor_mb,
+            db.tenancy_for("pinned-floor")
+                .unwrap()
+                .unwrap()
+                .req
+                .mem_floor_mb,
             16,
             "failed replacement leaves the previous reservation intact"
         );

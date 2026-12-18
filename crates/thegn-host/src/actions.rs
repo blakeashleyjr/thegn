@@ -723,10 +723,13 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
                 time_limited = true;
                 (None, false)
             }
-            None => params.client.and_then(|client| {
-                let log = client.logs(params.loc, params.run_id, &job.id).ok()?;
-                Some((params.fresh)(job, log))
-            }).map_or((None, false), |entry| (Some(entry), true)),
+            None => params
+                .client
+                .and_then(|client| {
+                    let log = client.logs(params.loc, params.run_id, &job.id).ok()?;
+                    Some((params.fresh)(job, log))
+                })
+                .map_or((None, false), |entry| (Some(entry), true)),
         };
         if let Some(mut entry) = entry {
             served += 1;

@@ -6499,10 +6499,7 @@ mod tests {
     fn response_with_null_error_requires_a_result_member() {
         let (missing_tx, missing_rx) = mpsc::channel();
         let (null_tx, null_rx) = mpsc::channel();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::from([
-            (7, missing_tx),
-            (8, null_tx),
-        ])));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, missing_tx), (8, null_tx)])));
         let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":7,"error":null}"#);
         wire.extend(framing::encode(
             r#"{"jsonrpc":"2.0","id":8,"result":null,"error":null}"#,

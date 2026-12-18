@@ -396,7 +396,11 @@ mod tests {
 
         let error = super::refuse_duplicate_track(&db, "linear:THE-3069", path)
             .expect_err("active tracked run is rejected");
-        assert!(error.downcast_ref::<super::ActiveDispatchDuplicate>().is_some());
+        assert!(
+            error
+                .downcast_ref::<super::ActiveDispatchDuplicate>()
+                .is_some()
+        );
         assert!(format!("{error:#}").contains("already has an active dispatch row"));
     }
 

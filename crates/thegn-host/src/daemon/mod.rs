@@ -3297,10 +3297,7 @@ mod tests {
         stop_connect_test_daemon(server).await;
 
         let legacy_socket = state.root().join("legacy-roster.sock");
-        let server = start_connect_test_daemon(
-            legacy_socket.clone(),
-            connect_test_app(None, true),
-        );
+        let server = start_connect_test_daemon(legacy_socket.clone(), connect_test_app(None, true));
         let client = ControlClient::new(ControlAddr::Unix(legacy_socket));
         assert!(
             client::verify_local_daemon_for_roster(client, &scopes)

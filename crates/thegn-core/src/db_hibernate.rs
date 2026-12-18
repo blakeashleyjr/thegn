@@ -389,8 +389,7 @@ mod tests {
         std::fs::copy(&valid_path, &incomplete_path).unwrap();
 
         let error = Db::open_at(&incomplete_path).err().unwrap();
-        assert!(format!("{error:#}")
-            .contains("schema v139 worktree_hibernations is incomplete"));
+        assert!(format!("{error:#}").contains("schema v139 worktree_hibernations is incomplete"));
     }
 
     /// Regression (THE-3482): a read failure other than "no row" was logged

@@ -767,10 +767,8 @@ impl Db {
             anyhow::bail!("stage launch id or binding fields are invalid");
         }
         let conn = self.conn();
-        let tx = rusqlite::Transaction::new_unchecked(
-            conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let result = (|| -> Result<StageLaunchIntent> {
             let stored: Option<StageLaunchIntent> = conn
                 .query_row(
@@ -843,9 +841,7 @@ impl Db {
                 || status != AgentDispatchStatus::Queued.as_str()
                 || session_id.is_some()
             {
-                anyhow::bail!(
-                    "stage launch intent does not match a launchable roster reservation"
-                );
+                anyhow::bail!("stage launch intent does not match a launchable roster reservation");
             }
             tx.execute(
                 "UPDATE agent_dispatches SET stage_launch_id=?1, stage_launch_run_gen=?2, \
@@ -3355,7 +3351,7 @@ mod tests {
                 &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 "claude",
             )
-                .is_err()
+            .is_err()
         );
     }
 
@@ -3364,14 +3360,18 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let row = launch_row(&db);
         db.conn()
-            .execute("UPDATE agent_dispatches SET status='done' WHERE id=?1", [row])
+            .execute(
+                "UPDATE agent_dispatches SET status='done' WHERE id=?1",
+                [row],
+            )
             .unwrap();
-        assert!(db
-            .claim_stage_launch_intent(
+        assert!(
+            db.claim_stage_launch_intent(
                 &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 "claude",
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -3412,23 +3412,25 @@ mod tests {
             .cloned()
             .unwrap();
         let fresh = Db::open_at(&dir.path().join("thegn.db")).unwrap();
-        let stored: StageLaunchIntent = fresh.conn().query_row(
-            "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+        let stored: StageLaunchIntent = fresh
+            .conn()
+            .query_row(
+                "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
              stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches WHERE id=?1",
-            [row],
-            |record| {
-                Ok(StageLaunchIntent {
-                    dispatch_id: record.get(0)?,
-                    launch_id: record.get(1)?,
-                    run_gen: record.get(2)?,
-                    worktree_path: record.get(3)?,
-                    stage: record.get(4)?,
-                    config_digest: record.get(5)?,
-                    issuer: record.get(6)?,
-                })
-            },
-        )
-        .unwrap();
+                [row],
+                |record| {
+                    Ok(StageLaunchIntent {
+                        dispatch_id: record.get(0)?,
+                        launch_id: record.get(1)?,
+                        run_gen: record.get(2)?,
+                        worktree_path: record.get(3)?,
+                        stage: record.get(4)?,
+                        config_digest: record.get(5)?,
+                        issuer: record.get(6)?,
+                    })
+                },
+            )
+            .unwrap();
         assert_eq!(stored, winner);
     }
 
@@ -3450,21 +3452,23 @@ mod tests {
              END;",
             )
             .unwrap();
-        assert!(db
-            .claim_stage_launch_intent(
+        assert!(
+            db.claim_stage_launch_intent(
                 &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 "claude",
             )
-            .is_err());
-        assert!(db
-            .conn()
-            .query_row(
-                "SELECT stage_launch_id FROM agent_dispatches WHERE id=?1",
-                [row],
-                |record| record.get::<_, Option<String>>(0),
-            )
-            .unwrap()
-            .is_none());
+            .is_err()
+        );
+        assert!(
+            db.conn()
+                .query_row(
+                    "SELECT stage_launch_id FROM agent_dispatches WHERE id=?1",
+                    [row],
+                    |record| record.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+                .is_none()
+        );
         let tx = db.conn().unchecked_transaction().unwrap();
         tx.rollback().unwrap();
     }

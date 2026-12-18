@@ -593,8 +593,8 @@ pub fn classify_stderr(stderr: &str) -> CiError {
 /// in project URLs and parser positions (for example `position 429`).
 fn has_http_status(stderr: &str, code: &str) -> bool {
     stderr.lines().any(|line| {
-        let http_response = line.contains(&format!("http {code}"))
-            || line.contains(&format!("http/1.1 {code}"));
+        let http_response =
+            line.contains(&format!("http {code}")) || line.contains(&format!("http/1.1 {code}"));
         let provider_request = ["get ", "post ", "put ", "patch ", "delete "]
             .iter()
             .any(|method| line.starts_with(method) && line.contains(&format!(": {code} ")));
@@ -1107,7 +1107,9 @@ mod tests {
         assert!(line_is_failure("db_1 exited with code 137"));
         assert!(line_is_failure("Process completed with exit code 2"));
         assert!(line_is_failure("step failed with exit code 1"));
-        assert!(line_is_failure("Process completed with exit code -1073741819"));
+        assert!(line_is_failure(
+            "Process completed with exit code -1073741819"
+        ));
         assert!(!line_is_failure("Process completed with exit code -0"));
 
         // "exit code 1" no longer matches "exit code 10" only by accident: both
@@ -1166,9 +1168,7 @@ mod tests {
         }
         // GitLab rate limiting.
         assert_eq!(
-            classify_stderr(
-                "GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"
-            ),
+            classify_stderr("GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"),
             CiError::RateLimited
         );
     }
@@ -1252,10 +1252,7 @@ mod tests {
             CiError::NotAuthenticated
         );
         // Bare numbers are not HTTP diagnostics under `has_http_status`.
-        assert_eq!(
-            classify_stderr("gh: HTTP 404"),
-            CiError::NotFound
-        );
+        assert_eq!(classify_stderr("gh: HTTP 404"), CiError::NotFound);
     }
 
     #[test]

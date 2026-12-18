@@ -11216,7 +11216,7 @@ mod tests {
             &gh,
             r#"#!/bin/sh
 case " $* " in
-  *" api user "*) printf '41\n' ;;
+  *" api user "*|*" api "*"/user "*) printf '41\n' ;;
   *"run view --json"*) printf '%s\n' '{"databaseId":1,"name":"build","status":"completed","conclusion":"failure","headSha":"known-head","jobs":[{"databaseId":2,"name":"job","status":"completed","conclusion":"failure","steps":[]},{"databaseId":3,"name":"job","status":"completed","conclusion":"failure","steps":[]}]}' ;;
   *"run view --job"*) printf 'provider log\n' ;;
   *) printf '[]\n' ;;
@@ -11231,7 +11231,7 @@ esac
         let script = format!(
             r#"#!/bin/sh
 case " $* " in
-  *" api user "*) printf '41\n' ;;
+  *" api user "*|*" api "*"/user "*) printf '41\n' ;;
   *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
   *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
   *) printf '[]\n' ;;

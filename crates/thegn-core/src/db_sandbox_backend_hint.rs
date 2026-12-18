@@ -307,7 +307,7 @@ mod tests {
             row.succeeded_at_ms,
             row,
         )
-            .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -492,14 +492,15 @@ mod tests {
             None
         );
         let future = hint(Backend::Podman, 2_000, 2);
-        assert!(db
-            .compare_and_update_sandbox_backend_hint(
+        assert!(
+            db.compare_and_update_sandbox_backend_hint(
                 db.sandbox_backend_recheck_epoch().unwrap(),
                 Some(1),
                 1_999,
                 &future,
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_001)
                 .unwrap(),
@@ -587,14 +588,16 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert!(!observer
-            .compare_and_update_sandbox_backend_hint(
-                observed_epoch,
-                None,
-                stale_write.succeeded_at_ms,
-                &stale_write,
-            )
-            .unwrap());
+        assert!(
+            !observer
+                .compare_and_update_sandbox_backend_hint(
+                    observed_epoch,
+                    None,
+                    stale_write.succeeded_at_ms,
+                    &stale_write,
+                )
+                .unwrap()
+        );
 
         let fresh = hint(
             Backend::Podman,
@@ -621,14 +624,16 @@ mod tests {
 
         let retry_generation = proof.next_sandbox_backend_hint_generation().unwrap();
         let late_proof = hint(Backend::Docker, 10_001, retry_generation);
-        assert!(!proof
-            .compare_and_update_sandbox_backend_hint(
-                observed_epoch,
-                None,
-                late_proof.succeeded_at_ms,
-                &late_proof,
-            )
-            .unwrap());
+        assert!(
+            !proof
+                .compare_and_update_sandbox_backend_hint(
+                    observed_epoch,
+                    None,
+                    late_proof.succeeded_at_ms,
+                    &late_proof,
+                )
+                .unwrap()
+        );
         assert_eq!(
             rechecker
                 .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_002)

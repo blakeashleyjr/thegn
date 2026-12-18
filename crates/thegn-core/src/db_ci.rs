@@ -35,7 +35,9 @@ fn ci_log_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CiLogEntry> 
         policy_version: u32::try_from(version).unwrap_or(0),
         fetched_at: r.get(8)?,
         context: r.get(9)?,
-        attempt: r.get::<_, Option<i64>>(10)?.and_then(|n| u64::try_from(n).ok()),
+        attempt: r
+            .get::<_, Option<i64>>(10)?
+            .and_then(|n| u64::try_from(n).ok()),
         redaction_changed: r.get::<_, Option<i64>>(11)?.map(|n| n != 0),
     }
     .revalidated())
@@ -648,21 +650,17 @@ mod tests {
             "unknown\n"
         );
         assert_eq!(
-            db.get_ci_log_for_attempt(
-                "/wt/attempt-boundary",
-                "run",
-                "job",
-                Some(i64::MAX as u64)
-            )
-            .unwrap()
-            .unwrap()
-            .text,
+            db.get_ci_log_for_attempt("/wt/attempt-boundary", "run", "job", Some(i64::MAX as u64))
+                .unwrap()
+                .unwrap()
+                .text,
             "maximum\n"
         );
-        assert!(db
-            .get_ci_log_for_attempt("/wt/attempt-boundary", "run", "job", Some(u64::MAX))
-            .unwrap()
-            .is_none());
+        assert!(
+            db.get_ci_log_for_attempt("/wt/attempt-boundary", "run", "job", Some(u64::MAX))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             ci_autofix_attempt_key(&CiLogCandidate {
                 worktree: String::new(),
@@ -675,14 +673,17 @@ mod tests {
             None
         );
         unknown.attempt = Some(u64::MAX);
-        assert!(!db.claim_ci_autofix(&CiLogCandidate {
-            worktree: unknown.worktree,
-            run_id: unknown.run_id,
-            job_id: unknown.job_id,
-            head_sha: String::new(),
-            context: String::new(),
-            attempt: unknown.attempt,
-        }).unwrap());
+        assert!(
+            !db.claim_ci_autofix(&CiLogCandidate {
+                worktree: unknown.worktree,
+                run_id: unknown.run_id,
+                job_id: unknown.job_id,
+                head_sha: String::new(),
+                context: String::new(),
+                attempt: unknown.attempt,
+            })
+            .unwrap()
+        );
     }
 
     #[test]

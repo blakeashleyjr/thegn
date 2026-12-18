@@ -498,7 +498,11 @@ fn strip_kache_state(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
         .map(|(key, _)| key.as_str())
         .chain(spec.env_overrides.keys().map(String::as_str))
         .chain(agent_env.iter().map(|(key, _)| key.as_str()))
-        .filter(|key| KACHE_CREDENTIAL_PREFIXES.iter().any(|prefix| key.starts_with(prefix)))
+        .filter(|key| {
+            KACHE_CREDENTIAL_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
     for key in credential_keys {
@@ -515,15 +519,11 @@ fn strip_kache_state(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
     for key in KACHE_VARS {
         spec.env_overrides.remove(*key);
     }
-    for key in agent_env
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .filter(|key| {
-            KACHE_CREDENTIAL_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-        })
-    {
+    for key in agent_env.iter().map(|(key, _)| key.as_str()).filter(|key| {
+        KACHE_CREDENTIAL_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+    }) {
         block(spec, key);
     }
 }
@@ -1867,9 +1867,7 @@ mod tests {
             &cfg,
             Path::new("/repo"),
             &agent_env,
-            |_| {
-                panic!("off must not probe")
-            },
+            |_| panic!("off must not probe"),
         );
 
         assert!(!decision.active);
@@ -1887,10 +1885,12 @@ mod tests {
             assert!(!spec.env_overrides.contains_key(key));
             assert!(spec.env_block.iter().any(|blocked| blocked == key));
         }
-        assert!(!spec
-            .env
-            .iter()
-            .any(|(key, _)| key == "AWS_SECRET_ACCESS_KEY"));
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(key, _)| key == "AWS_SECRET_ACCESS_KEY")
+        );
         assert!(spec.env.iter().any(|(key, _)| key == "PATH"));
     }
 
@@ -1906,13 +1906,10 @@ mod tests {
         spec.env
             .push(("AWS_ACCESS_KEY_ID".into(), "test-secret".into()));
 
-        let decision = apply_sandbox_compiler_cache_with(
-            &mut spec,
-            &cfg,
-            Path::new("/repo"),
-            &[],
-            |_| panic!("custom wrapper must return before the cache probe"),
-        );
+        let decision =
+            apply_sandbox_compiler_cache_with(&mut spec, &cfg, Path::new("/repo"), &[], |_| {
+                panic!("custom wrapper must return before the cache probe")
+            });
 
         assert!(!decision.active);
         assert_eq!(
@@ -1933,13 +1930,10 @@ mod tests {
         spec.env_overrides
             .insert("RUSTC_WRAPPER".into(), "kache".into());
 
-        let decision = apply_sandbox_compiler_cache_with(
-            &mut spec,
-            &cfg,
-            Path::new("/repo"),
-            &[],
-            |_| panic!("unsupported kache must not enter the sccache probe"),
-        );
+        let decision =
+            apply_sandbox_compiler_cache_with(&mut spec, &cfg, Path::new("/repo"), &[], |_| {
+                panic!("unsupported kache must not enter the sccache probe")
+            });
 
         assert!(!decision.active);
         assert!(decision.reason.contains("kache is not yet supported"));

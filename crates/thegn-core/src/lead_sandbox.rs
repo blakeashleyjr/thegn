@@ -115,7 +115,9 @@ pub fn seatbelt_profile(
     let guarded_paths = canonical_paths(guarded_roots);
     for root in &guarded_paths {
         if !lexically_clean(root)
-            || temp_dirs.iter().any(|temp| within(temp, root) || within(root, temp))
+            || temp_dirs
+                .iter()
+                .any(|temp| within(temp, root) || within(root, temp))
         {
             return Err(SbplError::PathOverlap(format!(
                 "temp directory {} overlaps guarded path {}",
@@ -268,13 +270,21 @@ pub fn seatbelt_profile(
     }
     let masks_inside_readable = masks
         .iter()
-        .filter(|mask| readable_dirs.iter().any(|root| mask.starts_with(root) && *mask != root))
+        .filter(|mask| {
+            readable_dirs
+                .iter()
+                .any(|root| mask.starts_with(root) && *mask != root)
+        })
         .cloned()
         .collect::<Vec<_>>();
     let masked_files_inside_readable = plan
         .masked_files
         .iter()
-        .filter(|file| readable_dirs.iter().any(|root| file.starts_with(root) && *file != root))
+        .filter(|file| {
+            readable_dirs
+                .iter()
+                .any(|root| file.starts_with(root) && *file != root)
+        })
         .cloned()
         .collect::<Vec<_>>();
     let mut nested_denials = subpaths(&masks_inside_readable)?;

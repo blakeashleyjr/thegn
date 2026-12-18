@@ -253,8 +253,7 @@ pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(
-        arg
-            .split(',')
+        arg.split(',')
             .filter(|k| !k.is_empty())
             .map(String::from)
             .collect(),
@@ -984,8 +983,9 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
 
 fn should_spawn_probe(req: &ProbeRequest, saved_host: Option<&(String, String)>) -> bool {
     match req {
-        ProbeRequest::Host { name, ssh } => saved_host
-            .is_some_and(|(saved_name, saved_ssh)| saved_name == name && saved_ssh == ssh),
+        ProbeRequest::Host { name, ssh } => {
+            saved_host.is_some_and(|(saved_name, saved_ssh)| saved_name == name && saved_ssh == ssh)
+        }
         _ => true,
     }
 }
@@ -1088,8 +1088,14 @@ mod tests {
         assert!(done_rx.try_recv().is_err());
 
         release_tx.send(()).unwrap();
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "second"
+        );
         assert_eq!(*applied.lock().unwrap(), vec!["first", "second"]);
     }
 
@@ -1110,7 +1116,11 @@ mod tests {
                 "{bad} must not be probed on a fallback port"
             );
         }
-        for bad in ["-oProxyCommand=touch /tmp/pwned", "me@-box", "me@box:option"] {
+        for bad in [
+            "-oProxyCommand=touch /tmp/pwned",
+            "me@-box",
+            "me@box:option",
+        ] {
             assert!(probe_target(bad).is_err(), "{bad}");
         }
     }

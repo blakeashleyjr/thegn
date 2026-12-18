@@ -1688,8 +1688,13 @@ mod tests {
 
         // The swap: feedback gone, and app's rows pruned under the pointer.
         model.sidebar_drag = None;
-        model.sidebar_rows.retain(|r| r.workspace_slug != "app" || r.kind == RowKind::Workspace);
-        assert!(restamp_drag(&mut ui, &mut model, rect), "feedback is repainted");
+        model
+            .sidebar_rows
+            .retain(|r| r.workspace_slug != "app" || r.kind == RowKind::Workspace);
+        assert!(
+            restamp_drag(&mut ui, &mut model, rect),
+            "feedback is repainted"
+        );
         assert!(model.sidebar_drag.is_some());
         let DragPhase::Dragging { src, spot } = &ui.drag else {
             panic!("still dragging");

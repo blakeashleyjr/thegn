@@ -1840,12 +1840,7 @@ fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
     device_token_with_scopes(rig, label, "read,admin", policy)
 }
 
-fn device_token_with_scopes(
-    rig: &Rig,
-    label: &str,
-    scopes: &str,
-    policy: Option<&str>,
-) -> String {
+fn device_token_with_scopes(rig: &Rig, label: &str, scopes: &str, policy: Option<&str>) -> String {
     use thegn_core::store::ControlStore;
 
     let mut minted = auth::mint(
@@ -1912,15 +1907,17 @@ async fn device_token_allowed_verbs_pass() {
         .unwrap();
     let response = router(lead_state).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(call(&r, "GET", "/v1/me", Some(&token)).await, StatusCode::OK);
+    assert_eq!(
+        call(&r, "GET", "/v1/me", Some(&token)).await,
+        StatusCode::OK
+    );
     assert_eq!(
         call(&r, "GET", "/v1/sessions", Some(&token)).await,
         StatusCode::OK
     );
 
     // Policy permission does not grant the read scope required by `me`.
-    let under_scoped =
-        device_token_with_scopes(&r, "phone-readless", "merge_add", Some(&policy));
+    let under_scoped = device_token_with_scopes(&r, "phone-readless", "merge_add", Some(&policy));
     assert_eq!(
         call_as(
             &r,
@@ -2048,8 +2045,8 @@ async fn device_token_input_over_cap_is_403() {
             Some(&token),
             Some(&at_cap)
         )
-            .await
-            .status(),
+        .await
+        .status(),
         StatusCode::OK
     );
 

@@ -2223,9 +2223,7 @@ fn compose_hardening_required(spec: &SandboxSpec) -> bool {
 /// Isolation class available to admission before a Compose launch has produced
 /// runtime evidence. Compose semantics remain user controlled, so this is the
 /// host-process class until a provider-specific runtime contract is verified.
-pub fn compose_admission_isolation(
-    spec: &SandboxSpec,
-) -> crate::capabilities::IsolationClass {
+pub fn compose_admission_isolation(spec: &SandboxSpec) -> crate::capabilities::IsolationClass {
     if spec.compose_spec().is_some() {
         crate::capabilities::IsolationClass::HostProcess
     } else {

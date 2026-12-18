@@ -889,14 +889,18 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     cfg.sandbox.backend_chain = vec!["podman-rootless".into(), "bwrap".into()];
     cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
     let loc = GitLoc::from_db("/wt/memo", None);
-    let first = prepare_sandbox_env(
+    // THE-3109-S3: the failure memo is reused only under a readable recheck
+    // epoch, so this resolution needs a DB.
+    let db = Db::open().unwrap();
+    let first = prepare_sandbox_env_with_selection(
         &cfg,
         Path::new("/repo"),
         "/wt/memo",
         &loc,
         None,
         false,
-        None,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        Some(&db),
     )
     .expect("bwrap fake succeeds after podman ensure fails");
     assert_eq!(first.backend_label, "bwrap");
@@ -904,14 +908,15 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     let podman_runs = std::fs::read_to_string(&counter).unwrap().lines().count();
     assert!(podman_runs > 0, "the first resolution must attempt podman");
 
-    let second = prepare_sandbox_env(
+    let second = prepare_sandbox_env_with_selection(
         &cfg,
         Path::new("/repo"),
         "/wt/memo",
         &loc,
         None,
         false,
-        None,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        Some(&db),
     )
     .expect("memoized podman failure still falls through to bwrap");
     assert_eq!(second.backend_label, "bwrap");

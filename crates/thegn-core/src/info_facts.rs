@@ -43,8 +43,10 @@ fn contains_path(root: &Path, path: &Path) -> bool {
 }
 
 fn path_depth(path: &Path) -> usize {
-    path.canonicalize()
-        .map_or_else(|_| path.components().count(), |path| path.components().count())
+    path.canonicalize().map_or_else(
+        |_| path.components().count(),
+        |path| path.components().count(),
+    )
 }
 
 fn path_string(path: &Path) -> String {
@@ -485,19 +487,15 @@ fn git_facts(base: std::result::Result<&str, String>, wt: &Path) -> MeasuredGit 
         .map_err(|e| e.to_string())
         .and_then(|text| parse_count(&text))
     });
-    let upstream = match loc.git_text(&[
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{u}",
-    ]) {
-        Ok(name) => Ok(Some(name)),
-        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
-            code: Some(128),
-            stderr_tail,
-        })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
-        Err(error) => Err(error.to_string()),
-    };
+    let upstream =
+        match loc.git_text(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
+            Ok(name) => Ok(Some(name)),
+            Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+                code: Some(128),
+                stderr_tail,
+            })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
     let upstream_counts = matches!(&upstream, Ok(Some(_))).then(|| {
         loc.git_text(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
             .map_err(|e| e.to_string())
@@ -538,9 +536,7 @@ fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
         Err(error) => Field::unknown(keys::WORKTREE_UPSTREAM, "Upstream", error),
     });
     fields.push(match (&measured.upstream, measured.upstream_counts) {
-        (Err(error), _) => {
-            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
-        }
+        (Err(error), _) => Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error),
         (_, Some(Ok((_behind, ahead)))) => Field::value(
             keys::WORKTREE_AHEAD_UPSTREAM,
             "Ahead upstream",
@@ -551,9 +547,7 @@ fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
             Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
         }
         (Ok(None), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
-        (Ok(Some(_)), None) => {
-            Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream")
-        }
+        (Ok(Some(_)), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
     });
 }
 
@@ -1310,10 +1304,7 @@ mod tests {
             .iter()
             .find(|field| field.key == keys::WORKTREE_AHEAD_UPSTREAM)
             .unwrap();
-        assert_eq!(
-            ahead_upstream.shown,
-            crate::info_model::Shown::NotMeasured
-        );
+        assert_eq!(ahead_upstream.shown, crate::info_model::Shown::NotMeasured);
     }
 
     #[test]
@@ -1338,7 +1329,12 @@ mod tests {
         git(dir.path(), &["checkout", "-q", "-b", "feature"]);
         git(
             dir.path(),
-            &["remote", "add", "origin", "https://example.invalid/repo.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
         );
         git(
             dir.path(),

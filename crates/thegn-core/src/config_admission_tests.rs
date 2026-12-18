@@ -172,15 +172,25 @@ fn non_finite_display_floats_are_warned_and_kept_in_admitted_layers() {
     assert!(admitted.config().media.volume_step.is_nan());
     assert_eq!(admitted.config().stats.refresh_rates.len(), 1);
     assert!(admitted.config().stats.refresh_rates[0].is_infinite());
-    let admitted = admitted.with_hosts(&hosts()).expect("empty host composition");
+    let admitted = admitted
+        .with_hosts(&hosts())
+        .expect("empty host composition");
     let warnings: Vec<_> = admitted
         .trace()
         .diagnostics()
         .iter()
         .map(|diagnostic| diagnostic.message.as_str())
         .collect();
-    assert!(warnings.iter().any(|message| message.contains("media.volume_step")));
-    assert!(warnings.iter().any(|message| message.contains("stats.refresh_rates[0]")));
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("media.volume_step"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("stats.refresh_rates[0]"))
+    );
 }
 
 fn path_context() -> PathExpansionContext {

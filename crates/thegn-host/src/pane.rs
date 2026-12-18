@@ -2941,7 +2941,11 @@ mod tests {
         let mut pending = Some(ExecControl::Stdin(b"pending rerun".to_vec()));
         let mut size = (80, 24);
 
-        assert!(discard_recovery_stdin(&mut pending, &mut controls_rx, &mut size));
+        assert!(discard_recovery_stdin(
+            &mut pending,
+            &mut controls_rx,
+            &mut size
+        ));
         assert_eq!(size, (90, 30));
         assert_eq!(pending, Some(ExecControl::Resize { cols: 90, rows: 30 }));
         assert!(controls_rx.try_recv().is_err());

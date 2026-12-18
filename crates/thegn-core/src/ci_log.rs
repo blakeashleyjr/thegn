@@ -178,8 +178,7 @@ static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
     )
     .unwrap()
 });
-static BEARER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\bbearer[^\S\r\n]+)[^\s]+").unwrap());
+static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer[^\S\r\n]+)[^\s]+").unwrap());
 static DOUBLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[^\S\r\n]*[=:][^\S\r\n]*)(?:"([^"]*)"|"([^"\r\n]*)$)"#,
@@ -353,7 +352,10 @@ pub fn redact_stream_line_with_quote_state(
     quoted_secret: &mut Option<char>,
 ) -> String {
     let Ok(line) = std::str::from_utf8(line) else {
-        return format!("{REDACTION_MARKER}{}", if line.ends_with(b"\n") { "\n" } else { "" });
+        return format!(
+            "{REDACTION_MARKER}{}",
+            if line.ends_with(b"\n") { "\n" } else { "" }
+        );
     };
     let (body, newline) = line
         .strip_suffix('\n')
@@ -1475,7 +1477,10 @@ mod tests {
             "single-first",
             "single-second",
         ] {
-            assert!(!out.contains(secret), "secret survived: {secret} in {out:?}");
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
         }
         assert_eq!(out.matches('\n').count(), text.matches('\n').count());
         assert_eq!(out.matches("\r\n").count(), text.matches("\r\n").count());
@@ -1509,11 +1514,17 @@ mod tests {
             "single-first",
             "single-second",
         ] {
-            assert!(!out.contains(secret), "secret survived: {secret} in {out:?}");
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
         }
         assert_eq!(
             out.matches('\n').count(),
-            lines.iter().map(|line| line.matches('\n').count()).sum::<usize>()
+            lines
+                .iter()
+                .map(|line| line.matches('\n').count())
+                .sum::<usize>()
         );
         assert_eq!(out.matches("\r\n").count(), 2);
         assert!(out.ends_with("error: build failed\r\n"));

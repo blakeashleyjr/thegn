@@ -789,6 +789,9 @@ mod tests {
         std::fs::write(&toml_path, "[sandbox]\nenabled = true\n").unwrap();
         std::fs::write(&yaml_path, "sandbox:\n  enabled: true\n").unwrap();
         let main_path = dir.path().join("config.toml");
+        // An explicitly selected main config must exist, or startup admission adds
+        // a second problem; this test is about the repo overlays only.
+        std::fs::write(&main_path, "").unwrap();
 
         let error = validate(&main_path, Some(dir.path().to_owned())).unwrap_err();
         assert!(error.to_string().contains("1 problem(s)"), "{error}");

@@ -360,11 +360,7 @@ mod tests {
     fn runtime_rejected_duplicate_does_not_mask_extension_collision() {
         let mut rejected = cfg("foo", "a", &["y"]);
         rejected.command = "x".repeat(MAX_IDENTITY_BYTES + 1);
-        let errs = validate_servers(&[
-            cfg("foo", "a", &["x"]),
-            rejected,
-            cfg("bar", "b", &["x"]),
-        ]);
+        let errs = validate_servers(&[cfg("foo", "a", &["x"]), rejected, cfg("bar", "b", &["x"])]);
         assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
     }
 
@@ -378,7 +374,10 @@ mod tests {
         servers.push(cfg("bar", "server", &["x"]));
 
         let errs = validate_servers(&servers);
-        assert!(!errs.iter().any(|e| e.contains("extension `.x`")), "{errs:?}");
+        assert!(
+            !errs.iter().any(|e| e.contains("extension `.x`")),
+            "{errs:?}"
+        );
     }
 
     #[test]

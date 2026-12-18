@@ -921,73 +921,73 @@ impl SearchOverlay {
                 );
             }
         } else {
-        for (row, (i, m)) in matches
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(result_rows)
-            .enumerate()
-        {
-            let selected = i == selected_idx;
-            let bg = if selected { Tok::SelAccent } else { panel };
+            for (row, (i, m)) in matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(result_rows)
+                .enumerate()
+            {
+                let selected = i == selected_idx;
+                let bg = if selected { Tok::SelAccent } else { panel };
 
-            // Label column: "● label age" or "  label age"
-            let (bullet, label_tok) = if selected {
-                (
-                    seg(Tok::Slot(S::Accent), "● ").bold(),
-                    seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
-                )
-            } else {
-                (
-                    seg(Tok::Slot(S::Ghost3), "  "),
-                    seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
-                )
-            };
+                // Label column: "● label age" or "  label age"
+                let (bullet, label_tok) = if selected {
+                    (
+                        seg(Tok::Slot(S::Accent), "● ").bold(),
+                        seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
+                    )
+                } else {
+                    (
+                        seg(Tok::Slot(S::Ghost3), "  "),
+                        seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
+                    )
+                };
 
-            // Content column: the matched line, windowed around the hit.
-            let repeat_suffix = repeat_suffix(m.repeat);
-            let suffix_width = repeat_suffix
-                .as_deref()
-                .map_or(0, unicode_width::UnicodeWidthStr::width);
-            let line_avail = inner
-                .cols
-                .saturating_sub(prefix_cols)
-                .saturating_sub(suffix_width);
-            let (lcut, pre, hit, post, rcut) =
-                window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
-            let text_tok = if selected {
-                Tok::Slot(S::Text)
-            } else {
-                Tok::Slot(S::Dim)
-            };
-            let mut segs = vec![bullet, label_tok];
-            if show_age {
-                // How old the line was when captured: "now", "5m", "3h", "2d".
-                segs.push(sp(1));
-                segs.push(seg(Tok::Slot(S::Ghost3), age_cell(m.captured_at, age_now)));
+                // Content column: the matched line, windowed around the hit.
+                let repeat_suffix = repeat_suffix(m.repeat);
+                let suffix_width = repeat_suffix
+                    .as_deref()
+                    .map_or(0, unicode_width::UnicodeWidthStr::width);
+                let line_avail = inner
+                    .cols
+                    .saturating_sub(prefix_cols)
+                    .saturating_sub(suffix_width);
+                let (lcut, pre, hit, post, rcut) =
+                    window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
+                let text_tok = if selected {
+                    Tok::Slot(S::Text)
+                } else {
+                    Tok::Slot(S::Dim)
+                };
+                let mut segs = vec![bullet, label_tok];
+                if show_age {
+                    // How old the line was when captured: "now", "5m", "3h", "2d".
+                    segs.push(sp(1));
+                    segs.push(seg(Tok::Slot(S::Ghost3), age_cell(m.captured_at, age_now)));
+                }
+                segs.push(sp(2));
+                if lcut {
+                    segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
+                }
+                segs.push(seg(text_tok, pre.to_string()));
+                segs.push(seg(Tok::Slot(S::Accent), hit.to_string()).bold());
+                segs.push(seg(text_tok, post.to_string()));
+                if rcut {
+                    segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
+                }
+                if let Some(suffix) = repeat_suffix {
+                    segs.push(seg(Tok::Slot(S::Ghost3), suffix));
+                }
+                seg::draw_line(
+                    surface,
+                    inner.x,
+                    inner.y + 2 + row,
+                    inner.cols,
+                    &Line::segs(segs),
+                    bg,
+                );
             }
-            segs.push(sp(2));
-            if lcut {
-                segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
-            segs.push(seg(text_tok, pre.to_string()));
-            segs.push(seg(Tok::Slot(S::Accent), hit.to_string()).bold());
-            segs.push(seg(text_tok, post.to_string()));
-            if rcut {
-                segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
-            if let Some(suffix) = repeat_suffix {
-                segs.push(seg(Tok::Slot(S::Ghost3), suffix));
-            }
-            seg::draw_line(
-                surface,
-                inner.x,
-                inner.y + 2 + row,
-                inner.cols,
-                &Line::segs(segs),
-                bg,
-            );
-        }
         }
 
         // If no results, show a placeholder.
@@ -1083,7 +1083,10 @@ impl SearchOverlay {
                 } else {
                     ""
                 };
-                format!("{detail}{action} · {} · {}", command.pane_label, command.line)
+                format!(
+                    "{detail}{action} · {} · {}",
+                    command.pane_label, command.line
+                )
             });
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
@@ -2284,7 +2287,11 @@ mod tests {
     #[test]
     fn command_inspection_reveals_a_tail_clipped_from_the_result_row() {
         let mut ov = command_result_overlay();
-        let mut choice = ov.engine.selected().expect("command result selected").clone();
+        let mut choice = ov
+            .engine
+            .selected()
+            .expect("command result selected")
+            .clone();
         choice.line =
             "cargo test --features abcdefghijklmnopqrstuvwxyz -- --nocapture tail-visible".into();
         ov.command_choice = Some(choice);

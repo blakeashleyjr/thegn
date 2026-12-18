@@ -452,8 +452,7 @@ thread_local! {
     static PASS_EPOCH: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
 }
 
-static OBSERVED_RECHECK_EPOCH: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+static OBSERVED_RECHECK_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// Publish an epoch read from the shared state database before backend use.
 /// A pass on another worker clears its thread-local memo at its next probe.
@@ -1006,17 +1005,16 @@ mod tests {
         ));
         let chain = vec!["bwrap".into(), "host".into()];
         let mut probed = Vec::new();
-        let reachable = placement_reachable_with(
-            &placement,
-            Some(Backend::Podman),
-            &chain,
-            |_, backend| {
+        let reachable =
+            placement_reachable_with(&placement, Some(Backend::Podman), &chain, |_, backend| {
                 probed.push(backend);
                 RuntimeProbe::Unreachable
-            },
-        );
+            });
 
-        assert!(!reachable, "an unreachable explicit probe must remain a halt");
+        assert!(
+            !reachable,
+            "an unreachable explicit probe must remain a halt"
+        );
         assert_eq!(probed, vec![Backend::Podman]);
     }
 

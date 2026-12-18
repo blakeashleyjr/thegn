@@ -1076,7 +1076,10 @@ mod tests {
         }
         body.push_str("]\n");
         let error = parse_overlay_value(&body, OverlayFormat::Yaml).unwrap_err();
-        assert!(error.contains("limit") || error.contains("budget breached"), "{error}");
+        assert!(
+            error.contains("limit") || error.contains("budget breached"),
+            "{error}"
+        );
     }
 
     #[test]

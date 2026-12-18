@@ -2646,15 +2646,18 @@ fn connect_worktree_bridge(
             && let Some(provider) = crate::agent::native_bridge_provider(&cfg, &env)
             && let Some(bridge) = bridge.as_ref()
         {
-            sup.connect_native(crate::bridge_sup::NativeBridgeArgs {
-                loc: &loc,
-                workdir: &loc.path(),
-                host_path: &wt.to_string_lossy(),
-                provider,
-                sandbox_id: p.id.clone(),
-                bridge,
-                rt: tokio::runtime::Handle::current(),
-            }, ticket);
+            sup.connect_native(
+                crate::bridge_sup::NativeBridgeArgs {
+                    loc: &loc,
+                    workdir: &loc.path(),
+                    host_path: &wt.to_string_lossy(),
+                    provider,
+                    sandbox_id: p.id.clone(),
+                    bridge,
+                    rt: tokio::runtime::Handle::current(),
+                },
+                ticket,
+            );
             return;
         }
         if let Some(cmd) = crate::bridge_sup::bridge_command(&env.placement, bridge.as_ref()) {
@@ -7820,7 +7823,12 @@ fn search_command_input(
     {
         return None;
     }
-    if !bracketed_paste && selected.line.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+    if !bracketed_paste
+        && selected
+            .line
+            .chars()
+            .any(|ch| matches!(ch, '\t' | '\n' | '\r'))
+    {
         return None;
     }
     let mut input = crate::pane_writer::build_paste_bytes(&selected.line, bracketed_paste);
@@ -7919,7 +7927,10 @@ mod search_command_input_tests {
             history_position: 3,
             truncated: false,
         };
-        assert_eq!(search_command_input(&selected(), 3, true, true, false, None), None);
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, None),
+            None
+        );
         assert_eq!(
             search_command_input(&selected(), 3, true, true, false, Some(&replaced)),
             None
@@ -7980,7 +7991,9 @@ mod search_command_input_tests {
         let (focused_tx, mut focused_rx) = tokio::sync::mpsc::channel(8);
         let (origin_tx, mut origin_rx) = tokio::sync::mpsc::channel(8);
         let mut panes = Panes::new(events_tx);
-        panes.table.insert(12, PtyPane::test_stream(focused_tx, 24, 80));
+        panes
+            .table
+            .insert(12, PtyPane::test_stream(focused_tx, 24, 80));
         let mut origin = PtyPane::test_stream(origin_tx, 24, 80);
         origin.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
         let instance = origin.instance_id();
@@ -7993,9 +8006,12 @@ mod search_command_input_tests {
         assert!(origin_rx.try_recv().is_err());
         assert_eq!(rerun_search_command(&mut panes, &command), Some(true));
         assert!(focused_rx.try_recv().is_err());
-        assert_eq!(origin_rx.try_recv(), Ok(thegn_svc::provider::ExecControl::Stdin(
-            b"cargo test --lib\r".to_vec()
-        )));
+        assert_eq!(
+            origin_rx.try_recv(),
+            Ok(thegn_svc::provider::ExecControl::Stdin(
+                b"cargo test --lib\r".to_vec()
+            ))
+        );
         assert!(origin_rx.try_recv().is_err());
     }
 
@@ -25841,10 +25857,10 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                         crate::search::SearchOutcome::CopyCommand(command) => {
-                            pending_clipboard_oob.offer(
-                                crate::copymode::osc52(&command.line),
-                                |bytes| writer.try_submit_host_clipboard(bytes),
-                            );
+                            pending_clipboard_oob
+                                .offer(crate::copymode::osc52(&command.line), |bytes| {
+                                    writer.try_submit_host_clipboard(bytes)
+                                });
                             let copy_result = copy_search_command(&command, crate::clipboard::copy);
                             store_yank(
                                 &mut registers,
@@ -25864,10 +25880,9 @@ async fn event_loop<T: Terminal>(
                         crate::search::SearchOutcome::RerunCommand(command) => {
                             model.status = match rerun_search_command(&mut panes, &command) {
                                 Some(true) => "Reran captured command".into(),
-                                Some(false) => injected_command_status(
-                                    false,
-                                    "Reran captured command".into(),
-                                ),
+                                Some(false) => {
+                                    injected_command_status(false, "Reran captured command".into())
+                                }
                                 None => "Command result is stale or pane is ineligible".into(),
                             };
                             search = None;
