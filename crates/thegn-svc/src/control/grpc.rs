@@ -726,7 +726,7 @@ impl Control for GrpcControl {
             // lease) until the session next prints. An observer unregisters
             // its private subscription id (THE-3213).
             let _ = api
-                .detach_attachment(&client_id, &r.session, attachment_id)
+                .detach_attachment_as(&principal, &client_id, &r.session, attachment_id)
                 .await; // best-effort: nothing to report to a closed stream
             if let Some(admission) = admission.as_mut() {
                 admission.release().await;

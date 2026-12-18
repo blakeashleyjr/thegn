@@ -5459,6 +5459,10 @@ async fn pump_attach(
             return;
         }
     };
+    // Every close path below detaches THIS attachment as THIS principal: the
+    // client id is the client's choice, so an unscoped detach could remove
+    // another principal's subscription that reuses it (and leak this one).
+    let attachment_id = reply.attachment_id;
     let client_advertised_input_ack = q.caps.as_deref().is_some_and(|caps| {
         caps.split(',')
             .any(|cap| cap == thegn_core::control_wire::FEATURE_INPUT_ACK_V1)
@@ -5480,7 +5484,7 @@ async fn pump_attach(
         let _ = socket.close().await;
         let _ = state
             .api
-            .detach(&client_id, &session)
+            .detach_attachment_as(&principal, &client_id, &session, attachment_id)
             .await;
         release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
@@ -5493,7 +5497,7 @@ async fn pump_attach(
     if !snapshot_sent {
         let _ = state // best-effort: socket already broken
             .api
-            .detach(&client_id, &session)
+            .detach_attachment_as(&principal, &client_id, &session, attachment_id)
             .await;
         release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
@@ -5597,7 +5601,7 @@ async fn pump_attach(
     }
     let _ = state // best-effort: detach on the way out; nothing to surface to a closing socket
         .api
-        .detach(&client_id, &session)
+        .detach_attachment_as(&principal, &client_id, &session, attachment_id)
         .await;
     release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
 }

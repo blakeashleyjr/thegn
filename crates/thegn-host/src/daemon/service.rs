@@ -4282,10 +4282,22 @@ impl ControlApi for DaemonService {
         session: &'a str,
         attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment_as(LOCAL_PRINCIPAL, client_id, session, attachment_id)
+    }
+
+    fn detach_attachment_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
             let tx = self.entry_tx(session).await?;
+            // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = tx
                 .send(SessionMsg::DetachAttachment {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
                     attachment_id,
                 })

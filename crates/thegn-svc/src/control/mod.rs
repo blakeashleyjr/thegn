@@ -1318,6 +1318,22 @@ pub trait ControlApi: Send + Sync + 'static {
         session: &'a str,
         attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>>;
+
+    /// [`Self::detach_attachment`] for `principal`'s own subscription only.
+    /// Every attach transport closes with this, naming the principal it
+    /// attached as: a client id is chosen by the client, so it is never a
+    /// capability, and the server-held attachment id alone must not reach a
+    /// subscription another principal owns. Adapters without principals
+    /// inherit the unscoped detach.
+    fn detach_attachment_as<'a>(
+        &'a self,
+        _principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment(client_id, session, attachment_id)
+    }
     /// Connection-owned detach: remove `client_id`'s subscription only if it is
     /// still the one identified by `subscription` (from
     /// [`AttachReply::subscription`]). A transport calls this when its attach

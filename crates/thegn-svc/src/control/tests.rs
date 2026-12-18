@@ -908,6 +908,19 @@ impl ControlApi for FakeApi {
             .push(format!("detach_subscription:{principal}"));
         self.detach_subscription(client_id, session, subscription)
     }
+    fn detach_attachment_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(format!("detach_attachment:{principal}:{client_id}"));
+        self.detach_attachment(client_id, session, attachment_id)
+    }
     fn attach_admission(&self) -> Option<&super::stream_guard::AttachAdmission> {
         Some(&self.admission)
     }
@@ -985,6 +998,9 @@ impl ControlApi for FakeApi {
             "detach_attachment:{client_id}:{session}:{attachment_id}"
         ));
         self.detached_ids.lock().unwrap().push(client_id.to_owned());
+        let mut attachments = self.active_attachments.lock().unwrap();
+        *attachments = attachments.saturating_sub(1);
+        drop(attachments);
         let mut current = self.current_attachments.lock().unwrap();
         if current.get(&(session.to_string(), client_id.to_string())) == Some(&attachment_id) {
             current.remove(&(session.to_string(), client_id.to_string()));
@@ -4708,7 +4724,7 @@ async fn attach_websocket_closes_when_hello_exceeds_wire_cap_and_cleans_admissio
         vec![
             "admit_layout:test-client:s1",
             "attach:Interactive",
-            "detach",
+            "detach_attachment:test-client:s1:1",
             "release_layout:test-client:s1",
         ]
     );
@@ -11536,8 +11552,16 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
     wait_for_call(&r.api, "send_input").await;
     wait_for_call(&r.api, "resize").await;
     ws.close(None).await.unwrap();
-    // Main's HTTP attach detaches by client id on close.
-    wait_for_call(&r.api, "detach").await;
+    // The close detaches this attachment, scoped to the caller's principal.
+    wait_for_call_prefix(&r.api, "detach_attachment:").await;
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals.contains(&format!(
+            "detach_attachment:t:{}:c1",
+            pairing_id_of(&write)
+        )),
+        "{principals:?}"
+    );
     server.abort();
 }
 
@@ -11829,12 +11853,15 @@ async fn attach_and_detach_name_the_callers_principal() {
     let (base, server) = base_server(&r).await;
     let a = token(&r, "read,write");
     let b = token(&r, "read");
-    let _wa = attach_as_client(&base, &a, true, "compositor-1")
+    let mut wa = attach_as_client(&base, &a, true, "compositor-1")
         .await
         .unwrap();
-    let _wb = attach_as_client(&base, &b, true, "compositor-1")
+    let mut wb = attach_as_client(&base, &b, true, "compositor-1")
         .await
         .unwrap();
+    // Both attaches have reached the API once their snapshots arrive.
+    receive_hello_and_snapshot(&mut wa).await;
+    receive_hello_and_snapshot(&mut wb).await;
     let res = router(r.state.clone())
         .oneshot(
             Request::builder()
@@ -12348,10 +12375,16 @@ async fn a_dropped_grpc_attach_detaches_its_subscription() {
     );
     drop(stream);
     wait_for_call_prefix(&r.api, "detach").await;
-    // Main detaches gRPC attaches by attachment id (`detach_attachment`) and
-    // HTTP attaches by client id (`detach`); either client id already carries
-    // the caller's identity, so there is no principal-checked subscription
-    // detach on these paths any more.
+    // The close detaches by the server-held attachment id AND the caller's
+    // principal: a client id is the client's choice, never a capability.
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals.iter().any(|p| p.starts_with(&format!(
+            "detach_attachment:t:{}:",
+            pairing_id_of(&read)
+        ))),
+        "{principals:?}"
+    );
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while r.api.admission.held_by(&pairing_id_of(&read)) != 0 {
             tokio::task::yield_now().await;
@@ -13035,4 +13068,184 @@ async fn in_process_dispatch_refuses_streaming_capabilities() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Send one live delta down the `index`th attachment the fake handed out.
+async fn push_delta_to_attachment(r: &Rig, index: usize) {
+    let sender = r.api.attach_frames.lock().unwrap()[index].clone();
+    sender
+        .send(EventFrame::PaneDelta {
+            session: "s1".into(),
+            seq: 1,
+            bytes: b"still-mine".to_vec(),
+        })
+        .await
+        .expect("attachment still has a live receiver");
+}
+
+/// Cross-principal isolation over HTTP: pairing B, holding A's client id,
+/// cannot detach or evict A's attachment. B's explicit detach and B's socket
+/// close are both scoped to B's own principal (the daemon keys subscriptions
+/// on `(principal, client_id)` and close-detaches also on the server-held
+/// attachment id), and A keeps receiving frames. A read-only B cannot type
+/// into or resize the session at all.
+#[tokio::test]
+async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let a = token(&r, "read,write");
+    let b = token(&r, "read,write");
+    let b_read = token(&r, "read");
+    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
+
+    let mut wa = attach_as_client(&base, &a, false, "shared").await.unwrap();
+    receive_hello_and_snapshot(&mut wa).await;
+    let mut wb = attach_as_client(&base, &b, false, "shared").await.unwrap();
+    receive_hello_and_snapshot(&mut wb).await;
+
+    // B names A's client id in an explicit detach: scoped to B only.
+    let res = call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/detach",
+        Some(&b),
+        Some(r#"{"client_id":"shared"}"#),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // B's socket closes: its close-detach is scoped to B as well.
+    wb.close(None).await.unwrap();
+    wait_for_call_prefix(&r.api, "detach_attachment:").await;
+
+    // A read-only B is refused input and resize outright.
+    for (path, body) in [
+        ("/v1/sessions/s1/input", r#"{"text":"x"}"#),
+        ("/v1/sessions/s1/resize", r#"{"rows":10,"cols":20}"#),
+    ] {
+        let res = call_response(&r, "POST", path, Some(&b_read), Some(body)).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(principals.contains(&format!("detach:t:{ib}")), "{principals:?}");
+    assert!(
+        principals.contains(&format!("detach_attachment:t:{ib}:shared")),
+        "{principals:?}"
+    );
+    assert!(
+        !principals
+            .iter()
+            .any(|p| p.starts_with("detach") && (p.contains(&ia) || p.contains("local"))),
+        "nothing B did detached as A or as the local principal: {principals:?}"
+    );
+    assert!(
+        !r.api.calls().iter().any(|c| c == "send_input" || c == "resize"),
+        "the refused input and resize never reached the session: {:?}",
+        r.api.calls()
+    );
+
+    // A is unaffected: its attachment still streams.
+    push_delta_to_attachment(&r, 0).await;
+    assert!(matches!(next_message(&mut wa).await, Message::Binary(_)));
+    server.abort();
+}
+
+/// Cross-principal isolation over gRPC: the same guarantees as the HTTP
+/// test above, through the gRPC attach, detach, input and resize verbs.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let a = token(&r, "read,write");
+    let b = token(&r, "read,write");
+    let b_read = token(&r, "read");
+    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
+    let attach = |bearer: &str| {
+        grpc_authed(
+            bearer,
+            proto::AttachRequest {
+                client_id: "shared".into(),
+                session: "s1".into(),
+                observer: false,
+                rows: 24,
+                cols: 80,
+            },
+        )
+    };
+
+    let mut sa = grpc.attach(attach(&a)).await.unwrap().into_inner();
+    assert!(sa.next().await.is_some(), "A's snapshot");
+    let mut sb = grpc.attach(attach(&b)).await.unwrap().into_inner();
+    assert!(sb.next().await.is_some(), "B's snapshot");
+
+    grpc.detach(grpc_authed(
+        &b,
+        proto::DetachRequest {
+            client_id: "shared".into(),
+            session: "s1".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    drop(sb);
+    assert!(
+        eventually(|| r
+            .api
+            .principals
+            .lock()
+            .unwrap()
+            .contains(&format!("detach_attachment:t:{ib}:shared")))
+        .await,
+        "B's dropped stream detaches as B: {:?}",
+        r.api.principals.lock().unwrap()
+    );
+
+    let input = grpc
+        .send_input(grpc_authed(
+            &b_read,
+            proto::SendInputRequest {
+                session: "s1".into(),
+                bytes: b"x".to_vec(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(input.code(), tonic::Code::PermissionDenied);
+    let resize = grpc
+        .resize(grpc_authed(
+            &b_read,
+            proto::ResizeRequest {
+                session: "s1".into(),
+                rows: 10,
+                cols: 20,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(resize.code(), tonic::Code::PermissionDenied);
+
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(principals.contains(&format!("detach:t:{ib}")), "{principals:?}");
+    assert!(
+        !principals
+            .iter()
+            .any(|p| p.starts_with("detach") && (p.contains(&ia) || p.contains("local"))),
+        "nothing B did detached as A or as the local principal: {principals:?}"
+    );
+    assert!(
+        !r.api.calls().iter().any(|c| c == "send_input" || c == "resize"),
+        "{:?}",
+        r.api.calls()
+    );
+
+    push_delta_to_attachment(&r, 0).await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), sa.next())
+        .await
+        .expect("A's stream still delivers");
+    assert!(matches!(frame, Some(Ok(_))), "A's stream still open: {frame:?}");
 }

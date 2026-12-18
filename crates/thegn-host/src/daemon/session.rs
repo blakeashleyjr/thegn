@@ -158,7 +158,12 @@ pub(crate) enum SessionMsg {
     Paste {
         text: String,
     },
+    /// A closing attach connection's detach: removes the subscription only
+    /// if `principal`, `client_id` and the server-allocated `attachment_id`
+    /// all still match, so it never reaches another principal's
+    /// subscription or a replacement that reused the client id.
     DetachAttachment {
+        principal: String,
         client_id: String,
         attachment_id: u64,
     },
@@ -682,8 +687,8 @@ impl SessionActor {
                         let r = self.on_attach(principal, client_id, kind, rows, cols, history);
                         let _ = reply.send(r); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
-                    Some(SessionMsg::DetachAttachment { client_id, attachment_id }) => {
-                        self.on_detach_attachment(&client_id, attachment_id)
+                    Some(SessionMsg::DetachAttachment { principal, client_id, attachment_id }) => {
+                        self.on_detach_attachment(&principal, &client_id, attachment_id)
                     }
                     Some(SessionMsg::Detach { principal, client_id, subscription }) => {
                         // Only the EXPLICIT `sessions.detach` verb forgets the
@@ -1332,10 +1337,13 @@ impl SessionActor {
         }
     }
 
-    fn on_detach_attachment(&mut self, client_id: &str, attachment_id: u64) {
+    fn on_detach_attachment(&mut self, principal: &str, client_id: &str, attachment_id: u64) {
         let before = self.subs.len();
-        self.subs
-            .retain(|s| s.client_id != client_id || s.attachment_id != attachment_id);
+        self.subs.retain(|s| {
+            s.principal != principal
+                || s.client_id != client_id
+                || s.attachment_id != attachment_id
+        });
         if self.subs.len() != before {
             self.after_sub_change();
         }
@@ -3204,6 +3212,7 @@ mod tests {
 
         h.msg_tx
             .send(SessionMsg::DetachAttachment {
+                principal: "local".into(),
                 client_id: "c1".into(),
                 attachment_id: old.attachment_id,
             })
@@ -3594,6 +3603,64 @@ mod tests {
             .await
             .unwrap();
         snap_rx.await.expect("actor processed the detach"); // round-trip the actor
+    }
+
+    /// Send a close-path `DetachAttachment` and wait for the actor to apply it.
+    async fn detach_attachment_as(h: &Harness, principal: &str, client: &str, attachment_id: u64) {
+        h.msg_tx
+            .send(SessionMsg::DetachAttachment {
+                principal: principal.into(),
+                client_id: client.into(),
+                attachment_id,
+            })
+            .await
+            .unwrap();
+        let (snap_tx, snap_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .unwrap();
+        snap_rx.await.expect("actor processed the detach");
+    }
+
+    /// A connection's close-detach removes a subscription only when the
+    /// principal, the client id and the server-allocated attachment id all
+    /// match: another principal holding A's client id AND A's attachment id
+    /// removes nothing, and A's stream keeps flowing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_detach_never_reaches_another_principals_attachment() {
+        let h = spawn_actor("cat", None);
+        let mut a = attach_as(&h, "t:a", "shared", AttachKind::Interactive)
+            .await
+            .unwrap();
+        let b = attach_as(&h, "t:b", "shared", AttachKind::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+
+        detach_attachment_as(&h, "t:b", "shared", a.attachment_id).await;
+        detach_attachment_as(&h, "local", "shared", a.attachment_id).await;
+        assert_eq!(h.live.lock().unwrap().attached, 2, "A's attachment survives");
+
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"still-a\n".to_vec()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match a.frames.recv().await {
+                    Some(EventFrame::PaneDelta { .. }) => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .expect("A receives live output");
+        assert!(frame, "A's stream is still open");
+
+        detach_attachment_as(&h, "t:b", "shared", b.attachment_id).await;
+        assert_eq!(h.live.lock().unwrap().attached, 1, "only B's own went");
     }
 
     /// M1: subscriptions are keyed on `(principal, client_id)`. A remote token
