@@ -3412,6 +3412,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn result_status_retries_a_transient_roster_gap_to_terminal_exit() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+        use thegn_svc::control::SessionInfo;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "session-a",
+            || {
+                reads += 1;
+                std::future::ready(Ok(if reads == 1 {
+                    Vec::new()
+                } else {
+                    vec![SessionInfo {
+                        id: "session-a".into(),
+                        exited_at_ms: Some(5),
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }]
+                }))
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Exited(Some(0)));
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test]
     async fn result_status_keeps_persistently_absent_session_unknown() {
         use super::{ResultStatus, result_status_with};
         use std::time::Duration;

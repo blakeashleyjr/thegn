@@ -1347,6 +1347,12 @@ a process exit.
 - THEN the result reports that session as `running` or `exited` according to
   the daemon's live or terminal record
 
+#### Scenario: A terminal record becomes visible after a roster gap
+
+- WHEN `agent result --session <id>` sees the session absent, then sees its
+  terminal record in a later roster read from the same daemon
+- THEN the result reports `exited` and the recorded exit code
+
 #### Scenario: Session remains absent after bounded retries
 
 - WHEN every roster read within the bounded interval omits the requested
