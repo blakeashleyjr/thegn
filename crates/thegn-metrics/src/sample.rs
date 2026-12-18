@@ -1,7 +1,8 @@
 //! The sampler: one reused `sysinfo` instance set, refreshed selectively and in
 //! tiers on the host's ticker thread. Cheap metrics (CPU/mem/net) refresh every
-//! tick; slow-moving ones (temperatures, disk enumeration + IO)
-//! refresh every `SLOW_EVERY`-th tick and are cached in between. Processes are
+//! tick; Linux CPU frequency also uses the shared policy collector each tick.
+//! Slow-moving ones (temperatures, disk enumeration + IO) refresh every
+//! `SLOW_EVERY`-th tick and are cached in between. Processes are
 //! never enumerated — that is sysinfo's expensive path and we don't need it.
 
 use std::time::Instant;
@@ -105,6 +106,8 @@ pub struct StatsSampler {
     cpu_primed: bool,
     #[cfg(target_os = "linux")]
     base_cpu: crate::base_cpu::BaseCpu,
+    #[cfg(target_os = "linux")]
+    base_freq: crate::collect::linux::cpufreq::CpuFreqCollector,
     /// This process's PID, refreshed only while targeted process metrics are enabled.
     self_pid: Pid,
     /// Targeted process accounting is useful to the telemetry surface, but
@@ -237,7 +240,8 @@ impl StatsSampler {
         let sys = System::new_with_specifics(refresh_kind_for_platform(cfg!(target_os = "linux")))
             .expect("initialize sysinfo stats sampler");
         let now = Instant::now();
-        StatsSampler {
+        #[allow(unused_mut)]
+        let mut sampler = StatsSampler {
             sys,
             proc_sys: System::new_with_specifics(RefreshKind::nothing())
                 .expect("initialize sysinfo process sampler"),
@@ -264,6 +268,10 @@ impl StatsSampler {
             cpu_primed: false,
             #[cfg(target_os = "linux")]
             base_cpu: crate::base_cpu::BaseCpu::new(),
+            #[cfg(target_os = "linux")]
+            base_freq: crate::collect::linux::cpufreq::CpuFreqCollector::new(
+                std::path::PathBuf::from("/"),
+            ),
             self_pid: Pid::from_u32(std::process::id()),
             process_metrics_enabled: true,
             slow_metrics_enabled: true,
@@ -289,7 +297,13 @@ impl StatsSampler {
             net_probed: false,
             #[cfg(target_os = "linux")]
             base_net: crate::base_net::BaseNet::new(),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use crate::collect::Collector;
+            sampler.base_freq.discover(&crate::collect::env::Env::default());
         }
+        sampler
     }
 
     /// Point the per-process sampler at the pane-daemon PID (`None` = unknown /
@@ -424,6 +438,35 @@ impl StatsSampler {
             let (cpu_pct, cpu_cores) = self.base_cpu.fill(&mut self.cpu_primed);
             snap.cpu_pct = cpu_pct.map(pct_u8);
             snap.cpu_cores = cpu_cores.into_iter().map(pct_u8).collect();
+            use crate::collect::Collector;
+            let mut frame = crate::collect::frame::MonitorFrame::default();
+            let ctx = crate::collect::TickCtx {
+                tick: self.tick,
+                now_ms: 0,
+            };
+            if self
+                .base_freq
+                .sample(&ctx, &mut frame)
+                .is_ok()
+            {
+                let (sum, count) = frame
+                    .parts
+                    .cpu_freq
+                    .policies
+                    .iter()
+                    .filter_map(|policy| {
+                        policy.cur_khz.map(|khz| {
+                            let cores = policy.cpus.len().max(1) as u128;
+                            (u128::from(khz) * cores, cores)
+                        })
+                    })
+                    .fold((0_u128, 0_u128), |(sum, count), (value, cores)| {
+                        (sum + value, count + cores)
+                    });
+                if count > 0 {
+                    snap.cpu_freq_mhz = Some((sum / count / 1000) as u64);
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -435,8 +478,8 @@ impl StatsSampler {
                 self.cpu_primed = true;
             }
         }
-        // The lightweight masthead sampler has no independent frequency
-        // source, so leave this absent instead of duplicating the shared reader.
+        // Linux frequency is read through the same policy collector as the
+        // deep monitor so base widgets remain available while that worker is closed.
 
         // --- Memory + swap (every tick) ---
         let gib = |b: u64| b as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -888,6 +931,34 @@ mod tests {
         let sampler = StatsSampler::new(std::env::temp_dir());
         assert!(sampler.sys.cpus().is_empty());
         assert_eq!(sampler.sys.total_memory(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn base_sampler_reports_shared_policy_frequency_as_across_core_mean() {
+        use crate::collect::{Collector, env::Env};
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root
+            .path()
+            .join("sys/devices/system/cpu/cpufreq");
+        fs::create_dir_all(base.join("policy0")).unwrap();
+        fs::create_dir_all(base.join("policy2")).unwrap();
+        fs::write(base.join("policy0/related_cpus"), "0-3").unwrap();
+        fs::write(base.join("policy0/cpuinfo_avg_freq"), "2000000").unwrap();
+        fs::write(base.join("policy2/related_cpus"), "4").unwrap();
+        fs::write(base.join("policy2/cpuinfo_avg_freq"), "4000000").unwrap();
+
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.base_freq = crate::collect::linux::cpufreq::CpuFreqCollector::new(
+            root.path().to_path_buf(),
+        );
+        assert_eq!(
+            sampler.base_freq.discover(&Env::default()),
+            crate::collect::health::Health::Ok
+        );
+        assert_eq!(sampler.sample().cpu_freq_mhz, Some(2400));
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! overlay. Sampled on the host's refresh-ticker thread (never the event loop)
 //! and handed over as a [`StatsSnapshot`].
 //!
-//! Linux reads base CPU/memory/network values directly, with `sysinfo` retained
-//! for targeted process accounting and the remaining system data. Other
+//! Linux reads base CPU/memory/network values directly and uses the shared
+//! policy collector for CPU frequency, with `sysinfo` retained for targeted
+//! process accounting and the remaining system data. Other
 //! platforms use `sysinfo` for CPU/mem/swap/net/disk and components, plus two
 //! things sysinfo does not cover:
 //! - **GPU** — Linux sysfs (`/sys/class/drm`) + `nvidia-smi`; `None` elsewhere.

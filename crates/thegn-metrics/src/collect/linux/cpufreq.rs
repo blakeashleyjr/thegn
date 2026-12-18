@@ -386,6 +386,13 @@ impl Collector for CpuFreqCollector {
         }
     }
     fn sample(&mut self, ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
+        // Policy directories can be added after CPU hotplug, and some drivers
+        // create their frequency files after the online CPU list stabilizes.
+        // Periodic discovery catches both without relying on an online-list
+        // change event.
+        if ctx.tick != 0 && ctx.tick.is_multiple_of(5) {
+            self.discover(&Env::default());
+        }
         let slow = slow_due(self.last_slow, ctx.tick);
         if slow {
             self.last_slow = Some(ctx.tick);
@@ -884,6 +891,63 @@ mod tests {
         assert!(slow_due(None, 12));
         assert!(!slow_due(Some(0), 4));
         assert!(slow_due(Some(0), 5));
+    }
+
+    #[test]
+    fn cpu_onlined_after_discovery_joins_the_mean() {
+        let root = tempdir().unwrap();
+        policy(root.path(), 0, "0-1", "3000000");
+        let online = root.path().join("sys/devices/system/cpu/online");
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&online, "0-1").unwrap();
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 0, now_ms: 0 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.mean_cur_mhz(), Some(1200));
+
+        policy(root.path(), 1, "2-3", "3000000");
+        fs::write(&online, "0-3").unwrap();
+        fs::write(
+            root.path()
+                .join("sys/devices/system/cpu/cpufreq/policy1/cpuinfo_avg_freq"),
+            "2400000",
+        )
+        .unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies.len(), 2);
+        assert_eq!(frame.parts.cpu_freq.mean_cur_mhz(), Some(1800));
+    }
+
+    #[test]
+    fn incomplete_scan_retries_when_frequency_file_appears_for_same_online_set() {
+        let root = tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("sys/devices/system/cpu/cpufreq/policy0");
+        let online = root.path().join("sys/devices/system/cpu/online");
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&online, "0-3").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("related_cpus"), "0-3").unwrap();
+        fs::write(dir.join("scaling_cur_freq"), "1600000").unwrap();
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 0, now_ms: 0 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(1_600_000));
+
+        fs::write(dir.join("cpuinfo_avg_freq"), "2200000").unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_200_000));
     }
 
     #[test]

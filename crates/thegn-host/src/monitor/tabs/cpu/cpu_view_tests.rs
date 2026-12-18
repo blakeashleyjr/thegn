@@ -936,26 +936,48 @@ fn frequency_rows_show_core_class_and_unknown_is_unchanged() {
     assert!(!unknown.contains("perf") && !unknown.contains("eff"));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
-fn unsupported_frequency_renders_as_absent_without_a_fabricated_value() {
-    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart::default();
-    let mut grid = crate::monitor::kit::grid::CellGrid::new(80, 14);
-    super::paint::paint_freq(
-        &mut grid,
-        Rect::full(80, 14),
-        &part,
-        Health::Absent(Absent::NotOnThisOs),
+fn unsupported_frequency_discovery_flows_through_coverage_and_both_renderers() {
+    use thegn_metrics::collect::{env::Env, health::Health, registry::Registry};
+
+    let mut registry = Registry::new(thegn_metrics::collect::default_collectors());
+    registry.discover(&Env::default());
+    let health = registry.health(CollectorId::CpuFreq);
+    assert_eq!(health, Health::Absent(Absent::NotOnThisOs));
+
+    let collector_health = registry.healths();
+    let snapshot = thegn_metrics::StatsSnapshot::default();
+    let coverage = thegn_metrics::coverage_with_collectors(&snapshot, &collector_health);
+    assert_eq!(
+        coverage
+            .iter()
+            .find(|report| report.family == thegn_metrics::MetricFamily::Frequency)
+            .map(|report| report.coverage),
+        Some(thegn_metrics::Coverage::Absent(
+            thegn_metrics::AbsentReason::NotOnThisOs
+        ))
     );
-    let rendered = (0..14)
-        .map(|row| {
-            (0..80)
-                .map(|col| grid.get(col, row).map_or(' ', |cell| cell.ch))
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains('—'));
-    assert!(!rendered.contains("0MHz"));
+
+    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart::default();
+    for unicode in [UnicodeLevel::Full, UnicodeLevel::Ascii] {
+        caps::test_override::with_unicode(unicode, || {
+            let mut grid = crate::monitor::kit::grid::CellGrid::new(80, 14);
+            super::paint::paint_freq(&mut grid, Rect::full(80, 14), &part, health);
+            let rendered = (0..14)
+                .map(|row| {
+                    (0..80)
+                        .map(|col| grid.get(col, row).map_or(' ', |cell| cell.ch))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let marker = caps::active_glyphs().emdash;
+            assert!(rendered.contains(&format!("profile {marker}")), "{rendered}");
+            assert!(!rendered.contains("MHz"), "{rendered}");
+            assert!(!rendered.contains("2400"), "{rendered}");
+        });
+    }
 }
 
 #[test]
