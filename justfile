@@ -128,10 +128,10 @@ quick pkg="":
 # needing macOS/Windows runners.
 #
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
-# (there isn't one here): the leaf crates plus tg-kit. It stops
-# at `thegn-core`/`-svc`/`-host`, whose build scripts (`ring`,
-# bundled sqlite) compile C for the target. Those are covered by the
-# opt-in `macos` CI job and the on-device checklist in CONTRIBUTING.
+# (there isn't one here): the C-free leaves plus tg-kit. The C-dependent
+# `thegn-core`/`-svc`/`-host` use ring or bundled sqlite, and `thegn-jobs` /
+# `thegn-lease` also bundle sqlite. The opt-in `macos` CI job covers the host;
+# see the on-device checklist in CONTRIBUTING for what CI cannot prove.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
 # shares `cfg(windows)` with -msvc, so this catches any newly ungated unix API
@@ -146,11 +146,13 @@ check-cross:
     set -euo pipefail
     rustlib="$(rustc --print sysroot)/lib/rustlib"
     # The C-dep-free leaves: no build script compiles C for the target, so these
-    # typecheck against any target with rust-std, no cross cc required. They also
-    # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host are NOT here — ring and bundled
-    # sqlite make them need a real cross cc.
-    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit"
+    # typecheck against any target with rust-std, no cross cc required. In
+    # particular, -jobs and -lease are omitted because rusqlite bundles sqlite.
+    # They also carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/
+    # AppleScript media). thegn-core/-svc/-host are NOT here — ring and bundled
+    # sqlite need a real cross cc. -jobs and -lease are omitted because
+    # rusqlite bundles sqlite, so they also need a target C compiler.
+    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-guest-proto thegn-sandbox-proto tg-kit"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin

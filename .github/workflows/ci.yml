@@ -242,13 +242,16 @@ jobs:
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Typechecks the leaf crates' macOS/Windows code paths from Linux
     # (`cargo check --target`, no cross linker needed; targets come from the
-    # flake's rust toolchain).
+    # flake's rust toolchain). The Linux CI leg requires Darwin rust-std so a
+    # skipped macOS leg cannot be reported as a pass.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
+      - name: Require Darwin rust-std for check-cross
+        run: nix develop --command bash -lc 'test -d "$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin"'
       - run: nix develop --command just check-cross
   openspec:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -466,6 +469,8 @@ jobs:
     # silicon; covers the aarch64-darwin build + unit tests. What a headless job CANNOT prove — a
     # real terminal, panes, the `apple` container backend — is the on-device
     # checklist in CONTRIBUTING.md ("macOS notes" → "On-device checklist").
+    # This is also the Darwin half of the required pre-tag candidate gate in
+    # RELEASING.md. Its release build compiles thegn-host for aarch64-apple-darwin.
     # The OOM that got this job disabled is fixed: its first real run (4c3fe2bc)
     # died building `openspec` with exit 137 on the 7 GB runner — a tool this job
     # never invokes — and it now runs on `devShells.ci`, a lean shell carrying
@@ -479,8 +484,8 @@ jobs:
     #
     #     gh workflow run ci.yml --ref <branch> -f extras=true
     #
-    # Make it unconditional only once darwin is a supported target rather than a
-    # best-effort one, and once the lean remote CI set is established.
+    # Keep it opt-in for routine development; release operators must enable it
+    # for the pre-tag candidate run described in RELEASING.md.
     if: ${{ inputs.extras }}
     runs-on: macos-15
     timeout-minutes: 40
