@@ -5459,10 +5459,6 @@ async fn pump_attach(
             return;
         }
     };
-    // This connection detaches only the attachment it created: if the same
-    // client id reattaches on another socket, closing this one must not
-    // detach the replacement.
-    let attachment_id = reply.attachment_id;
     let client_advertised_input_ack = q.caps.as_deref().is_some_and(|caps| {
         caps.split(',')
             .any(|cap| cap == thegn_core::control_wire::FEATURE_INPUT_ACK_V1)
@@ -5484,7 +5480,7 @@ async fn pump_attach(
         let _ = socket.close().await;
         let _ = state
             .api
-            .detach_attachment(&client_id, &session, attachment_id)
+            .detach(&client_id, &session)
             .await;
         release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
@@ -5497,7 +5493,7 @@ async fn pump_attach(
     if !snapshot_sent {
         let _ = state // best-effort: socket already broken
             .api
-            .detach_attachment(&client_id, &session, attachment_id)
+            .detach(&client_id, &session)
             .await;
         release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
         return;
@@ -5596,7 +5592,7 @@ async fn pump_attach(
     }
     let _ = state // best-effort: detach on the way out; nothing to surface to a closing socket
         .api
-        .detach_attachment(&client_id, &session, attachment_id)
+        .detach(&client_id, &session)
         .await;
     release_attach_layout(&state, &ctx, &client_id, &session, admission_id).await;
 }

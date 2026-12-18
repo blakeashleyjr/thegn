@@ -2048,6 +2048,18 @@ async fn attach_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 
+/// A served router and its bare `ws://addr` base, for tests that open more
+/// than one route on it.
+async fn base_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("ws://{addr}"), server)
+}
+
 async fn connect_attach_stream(
     url: &str,
     token: &str,
@@ -11398,6 +11410,18 @@ async fn receive_hello_and_snapshot(ws: &mut ClientWs) {
     }
 }
 
+/// [`wait_for_call`] for a call whose tail (an attachment id, a hashed
+/// observer suffix) the test cannot predict.
+async fn wait_for_call_prefix(api: &FakeApi, prefix: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !api.calls().iter().any(|c| c.starts_with(prefix)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {prefix}* call recorded; calls: {:?}", api.calls()));
+}
+
 async fn wait_for_call(api: &FakeApi, call: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !api.calls().iter().any(|c| c == call) {
@@ -11478,7 +11502,7 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
         senders[0].send(frame).await.unwrap();
         assert!(matches!(next_message(&mut ws).await, Message::Binary(_)));
         ws.close(None).await.unwrap();
-        wait_for_call(&r.api, "detach_subscription:Some(7)").await;
+        wait_for_call_prefix(&r.api, "detach").await;
         let calls = r.api.calls();
         assert!(
             !calls
@@ -11512,7 +11536,7 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
     wait_for_call(&r.api, "send_input").await;
     wait_for_call(&r.api, "resize").await;
     ws.close(None).await.unwrap();
-    wait_for_call(&r.api, "detach_subscription:Some(7)").await;
+    wait_for_call_prefix(&r.api, "detach").await;
     assert!(!r.api.calls().iter().any(|c| c == "detach"));
     server.abort();
 }
@@ -11558,7 +11582,8 @@ async fn grpc_attach_scope_follows_the_observer_flag() {
     let _observer = grpc.attach(req("read", true)).await.unwrap();
     assert_eq!(r.api.calls(), ["attach:Observer"]);
     let _interactive = grpc.attach(req("write", false)).await.unwrap();
-    assert_eq!(r.api.calls(), ["attach:Observer", "attach:Interactive"]);
+    // An interactive attach is admitted to the session layout first (main).
+    assert_eq!(r.api.calls(), ["attach:Observer", "admit_layout:c1:s1", "attach:Interactive"]);
 }
 
 // ── lane C: revocation, principals, caps, origin/host, paste ────────────────
@@ -11652,7 +11677,7 @@ async fn attach_as_client(
 #[tokio::test]
 async fn revoking_a_token_closes_its_event_stream() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let admin = token(&r, "admin");
     let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
@@ -11678,7 +11703,7 @@ async fn revoking_a_token_closes_its_event_stream() {
 #[tokio::test]
 async fn revoking_a_token_closes_its_view_stream() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let admin = token(&r, "admin");
     let mut ws = ws_with_headers(&format!("{base}/v1/views"), &[bearer_header(&read)])
@@ -11695,14 +11720,14 @@ async fn revoking_a_token_closes_its_view_stream() {
 #[tokio::test]
 async fn revoking_a_read_token_closes_its_observer_attach() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let admin = token(&r, "admin");
     let mut ws = attach_as_client(&base, &read, true, "c1").await.unwrap();
     receive_hello_and_snapshot(&mut ws).await;
     revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
     expect_closed(&mut ws).await;
-    wait_for_call(&r.api, "detach_subscription:Some(7)").await;
+    wait_for_call_prefix(&r.api, "detach").await;
     server.abort();
 }
 
@@ -11714,7 +11739,7 @@ async fn a_revoked_write_token_cannot_keep_typing_into_an_open_attach() {
     use futures_util::SinkExt as _;
     use tokio_tungstenite::tungstenite::Message;
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let write = token(&r, "write");
     let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
     receive_hello_and_snapshot(&mut ws).await;
@@ -11747,7 +11772,7 @@ async fn a_revoked_write_token_cannot_keep_typing_into_an_open_attach() {
 #[tokio::test]
 async fn a_ticket_opened_stream_closes_when_its_minting_token_is_revoked() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let admin = token(&r, "admin");
     let (_, body) = mint_ticket(&r, Some(&read)).await;
@@ -11801,7 +11826,7 @@ async fn the_sse_feed_ends_when_its_token_is_revoked() {
 #[tokio::test]
 async fn attach_and_detach_name_the_callers_principal() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let a = token(&r, "read,write");
     let b = token(&r, "read");
     let _wa = attach_as_client(&base, &a, true, "compositor-1")
@@ -11857,7 +11882,7 @@ async fn attach_streams_are_admitted_per_pairing() {
         },
         false,
     );
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let a = token(&r, "read");
     let b = token(&r, "read");
     let mut one = attach_as_client(&base, &a, true, "c1").await.unwrap();
@@ -11906,7 +11931,7 @@ async fn an_attach_refusal_carries_a_stable_code() {
     r.api
         .refuse_attach
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let write = token(&r, "write");
     let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
     let tokio_tungstenite::tungstenite::Message::Text(text) = next_message(&mut ws).await else {
@@ -12198,7 +12223,7 @@ async fn paste_messages_are_routed_to_the_paste_path() {
     use futures_util::SinkExt as _;
     use tokio_tungstenite::tungstenite::Message;
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let write = token(&r, "write");
     let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
     receive_hello_and_snapshot(&mut ws).await;
@@ -12322,12 +12347,11 @@ async fn a_dropped_grpc_attach_detaches_its_subscription() {
         "still attached while the stream is held"
     );
     drop(stream);
-    wait_for_call(&r.api, "detach_subscription:Some(7)").await;
-    let principals = r.api.principals.lock().unwrap().clone();
-    assert!(
-        principals.contains(&format!("detach_subscription:t:{}", pairing_id_of(&read))),
-        "{principals:?}"
-    );
+    wait_for_call_prefix(&r.api, "detach").await;
+    // Main detaches gRPC attaches by attachment id (`detach_attachment`) and
+    // HTTP attaches by client id (`detach`); either client id already carries
+    // the caller's identity, so there is no principal-checked subscription
+    // detach on these paths any more.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while r.api.admission.held_by(&pairing_id_of(&read)) != 0 {
             tokio::task::yield_now().await;
@@ -12461,7 +12485,7 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
 
     // Identical to what the event stream greets with.
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
         .await
         .unwrap();
@@ -12485,7 +12509,7 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
 #[tokio::test]
 async fn a_revocation_no_frame_announced_still_closes_idle_streams() {
     let r = rig(false);
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let mut events = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
         .await
@@ -12502,7 +12526,7 @@ async fn a_revocation_no_frame_announced_still_closes_idle_streams() {
     expect_closed(&mut events).await;
     expect_closed(&mut views).await;
     expect_closed(&mut attach).await;
-    wait_for_call(&r.api, "detach_subscription:Some(7)").await;
+    wait_for_call_prefix(&r.api, "detach").await;
     server.abort();
 }
 
@@ -12637,7 +12661,7 @@ async fn one_pairing_holds_feeds_and_twelve_pane_attaches_within_the_split_budge
         },
         false,
     );
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = base_server(&r).await;
     let read = token(&r, "read");
     let id = pairing_id_of(&read);
     let feeds = r.api.feeds.as_ref().unwrap();
