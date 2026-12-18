@@ -316,12 +316,23 @@ deserialize the remaining configuration MUST still be reported as an error.
 
 ### Requirement: The home-manager module derives from the schema
 
-`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema and SHALL offer, for every `lib.types.enum` option, only values some `config_enum!` accepts (canonical or alias).
+`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields.
 
 #### Scenario: Stale option
 
 - **WHEN** the module renders a key the schema no longer has
 - **THEN** `hm_module_drift` fails naming the key
+
+#### Scenario: Notification rules and modes retain their configured shape
+
+- **WHEN** a Home Manager configuration declares ordered notification rules and named modes
+- **THEN** generated TOML preserves rule order, empty routes and modes without labels
+- **AND** strict config validation accepts the generated file
+
+#### Scenario: Unsafe notification values are refused
+
+- **WHEN** a Home Manager rule declares a sound override or a push route
+- **THEN** Home Manager evaluation rejects the declaration
 
 ### Requirement: Config command diagnostics carry source context
 

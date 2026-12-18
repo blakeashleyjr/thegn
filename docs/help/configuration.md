@@ -876,8 +876,10 @@ values are illustrative and are not promised to equal code defaults.
 
 The home-manager module (`programs.thegn.*`) renders only options you set; unset
 options fall through to the binary's defaults. Its option names and value types
-are checked against the schema in CI, so it cannot offer a value the binary
-rejects. It also exposes `confirmDelete` and the scalar theme options
+are covered by the schema drift gate, which checks exposed keys, explicit
+omissions, enum destinations and numeric ranges. The Nix evaluation fixture
+validates its generated minimal and maximal configs with `thegn config validate
+--strict`. It also exposes `confirmDelete` and the scalar theme options
 `themePreset`, `themeFocusBorder`, `themePanePadding`, `themeUndercurl`,
 `themeColor`, `themeGlyphs`, `themeAgentGlyphs`, `themeMascot` and
 `themeMascotMotion`. It also exposes 24 scalar UI options, including
@@ -924,10 +926,17 @@ The `[notifications]` booleans are `notificationsDesktop`,
 `notificationsSurfaceSelfLogErrors`, `notificationsGithubMentions`,
 `notificationsAgentAttentionInbox` and `notificationsMergeQueueHoldDesktop`.
 `notificationsSoundMode` (`command` also needs `notifications.sound.command`
-in TOML) and `notificationsSoundAlwaysKinds` are exposed too, along with
+in a private TOML file) and `notificationsSoundAlwaysKinds` are exposed too, along with
 `notificationsSoundMinPriority` and `notificationsDndAllowPriority` (`info`,
 `notice` or `alert`) and the `notificationsSoundPerKind` map (notification
 kind name to a sound reference; invalid entries are refused at load).
+`notificationsRules` exposes ordered rules, except their `sound` field because
+legacy values may contain shell commands. Rule routes accept `inbox`,
+`desktop`, `toast` and `sound`; an empty list disables delivery.
+`notificationsModes` maps user-defined names to optional labels, and
+`notificationsActiveMode` selects the active mode. The sound command,
+per-priority shell commands, push sinks and rule sound overrides remain
+available in a private `config.toml` with `programs.thegn.manageConfig = false`.
 `[activity]` takes `activityEnabled`, `activityRedRequiresAgent` and
 `activityAgentPrograms` (a list of extra agent CLI program names).
 

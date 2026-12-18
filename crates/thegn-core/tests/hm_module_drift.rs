@@ -90,7 +90,10 @@ const OMITTED: &[(&str, &str)] = &[
         "disk.shared_target_dir",
         "path-valued shared target directory is deliberately opt-in and is not exposed",
     ),
-    ("notifications.rules", "routing rules are not exposed"),
+    (
+        "notifications.rules.sound",
+        "rule sound may contain a shell command and is not exposed to store-backed config",
+    ),
     (
         "notifications.sound.command",
         "sound command is executable-bearing and is not exposed yet",
@@ -99,7 +102,6 @@ const OMITTED: &[(&str, &str)] = &[
         "notifications.sound.per_priority",
         "per-priority map holds legacy command-mode shell commands (executable-bearing) and is not exposed yet",
     ),
-    ("notifications.modes", "notification modes are not exposed"),
     (
         "notifications.push",
         "push sinks carry credentials and are not exposed",
@@ -541,6 +543,14 @@ fn rendered_paths(src: &str) -> BTreeSet<String> {
         out.contains("agents.name") && out.contains("actions.hint") && out.contains("projects_dir"),
         "conditional assignments and list item keys must remain visible: {out:?}"
     );
+    for &(table, submodule, item_path) in NOTIFICATION_SUBMODULES {
+        if out.contains(table) {
+            out.extend(submodule_body(src, submodule).lines().filter_map(|line| {
+                let field = line.trim().strip_suffix(" = lib.mkOption {")?;
+                Some(format!("{item_path}.{field}"))
+            }));
+        }
+    }
     out
 }
 
@@ -549,6 +559,8 @@ fn rendered_paths(src: &str) -> BTreeSet<String> {
 const PRIORITY_ENUM_OPTIONS: &[&str] = &[
     "notificationsDndAllowPriority",
     "notificationsSoundMinPriority",
+    "notificationRuleSubmodule.min_priority",
+    "notificationRuleSubmodule.set_priority",
 ];
 
 /// The priority spellings, from the Rust type (the single source of truth).
@@ -564,7 +576,13 @@ fn priority_spellings() -> Vec<&'static str> {
 fn enum_lists(src: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = src.lines().collect();
+    let mut in_notification_rule = false;
     for (i, l) in lines.iter().enumerate() {
+        match *l {
+            "  notificationRuleSubmodule = lib.types.submodule {" => in_notification_rule = true,
+            "  };" => in_notification_rule = false,
+            _ => {}
+        }
         let Some(expr) = l
             .trim()
             .strip_prefix("type = ")
@@ -581,7 +599,7 @@ fn enum_lists(src: &str) -> Vec<(String, Vec<String>)> {
                 .map(|v| v.trim_matches('"').to_string())
                 .collect();
             // The option name is the nearest preceding `name = lib.mkOption {`.
-            let name = lines[..i]
+            let mut name = lines[..i]
                 .iter()
                 .rev()
                 .find_map(|p| {
@@ -590,6 +608,9 @@ fn enum_lists(src: &str) -> Vec<(String, Vec<String>)> {
                         .map(|n| n.trim().to_string())
                 })
                 .unwrap_or_else(|| format!("enum@{}", i + 1));
+            if in_notification_rule {
+                name = format!("notificationRuleSubmodule.{name}");
+            }
             out.push((name, vals));
         }
     }
@@ -653,7 +674,19 @@ fn schema_has_path(path: &str) -> bool {
     let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
-        let resolved = common::resolve(defs, current);
+        let mut resolved = common::resolve(defs, current);
+        if resolved.get("properties").is_none()
+            && let Some(items) = resolved.get("items")
+        {
+            resolved = common::resolve(defs, items);
+        }
+        if segment == "*" {
+            let Some(next) = resolved.get("additionalProperties") else {
+                return false;
+            };
+            current = next;
+            continue;
+        }
         let Some(next) = resolved
             .get("properties")
             .and_then(Value::as_object)
@@ -670,6 +703,18 @@ fn path_is_rendered(path: &str, rendered: &BTreeSet<String>) -> bool {
     rendered
         .iter()
         .any(|candidate| candidate == path || candidate.starts_with(&format!("{path}.")))
+}
+
+const NOTIFICATION_SUBMODULES: &[(&str, &str, &str)] = &[
+    ("notifications.rules", "notificationRuleSubmodule", "notifications.rules"),
+    ("notifications.modes", "notificationModeSubmodule", "notifications.modes.*"),
+];
+
+fn submodule_body<'a>(src: &'a str, name: &str) -> &'a str {
+    src.split_once(&format!("\n  {name} = lib.types.submodule {{\n"))
+        .and_then(|(_, body)| body.split_once("\n  };\n"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| panic!("missing submodule {name}"))
 }
 
 fn is_dispositioned(path: &str, section: &str, omissions: &BTreeSet<&str>) -> bool {
@@ -1260,14 +1305,56 @@ fn hm_notifications_and_activity_families_are_rendered() {
         assert!(rendered.contains(path), "Home Manager must render {path}");
     }
     for path in [
-        "notifications.rules",
+        "notifications.rules.sound",
         "notifications.sound.command",
         "notifications.sound.per_priority",
-        "notifications.modes",
         "notifications.push",
     ] {
         assert!(schema_has_path(path), "omission must stay pinned: {path}");
     }
+}
+
+#[test]
+fn hm_notification_rules_and_modes_cover_safe_fields() {
+    let src = module_src();
+    let rendered = rendered_paths(&src);
+    for &(table, submodule, item_path) in NOTIFICATION_SUBMODULES {
+        assert!(rendered.contains(table), "{table}");
+        let body = submodule_body(&src, submodule);
+        assert_eq!(
+            body.matches("default = null;").count(),
+            body.matches("= lib.mkOption {").count(),
+            "{submodule} defaults stay with the Rust config"
+        );
+        let schema = schema_field(table);
+        let item = if table.ends_with("rules") {
+            schema["items"].clone()
+        } else {
+            schema["additionalProperties"].clone()
+        };
+        let schema = schemars::schema_for!(thegn_core::config::Config);
+        let schema = serde_json::to_value(&schema).expect("config schema");
+        let definitions = schema["$defs"].as_object().expect("schema definitions");
+        let item = common::resolve(definitions, &item);
+        let fields = item["properties"].as_object().expect("submodule fields");
+        for field in fields.keys() {
+            let path = format!("{item_path}.{field}");
+            if path == "notifications.rules.sound" {
+                assert!(!rendered.contains(&path), "executable rule sound stays omitted");
+            } else {
+                assert!(rendered.contains(&path), "missing {path}");
+            }
+        }
+        assert_eq!(
+            body.matches("= lib.mkOption {").count()
+                + if table == "notifications.rules" { 1 } else { 0 },
+            fields.len(),
+            "{table} must disposition every schema field"
+        );
+    }
+    assert!(rendered.contains("notifications.modes.*.label"));
+    assert!(src.contains("lib.types.attrsOf notificationModeSubmodule"));
+    assert!(src.contains("lib.types.enum [\"inbox\" \"desktop\" \"toast\" \"sound\"]"));
 }
 
 #[test]
@@ -2367,6 +2454,14 @@ fn every_nix_enum_matches_its_destination_enum() {
         (
             "notificationsSoundMinPriority",
             "notifications.sound.min_priority",
+        ),
+        (
+            "notificationRuleSubmodule.min_priority",
+            "notifications.rules.min_priority",
+        ),
+        (
+            "notificationRuleSubmodule.set_priority",
+            "notifications.rules.set_priority",
         ),
         ("weatherProvider", "weather.provider"),
         ("weatherUnits", "weather.units"),

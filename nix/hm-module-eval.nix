@@ -173,6 +173,20 @@
           notificationsDndAllowPriority = "notice";
           notificationsSoundMinPriority = "notice";
           notificationsSoundPerKind = {agent_blocked = "bell";};
+          notificationsRules = [
+            {
+              name = "agent completion";
+              kind = "agent_done";
+              min_priority = "notice";
+              modes = ["silent"];
+              route = ["inbox" "desktop" "toast" "sound"];
+              stop = true;
+            }
+            {kind = "agent_failed"; route = [];}
+          ];
+          notificationsModes.quiet.label = "Quiet";
+          notificationsModes.silent = {};
+          notificationsActiveMode = "silent";
           activityEnabled = false;
           activityRedRequiresAgent = false;
           activityAgentPrograms = ["claude" "my-agent"];
@@ -338,6 +352,15 @@
   oversizedUsageCritPercent = evalWithOptions {usageCritPercent = 100.5;};
   oversizedActivityRunawayCoreFraction = evalWithOptions {activityRunawayCoreFraction = 1.5;};
   negativeActivityQuietGraceSecs = evalWithOptions {activityQuietGraceSecs = -1;};
+  invalidNotificationRulePriority = evalWithOptions {
+    notificationsRules = [{min_priority = "urgent";}];
+  };
+  invalidNotificationRuleRoute = evalWithOptions {
+    notificationsRules = [{route = ["push:missing"];}];
+  };
+  omittedNotificationRuleSound = evalWithOptions {
+    notificationsRules = [{sound = "bell";}];
+  };
 
   minimalConfig = minimal.config.xdg.configFile."thegn/config.toml".source;
   maximalConfig = maximal.config.xdg.configFile."thegn/config.toml".source;
@@ -356,6 +379,9 @@ in
   assert !(builtins.tryEval (builtins.deepSeq oversizedUsageCritPercent.config.programs.thegn.usageCritPercent true)).success;
   assert !(builtins.tryEval (builtins.deepSeq oversizedActivityRunawayCoreFraction.config.programs.thegn.activityRunawayCoreFraction true)).success;
   assert !(builtins.tryEval (builtins.deepSeq negativeActivityQuietGraceSecs.config.programs.thegn.activityQuietGraceSecs true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq invalidNotificationRulePriority.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq invalidNotificationRuleRoute.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq omittedNotificationRuleSound.config.programs.thegn.notificationsRules true)).success;
   assert minimal.config.home.packages == [thegn];
   assert maximal.config.home.packages == [thegn];
     pkgs.runCommand "thegn-hm-module-eval" {} ''
@@ -369,7 +395,23 @@ in
 
       for config in ${minimalConfig} ${maximalConfig}; do
         cat "$config"
-        ${thegn}/bin/thegn --config "$config" config validate
+        ${thegn}/bin/thegn --config "$config" config validate --strict
       done
+
+      ${pkgs.python3}/bin/python3 - ${minimalConfig} ${maximalConfig} <<'PY'
+      import sys
+      import tomllib
+
+      with open(sys.argv[1], "rb") as file:
+          assert "notifications" not in tomllib.load(file)
+      with open(sys.argv[2], "rb") as file:
+          notifications = tomllib.load(file)["notifications"]
+      assert notifications["rules"][0]["name"] == "agent completion"
+      assert notifications["rules"][0]["route"] == ["inbox", "desktop", "toast", "sound"]
+      assert notifications["rules"][1]["route"] == []
+      assert notifications["modes"]["quiet"]["label"] == "Quiet"
+      assert notifications["modes"]["silent"] == {}
+      assert notifications["active_mode"] == "silent"
+      PY
       touch $out
     ''

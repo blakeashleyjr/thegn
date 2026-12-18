@@ -345,16 +345,107 @@ self: {
     };
   };
 
+  # Rule sound overrides are omitted because legacy values can contain shell
+  # commands that would be copied into the Nix store.
+  notificationRuleSubmodule = lib.types.submodule {
+    options = {
+      name = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional rule label.";
+      };
+      kind = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Match one notification kind.";
+      };
+      kinds = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        description = "Match any listed notification kind.";
+      };
+      worktree = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Match a glob over the worktree path.";
+      };
+      source = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Match a notification source prefix.";
+      };
+      message = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Match a regular expression against the notification message.";
+      };
+      min_priority = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum ["info" "notice" "alert"]);
+        default = null;
+        description = "Minimum notification priority for this rule.";
+      };
+      modes = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        default = null;
+        description = "Limit the rule to these named notification modes.";
+      };
+      profile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Match a notification profile.";
+      };
+      set_priority = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum ["info" "notice" "alert"]);
+        default = null;
+        description = "Set the matching notification priority.";
+      };
+      route = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf (lib.types.enum ["inbox" "desktop" "toast" "sound"]));
+        default = null;
+        description = "Replace delivery channels with local channels. An empty list disables delivery.";
+      };
+      mute = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Suppress desktop, toast, push, and sound delivery for matching notifications.";
+      };
+      drop = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Drop matching notifications.";
+      };
+      stop = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Stop evaluating later rules after this match.";
+      };
+    };
+  };
+
+  notificationModeSubmodule = lib.types.submodule {
+    options = {
+      label = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Display label for this user-named notification mode.";
+      };
+    };
+  };
+
   tomlFormat = pkgs.formats.toml {};
 
   pruneNulls = lib.filterAttrsRecursive (_: v: v != null);
-  pruneEmpty = value:
-    if builtins.isAttrs value
-    then let
-      pruned = lib.mapAttrs (_: pruneEmpty) value;
-    in
-      lib.filterAttrs (_: v: v != {}) pruned
-    else value;
+  pruneEmpty = let
+    # A mode without a label is still defined by its name.
+    modesPath = ["notifications" "modes"];
+    prune = path: value:
+      if builtins.isAttrs value && path != modesPath
+      then
+        lib.filterAttrs (name: v: v != {} || path ++ [name] == modesPath)
+        (lib.mapAttrs (name: prune (path ++ [name])) value)
+      else value;
+  in
+    prune [];
 
   # Rendered to ~/.config/thegn/config.toml; keys match the Rust serde struct.
   configFile = tomlFormat.generate "thegn-config.toml" (pruneEmpty (pruneNulls {
@@ -565,6 +656,11 @@ self: {
     notifications.desktop_min_urgency = cfg.notificationsDesktopMinUrgency;
     notifications.process_exit = cfg.notificationsProcessExit;
     notifications.priority = cfg.notificationsPriority;
+    notifications.rules =
+      if cfg.notificationsRules == null
+      then null
+      else map (rule: lib.filterAttrs (_: value: value != null) rule) cfg.notificationsRules;
+    notifications.modes = cfg.notificationsModes;
     notifications.active_mode = cfg.notificationsActiveMode;
     notifications.agent_error_signatures = cfg.notificationsAgentErrorSignatures;
     notifications.sound.mode = cfg.notificationsSoundMode;
@@ -1578,6 +1674,18 @@ in {
       description = "Per-kind attention priority overrides. Keys are notification kind names; unknown kinds are reported by `thegn config validate`. Unset (null) = the binary's default.";
     };
 
+    notificationsRules = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf notificationRuleSubmodule);
+      default = null;
+      description = "Ordered notification routing rules. Rule sound overrides are omitted because they may contain shell commands.";
+    };
+
+    notificationsModes = lib.mkOption {
+      type = lib.types.nullOr (lib.types.attrsOf notificationModeSubmodule);
+      default = null;
+      description = "Named notification modes; each optional label is keyed by the mode name.";
+    };
+
     notificationsActiveMode = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -1593,7 +1701,7 @@ in {
     notificationsSoundMode = lib.mkOption {
       type = lib.types.nullOr (lib.types.enum ["off" "chime" "bell" "command"]);
       default = null;
-      description = "Notification sound mode. `command` also needs `notifications.sound.command`, which is set in TOML. Unset (null) = the binary's default.";
+      description = "Notification sound mode. For shell commands, use a private config.toml with manageConfig disabled. Unset (null) = the binary's default.";
     };
 
     notificationsSoundAlwaysKinds = lib.mkOption {
