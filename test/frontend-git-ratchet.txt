@@ -16,10 +16,13 @@ crates/thegn-host/src/agent_configs.rs
 crates/thegn-host/src/agent_integrate.rs
 crates/thegn-host/src/agent_teardown.rs
 crates/thegn-host/src/attention_status.rs
+crates/thegn-host/src/automation_issue.rs
 crates/thegn-host/src/automation_pipeline.rs
+crates/thegn-host/src/automation_runtime.rs
 crates/thegn-host/src/autopilot_driver.rs
 crates/thegn-host/src/autoscale.rs
 crates/thegn-host/src/blast_radius.rs
+crates/thegn-host/src/branch_cache.rs
 crates/thegn-host/src/bridge_sup.rs
 crates/thegn-host/src/calendar_docs.rs
 crates/thegn-host/src/ci_autofix.rs
@@ -50,6 +53,7 @@ crates/thegn-host/src/cmd/job.rs
 crates/thegn-host/src/cmd/job_shim.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/list.rs
+crates/thegn-host/src/cmd/mcp.rs
 crates/thegn-host/src/cmd/mod.rs
 crates/thegn-host/src/cmd/pr.rs
 crates/thegn-host/src/cmd/release.rs
@@ -60,6 +64,7 @@ crates/thegn-host/src/cmd/wt_batch.rs
 crates/thegn-host/src/cmd/wt_prune.rs
 crates/thegn-host/src/detail/fleet.rs
 crates/thegn-host/src/detail/info.rs
+crates/thegn-host/src/drawer_state.rs
 crates/thegn-host/src/egress_admit.rs
 crates/thegn-host/src/env_halt.rs
 crates/thegn-host/src/fleet_read.rs
@@ -69,6 +74,7 @@ crates/thegn-host/src/glyph_types.rs
 crates/thegn-host/src/handlers/attention.rs
 crates/thegn-host/src/handlers/creating.rs
 crates/thegn-host/src/handlers/daemon_lifecycle.rs
+crates/thegn-host/src/handlers/drawer.rs
 crates/thegn-host/src/handlers/panel_changes.rs
 crates/thegn-host/src/handlers/plugins.rs
 crates/thegn-host/src/handlers/sidebar_folder.rs
@@ -108,6 +114,7 @@ crates/thegn-host/src/panel/gitfull.rs
 crates/thegn-host/src/panel/gitui.rs
 crates/thegn-host/src/panel/mod.rs
 crates/thegn-host/src/panel/rollback.rs
+crates/thegn-host/src/panel/sections/branches.rs
 crates/thegn-host/src/panel/sections/changes.rs
 crates/thegn-host/src/panel/sections/git.rs
 crates/thegn-host/src/panel/sections/mod.rs
@@ -141,11 +148,13 @@ crates/thegn-host/src/sidebar.rs
 crates/thegn-host/src/sidebar_detail.rs
 crates/thegn-host/src/sidebar_view.rs
 crates/thegn-host/src/skill_seed.rs
+crates/thegn-host/src/snapshot.rs
 crates/thegn-host/src/sprite_bridge.rs
 crates/thegn-host/src/sprites_reaper.rs
 crates/thegn-host/src/terminal_wizard.rs
 crates/thegn-host/src/vercel_bridge.rs
 crates/thegn-host/src/vercel_reaper.rs
+crates/thegn-host/src/vps_bridge.rs
 crates/thegn-host/src/vps_reaper.rs
 crates/thegn-host/src/wizard.rs
 crates/thegn-host/src/workspace_create.rs

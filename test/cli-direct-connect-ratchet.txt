@@ -17,5 +17,6 @@ crates/thegn-host/src/cmd/inbox.rs
 crates/thegn-host/src/cmd/merge.rs
 crates/thegn-host/src/cmd/pair.rs
 crates/thegn-host/src/cmd/repo_forget.rs
+crates/thegn-host/src/cmd/session_fork.rs
 crates/thegn-host/src/cmd/session_move.rs
 crates/thegn-host/src/cmd/wt.rs
