@@ -3197,13 +3197,14 @@ auto_caches = true
 # Compiler-cache policy INSIDE sandboxes. This is the sole authority: `[disk]`
 # and a Nix devShell may supply sccache paths/settings, but cannot authorize the
 # wrapper across the containment boundary.
-#   off  — default; strip inherited sccache wrappers/endpoints and use rustc.
+#   off  — default; strip inherited sccache/kache wrappers, endpoints, and
+#          cache credential selectors, then use rustc.
 #   auto — for a local bwrap sandbox, probe the executable and writable data
 #          path in the actual sandbox, use a private /tmp UDS, and fall back to
 #          rustc only when a bounded compiler-version transport probe confirms
 #          a server/transport I/O error. Compiler failures are preserved
-#          without retry. Other backends are currently reported as not proven
-#          and use rustc directly.
+#          without retry. This currently admits sccache only; kache and other
+#          backends are reported as not proven and use rustc directly.
 # One-run override: THEGN_SANDBOX_COMPILER_CACHE=auto.
 compiler_cache = "off"
 

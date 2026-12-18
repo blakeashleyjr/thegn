@@ -61,7 +61,7 @@ In plain terms:
 - `sealed` hides `$HOME` and the network. It shares the host's toolchain and
   package caches (cargo, rustup, npm and similar) read-only, so code in the
   sandbox cannot plant something the host later runs. Hook and compiler caches
-  (prek, pre-commit, sccache) and an out-of-tree shared target directory are
+  (prek, pre-commit, sccache, kache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
 - **Interactive worktree panes and the merge gate are sandboxed.** The gate
   runs sealed with local bwrap. Headless `thegn agent run`,
@@ -343,7 +343,8 @@ those entries are not selectable and do not create or use a credential home.
 The automatic build caches (`~/.cargo/registry`, nix, `~/.m2`, gradle and
 similar) are mounted read-only, and the sccache, prek and pre-commit caches
 are private to each sandbox, so a pane cannot poison a cache the host later
-executes. Fetching a new dependency inside the sandbox therefore fails unless
+executes. Kache is currently stripped by the default `off` policy and is not
+admitted by `auto`. Fetching a new dependency inside the sandbox therefore fails unless
 the host already has it. `~/.cache/nix` is also read-only, so `nix develop` may
 fail when it needs to populate a cache; this preserves the host-execution
 boundary for cached Nix content. The allowlist and every

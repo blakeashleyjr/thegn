@@ -27,6 +27,14 @@ const CACHE_ENDPOINT_VARS: &[&str] = &[
     "SCCACHE_REDIS",
     "SCCACHE_MEMCACHED",
 ];
+const KACHE_VARS: &[&str] = &[
+    "KACHE_SOCKET_PATH",
+    "KACHE_RUNTIME_DIR",
+    "KACHE_CACHE_DIR",
+    "KACHE_CONFIG",
+    "KACHE_HOST_CONFIG",
+];
+const KACHE_CREDENTIAL_PREFIXES: &[&str] = &["KACHE_S3_", "AWS_"];
 const WRAPPER_VARS: &[&str] = &["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +346,7 @@ pub(crate) fn sandbox_cache_doctor_json(
             "process_wrapper": std::env::var("RUSTC_WRAPPER")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
+            "kache_auto_supported": false,
             "note": "candidate inputs cannot authorize sandbox cache use",
         },
         "wrapper": {
@@ -382,6 +391,11 @@ pub(crate) fn sandbox_cache_doctor_json(
         "last_runtime_fallback": last_fallback,
         "remediation": if cfg.sandbox.compiler_cache == SandboxCompilerCache::Off {
             "set [sandbox].compiler_cache = \"auto\" to opt in; off already guarantees plain rustc"
+        } else if std::env::var("RUSTC_WRAPPER")
+            .ok()
+            .is_some_and(|value| is_kache_wrapper(&value))
+        {
+            "kache is not admitted by auto yet; use sccache or set [sandbox].compiler_cache = \"off\""
         } else if !host_available {
             "install sccache on the host, or set [sandbox].compiler_cache = \"off\""
         } else {
@@ -437,6 +451,16 @@ fn is_sccache_wrapper(value: &str) -> bool {
         .is_some_and(|name| name == "sccache" || name == "sccache-fail-soft")
 }
 
+fn is_kache_wrapper(value: &str) -> bool {
+    Path::new(value.trim())
+        .file_name()
+        .is_some_and(|name| name == "kache")
+}
+
+fn is_managed_cache_wrapper(value: &str) -> bool {
+    is_sccache_wrapper(value) || is_kache_wrapper(value)
+}
+
 fn block(spec: &mut SandboxSpec, key: &str) {
     spec.env_overrides.remove(key);
     if !spec.env_block.iter().any(|present| present == key) {
@@ -464,9 +488,49 @@ fn effective_var<'a>(
         })
 }
 
-fn strip_sccache(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
+fn strip_kache_state(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
+    for key in KACHE_VARS {
+        block(spec, key);
+    }
+    let credential_keys = spec
+        .env
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .chain(spec.env_overrides.keys().map(String::as_str))
+        .chain(agent_env.iter().map(|(key, _)| key.as_str()))
+        .filter(|key| KACHE_CREDENTIAL_PREFIXES.iter().any(|prefix| key.starts_with(prefix)))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    for key in credential_keys {
+        block(spec, &key);
+    }
+    // `env_block` only affects inherited/passthrough values. Explicit spec.env
+    // entries are used directly by OCI creation and must be removed as well.
+    spec.env.retain(|(key, _)| {
+        !KACHE_VARS.contains(&key.as_str())
+            && !KACHE_CREDENTIAL_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+    });
+    for key in KACHE_VARS {
+        spec.env_overrides.remove(*key);
+    }
+    for key in agent_env
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| {
+            KACHE_CREDENTIAL_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })
+    {
+        block(spec, key);
+    }
+}
+
+fn strip_managed_cache(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
     for key in WRAPPER_VARS {
-        if effective_var(spec, agent_env, key).is_some_and(is_sccache_wrapper) {
+        if effective_var(spec, agent_env, key).is_some_and(is_managed_cache_wrapper) {
             block(spec, key);
         }
     }
@@ -475,6 +539,7 @@ fn strip_sccache(spec: &mut SandboxSpec, agent_env: &[(String, String)]) {
     }
     spec.env_overrides.remove("SCCACHE_DIR");
     block(spec, "SCCACHE_IGNORE_SERVER_IO_ERROR");
+    strip_kache_state(spec, agent_env);
 }
 
 fn status_with_timeout(argv: &[String], timeout: Duration) -> bool {
@@ -491,9 +556,9 @@ fn status_with_timeout(argv: &[String], timeout: Duration) -> bool {
 }
 
 /// Apply the sole sandbox compiler-cache authority after all build, dev-shell,
-/// bundle, and agent env contributors have been composed. A custom non-sccache
-/// wrapper is deliberately left alone. `auto` is currently proven for local
-/// bwrap only; every other backend degrades to plain rustc instead of guessing.
+/// bundle, and agent env contributors have been composed. A custom non-managed
+/// cache wrapper is deliberately left alone. `auto` is currently proven for
+/// local bwrap only; every other backend degrades to plain rustc instead of guessing.
 pub(crate) fn apply_sandbox_compiler_cache(
     spec: &mut SandboxSpec,
     cfg: &Config,
@@ -543,7 +608,7 @@ where
     W: FnOnce(&str, &Path, &Path, &str) -> Option<String>,
 {
     if cfg.sandbox.compiler_cache == SandboxCompilerCache::Off {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "disabled by [sandbox].compiler_cache=off".to_string(),
@@ -553,21 +618,31 @@ where
     let wrapper = WRAPPER_VARS
         .iter()
         .find_map(|key| effective_var(spec, agent_env, key));
-    if wrapper.is_some_and(|value| !is_sccache_wrapper(value)) {
+    if wrapper.is_some_and(|value| !is_managed_cache_wrapper(value)) {
+        strip_kache_state(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
-            reason: "custom compiler wrapper preserved; sccache policy not applied".to_string(),
+            reason: "custom compiler wrapper preserved; managed cache policy not applied"
+                .to_string(),
+        };
+    }
+    if wrapper.is_some_and(is_kache_wrapper) {
+        strip_managed_cache(spec, agent_env);
+        return SandboxCacheDecision {
+            active: false,
+            reason: "kache is not yet supported by sandbox compiler_cache=auto; using rustc"
+                .to_string(),
         };
     }
     let Some(binary) = sccache else {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "sccache is not available on the host; using rustc directly".to_string(),
         };
     };
     let Some(cache_dir) = sandbox_sccache_dir(cfg, repo_root) else {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "sccache data directory could not be resolved; using rustc directly"
@@ -575,7 +650,7 @@ where
         };
     };
     if spec.backend != Backend::Bwrap || !spec.placement.is_local() {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: format!(
@@ -588,7 +663,7 @@ where
         spec.file_access,
         thegn_core::config::FileAccess::All | thegn_core::config::FileAccess::Host
     ) {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "compiler wrapper cannot be protected under unrestricted file access; using rustc directly".to_string(),
@@ -602,7 +677,7 @@ where
                 || Path::new(&mount.host).starts_with(&dirs.wrapper)
                 || Path::new(&mount.dest).starts_with(&dirs.wrapper))
     }) {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason:
@@ -611,14 +686,14 @@ where
         };
     }
     let Some(timeout) = timeout else {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "timeout is not available; using rustc directly".to_string(),
         };
     };
     let Some(fail_soft_wrapper) = write_wrapper(&binary, &dirs.wrapper, &dirs.log, &timeout) else {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
             reason: "fail-soft compiler wrapper could not be materialized; using rustc directly"
@@ -660,6 +735,9 @@ where
         "SCCACHE_SERVER_UDS".to_string(),
         "/tmp/thegn-sccache.sock".to_string(),
     );
+    // This successful auto path admits only sccache. Do not carry unrelated
+    // kache state or credentials into the sandbox.
+    strip_kache_state(spec, agent_env);
     let mut probe_spec = spec.clone();
     probe_spec.init_script = None;
     probe_spec.devenv = false;
@@ -679,7 +757,7 @@ where
     let argv = match thegn_core::sandbox::enter_argv(&probe_spec, &check) {
         Ok(argv) => argv,
         Err(error) => {
-            strip_sccache(spec, agent_env);
+            strip_managed_cache(spec, agent_env);
             spec.mounts.truncate(mount_count_before_cache_policy);
             return SandboxCacheDecision {
                 active: false,
@@ -691,7 +769,7 @@ where
         }
     };
     if !probe(&argv) {
-        strip_sccache(spec, agent_env);
+        strip_managed_cache(spec, agent_env);
         spec.mounts.truncate(mount_count_before_cache_policy);
         return SandboxCacheDecision {
             active: false,
@@ -1758,6 +1836,115 @@ mod tests {
             Some("/opt/custom/wrapper")
         );
         assert!(!spec.env_block.iter().any(|k| k == "RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn sandbox_cache_off_strips_kache_state_and_remote_credentials() {
+        let cfg = Config::default();
+        let mut spec = policy_bwrap_spec();
+        for (key, value) in [
+            ("RUSTC_WRAPPER", "kache"),
+            ("KACHE_SOCKET_PATH", "/run/user/1000/kache.sock"),
+            ("KACHE_RUNTIME_DIR", "/run/user/1000/kache"),
+            ("KACHE_CACHE_DIR", "/home/u/.cache/kache"),
+            ("KACHE_CONFIG", "/etc/kache/config.toml"),
+            ("KACHE_HOST_CONFIG", "/etc/kache/host.toml"),
+            ("KACHE_S3_BUCKET", "private-cache"),
+            ("AWS_ACCESS_KEY_ID", "secret"),
+        ] {
+            spec.env_overrides.insert(key.into(), value.into());
+        }
+        spec.env
+            .push(("AWS_SECRET_ACCESS_KEY".into(), "secret-in-spec-env".into()));
+        spec.env.push(("PATH".into(), "/usr/bin".into()));
+        let agent_env = vec![(
+            "KACHE_S3_SECRET_ACCESS_KEY".into(),
+            "secret-in-agent-env".into(),
+        )];
+
+        let decision = apply_sandbox_compiler_cache_with(
+            &mut spec,
+            &cfg,
+            Path::new("/repo"),
+            &agent_env,
+            |_| {
+                panic!("off must not probe")
+            },
+        );
+
+        assert!(!decision.active);
+        for key in [
+            "RUSTC_WRAPPER",
+            "KACHE_SOCKET_PATH",
+            "KACHE_RUNTIME_DIR",
+            "KACHE_CACHE_DIR",
+            "KACHE_CONFIG",
+            "KACHE_HOST_CONFIG",
+            "KACHE_S3_BUCKET",
+            "AWS_ACCESS_KEY_ID",
+            "KACHE_S3_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!spec.env_overrides.contains_key(key));
+            assert!(spec.env_block.iter().any(|blocked| blocked == key));
+        }
+        assert!(!spec
+            .env
+            .iter()
+            .any(|(key, _)| key == "AWS_SECRET_ACCESS_KEY"));
+        assert!(spec.env.iter().any(|(key, _)| key == "PATH"));
+    }
+
+    #[test]
+    fn sandbox_cache_auto_custom_wrapper_still_strips_kache_credentials() {
+        let mut cfg = Config::default();
+        cfg.sandbox.compiler_cache = SandboxCompilerCache::Auto;
+        let mut spec = policy_bwrap_spec();
+        spec.env_overrides
+            .insert("RUSTC_WRAPPER".into(), "/opt/custom/wrapper".into());
+        spec.env_overrides
+            .insert("KACHE_HOST_CONFIG".into(), "/etc/kache/config.toml".into());
+        spec.env
+            .push(("AWS_ACCESS_KEY_ID".into(), "test-secret".into()));
+
+        let decision = apply_sandbox_compiler_cache_with(
+            &mut spec,
+            &cfg,
+            Path::new("/repo"),
+            &[],
+            |_| panic!("custom wrapper must return before the cache probe"),
+        );
+
+        assert!(!decision.active);
+        assert_eq!(
+            spec.env_overrides.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/opt/custom/wrapper")
+        );
+        assert!(!spec.env_overrides.contains_key("KACHE_HOST_CONFIG"));
+        assert!(spec.env_block.iter().any(|key| key == "KACHE_HOST_CONFIG"));
+        assert!(!spec.env.iter().any(|(key, _)| key == "AWS_ACCESS_KEY_ID"));
+        assert!(spec.env_block.iter().any(|key| key == "AWS_ACCESS_KEY_ID"));
+    }
+
+    #[test]
+    fn sandbox_cache_auto_does_not_replace_kache_with_sccache() {
+        let mut cfg = Config::default();
+        cfg.sandbox.compiler_cache = SandboxCompilerCache::Auto;
+        let mut spec = policy_bwrap_spec();
+        spec.env_overrides
+            .insert("RUSTC_WRAPPER".into(), "kache".into());
+
+        let decision = apply_sandbox_compiler_cache_with(
+            &mut spec,
+            &cfg,
+            Path::new("/repo"),
+            &[],
+            |_| panic!("unsupported kache must not enter the sccache probe"),
+        );
+
+        assert!(!decision.active);
+        assert!(decision.reason.contains("kache is not yet supported"));
+        assert!(!spec.env_overrides.contains_key("RUSTC_WRAPPER"));
+        assert!(spec.env_block.iter().any(|key| key == "RUSTC_WRAPPER"));
     }
 
     #[test]

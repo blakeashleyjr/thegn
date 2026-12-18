@@ -2966,7 +2966,10 @@ Sandbox composition SHALL resolve one effective compiler-cache policy from an
 explicit `[sandbox]` setting: `off` (the default) or fail-soft `auto`.
 Inherited dev-shell and `[disk]` cache values MAY provide wrapper/transport
 inputs but SHALL NOT enable sandbox cache use. Off SHALL remove inherited
-sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
+sccache or kache wrapper and endpoint environment, including kache runtime,
+cache configuration and remote-cache credentials, the alternate
+`KACHE_HOST_CONFIG` selector, and explicit kache credential values from the
+resolved sandbox environment; it SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
@@ -3003,10 +3006,15 @@ destinations, even when their display or sanitized names match.
 - **WHEN** sccache and its endpoint are usable on the host but not through the effective sandbox grants
 - **THEN** auto mode falls back to direct rustc and reports the contained failure separately from the successful host check
 
-#### Scenario: The configured cache is reachable
+#### Scenario: The configured sccache is reachable
 
 - **WHEN** auto mode's contained probe can execute the wrapper and write through its narrowly granted transport/data path
 - **THEN** the sandboxed build uses sccache and a repeated smoke build can observe a cache hit
+
+#### Scenario: Kache is not admitted by auto
+
+- **WHEN** an inherited wrapper is `kache` and the implementation cannot prove its private store, runtime socket, and transport fallback
+- **THEN** doctor reports kache as unsupported and the sandbox uses direct rustc without forwarding kache state or remote-cache credentials
 
 ### Requirement: Doctor explains sandbox build-cache authority
 
