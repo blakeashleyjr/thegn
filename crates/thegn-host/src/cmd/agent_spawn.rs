@@ -1158,11 +1158,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Ok(opened) => opened,
         Err(error) => {
             if json {
-                crate::cmd::emit_json(&serde_json::json!({
-                    "error": "agent_open_failed",
-                    "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
-                    "fallback": fallback_json(fallback_notice.as_ref()),
-                }))?;
+                if let Some(refusal) = tracked_run_refusal_json(&error) {
+                    crate::cmd::emit_json(&refusal)?;
+                } else {
+                    crate::cmd::emit_json(&serde_json::json!({
+                        "error": "agent_open_failed",
+                        "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
+                        "fallback": fallback_json(fallback_notice.as_ref()),
+                    }))?;
+                }
             }
             return Err(error);
         }
@@ -1487,6 +1491,17 @@ fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
         map.insert("error".to_string(), serde_json::json!("pane_refused"));
         map.insert("message".to_string(), serde_json::json!(refusal));
     }
+}
+
+fn tracked_run_refusal_json(error: &anyhow::Error) -> Option<serde_json::Value> {
+    let duplicate = error.downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>()?;
+    Some(serde_json::json!({
+        "status": "refused",
+        "refused": {
+            "reason": "active_dispatch",
+            "message": duplicate.to_string(),
+        },
+    }))
 }
 
 /// What `--pull` did after the agent exited.
@@ -2301,6 +2316,113 @@ mod tests {
         provider.provider = "sprites".into();
         provider.model_credentials_explicit = false;
         assert!(model_credentials_required("remote", "pi", &provider, None).is_none());
+    }
+
+    #[test]
+    fn duplicate_track_error_maps_to_one_refusal_json_document() {
+        let state = IsolatedState::new();
+        let worktree_path = state.root().join("tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create tracked repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let db = Db::open_memory().expect("test database");
+        crate::cmd::session_track::insert_and_start(
+            &db,
+            "linear:THE-3069",
+            &worktree,
+            "worker",
+            "active-session",
+        )
+        .expect("insert existing active row");
+
+        let error = crate::cmd::session_track::refuse_duplicate_track(
+            &db,
+            "linear:THE-3069",
+            &worktree,
+        )
+        .expect_err("duplicate is rejected by admission");
+        let error = error.context("tracked session opened but dispatch tracking failed; session was killed");
+        let refusal = super::tracked_run_refusal_json(&error).expect("typed refusal maps to JSON");
+        let document = super::super::serialize_terminal_json(&refusal).expect("serialize JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&document).expect("one JSON document");
+        assert_eq!(parsed["status"], "refused");
+        assert_eq!(parsed["refused"]["reason"], "active_dispatch");
+        assert_eq!(document.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_run_command_reports_active_dispatch_refusal_from_open_admission() {
+        use thegn_core::config::DaemonConfig;
+
+        let state = IsolatedState::with_runtime_dir();
+        let worktree_path = state.root().join("command-tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create tracked repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let socket = state.root().join("agent-run-control.sock");
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/daemon/scope",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"scope": crate::daemon::scope_key()}))
+                }),
+            );
+        let listener = thegn_svc::ipc::IpcListener::Unix(
+            tokio::net::UnixListener::bind(&socket).expect("bind fake control daemon"),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+            )
+            .await
+            .expect("serve fake control daemon");
+        });
+        let cfg = Config {
+            daemon: DaemonConfig {
+                socket: socket.to_string_lossy().into_owned(),
+                ..DaemonConfig::default()
+            },
+            ..Config::default()
+        };
+        let db = Db::open().expect("isolated state database");
+        crate::cmd::session_track::insert_and_start(
+            &db,
+            "linear:THE-3069",
+            &worktree,
+            "worker",
+            "already-active-session",
+        )
+        .expect("insert active tracked row");
+
+        let error = super::run_async(
+            &cfg,
+            super::RunArgs {
+                agent: "worker".into(),
+                backend: None,
+                worktree,
+                env: None,
+                brief_file: None,
+                prompt: Some("task".into()),
+                vars: Vec::new(),
+                track: Some("linear:THE-3069".into()),
+                wait: false,
+                pull: false,
+                keep_running: false,
+                timeout_secs: 30,
+                json: true,
+            },
+        )
+        .await
+        .expect_err("agent run refuses an active dispatch");
+        assert!(error.downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>().is_some());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[test]

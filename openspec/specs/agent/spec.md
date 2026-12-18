@@ -81,6 +81,28 @@ that an exit 0 does not verify task completion.
 - **WHEN** `agent run --wait` reports the exit
 - **THEN** no sandbox bootstrap warning is emitted
 
+### Requirement: Tracked agent-run refusals are machine-readable
+
+`thegn agent run --track ... --json` SHALL emit a structured `status: "refused"`
+result when an active dispatch row prevents launch, and SHALL exit non-zero.
+`thegn dispatch reap` SHALL treat a worker session as gone only when it is
+absent from the verified roster of the daemon serving the local dispatch
+ledger; an unknown or legacy daemon scope reply leaves liveness unknown.
+Interrupted plain `waiting_human` rows are reaped only when the daemon parked
+them (see the daemon-park reap requirement); pipeline `waiting_human` rows
+remain parked for human review.
+
+#### Scenario: Duplicate tracked run reports refusal to a driver
+
+- **WHEN** `agent run --track ... --json` finds an active row for the issue
+- **THEN** it emits JSON with `status: "refused"` and a structured
+  `refused.reason` of `active_dispatch`, then exits non-zero
+
+#### Scenario: An unverified daemon roster proves nothing
+
+- **WHEN** `dispatch reap` reaches a daemon whose state scope cannot be verified
+- **THEN** rows without durable exit evidence stay unknown and unchanged
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name

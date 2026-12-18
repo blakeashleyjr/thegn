@@ -586,6 +586,25 @@ pub(crate) async fn verify_local_daemon(
         .map(|(client, _)| client)
 }
 
+/// Verify a daemon roster belongs to this state scope. Unlike ordinary CLI
+/// routing, unknown/legacy scope replies are not strong enough to prove that
+/// an absent session is gone.
+pub(crate) async fn verify_local_daemon_for_roster(
+    client: ControlClient,
+    scopes: &[String],
+) -> Result<ControlClient> {
+    if client.health().await.is_err() {
+        return Err(no_daemon_error());
+    }
+    match check_daemon_scope(&client, scopes).await {
+        ScopeCheck::Match { .. } => Ok(client),
+        ScopeCheck::Mismatch { scope, .. } => {
+            Err(scope_mismatch_error(&client_socket_label(&client), &scope))
+        }
+        ScopeCheck::Unknown | ScopeCheck::NotOurs | ScopeCheck::TimedOut => Err(no_daemon_error()),
+    }
+}
+
 /// Find a live daemon for this state dir WITHOUT spawning one: probe the
 /// configured socket, then registry discovery. `None` = no daemon is
 /// running (so there is nothing to kill/list — callers must not spawn one as
