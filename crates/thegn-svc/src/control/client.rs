@@ -642,8 +642,9 @@ impl StreamGuard {
             (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
                 "frame outside semantic layout stream vocabulary".into(),
             )),
-            (StreamMode::Attach { .. }, EventFrame::InputAck { .. })
-                if self.last_seq.is_some() => Ok(()),
+            (StreamMode::Attach { .. }, EventFrame::InputAck { .. }) if self.last_seq.is_some() => {
+                Ok(())
+            }
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
                 self.check_identity(session)?;
                 let Some(last_seq) = self.last_seq else {

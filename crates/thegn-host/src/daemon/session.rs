@@ -1340,9 +1340,7 @@ impl SessionActor {
     fn on_detach_attachment(&mut self, principal: &str, client_id: &str, attachment_id: u64) {
         let before = self.subs.len();
         self.subs.retain(|s| {
-            s.principal != principal
-                || s.client_id != client_id
-                || s.attachment_id != attachment_id
+            s.principal != principal || s.client_id != client_id || s.attachment_id != attachment_id
         });
         if self.subs.len() != before {
             self.after_sub_change();
@@ -3545,7 +3543,14 @@ mod tests {
         // Past the spawn grace, so output can read as busy at all.
         actor.activity = SessionActivity::new(unix_now_secs() - 100.0);
         actor
-            .on_attach(thegn_svc::control::LOCAL_PRINCIPAL.into(), "observer".into(), AttachKind::Observer, 24, 80, true)
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "observer".into(),
+                AttachKind::Observer,
+                24,
+                80,
+                true,
+            )
             .expect("observer attach");
         let output_at = unix_now_secs();
         actor.activity.note_output(output_at);
@@ -3640,7 +3645,11 @@ mod tests {
 
         detach_attachment_as(&h, "t:b", "shared", a.attachment_id).await;
         detach_attachment_as(&h, "local", "shared", a.attachment_id).await;
-        assert_eq!(h.live.lock().unwrap().attached, 2, "A's attachment survives");
+        assert_eq!(
+            h.live.lock().unwrap().attached,
+            2,
+            "A's attachment survives"
+        );
 
         h.msg_tx
             .send(SessionMsg::Stdin(b"still-a\n".to_vec()))
@@ -4821,7 +4830,14 @@ mod tests {
             // Past the spawn grace, so output can read as busy at all.
             actor.activity = SessionActivity::new(unix_now_secs() - 3_600.0);
             let _reply = actor
-                .on_attach(thegn_svc::control::LOCAL_PRINCIPAL.into(), "watcher".into(), kind, 24, 80, false)
+                .on_attach(
+                    thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                    "watcher".into(),
+                    kind,
+                    24,
+                    80,
+                    false,
+                )
                 .expect("attach succeeds");
             let now = unix_now_secs();
             actor.activity.note_output(now);
@@ -4901,7 +4917,14 @@ mod tests {
             mut actor, harness, ..
         } = build_actor_cfg("cat", Some(2), "sh", Config::default());
         let mut r = actor
-            .on_attach(thegn_svc::control::LOCAL_PRINCIPAL.into(), "slow".into(), AttachKind::Interactive, 24, 80, false)
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "slow".into(),
+                AttachKind::Interactive,
+                24,
+                80,
+                false,
+            )
             .expect("attach succeeds");
         for payload in [b"first\n".as_slice(), b"second\n".as_slice()] {
             actor.on_output(payload);
@@ -5890,7 +5913,14 @@ mod tests {
             mut harness,
         } = build_actor_cfg("cat", None, "sh", Config::default());
         let reply = actor
-            .on_attach(thegn_svc::control::LOCAL_PRINCIPAL.into(), "c1".into(), AttachKind::Interactive, 0, 0, false)
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "c1".into(),
+                AttachKind::Interactive,
+                0,
+                0,
+                false,
+            )
             .expect("attach");
         assert_eq!(actor.emulator.size(), (24, 80), "0x0 attach is no size");
         let pty = actor.pty.master.get_size().expect("pty size");

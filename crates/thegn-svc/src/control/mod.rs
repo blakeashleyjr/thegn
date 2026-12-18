@@ -45,9 +45,9 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+mod http_liveness;
 pub mod http_workers;
 pub mod idempotency;
-mod http_liveness;
 mod idempotency_http;
 #[cfg(feature = "iroh")]
 pub mod iroh;
@@ -263,7 +263,6 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
         parent_session_set: spec.parent_session.is_some(),
     }
 }
-
 
 /// Refuse a PTY geometry over [`MAX_PTY_ROWS`] x [`MAX_PTY_COLS`].
 ///

@@ -3224,7 +3224,8 @@ pub(super) async fn pool_target_adjust(
     headers: HeaderMap,
     body: axum::Json<super::PoolTargetReq>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::PoolTargetAdjust, &body.0.worktree).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::PoolTargetAdjust, &body.0.worktree).await
+    {
         return r;
     }
     match state.api.pool_target_adjust(body.0).await {
@@ -3244,7 +3245,9 @@ pub(super) async fn notify_mark_read(
         &headers,
         Verb::NotifyMarkRead,
         &body.0.id.to_string(),
-    ).await {
+    )
+    .await
+    {
         return r;
     }
     match state.api.notify_mark_read(body.0).await {

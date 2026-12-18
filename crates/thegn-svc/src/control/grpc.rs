@@ -218,16 +218,16 @@ impl GrpcControl {
             let lead_token_ttl_secs = self.lead_token_ttl_secs;
             let verified = tokio::task::spawn_blocking(
                 move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
-                let store = store.lock().map_err(|_| ())?;
-                let now = now_ms();
-                Ok(auth::verify_detailed(&*store, &token, now).map(|ctx| {
-                    let ctx = ctx.on_listener(lead_listener);
-                    if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                        auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                    }
-                    ctx
-                }))
-            },
+                    let store = store.lock().map_err(|_| ())?;
+                    let now = now_ms();
+                    Ok(auth::verify_detailed(&*store, &token, now).map(|ctx| {
+                        let ctx = ctx.on_listener(lead_listener);
+                        if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                            auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
+                        }
+                        ctx
+                    }))
+                },
             )
             .await;
             match verified {

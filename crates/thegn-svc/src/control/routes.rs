@@ -578,8 +578,7 @@ pub(super) fn idempotent_by_key(capability: &str) -> bool {
 /// the GUI's own mutations that main does not cover. A verb is never claimed in
 /// both stores: a key that the middleware claimed durably would otherwise reach
 /// the input handler already reserved and be refused or replayed twice.
-const MAIN_IN_MEMORY_KEYED: &[thegn_core::control::Verb] =
-    &[thegn_core::control::Verb::SendInput];
+const MAIN_IN_MEMORY_KEYED: &[thegn_core::control::Verb] = &[thegn_core::control::Verb::SendInput];
 
 /// Whether `capability`'s `Idempotency-Key` is claimed in the durable
 /// `control_idempotency` table. False for reads, unkeyed verbs, and verbs main's

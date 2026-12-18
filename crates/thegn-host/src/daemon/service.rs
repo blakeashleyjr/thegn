@@ -22,15 +22,15 @@ use thegn_core::shared_layout::{self, LayoutError, LayoutSeed, LayoutSnapshot, L
 use thegn_core::store::{
     ControlStore, IntentStore, LeaseRow, NotificationStore, PlacementStore, WorkspaceStore,
 };
+use thegn_svc::control::open_fields::OpenSpecSecurity as _;
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LOCAL_PRINCIPAL, LeadCaller, OpenSpec,
     PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent,
     SessionFacts, SessionInfo, SessionSearchHit, SessionSearchReply, TombstoneMatchLocator,
-    TombstoneReplayTail, TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest,
-    WaitCondition, WaitOutcome, check_pty_size,
+    TombstoneReplayTail, TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition,
+    WaitOutcome, check_pty_size,
 };
-use thegn_svc::control::open_fields::OpenSpecSecurity as _;
 use thegn_svc::git::{CliGit, GitBackend};
 
 use super::session::{IdleTransition, LiveMeta, ProbeReply, SessionMeta, SessionMsg};
@@ -9760,7 +9760,10 @@ pub(crate) mod tests {
     fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
         let source = include_str!("service.rs");
         // Split at the test module: test-only impls sit above it.
-        let production = source.split_once("\n#[cfg(test)]\npub(crate) mod tests {").unwrap().0;
+        let production = source
+            .split_once("\n#[cfg(test)]\npub(crate) mod tests {")
+            .unwrap()
+            .0;
         let start = production.find("    fn open_with(").unwrap();
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];

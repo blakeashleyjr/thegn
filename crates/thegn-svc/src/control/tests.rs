@@ -11521,9 +11521,7 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
         wait_for_call_prefix(&r.api, "detach").await;
         let calls = r.api.calls();
         assert!(
-            !calls
-                .iter()
-                .any(|c| c == "send_input" || c == "resize"),
+            !calls.iter().any(|c| c == "send_input" || c == "resize"),
             "{scope}: observer upstream reached the API: {calls:?}"
         );
         server.abort();
@@ -11556,10 +11554,7 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
     wait_for_call_prefix(&r.api, "detach_attachment:").await;
     let principals = r.api.principals.lock().unwrap().clone();
     assert!(
-        principals.contains(&format!(
-            "detach_attachment:t:{}:c1",
-            pairing_id_of(&write)
-        )),
+        principals.contains(&format!("detach_attachment:t:{}:c1", pairing_id_of(&write))),
         "{principals:?}"
     );
     server.abort();
@@ -11607,7 +11602,14 @@ async fn grpc_attach_scope_follows_the_observer_flag() {
     assert_eq!(r.api.calls(), ["attach:Observer"]);
     let _interactive = grpc.attach(req("write", false)).await.unwrap();
     // An interactive attach is admitted to the session layout first (main).
-    assert_eq!(r.api.calls(), ["attach:Observer", "admit_layout:c1:s1", "attach:Interactive"]);
+    assert_eq!(
+        r.api.calls(),
+        [
+            "attach:Observer",
+            "admit_layout:c1:s1",
+            "attach:Interactive"
+        ]
+    );
 }
 
 // ── lane C: revocation, principals, caps, origin/host, paste ────────────────
@@ -12379,10 +12381,9 @@ async fn a_dropped_grpc_attach_detaches_its_subscription() {
     // principal: a client id is the client's choice, never a capability.
     let principals = r.api.principals.lock().unwrap().clone();
     assert!(
-        principals.iter().any(|p| p.starts_with(&format!(
-            "detach_attachment:t:{}:",
-            pairing_id_of(&read)
-        ))),
+        principals
+            .iter()
+            .any(|p| p.starts_with(&format!("detach_attachment:t:{}:", pairing_id_of(&read)))),
         "{principals:?}"
     );
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -13128,7 +13129,10 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
     }
 
     let principals = r.api.principals.lock().unwrap().clone();
-    assert!(principals.contains(&format!("detach:t:{ib}")), "{principals:?}");
+    assert!(
+        principals.contains(&format!("detach:t:{ib}")),
+        "{principals:?}"
+    );
     assert!(
         principals.contains(&format!("detach_attachment:t:{ib}:shared")),
         "{principals:?}"
@@ -13140,7 +13144,10 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
         "nothing B did detached as A or as the local principal: {principals:?}"
     );
     assert!(
-        !r.api.calls().iter().any(|c| c == "send_input" || c == "resize"),
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c == "send_input" || c == "resize"),
         "the refused input and resize never reached the session: {:?}",
         r.api.calls()
     );
@@ -13230,7 +13237,10 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
     assert_eq!(resize.code(), tonic::Code::PermissionDenied);
 
     let principals = r.api.principals.lock().unwrap().clone();
-    assert!(principals.contains(&format!("detach:t:{ib}")), "{principals:?}");
+    assert!(
+        principals.contains(&format!("detach:t:{ib}")),
+        "{principals:?}"
+    );
     assert!(
         !principals
             .iter()
@@ -13238,7 +13248,10 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
         "nothing B did detached as A or as the local principal: {principals:?}"
     );
     assert!(
-        !r.api.calls().iter().any(|c| c == "send_input" || c == "resize"),
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c == "send_input" || c == "resize"),
         "{:?}",
         r.api.calls()
     );
@@ -13247,5 +13260,8 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
     let frame = tokio::time::timeout(std::time::Duration::from_secs(2), sa.next())
         .await
         .expect("A's stream still delivers");
-    assert!(matches!(frame, Some(Ok(_))), "A's stream still open: {frame:?}");
+    assert!(
+        matches!(frame, Some(Ok(_))),
+        "A's stream still open: {frame:?}"
+    );
 }
