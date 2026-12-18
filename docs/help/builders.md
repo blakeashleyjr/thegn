@@ -13,9 +13,11 @@ to it. A host needs SSH access and a container runtime such as Podman or Docker
 for sandboxed work. You can install and configure the runtime yourself, or
 allow thegn to install one with `install_runtime = "auto"`.
 
-The SSH builder policy values shown below are configuration groundwork. They
-do not enable SSH job execution or job admission today. The `[jobs].runner`
-setting currently accepts Sprites and Vercel environments.
+An SSH environment can also run pinned build and test jobs. Select it with
+`[jobs].runner` or `thegn job run --runner <env>`. Thegn stages the pinned
+commit on the builder, queues heavy jobs on the builder one at a time by
+default, and runs the recipe without exposing the SSH key to a sandboxed agent.
+SSH configuration including jump hosts stays on the host running thegn.
 
 ## macOS host
 
@@ -40,8 +42,11 @@ max_load = 8.0
 ```
 
 `install_runtime = "never"` leaves runtime installation to you. Set it to
-`"auto"` to let thegn install a runtime when none is found. The builder limits
-are optional policy values; they do not currently gate job admission.
+`"auto"` to let thegn install a runtime when none is found. Builder limits are
+optional admission floors for SSH jobs. The runner checks enabled RAM, disk
+and load limits after queue admission and refuses to start when a measurement
+is unavailable, free RAM or disk is below its floor, or load reaches its
+ceiling.
 
 ## Linux box
 

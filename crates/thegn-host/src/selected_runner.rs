@@ -7,7 +7,7 @@
 //! uses (`provider_factory`): the token is resolved here through the one audited
 //! secret chokepoint and moves straight into the provider's client, so it never
 //! reaches the recipe's environment. Every missing piece is a typed
-//! [`RunnerError`] naming what to configure. SSH placements use a host-side
+//! `RunnerError` naming what to configure. SSH placements use a host-side
 //! runner directly.
 //!
 //! It also owns the daemon's startup reconcile of attempts a crash left behind.
@@ -383,7 +383,7 @@ pub(crate) fn effective_ssh_target(
     Ok(target)
 }
 
-/// [`build`] from the env's provider table.
+/// `build` from the env's provider table.
 pub(crate) fn build_from(
     env_name: &str,
     pc: &EnvProviderConfig,
