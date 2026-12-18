@@ -408,6 +408,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
             let endpoint = iroh::EndpointAddr::from_parts(id, addrs);
             let client = ControlClient::new(ControlAddr::Iroh {
                 endpoint: endpoint.clone(),
+                relay: thegn_svc::control::iroh::RelayPolicy::Disabled,
                 token: String::new(),
             });
             let result = tokio::runtime::Builder::new_current_thread()
@@ -459,6 +460,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 crate::secret::resolve(&profile.token_ref).context("resolve direct peer token")?;
             let client = ControlClient::new(ControlAddr::Iroh {
                 endpoint: profile.endpoint.clone(),
+                relay: thegn_svc::control::iroh::RelayPolicy::Disabled,
                 token,
             });
             let me = tokio::runtime::Builder::new_current_thread()

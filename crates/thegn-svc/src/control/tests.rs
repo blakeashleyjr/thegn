@@ -4116,6 +4116,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     let impostor = super::iroh::bind_direct([8; 32]).await.unwrap();
     let wrong_peer = ControlClient::new(ControlAddr::Iroh {
         endpoint: iroh::EndpointAddr::from_parts(impostor.id(), address.addrs.clone()),
+        relay: super::iroh::RelayPolicy::Disabled,
         token: String::new(),
     });
     assert!(
@@ -4126,6 +4127,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
 
     let anonymous = ControlClient::new(ControlAddr::Iroh {
         endpoint: address.clone(),
+        relay: super::iroh::RelayPolicy::Disabled,
         token: String::new(),
     });
     assert!(
@@ -4146,6 +4148,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     // minted bearer can reconnect through the existing scoped API.
     let reconnect = ControlClient::new(ControlAddr::Iroh {
         endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
         token,
     });
     assert_eq!(
@@ -4166,6 +4169,202 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         "revoked token must fail on a new connection"
     );
     server.abort();
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_default_still_refuses_relay_addresses() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let relay: iroh::RelayUrl = "https://relay.example.test".parse().unwrap();
+    for addrs in [
+        vec![
+            TransportAddr::Ip("127.0.0.1:4433".parse().unwrap()),
+            TransportAddr::Relay(relay.clone()),
+        ],
+        vec![TransportAddr::Relay(relay.clone())],
+    ] {
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: iroh::EndpointAddr::from_parts(id, addrs),
+            relay: RelayPolicy::Disabled,
+            token: String::new(),
+        });
+        let err = client.me().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Iroh direct control refuses relay addresses"),
+            "{err:#}"
+        );
+    }
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_custom_relay_refuses_unlisted_relay_url() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let policy = RelayPolicy::Custom(vec!["https://allowed.example.test".parse().unwrap()]);
+    let address = iroh::EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip("127.0.0.1:4433".parse().unwrap()),
+            TransportAddr::Relay(
+                "https://user:pw@other.example.test/?token=secret"
+                    .parse()
+                    .unwrap(),
+            ),
+        ],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy.clone(),
+        token: String::new(),
+    });
+    let err = client.me().await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("not in the custom relay policy"),
+        "{message}"
+    );
+    assert!(!message.contains("pw"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+
+    let listed: iroh::RelayUrl = "https://allowed.example.test".parse().unwrap();
+    let invalid_ip = iroh::EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip("0.0.0.0:0".parse().unwrap()),
+            TransportAddr::Relay(listed),
+        ],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: invalid_ip,
+        relay: policy,
+        token: String::new(),
+    });
+    let err = client.me().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("must have a concrete IP and port"),
+        "{err:#}"
+    );
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_does_not_probe_allowed_relay_omitted_from_address() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let (_map, relay_url, relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url]);
+    let address = iroh::EndpointAddr::from_parts(
+        iroh::SecretKey::from_bytes(&[7; 32]).public(),
+        [TransportAddr::Ip("127.0.0.1:9".parse().unwrap())],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy,
+        token: String::new(),
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), client.me()).await;
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        relay.metrics().accepts.get(),
+        0,
+        "a configured relay omitted from the peer address must receive no client traffic"
+    );
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_rejects_credentials_on_a_listed_relay_url() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    let relay: iroh::RelayUrl = "https://user:password@relay.example.test/?token=secret"
+        .parse()
+        .unwrap();
+    let policy = RelayPolicy::Custom(vec![relay.clone()]);
+    let address = iroh::EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]);
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy,
+        token: String::new(),
+    });
+
+    let err = client.me().await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("must not contain credentials"),
+        "{message}"
+    );
+    assert!(!message.contains("password"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_relay_only_pairing_round_trip() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient};
+        use super::iroh::{RelayPolicy, bind_control, control_address, serve};
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = bind_control([5; 32], &policy).await.unwrap();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        assert!(address.relay_urls().any(|url| url == &relay_url));
+        let relay_only = iroh::EndpointAddr::from_parts(
+            address.id,
+            address
+                .relay_urls()
+                .cloned()
+                .map(iroh::TransportAddr::Relay),
+        );
+        assert_eq!(relay_only.ip_addrs().count(), 0);
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only.clone(),
+            relay: policy.clone(),
+            token: String::new(),
+        });
+        let pairing = client.pair(&code.token, "relay peer").await.unwrap();
+        assert_eq!(pairing["approved"], true);
+        assert_eq!(pairing["scopes"].as_str(), Some("read"));
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only,
+            relay: policy,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        assert_eq!(
+            reconnect.me().await.unwrap()["scopes"].as_str(),
+            Some("read")
+        );
+        server.abort();
+    })
+    .await
+    .expect("relay-only pairing should complete within 30 seconds");
 }
 
 #[cfg(feature = "iroh")]
@@ -4432,6 +4631,7 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
     let client = ControlClient::new(ControlAddr::Iroh {
         endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
         token: String::new(),
     });
     let reply = client.pair(&code.token, "phone").await.unwrap();

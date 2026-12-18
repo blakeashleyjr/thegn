@@ -1,6 +1,7 @@
 //! Iroh transport for the existing scoped control HTTP API.
 //!
-//! Direct-only by default; an opt-in [`RelayPolicy`] may add a home relay.
+//! Direct-only by default; the control client dials relays only under an
+//! explicit non-`Disabled` policy.
 //! Address lookup (DNS / pkarr publishing) is never enabled: clients learn the
 //! relay URL from the invitation only.
 //!
@@ -45,7 +46,7 @@ pub enum RelayPolicy {
 }
 
 impl RelayPolicy {
-    fn describe_relays(&self) -> String {
+    pub(crate) fn describe_relays(&self) -> String {
         match self {
             RelayPolicy::Disabled => "relays disabled".into(),
             RelayPolicy::Custom(urls) => describe_relay_urls(urls.iter()),
@@ -58,7 +59,9 @@ impl RelayPolicy {
     }
 }
 
-fn describe_relay_urls<'a>(urls: impl IntoIterator<Item = &'a iroh::RelayUrl>) -> String {
+pub(crate) fn describe_relay_urls<'a>(
+    urls: impl IntoIterator<Item = &'a iroh::RelayUrl>,
+) -> String {
     urls.into_iter()
         .map(|relay| {
             let port = relay
@@ -85,12 +88,28 @@ pub async fn bind_direct(secret: [u8; 32]) -> Result<iroh::Endpoint> {
 
 /// Build the control endpoint under `policy`. Address lookup is always cleared.
 pub async fn bind_control(secret: [u8; 32], policy: &RelayPolicy) -> Result<iroh::Endpoint> {
-    use iroh::endpoint::RelayMode;
     use iroh::endpoint::presets::Minimal;
 
     // Keep the `Minimal` preset: the n0 preset would also turn on n0 DNS
     // address lookup, which the control listener must never publish to.
-    let mode = match policy {
+    let mode = relay_mode(policy)?;
+    relay_tls(
+        iroh::Endpoint::builder(Minimal)
+            .alpns(vec![CONTROL_ALPN.to_vec()])
+            .secret_key(iroh::SecretKey::from_bytes(&secret))
+            .relay_mode(mode),
+        policy,
+    )
+    .clear_address_lookup()
+    .bind()
+    .await
+    .context("bind Iroh control endpoint")
+}
+
+pub(crate) fn relay_mode(policy: &RelayPolicy) -> Result<iroh::endpoint::RelayMode> {
+    use iroh::endpoint::RelayMode;
+
+    Ok(match policy {
         RelayPolicy::Disabled => RelayMode::Disabled,
         RelayPolicy::Custom(urls) => {
             anyhow::ensure!(
@@ -100,15 +119,20 @@ pub async fn bind_control(secret: [u8; 32], policy: &RelayPolicy) -> Result<iroh
             RelayMode::Custom(urls.iter().cloned().collect::<iroh::RelayMap>())
         }
         RelayPolicy::N0 => RelayMode::Default,
-    };
-    iroh::Endpoint::builder(Minimal)
-        .alpns(vec![CONTROL_ALPN.to_vec()])
-        .secret_key(iroh::SecretKey::from_bytes(&secret))
-        .relay_mode(mode)
-        .clear_address_lookup()
-        .bind()
-        .await
-        .context("bind Iroh control endpoint")
+    })
+}
+
+/// Allow the self-signed in-process relay certificate in relay connectivity
+/// tests. The insecure verifier exists only when iroh's `test-utils` feature is enabled.
+pub(crate) fn relay_tls(
+    builder: iroh::endpoint::Builder,
+    _policy: &RelayPolicy,
+) -> iroh::endpoint::Builder {
+    #[cfg(test)]
+    if *_policy != RelayPolicy::Disabled {
+        return builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
+    }
+    builder
 }
 
 /// Return only concrete IP socket addresses, with no relay or lookup path.

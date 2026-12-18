@@ -880,9 +880,13 @@
         {
           "issue": "THE-3131",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3133",
+          "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Relay-capable Iroh control listener API with direct mode preserved and address lookup cleared; client dialing and daemon invitation wiring remain follow-up work."
+      "summary": "Relay-capable Iroh control listener and opt-in client dialing with direct mode preserved and address lookup cleared; daemon invitation wiring remains follow-up work."
     },
     {
       "change": "add-remote-provision-hooks",
