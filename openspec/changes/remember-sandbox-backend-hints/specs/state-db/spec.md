@@ -12,7 +12,13 @@ and expired rows as cache misses. Cache misses remain refreshable through an
 atomic compare-and-update that rejects a concurrent valid replacement. Writes
 reject proof timestamps that are future-dated or expired at the supplied
 current time. Generations remain unique across eviction and reinsertion within
-the database. Database I/O for these records runs off the host event loop.
+the database. Database I/O for these records runs off the host event loop. A
+separate durable recheck epoch is shared by all processes. An explicit sandbox
+availability recheck atomically deletes all durable hints, advances the epoch,
+and advances the hint generation fence so writes begun before the recheck fail.
+Each live process observes the epoch before its next backend use and clears its
+process-local availability, probe-pass, user namespace, and sandbox-failure
+memos before continuing.
 
 #### Scenario: A valid hint survives a restart
 
@@ -38,3 +44,21 @@ the database. Database I/O for these records runs off the host event loop.
 - **WHEN** a key is evicted and later reinserted
 - **THEN** its generation exceeds the durable fence, so an earlier writer
   cannot replace the reinsertion
+
+#### Scenario: A recheck invalidates hints across database clients
+
+- **WHEN** one client requests a sandbox availability recheck
+- **THEN** all durable hints are deleted and another client observes the
+  advanced shared epoch
+
+#### Scenario: A pre-recheck writer cannot publish a hint
+
+- **WHEN** a writer obtains a generation before another client advances the
+  recheck epoch
+- **THEN** its hint write is rejected after the recheck commits
+
+#### Scenario: Ordinary hint use leaves the recheck epoch unchanged
+
+- **WHEN** a backend hint is read or a new successful proof is stored without
+  an explicit recheck
+- **THEN** the shared recheck epoch does not advance as a side effect
