@@ -30,10 +30,17 @@ undocumented legacy endpoint after the user explicitly accepts the overlay
 warning and enables `[usage] allow_network`. The warning SHALL identify the
 destination, polling cadence, and Anthropic's native-app restriction.
 
-Codex quota SHALL come from the documented `account/rateLimits/read` RPC of the
-user's local `codex app-server`, selected through that account's `CODEX_HOME`,
-and SHALL require `[usage] allow_network = true`. Gathering SHALL NOT read Codex
-credential files or contact OpenAI directly.
+Codex quota MAY come from the latest local `token_count` event in an admitted
+Codex home's `sessions/rollout-*.jsonl` file. The parser SHALL accept only
+windows with an explicit `used_percent`; absent or partial percentages SHALL
+remain unknown, never zero. Local rollout parsing SHALL work with
+`[usage] allow_network = false`, SHALL expose only quota windows and cumulative
+token counters, and SHALL NOT expose session prompts, responses, or other
+rollout contents. When local rollout data has no usable window, the documented
+`account/rateLimits/read` RPC of the user's local `codex app-server` MAY be used
+only when `[usage] allow_network = true`, selected through that account's
+`CODEX_HOME`. Gathering SHALL NOT read Codex credential files or contact
+OpenAI directly.
 The app-server authentication path SHALL be limited to local use and SHALL NOT
 be used for commercial or hosted services. Missing, signed-out, unsupported, or
 unavailable sources SHALL report unknown headroom.
@@ -108,6 +115,17 @@ incomplete so displayed totals are identified as a floor.
 - **WHEN** the Codex app-server cannot return a usable rate-limit snapshot
 - **THEN** Codex reports unknown without reading credentials or contacting
   OpenAI directly
+
+#### Scenario: Codex rollout has partial rate-limit data
+
+- **WHEN** a local rollout window omits `used_percent`
+- **THEN** that window is unknown and is not shown as zero usage
+
+#### Scenario: Codex rollout contains session content
+
+- **WHEN** local quota data is gathered from a rollout
+- **THEN** only quota windows and cumulative token counters enter the usage
+  model; prompts and responses are excluded
 
 #### Scenario: A debug bundle is created
 
