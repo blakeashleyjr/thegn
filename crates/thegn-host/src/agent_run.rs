@@ -2878,9 +2878,13 @@ mod tests {
             ),
             AgentGate::InfraHold(_)
         ));
+        // The default [sandbox] floor is inherited and would still hold, so
+        // the degrade case opts the sandbox floor out explicitly.
+        let mut degrade = thegn_core::config::SandboxConfig::default();
+        degrade.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
         assert!(matches!(
             queue_agent_gate(
-                &fail,
+                &degrade,
                 thegn_core::config::IsolationFloor::SharedKernel,
                 thegn_core::config::OnFloorMiss::Degrade,
                 Some(effective),

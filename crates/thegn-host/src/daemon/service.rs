@@ -15347,7 +15347,7 @@ esac
                 body: String::new(),
                 urgency: None,
                 source: Some("pipeline:THE-1".into()),
-                kind: Some("pipeline_custom".into()),
+                kind: Some("queue_landed".into()),
                 worktree: Some("/worktrees/issue-1".into()),
                 automation_origin: None,
             })
@@ -15368,7 +15368,7 @@ esac
         assert_eq!(alert.source_ref, "ci");
         assert_eq!(alert.message, "build broke", "empty body ⇒ title only");
         let custom = all.iter().find(|n| n.id == id3).unwrap();
-        assert_eq!(custom.kind.as_str(), "pipeline_custom");
+        assert_eq!(custom.kind.as_str(), "queue_landed");
         assert_eq!(custom.source_ref, "pipeline:THE-1");
         assert_eq!(custom.message, "pipeline finished");
         assert_eq!(custom.worktree_path, "/worktrees/issue-1");

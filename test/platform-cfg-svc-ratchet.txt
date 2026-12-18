@@ -114,3 +114,9 @@ host/deliver.rs
 ssh_job/exec.rs
 ssh_job/stage.rs
 ssh_job/tests.rs
+# TEST-ONLY cfg (THE-375, fint-12): proving a dangling .gitmodules symlink is
+# an error needs std::os::unix::fs::symlink; production code is platform-free.
+git/submodule.rs
+# TEST-ONLY cfg (fint-12 lane merge): the wedged-master hygiene regression
+# fakes ssh with an executable /bin/sh script; production code is platform-free.
+host/retry.rs

@@ -1547,7 +1547,15 @@ pub fn launch_env_checked(
     let Some(name) = active_name_checked(cfg, db, worktree, slug, p.id)? else {
         return Ok(None);
     };
-    let Some(dir) = account_dir_checked(cfg, db, p.id, &name)? else {
+    // A refused or unreadable registry keeps the launch refusal's message on
+    // top and the underlying cause in the error chain.
+    let checked = anyhow::Context::with_context(account_dir_checked(cfg, db, p.id, &name), || {
+        format!(
+            "selected {} account {name:?} has no safe, uniquely owned credential home",
+            p.id
+        )
+    })?;
+    let Some(dir) = checked else {
         anyhow::bail!(
             "selected {} account {name:?} has no safe, uniquely owned credential home",
             p.id

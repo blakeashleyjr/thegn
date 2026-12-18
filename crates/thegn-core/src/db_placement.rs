@@ -89,12 +89,6 @@ fn sql_u64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
-/// An exact SQLite integer for an optional request ceiling; an
-/// unrepresentable value is refused rather than silently changed.
-fn checked_sql_amount(v: u64) -> Result<i64> {
-    Ok(i64::try_from(v)?)
-}
-
 fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacityRow)> {
     let id_raw: String = r.get(0)?;
     let ownership: String = r.get(1)?;
@@ -261,7 +255,7 @@ impl PlacementStore for Db {
         if i64::try_from(t.req.mem_floor_mb).is_err() {
             return Ok(ReserveOutcome::NoCapacity);
         }
-        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(checked_sql_amount).transpose()?;
+        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(|v| v as i64);
         let unbounded_mem_ceiling = ceilings.1 == u64::MAX;
         // A released husk under the same sandbox name never blocks a re-reserve.
         self.conn().execute(
@@ -333,7 +327,7 @@ impl PlacementStore for Db {
                 "memory floor exceeds SQLite's signed INTEGER range"
             ));
         }
-        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(checked_sql_amount).transpose()?;
+        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(|v| v as i64);
         self.conn().execute(
             "INSERT OR REPLACE INTO host_tenancy
                (sandbox, host_id, worktree, zone, mode, cpu_floor_milli, mem_floor_mb,

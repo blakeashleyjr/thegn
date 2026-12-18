@@ -293,3 +293,9 @@ pane.rs
 # secret.rs (HUNT-host-171): TEST-ONLY `#[cfg(unix)]` test building a
 # non-UTF-8 directory name with OsStrExt; production is platform-free.
 secret.rs
+# TEST-ONLY cfg (fint-12 lane merge): the active-dispatch refusal test serves a
+# fake daemon on a Unix socket; production code is platform-free.
+cmd/agent_spawn.rs
+# TEST-ONLY cfg (THE-3095, fint-12): the per-attempt CI log cache test fakes
+# `gh` with a /bin/sh script; production code is platform-free.
+cmd/ci.rs

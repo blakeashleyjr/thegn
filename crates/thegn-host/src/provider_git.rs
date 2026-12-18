@@ -4118,7 +4118,9 @@ mod tests {
         );
         assert_eq!(absent_headless.pulls.get(), 0);
 
-        let fake = FakePreLand::new(true, Ok(None), None);
+        // THE-3077: a skipped pull only counts as pulled when the sandbox is
+        // listed; an unknown listing is uncertain, not a clean pull.
+        let fake = FakePreLand::new(true, Ok(None), Some(true));
         assert_eq!(
             pull_before_destroy_with(&fake, wt).unwrap(),
             BeforeDestroy::Pulled {
@@ -4126,6 +4128,11 @@ mod tests {
                 sandbox_dirty: None,
             }
         );
+        let unlisted = FakePreLand::new(true, Ok(None), None);
+        assert!(matches!(
+            pull_before_destroy_with(&unlisted, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("read-only git policy")
+        ));
 
         let mut fake = FakePreLand::new(true, Ok(Some(report(PullOutcome::UpToDate))), None);
         fake.dirty = Some(2);

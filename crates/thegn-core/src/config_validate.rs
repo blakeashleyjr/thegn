@@ -2043,8 +2043,15 @@ fn walk_object(
     // the enum's canonical string shape. Preserve that compatibility while
     // still type-checking every other schema node.
     let legacy_failover_bool = value.is_boolean() && path.rsplit('.').next() == Some("failover");
+    // TOML has no null: serde_json renders a parsed `nan` / `inf` float as
+    // null. Let it reach the duration check (durations refuse non-finite
+    // values) and the typed range warnings instead of misreporting a type error.
+    let non_finite_float = value.is_null()
+        && expected_type(obj, value)
+            .is_some_and(|expected| expected.split(" or ").any(|kind| kind == "number"));
     if check_types
         && !legacy_failover_bool
+        && !non_finite_float
         && let Some(expected) = expected_type(obj, value)
         && !value_matches_type(value, &expected)
     {
@@ -3667,7 +3674,7 @@ template = "image:registry.example/dev:1"
             diagnostics
                 .iter()
                 .any(|d| d.severity == ValidationSeverity::Warning
-                    && d.message.contains("future: unknown key: unknown key")),
+                    && d.message.contains("\"future: unknown key\": unknown key")),
             "{diagnostics:?}"
         );
         assert!(

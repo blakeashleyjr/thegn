@@ -143,7 +143,8 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
+               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())

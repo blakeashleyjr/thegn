@@ -2202,7 +2202,7 @@ mod tests {
             "status planning invoked a configured clean filter"
         );
         assert!(wt_prune::status_is_well_formed(&status));
-        assert!(status.contains("D  before.txt\0"));
+        assert!(status.contains(" D before.txt\0"));
         assert!(status.contains("?? after.txt\0"));
     }
 

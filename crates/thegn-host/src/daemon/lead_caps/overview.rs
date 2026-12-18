@@ -350,6 +350,9 @@ mod tests {
         )
         .expect("PR row");
         let key = db.list_pr_queue().unwrap().remove(0).key;
+        // Only a blocked row projects a typed headless hold code.
+        db.update_pr_status(&key, "blocked_ci", Some("ci"), None, Some("head-7"))
+            .expect("blocked PR row");
         db.record_pr_agent_refusal(
             &key,
             None,

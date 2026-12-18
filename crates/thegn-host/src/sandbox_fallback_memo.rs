@@ -167,6 +167,8 @@ pub(crate) fn remember_failure_fenced(
     backend: &str,
     warning: &str,
 ) {
+    #[cfg(test)]
+    ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut memo = memo()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

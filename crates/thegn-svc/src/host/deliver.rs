@@ -469,6 +469,8 @@ where
         + 'static,
     H: FnMut(),
 {
+    // The transfer worker writes the payload, so stdin must always be a pipe.
+    command.stdin(std::process::Stdio::piped());
     supervise_child_process_with_deadline_hook(
         command,
         stall_limit,

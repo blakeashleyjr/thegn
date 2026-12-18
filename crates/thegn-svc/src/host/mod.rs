@@ -3022,7 +3022,8 @@ exit 9
         );
         assert_eq!(
             docker.exists_test("image", "img").unwrap(),
-            "docker image inspect img >/dev/null 2>&1"
+            "images=$(docker image ls --quiet --filter reference=img); status=$?; \
+             [ $status -eq 0 ] || exit $status; [ -n \"$images\" ]"
         );
         assert_eq!(
             docker.exists_test("volume", "vol").unwrap(),

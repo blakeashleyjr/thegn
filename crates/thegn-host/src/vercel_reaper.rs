@@ -770,11 +770,10 @@ mod tests {
     }
 
     #[test]
-    fn account_gate_lets_legacy_and_same_account_records_proceed() {
-        assert_eq!(
-            account_quarantine(&record("ready", ""), &Ok("acct1-a".into())),
-            None
-        );
+    fn account_gate_quarantines_legacy_and_accepts_same_account_records() {
+        // THE-524: a legacy record without an account fingerprint no longer
+        // proves ownership, so it is kept out of account-scoped cleanup.
+        assert!(account_quarantine(&record("ready", ""), &Ok("acct1-a".into())).is_some());
         assert_eq!(
             account_quarantine(&record("ready", "acct1-a"), &Ok("acct1-a".into())),
             None

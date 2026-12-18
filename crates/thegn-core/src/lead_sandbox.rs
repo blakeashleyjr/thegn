@@ -259,8 +259,10 @@ pub fn seatbelt_profile(
         .filter(|path| !path.is_dir())
         .cloned()
         .collect::<Vec<_>>();
-    let mut readable_filters = literals(&readable_files)?;
-    readable_filters.extend(subpaths(&readable_dirs)?);
+    // Directory grants first, then file literals: one rule either way, but a
+    // stable order keeps the rendered profile reviewable.
+    let mut readable_filters = subpaths(&readable_dirs)?;
+    readable_filters.extend(literals(&readable_files)?);
     if !readable_filters.is_empty() {
         push(Action::Allow, vec![Op::FileReadAll], readable_filters);
     }

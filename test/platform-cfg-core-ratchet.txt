@@ -105,3 +105,7 @@ git_run.rs
 # log_trace.rs (fint-7, THE-3666): TEST-ONLY `#[cfg(unix)]` FIFO/symlink sink
 # refusal tests use nix mkfifo and unix symlinks. No production cfg.
 log_trace.rs
+# TEST-ONLY cfg (HUNT-core-12, fint-12): the drive-relative `./C:artifact` output
+# key regression only means anything on Windows path semantics; production
+# normalization is platform-free.
+command_authority.rs

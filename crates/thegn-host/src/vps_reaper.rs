@@ -868,7 +868,8 @@ mod tests {
                 .iter()
                 .map(|record| record.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["legacy", "same"]
+            // THE-524: legacy records without an account stay out of cleanup.
+            vec!["same"]
         );
     }
 

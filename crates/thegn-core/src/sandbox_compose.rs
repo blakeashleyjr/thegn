@@ -3133,6 +3133,9 @@ mod tests {
         );
 
         spec.read_only_root = true;
+        // THE-250-S3: hardening is only required for a spec that carries a
+        // Compose config.
+        spec.compose = Some("compose.yml".into());
         let mut remote_target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,

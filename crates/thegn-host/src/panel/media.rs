@@ -146,7 +146,12 @@ impl MediaPanelState {
     pub(crate) fn begin_request(&mut self, state: Option<&MediaState>) {
         self.generation = self.generation.wrapping_add(1);
         self.snapshot_identity = state.map(Self::identity);
-        self.clear_queue();
+        // A refresh of the same player/track keeps the last good rows visible
+        // (THE-497); clearing `queue_identity` keeps them non-dispatchable until
+        // a fresh page or a failed read re-binds them.
+        if self.queue_identity.is_none() || self.queue_identity != state.map(Self::identity) {
+            self.clear_queue();
+        }
         self.queue_identity = None;
         self.queue_request = state
             .map(Self::identity)
