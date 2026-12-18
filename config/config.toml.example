@@ -282,6 +282,9 @@ harness_worktrees = "group"
 # requests; "attention" includes blocked and failed work; "activity" marks
 # unread activity; "off" disables emphasis. Default: ready.
 emphasize = "ready"
+# Inactive workspaces: "all" shows every worktree; "main" shows only the
+# repo's home worktree until you open that workspace. Default: all.
+inactive_workspaces = "all"
 
 # Visual tuning. The focus accent recolors every thegn surface (plugins,
 # pickers, dashboard). `focus_border` frames whatever owns focus — the focused

@@ -1433,6 +1433,7 @@ fn env_overlay_bad_enum_values_yield_none() {
         ("THEGN_SANDBOX_BACKEND", "bogus"),
         ("THEGN_SANDBOX_NETWORK", "bogus"),
         ("THEGN_SANDBOX_ON_MISSING", "bogus"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "bogus"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.editor_provider, None);
@@ -1443,6 +1444,7 @@ fn env_overlay_bad_enum_values_yield_none() {
     assert_eq!(o.sandbox.backend, None);
     assert_eq!(o.sandbox.network, None);
     assert_eq!(o.sandbox.on_missing, None);
+    assert_eq!(o.sidebar_inactive_workspaces, None);
 }
 
 #[test]

@@ -591,6 +591,7 @@ ui.sidebar_detail_pr
 ui.sidebar_detail_when
 ui.sidebar_dividers
 sidebar.emphasize
+sidebar.inactive_workspaces
 ui.sidebar_external_worktrees
 # Structured pattern list is config-only; no scalar env overlay.
 sidebar.harness_worktrees

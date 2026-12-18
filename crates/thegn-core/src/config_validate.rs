@@ -2999,9 +2999,11 @@ mod tests {
         // 128-enum base.
         // 129 -> 130 (THE-2887): `[env.<name>.provider] network` (OpenAiNetwork)
         // - OpenAI Agents worker network mode.
+        // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
+        // inactive workspace rows to the main worktree.
         assert_eq!(
             defs.len(),
-            130,
+            131,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3044,6 +3046,7 @@ mod tests {
         has("ui.sidebar_focus_detail", "FocusDetail");
         has("ui.sidebar_detail_when", "DetailWhen");
         has("sidebar.emphasize", "SidebarEmphasis");
+        has("sidebar.inactive_workspaces", "InactiveWorkspaces");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
         has("sandbox.git.credential", "GitCredential");

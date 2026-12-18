@@ -1305,6 +1305,28 @@ impl SidebarState {
         session: &crate::session::Session,
     ) -> SidebarOutcome {
         if let Some(row) = self.selected_row(model) {
+            if row.kind == crate::sidebar::RowKind::Workspace
+                && row.child_count > 0
+                && self.view.display.inactive_workspaces
+                    == thegn_core::config::InactiveWorkspaces::Main
+            {
+                let slug = row.workspace_slug.clone();
+                let active = model
+                    .sidebar_rows
+                    .iter()
+                    .find(|candidate| candidate.kind.is_worktree() && candidate.active)
+                    .map(|candidate| candidate.workspace_slug.clone())
+                    .unwrap_or_default();
+                self.view.inactive_workspace_open = if row.collapsed {
+                    self.view.collapsed.remove(&slug);
+                    self.unpersist(&format!("collapse:{slug}"));
+                    Some((active, slug))
+                } else {
+                    None
+                };
+                self.rebuild(model, session);
+                return SidebarOutcome::Redraw;
+            }
             // The derived "Other" group's open state is a per-project
             // override of a config default, not a collapse key.
             if row.kind == crate::sidebar::RowKind::OtherGroup {

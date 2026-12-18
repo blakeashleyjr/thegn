@@ -184,6 +184,63 @@ fn marker_rank(r: &SidebarRow) -> (u8, bool) {
     }
 }
 
+/// Collapse every inactive workspace to its `home` worktree row. This pass
+/// runs after grouping, limits and filtering so those structures cannot expose
+/// a hidden worktree as a navigation or drag target.
+pub(crate) fn apply_inactive_workspaces(rows: &mut [SidebarRow], view: &ViewState) {
+    if view.display.inactive_workspaces != thegn_core::config::InactiveWorkspaces::Main {
+        return;
+    }
+    let active_slug = rows
+        .iter()
+        .find(|row| row.kind.is_worktree() && row.active)
+        .map(|row| row.workspace_slug.clone());
+    let active_key = active_slug.as_deref().unwrap_or_default();
+    let mut workspace = 0;
+    while workspace < rows.len() {
+        if rows[workspace].kind != RowKind::Workspace {
+            workspace += 1;
+            continue;
+        }
+        let end = (workspace + 1..rows.len())
+            .find(|&i| rows[i].depth == 0)
+            .unwrap_or(rows.len());
+        let slug = rows[workspace].workspace_slug.clone();
+        let is_active = active_slug.as_deref() == Some(slug.as_str());
+        let is_open = view
+            .inactive_workspace_open
+            .as_ref()
+            .is_some_and(|(active, opened)| active == active_key && opened == &slug);
+        if !is_active && !is_open {
+            let main = (workspace + 1..end)
+                .find(|&i| rows[i].kind.is_worktree() && rows[i].label == "home");
+            let mut stats = GroupStats::default();
+            let mut best = None;
+            for i in workspace + 1..end {
+                if main == Some(i) {
+                    continue;
+                }
+                if rows[i].kind.is_worktree() {
+                    stats.lanes += 1;
+                    let (rank, blocked) = marker_rank(&rows[i]);
+                    if best.is_none_or(|old| rank > old) {
+                        best = Some(rank);
+                        stats.marker = rows[i].activity;
+                        stats.marker_blocked = blocked;
+                    }
+                }
+                rows[i].visible = false;
+            }
+            if stats.lanes > 0 {
+                rows[workspace].child_count = stats.lanes;
+                rows[workspace].group_stats = Some(stats);
+                rows[workspace].collapsed = true;
+            }
+        }
+        workspace = end;
+    }
+}
+
 /// Fill every batch row's [`SidebarRow::group_stats`] from its members (the
 /// following rows deeper than it).
 pub(crate) fn rollup_batch_stats(rows: &mut [SidebarRow]) {
@@ -409,6 +466,112 @@ mod tests {
     fn with(mut r: SidebarRow, a: ActivityState) -> SidebarRow {
         r.activity = a;
         r
+    }
+
+    fn workspace(slug: &str) -> SidebarRow {
+        SidebarRow::base(RowKind::Workspace, 0, slug, slug)
+    }
+
+    fn home(slug: &str) -> SidebarRow {
+        let mut row = SidebarRow::base(RowKind::Worktree, 1, "home", slug);
+        row.pin_key = format!("{slug}/home");
+        row
+    }
+
+    fn main_only_view() -> ViewState {
+        let mut view = ViewState::default();
+        view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
+        view
+    }
+
+    fn apply_main(rows: &mut [SidebarRow], view: &ViewState) {
+        apply_inactive_workspaces(rows, view);
+    }
+
+    #[test]
+    fn inactive_workspaces_keep_home_and_active_workspace_rows() {
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        rows.extend([
+            workspace("inactive"),
+            home("inactive"),
+            with(wt("branch-a"), ActivityState::Waiting),
+            blocked(with(wt("branch-b"), ActivityState::Read)),
+            with(wt("branch-c"), ActivityState::Failed),
+        ]);
+        for row in &mut rows[4..] {
+            row.workspace_slug = "inactive".into();
+        }
+        let mut view = main_only_view();
+        apply_main(&mut rows, &view);
+        assert!(rows[0..2].iter().all(|row| row.visible));
+        assert!(rows[2].visible && rows[3].visible);
+        assert!(rows[4..].iter().all(|row| !row.visible));
+        assert_eq!(rows[2].child_count, 3);
+        assert_eq!(rows[2].group_stats.unwrap().marker, ActivityState::Failed);
+
+        view.inactive_workspace_open = Some(("active".into(), "inactive".into()));
+        for row in &mut rows {
+            row.visible = true;
+        }
+        apply_main(&mut rows, &view);
+        assert!(rows[2..].iter().all(|row| row.visible));
+
+        view.inactive_workspace_open = Some(("different-active".into(), "inactive".into()));
+        for row in &mut rows {
+            row.visible = true;
+        }
+        apply_main(&mut rows, &view);
+        assert!(!rows[4].visible, "opening is scoped to the active workspace");
+    }
+
+    #[test]
+    fn inactive_workspace_without_home_shows_only_header() {
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        rows.extend([workspace("inactive"), wt("branch-a"), wt("branch-b")]);
+        rows[3].workspace_slug = "inactive".into();
+        rows[4].workspace_slug = "inactive".into();
+        apply_main(&mut rows, &main_only_view());
+        assert!(rows[2].visible);
+        assert!(rows[3..].iter().all(|row| !row.visible));
+        assert_eq!(rows[2].child_count, 2);
+    }
+
+    #[test]
+    fn all_mode_leaves_workspace_rows_unchanged() {
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        rows.extend([workspace("inactive"), home("inactive"), wt("branch-a")]);
+        let before = rows.clone();
+        apply_inactive_workspaces(&mut rows, &ViewState::default());
+        assert_eq!(rows, before);
+    }
+
+    #[test]
+    fn inactive_fold_hides_batch_external_and_folder_subtrees() {
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        rows.extend([
+            workspace("inactive"),
+            home("inactive"),
+            SidebarRow::base(RowKind::BatchGroup, 1, "b1", "inactive"),
+            wt("batch-a"),
+            SidebarRow::base(RowKind::Folder, 1, "folder", "inactive"),
+            wt("filed"),
+            SidebarRow::base(RowKind::OtherGroup, 1, "Other", "inactive"),
+            wt("external"),
+        ]);
+        for row in &mut rows[4..] {
+            row.workspace_slug = "inactive".into();
+        }
+        rows[5].depth = 2;
+        rows[7].depth = 2;
+        rows[9].depth = 2;
+        apply_main(&mut rows, &main_only_view());
+        assert!(rows[2].visible && rows[3].visible);
+        assert!(rows[4..].iter().all(|row| !row.visible));
+        assert_eq!(rows[2].child_count, 3);
     }
 
     fn view7() -> ViewState {

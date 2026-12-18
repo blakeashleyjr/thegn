@@ -691,6 +691,9 @@ pub struct ViewState {
     pub freeze: Option<std::sync::Arc<crate::sidebar_freeze::SortFreeze>>,
     /// Batch groups the user opened (`batch_open:{key}` = "1"); absent = collapsed.
     pub batch_open: HashSet<String>,
+    /// A workspace opened from the inactive-workspace fold, scoped to the
+    /// workspace that was active when it was opened. It expires on a switch.
+    pub inactive_workspace_open: Option<(String, String)>,
     /// "Clear finished" cut-offs, keyed by workspace slug (epoch ms): a
     /// finished pipeline lane whose last activity is at or before the cut-off
     /// leaves that workspace's sidebar (its worktree is untouched). Persisted
@@ -1783,6 +1786,7 @@ pub fn build_rows(
     apply_pins(&mut rows, &view.pins, lead_len);
     apply_row_limits(&mut rows, view);
     apply_filter(&mut rows, &view.filter);
+    fold::apply_inactive_workspaces(&mut rows, view);
     rows
 }
 

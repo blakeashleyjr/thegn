@@ -344,6 +344,24 @@ pub(crate) fn on_left_press(
     // the same `tab_target` the primary row carries, which is the whole of what
     // a mirror may do (no pin, mark, rename, close or delete reaches it).
     if hit.kind.is_collapsible() {
+        if hit.kind == RowKind::Workspace
+            && model
+                .sidebar_rows
+                .iter()
+                .filter(|row| row.visible)
+                .nth(hit.visible_index)
+                .is_some_and(|row| {
+                    row.child_count > 0
+                        && row.collapsed
+                        && model.sidebar_display.inactive_workspaces
+                            == thegn_core::config::InactiveWorkspaces::Main
+                })
+        {
+            return match sb.toggle_collapse(model, session) {
+                SidebarOutcome::Redraw => PressOut::Consumed,
+                out => PressOut::Outcome(out),
+            };
+        }
         // The derived "Other" group has nothing to select FOR (no rename,
         // file, pin or drag), so a single click folds it.
         if double || hit.kind == RowKind::OtherGroup || hit.kind == RowKind::BatchGroup {

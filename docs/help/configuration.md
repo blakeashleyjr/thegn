@@ -130,6 +130,10 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
+- `[sidebar] inactive_workspaces = "main"` shows only each inactive
+  workspace's `home` row. The default, `"all"`, keeps the full tree visible.
+  `THEGN_SIDEBAR_INACTIVE_WORKSPACES` overrides the setting.
+
 Keyring operations have a bounded wait. If an operation times out after
 starting, the broker reports an unknown outcome; presence checks do not cache
 that result as absent. Mutations sharing one configured secrets directory are

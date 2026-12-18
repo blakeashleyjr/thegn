@@ -1040,6 +1040,21 @@ fn sandbox_profile_defaults_and_env_overlay() {
 }
 
 #[test]
+fn sidebar_inactive_workspaces_env_overlay_applies_to_config() {
+    let overlay = env_overlay(&map_env(&[("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main")]));
+    assert_eq!(
+        overlay.sidebar_inactive_workspaces,
+        Some(crate::config::InactiveWorkspaces::Main)
+    );
+    let mut config = Config::default();
+    overlay.apply(&mut config);
+    assert_eq!(
+        config.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
+}
+
+#[test]
 fn sandbox_profile_standard_is_canonical_and_old_names_alias() {
     assert_eq!(SandboxProfile::Hardened.as_str(), "standard");
     assert_eq!(SandboxProfile::default().to_string(), "standard");
@@ -2150,6 +2165,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main"),
         ("THEGN_PALETTE_ATUIN_HISTORY", "yes"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
         ("THEGN_PR_TTL", "11"),
@@ -2247,6 +2263,10 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
+    assert_eq!(
+        c.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
     assert!(c.palette.atuin_history);
     assert_eq!(c.theme.accent, "#abcdef");
     assert_eq!(c.pr.ttl_secs, 11);

@@ -79,6 +79,12 @@ for the previous blocked/failed emphasis, `activity` for any unread work, or
 `off` to disable name emphasis. The selected row shows a short reason beside
 the name when it is bold.
 
+`[sidebar] inactive_workspaces = "main"` keeps inactive workspace blocks
+compact: each shows its header and `home` worktree, plus a `+N` count for the
+hidden worktrees. The header keeps the most urgent hidden activity marker.
+Enter or click the header to expand it for the current active workspace; it
+folds again when you switch away. The default, `"all"`, shows every row.
+
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a
 red blocked, amber working, or dim populated marker. Landed-only and empty

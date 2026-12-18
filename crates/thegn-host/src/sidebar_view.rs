@@ -25,6 +25,7 @@ use crate::compositor::Rect;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarDisplay {
     pub emphasize: thegn_core::config::SidebarEmphasis,
+    pub inactive_workspaces: thegn_core::config::InactiveWorkspaces,
     pub show_status_icon: bool,
     pub show_diff_stat: bool,
     pub show_ahead_behind: bool,
@@ -75,6 +76,7 @@ impl Default for SidebarDisplay {
     fn default() -> Self {
         Self {
             emphasize: thegn_core::config::SidebarEmphasis::default(),
+            inactive_workspaces: thegn_core::config::InactiveWorkspaces::default(),
             show_status_icon: true,
             show_diff_stat: true,
             show_ahead_behind: true,
@@ -121,6 +123,7 @@ impl SidebarDisplay {
     pub fn from_ui(ui: &thegn_core::config::UiConfig) -> Self {
         Self {
             emphasize: thegn_core::config::SidebarEmphasis::default(),
+            inactive_workspaces: thegn_core::config::InactiveWorkspaces::default(),
             show_status_icon: ui.sidebar_show_status_icon,
             show_diff_stat: ui.sidebar_show_diff_stat,
             show_ahead_behind: ui.sidebar_show_ahead_behind,
@@ -160,6 +163,7 @@ impl SidebarDisplay {
     pub fn from_config(config: &thegn_core::config::Config) -> Self {
         let mut display = Self::from_ui(&config.ui);
         display.emphasize = config.sidebar.emphasize;
+        display.inactive_workspaces = config.sidebar.inactive_workspaces;
         display
     }
 
@@ -2347,6 +2351,18 @@ fn compose_row_lines(
                 l.push(seg(Tok::Slot(S::Accent), format!("{} ", gl.diamond_filled)));
             }
             l.push(seg(Tok::Slot(S::Accent), display_cell(&row.label)).bold());
+            if row.kind == RowKind::Workspace && row.child_count > 0 {
+                if let Some(stats) = row.group_stats {
+                    if stats.marker != ActivityState::None {
+                        l.push(sp(1));
+                        l.push(seg(
+                            activity_dot_tok(stats.marker, stats.marker_blocked),
+                            activity_dot_glyph(stats.marker),
+                        ));
+                    }
+                }
+                l.push(seg(Tok::Slot(S::Ghost), format!(" +{}", row.child_count)));
+            }
             let (right, mq_width) = workspace_right_cluster(row, pool, content_cols);
             *mq_geometry = mq_width.map(|width| (width, crate::seg::seg_width(&right)));
             // Zone chip: only when label + chip + right cluster all fit.

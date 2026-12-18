@@ -1883,6 +1883,22 @@ impl SidebarState {
             &model.sidebar_db_folders,
             &model.sidebar_db_terminals,
         );
+        if let Some(anchor) = self
+            .view
+            .inactive_workspace_open
+            .as_ref()
+            .map(|(anchor, _)| anchor.clone())
+        {
+            let active = model
+                .sidebar_rows
+                .iter()
+                .find(|row| row.kind.is_worktree() && row.active)
+                .map(|row| row.workspace_slug.as_str())
+                .unwrap_or_default();
+            if anchor.as_str() != active {
+                self.view.inactive_workspace_open = None;
+            }
+        }
         drop(rows_span);
         crate::handlers::worktree_delete::hide_pending_deletes(
             &mut model.sidebar_rows,
