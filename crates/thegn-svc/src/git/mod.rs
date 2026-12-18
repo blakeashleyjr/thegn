@@ -629,23 +629,22 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // On a local loc keep the cheap `std::fs` read.
         let rebasing = if let Some(gd) = &local_gitdir {
             let merge = probe_file(&gd.join("rebase-merge/onto"))?;
-            if merge {
-                true
-            } else {
-                probe_file(&gd.join("rebase-apply/onto"))?
-            }
+            let apply = probe_file(&gd.join("rebase-apply/onto"))?;
+            merge || apply
         } else if crate::bridge::for_loc(loc).is_some() {
             bridged_rebase_in_progress(loc)?
         } else {
             remote_rebase_marker(|rel| loc.read_git_path_checked(rel))?
         };
+        let cherry_pick_in_progress = exists("CHERRY_PICK_HEAD")?;
+        let revert_in_progress = exists("REVERT_HEAD")?;
         let kind = if merge_in_progress {
             Some((MergeKind::Merge, "MERGE_HEAD"))
         } else if rebasing {
             Some((MergeKind::Rebase, "REBASE_HEAD"))
-        } else if exists("CHERRY_PICK_HEAD")? {
+        } else if cherry_pick_in_progress {
             Some((MergeKind::CherryPick, "CHERRY_PICK_HEAD"))
-        } else if exists("REVERT_HEAD")? {
+        } else if revert_in_progress {
             Some((MergeKind::Revert, "REVERT_HEAD"))
         } else {
             None
@@ -1256,9 +1255,10 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
 }
 
 fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>) -> Result<bool> {
+    let mut present = false;
     for rel in ["rebase-merge/onto", "rebase-apply/onto"] {
         match read(rel) {
-            Ok(Some(_)) => return Ok(true),
+            Ok(Some(_)) => present = true,
             Ok(None) => {}
             Err(error) => {
                 return Err(
@@ -1267,7 +1267,7 @@ fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>)
             }
         }
     }
-    Ok(false)
+    Ok(present)
 }
 
 /// Classify Git's expected absence exit (1) separately from transport,
@@ -1282,8 +1282,9 @@ fn classify_presence_exit(exit: i32, probe: &str) -> Result<bool> {
 
 /// Test for a state file while preserving filesystem errors other than absence.
 fn probe_file(path: &Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => anyhow::bail!("git state marker is not a regular file: {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("stat git state file {}", path.display())),
     }
@@ -6950,6 +6951,16 @@ mod tests {
             }
         });
         assert!(result.unwrap());
+    }
+
+    #[test]
+    fn remote_rebase_marker_reads_second_candidate_after_first_is_present() {
+        let result = super::remote_rebase_marker(|rel| match rel {
+            "rebase-merge/onto" => Ok(Some(b"abc".to_vec())),
+            "rebase-apply/onto" => Err(std::io::Error::other("injected read failure")),
+            _ => unreachable!(),
+        });
+        assert!(result.is_err());
     }
 }
 

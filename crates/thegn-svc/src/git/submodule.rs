@@ -4,7 +4,7 @@
 //! provider-side adapter. Summaries are local-object-only and never fetch as a
 //! side effect of rendering.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use thegn_core::remote::GitLoc;
@@ -107,13 +107,26 @@ pub(super) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
     Ok(diffs)
 }
 
-fn has_gitmodules(loc: &GitLoc) -> bool {
+fn has_gitmodules(loc: &GitLoc) -> Result<bool> {
     match loc {
-        GitLoc::Local(path) => path.join(".gitmodules").is_file(),
+        GitLoc::Local(path) => {
+            anyhow::ensure!(path.is_dir(), "selected submodule worktree is unavailable");
+            anyhow::ensure!(
+                thegn_core::git_memo::git_dir(path).is_some(),
+                "selected path is not a valid worktree"
+            );
+            match std::fs::symlink_metadata(path.join(".gitmodules")) {
+                Ok(metadata) if metadata.is_file() => Ok(true),
+                Ok(_) => anyhow::bail!(".gitmodules exists but is not a regular file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error).context("stat .gitmodules"),
+            }
+        }
         // A remote/provider checkout cannot be inspected with local fs APIs.
-        // The committed root-level file is the useful lifecycle signal there.
+        // The committed root-level file is the useful lifecycle signal there
+        // (`states` reads `HEAD:.gitmodules`); a failed probe is an error.
         _ => super::run_status(loc, &["cat-file", "-e", "HEAD:.gitmodules"])
-            .is_ok_and(|(exit, _)| exit == 0),
+            .map(|(exit, _)| exit == 0),
     }
 }
 
@@ -179,7 +192,7 @@ fn recorded_gitlinks(loc: &GitLoc) -> Result<HashMap<String, String>> {
 /// worktrees are not inspected because they may contain repository-controlled
 /// config. An absent root .gitmodules is an empty state, not an error.
 pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
-    if !has_gitmodules(loc) {
+    if !has_gitmodules(loc)? {
         return Ok(Vec::new());
     }
     let recorded = recorded_gitlinks(loc)?;
@@ -273,7 +286,8 @@ fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
     match exit {
         0 => Ok(Some(true)),
         1 => Ok(Some(false)),
-        _ => Ok(None),
+        128 => anyhow::bail!("git merge-base could not read an object: {}", older),
+        other => anyhow::bail!("git merge-base ancestor probe exited with status {other}"),
     }
 }
 
@@ -314,14 +328,7 @@ pub(crate) fn summary(
     let range = format!("{from}..{to}");
     let (exit, output) =
         super::run_status(loc, &["log", "--format=%h", "--max-count", &cap_s, &range])?;
-    if exit != 0 {
-        return Ok(SubmoduleSummary::bounded(
-            direction,
-            Vec::new(),
-            limit,
-            true,
-        ));
-    }
+    anyhow::ensure!(exit == 0, "git submodule log exited with status {exit}");
     Ok(SubmoduleSummary::bounded(
         direction,
         output
@@ -520,6 +527,28 @@ mod tests {
     fn states_without_gitmodules_is_empty_ok() {
         let repo = TestRepo::new("submodule-states-no-gitmodules");
         assert!(states(&repo.loc()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_gitmodules_metadata_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-invalid-gitmodules");
+        std::fs::create_dir(repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_gitmodules_link_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-dangling-gitmodules");
+        std::os::unix::fs::symlink("missing-target", repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[test]
+    fn missing_worktree_is_an_error_not_empty_submodule_state() {
+        let repo = TestRepo::new("submodule-states-missing-worktree");
+        let missing = GitLoc::Local(repo.dir.join("missing-checkout"));
+        assert!(states(&missing).is_err());
     }
 
     #[test]
