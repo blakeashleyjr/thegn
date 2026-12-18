@@ -49,6 +49,9 @@ fn managed_key_scope() -> thegn_core::config::ManagedKeyScope {
 pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
     use thegn_core::config::EnvProviderKind as K;
     let kind = K::of(&pc.provider);
+    if matches!(kind, K::CodexCloud | K::OpenaiAgents) {
+        return "agent-only".to_string();
+    }
     let raw = if kind == K::ClaudeCloud {
         // Do not derive sandbox key custody from a worker's dispatch secret.
         "default"
@@ -66,6 +69,7 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
             K::ClaudeManaged => "claude-managed",
             // Agent-only worker providers do not use managed sandbox keys.
             K::ClaudeCloud => "default",
+            K::CodexCloud | K::OpenaiAgents => "agent-only",
             K::Custom => "default",
         }
     };
@@ -410,6 +414,9 @@ pub(crate) fn provider_for_inventory(
         }
         // Agent-only workers are not sandbox inventory providers.
         K::ClaudeCloud => Err("claude-cloud is an agent-only worker provider".to_string()),
+        K::CodexCloud | K::OpenaiAgents => Err(
+            "agent-only cloud workers do not have a sandbox inventory API".to_string(),
+        ),
         K::Custom => Err("custom provider has no inventory API".to_string()),
         K::ClaudeManaged => Err("claude-managed is an agent-only worker provider".to_string()),
     }
@@ -463,6 +470,8 @@ pub(crate) fn provider_for_named_with_key(
         K::ClaudeCloud => None,
         // exec_command-driven: no lifecycle API to build a provider for.
         K::Custom | K::ClaudeManaged => None,
+        // Agent-only workers do not construct managed sandbox adapters.
+        K::CodexCloud | K::OpenaiAgents => None,
     }
 }
 
@@ -520,6 +529,7 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
         K::ClaudeManaged => return None,
         // Worker credentials are resolved by the worker adapter, not sandbox token lookup.
         K::ClaudeCloud => return None,
+        K::CodexCloud | K::OpenaiAgents => return None,
         K::Custom => return None,
     };
     Some(
@@ -1404,6 +1414,22 @@ mod tests {
         );
         assert_eq!(token_ref(&pc("custom", "")), None);
         assert_eq!(token_ref(&pc("custom", "IGNORED")), None);
+    }
+
+    #[test]
+    fn cloud_worker_kinds_never_use_sandbox_factory_credentials() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_CLOUD_TOKEN", "tok")]);
+        for kind in ["codex-cloud", "openai-agents"] {
+            let pc = thegn_core::config::EnvProviderConfig {
+                provider: kind.into(),
+                api_key_env: "TG_TEST_CLOUD_TOKEN".into(),
+                ..Default::default()
+            };
+            assert_eq!(managed_key_account(&pc), "agent-only", "{kind}");
+            assert_eq!(token_ref(&pc), None, "{kind}");
+            assert!(provider_for_named(&pc, "worker").is_none(), "{kind}");
+            assert!(provider_for_inventory(&pc).is_err(), "{kind}");
+        }
     }
 
     #[test]

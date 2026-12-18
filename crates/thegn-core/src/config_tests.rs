@@ -4160,6 +4160,30 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                     ..Default::default()
                 },
             ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
         ]),
         ..Default::default()
     };
@@ -4169,6 +4193,9 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
     );
     assert!(!stable.env.contains_key("cloud-dev"));
     assert!(!stable.env.contains_key("other-worker"));
+    assert!(!stable.env.contains_key("codex-cloud"));
+    assert!(!stable.env.contains_key("openai-agents"));
+    assert!(stable.env.is_empty());
 
     let mut dev = Config {
         env: BTreeMap::from([
@@ -4196,10 +4223,35 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                     ..Default::default()
                 },
             ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
         ]),
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert_eq!(dev.env.len(), 4);
     assert!(dev.env.contains_key("cloud-dev"));
     assert!(dev.env.contains_key("other-worker"));
 }

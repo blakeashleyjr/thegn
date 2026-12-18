@@ -1175,10 +1175,15 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }
         if env.placement == crate::config::PlacementMode::AgentOnly
-            && provider_kind != crate::config::EnvProviderKind::ClaudeManaged
+            && !matches!(
+                provider_kind,
+                crate::config::EnvProviderKind::ClaudeManaged
+                    | crate::config::EnvProviderKind::CodexCloud
+                    | crate::config::EnvProviderKind::OpenaiAgents
+            )
         {
             errs.push(format!(
-                "env.{name}.provider.provider must be \"claude-managed\" for placement = \"agent-only\""
+                "env.{name}.provider.provider must name an agent-only provider (claude-managed, codex-cloud, openai-agents) for placement = \"agent-only\""
             ));
             stop!();
         }
@@ -1187,6 +1192,18 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         {
             errs.push(format!(
                 "env.{name}.placement must be \"agent-only\" for provider = \"claude-managed\""
+            ));
+            stop!();
+        }
+        if matches!(
+            provider_kind,
+            crate::config::EnvProviderKind::CodexCloud
+                | crate::config::EnvProviderKind::OpenaiAgents
+        ) && env.placement != crate::config::PlacementMode::AgentOnly
+        {
+            errs.push(format!(
+                "env.{name}.placement must be \"agent-only\" for provider \"{}\"",
+                provider_kind.as_str()
             ));
             stop!();
         }
@@ -2965,9 +2982,11 @@ mod tests {
         // relay policy; self-hosted (or none) by default, n0 opt-in.
         // 128 -> 129 (fint-11 merge of THE-3130): ServeRelayMode joins the
         // 128-enum base.
+        // 129 -> 130 (THE-2887): `[env.<name>.provider] network` (OpenAiNetwork)
+        // - OpenAI Agents worker network mode.
         assert_eq!(
             defs.len(),
-            129,
+            130,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3242,6 +3261,128 @@ size = "shared-cpu-2x"
 template = "image:registry.example/dev:1"
 "#;
         assert!(validate_str(valid).is_empty(), "{:?}", validate_str(valid));
+    }
+
+    #[test]
+    fn openai_cloud_worker_admission_checks_billing_secrets_and_egress() {
+        let valid_codex = "[env.codex]\nplacement = \"agent-only\"\n[env.codex.provider]\nprovider = \"codex-cloud\"\nattempts = 4\n";
+        assert!(validate_str(valid_codex).is_empty(), "{valid_codex}");
+
+        let valid_openai = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\n";
+        assert!(validate_str(valid_openai).is_empty(), "{valid_openai}");
+
+        let opted_in_egress = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\nallow_unrestricted_egress = true\n";
+        assert!(validate_str(opted_in_egress).is_empty(), "{opted_in_egress}");
+
+        let hundred_hosts = vec!["\"api.example.test\""; 100].join(", ");
+        let hundred_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_hosts}]\n"
+        );
+        assert!(validate_str(&hundred_domains).is_empty(), "{hundred_domains}");
+        let hundred_one_hosts = vec!["\"api.example.test\""; 101].join(", ");
+        let hundred_one_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_one_hosts}]\n"
+        );
+        assert!(validate_str(&hundred_one_domains)
+            .iter()
+            .any(|error| error.contains("allowed_domains") && error.contains("1..=100")));
+
+        for (body, field, reason) in [
+            (
+                "[env.c.provider]\nprovider = \"codex-cloud\"\n",
+                "placement",
+                "must be \"agent-only\"",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\napi_key_env = \"env:TOKEN\"\n",
+                "api_key_env",
+                "does not accept an API key",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = []\n",
+                "allowed_domains",
+                "1..=100",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:KEY=VALUE\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\n",
+                "allow_unrestricted_egress",
+                "requires explicit",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [\"*.example.test\"]\n",
+                "allowed_domains",
+                "without wildcards",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 5\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 0\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 0.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = -1.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = inf\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = nan\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(field) && error.contains(reason)),
+                "{body:?} -> {errors:?}"
+            );
+            if body.contains("KEY=VALUE") {
+                assert!(
+                    errors.iter().all(|error| !error.contains("KEY=VALUE")),
+                    "secret ref contents must not appear in diagnostics: {errors:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@ run them on the host.
 - Specify provider routing, worker lifecycle, durable recovery, roster
   projection, diagnostics, and capability behavior. Provider integrations and
   provider kind additions remain separate issues.
+- Codex Cloud and OpenAI Agents are agent-only kinds (THE-2887); provider I/O
+  adapters remain separate issues.
 
 ## Impact
 

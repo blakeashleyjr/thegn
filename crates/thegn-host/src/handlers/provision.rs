@@ -3624,7 +3624,7 @@ mod tests {
             let halt = crate::agent::SandboxHalt {
                 env_name: "box".into(),
                 placement: "env box".into(),
-                reason: crate::env_halt::unresolved_env_reason("box", false),
+                reason: crate::env_halt::unresolved_env_reason("box"),
                 ask,
                 dormant: None,
                 sealed_home: false,
