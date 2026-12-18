@@ -105,8 +105,9 @@ fn classify_token_response(ok: bool, body: &serde_json::Value) -> TokenPoll {
         Some("slow_down") => TokenPoll::SlowDown,
         Some("access_denied") => TokenPoll::Denied,
         Some("expired_token") => TokenPoll::Expired,
-        Some(other) => TokenPoll::Other(other.to_string()),
-        None => TokenPoll::Other(body.to_string()),
+        // Never include server-controlled response content in a diagnostic.
+        Some(_) => TokenPoll::Other("unexpected OAuth error".into()),
+        None => TokenPoll::Other("unexpected token response".into()),
     }
 }
 
@@ -189,7 +190,7 @@ pub async fn poll_access_token(
             TokenPoll::Token(t) => return Ok(t),
             TokenPoll::Pending => on_wait(),
             TokenPoll::SlowDown => {
-                interval += Duration::from_secs(5);
+                interval = interval.saturating_add(Duration::from_secs(5));
                 on_wait();
             }
             TokenPoll::Denied => bail!("device authorization was denied"),

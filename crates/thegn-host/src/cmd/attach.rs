@@ -2,12 +2,13 @@
 //!
 //! This is herdr's "SSH in and just run one command" ergonomic: the pane
 //! daemon owns the terminals, and `thegn attach` is a *client* of it over the
-//! local unix socket (peer-cred auth — no bearer token, no TCP). With no
+//! local unix socket by default (peer-cred auth — no bearer token). With no
 //! argument it lists what's live; with a session id it grabs that session
 //! interactively — raw-mode keystrokes go to the PTY, the PTY's bytes paint
 //! the screen, and detaching (Ctrl-\) or the session exiting leaves the work
-//! running under the daemon's warm relay lease. Local-only by construction:
-//! it never dials the TCP `serve` listener (`ControlAddr::Unix` only).
+//! running under the daemon's warm relay lease. When the scoped
+//! `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` pair is set, it uses that
+//! bearer-authenticated TCP endpoint instead.
 //!
 //! Interactive input is decoded by termwiz and re-encoded with the same
 //! `crate::input::key_bytes` the compositor uses to feed its own panes, so a
@@ -447,5 +448,15 @@ mod tests {
     fn plain_backslash_is_not_detach() {
         assert!(!is_detach_chord(&key(KeyCode::Char('\\'), Modifiers::NONE)));
         assert!(!is_detach_chord(&key(KeyCode::Char('q'), Modifiers::CTRL)));
+    }
+
+    #[test]
+    fn closing_a_full_input_queue_unblocks_a_blocking_sender() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.blocking_send(FromTty::Detach).expect("fill queue");
+        let sender = std::thread::spawn(move || tx.blocking_send(FromTty::Detach));
+        rx.close();
+        drop(rx);
+        assert!(sender.join().expect("input sender thread").is_err());
     }
 }

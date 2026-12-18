@@ -910,7 +910,8 @@ impl IssueBackend for KaneoBackend {
                 &body,
             )
             .await?;
-            let status = map_column_status(&created.status, &created.status, false);
+            // Map through the board column (name + `isFinal`), as listings do.
+            let status = status_from_columns(&board.data.columns, &created.status);
             task_to_domain(
                 created,
                 status,
@@ -1777,6 +1778,43 @@ mod tests {
                 "GET /api/task/t1",
             ]
         );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn created_task_status_uses_its_board_column_name() {
+        // First column slug is opaque; its name says "To Do".
+        let (backend, server, _) = kaneo_fixture(
+            vec![
+                (
+                    "GET /api/task/tasks/p1?limit=1".into(),
+                    StatusCode::OK,
+                    json!({
+                        "data": {"columns": [{"slug": "col-1", "name": "To Do", "isFinal": false}]}
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/task/p1".into(),
+                    StatusCode::OK,
+                    json!({ "id": "t9", "status": "col-1", "projectId": "p1", "title": "New" })
+                        .to_string(),
+                ),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let issue = backend
+            .create_issue(&IssueDraft {
+                title: "New".into(),
+                body: None,
+                priority: IssuePriority::None,
+                project_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(issue.status, IssueStatus::Todo);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }

@@ -53,7 +53,7 @@ pub struct Args {
     pub replace: Option<String>,
     /// Actually write the replacement (through the guarded path). Requires
     /// `--replace`.
-    #[arg(long)]
+    #[arg(long, requires = "replace")]
     pub apply: bool,
     /// Machine-readable JSON output (query mode).
     #[arg(long)]
@@ -514,5 +514,26 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
+    }
+
+    #[test]
+    fn apply_without_replace_is_rejected_not_run_as_a_query() {
+        // `--apply` alone used to fall through to query mode and exit 0, so a
+        // script that forgot `--replace` believed it had written something.
+        use clap::Parser as _;
+
+        let error = match crate::Cli::try_parse_from(["thegn", "search", "foo", "--apply"]) {
+            Ok(_) => panic!("--apply without --replace must not parse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(
+            crate::Cli::try_parse_from(["thegn", "search", "foo", "--replace", "bar", "--apply"])
+                .is_ok()
+        );
+        assert!(crate::Cli::try_parse_from(["thegn", "search", "foo"]).is_ok());
     }
 }

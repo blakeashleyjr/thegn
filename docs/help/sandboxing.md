@@ -657,7 +657,8 @@ through the CLI:
   stable JSON array.
 - `thegn sandbox ctl stop|start|restart <name>` operates only on a
   `thegn-` owned container. It asks for confirmation unless `--yes` is given;
-  foreign names fail without invoking a runtime.
+  without a TTY, including when stdin is a pipe, it requires `--yes`; foreign
+  names fail without invoking a runtime.
 - `thegn sandbox logs <name> [--tail N]` prints a bounded, non-following tail
   (up to 10,000 lines).
 

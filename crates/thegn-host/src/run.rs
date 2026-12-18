@@ -2498,6 +2498,9 @@ fn connect_worktree_bridge(
     cfg: &thegn_core::config::Config,
     host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 ) {
+    // Reserve the close-race ticket before dispatching work that may block on
+    // Git location or environment/provider preparation.
+    let ticket = sup.begin_connect(&worktree.to_string_lossy());
     let sup = sup.clone();
     let rsup = rsup.clone();
     let cfg = cfg.clone();
@@ -2651,11 +2654,11 @@ fn connect_worktree_bridge(
                 sandbox_id: p.id.clone(),
                 bridge,
                 rt: tokio::runtime::Handle::current(),
-            });
+            }, ticket);
             return;
         }
         if let Some(cmd) = crate::bridge_sup::bridge_command(&env.placement, bridge.as_ref()) {
-            sup.connect(&loc, &loc.path(), &wt.to_string_lossy(), cmd);
+            sup.connect_with_ticket(&loc, &loc.path(), &wt.to_string_lossy(), cmd, ticket);
         }
     });
 }
