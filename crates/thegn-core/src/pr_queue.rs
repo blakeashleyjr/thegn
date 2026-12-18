@@ -498,6 +498,7 @@ pub enum AgentAdmissionRefusal {
     Blocker,
     PromptInvalid { kind: TaskKind },
     IsolationRefused(String),
+    UnsupportedHeadlessPlatform { kind: TaskKind },
 }
 
 /// Maximum lifetime of a PR-agent claim, shared with merge-queue claims.
@@ -819,6 +820,10 @@ impl fmt::Display for AgentAdmissionRefusal {
                 "agent not dispatched: [pr_queue.prompts] template for {kind} is invalid"
             ),
             Self::IsolationRefused(reason) => f.write_str(reason),
+            Self::UnsupportedHeadlessPlatform { kind } => write!(
+                f,
+                "{kind} is unsupported on this headless platform; agent dispatch refused"
+            ),
         }
     }
 }
@@ -1555,6 +1560,12 @@ mod tests {
                 AgentAdmissionRefusal::IsolationRefused("sandbox unavailable".into()),
                 "sandbox unavailable",
             ),
+            (
+                AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                    kind: TaskKind::PrCiFailure,
+                },
+                "pr_ci_failure is unsupported on this headless platform; agent dispatch refused",
+            ),
         ];
         for (refusal, expected) in cases {
             assert_eq!(refusal.to_string(), expected, "{refusal:?}");
@@ -1584,6 +1595,9 @@ mod tests {
                 kind: TaskKind::PrCiFailure,
             },
             AgentAdmissionRefusal::IsolationRefused("sandbox unavailable".into()),
+            AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                kind: TaskKind::PrCiFailure,
+            },
         ];
         for refusal in cases {
             let encoded = serde_json::to_string(&refusal).unwrap();

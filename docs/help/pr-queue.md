@@ -154,7 +154,11 @@ Each PR-agent run holds a durable per-PR lease, so the PR queue and CI autofix c
 
 On native Windows, headless agent handoffs are rejected before activation or
 attempt accounting. CI, conflict, and review work stays held for a human; the
-queue does not dispatch an agent or spend an attempt for these handoffs.
+queue does not dispatch an agent or spend an attempt for these handoffs. PR
+queue rows show the `unsupported_headless_platform` capability code in the
+sidebar and JSON output, and `pr queue status` reports their count. A
+human-triggered CI autofix action reports the same code in its result, and
+automatic CI autofix records it in the notification.
 
 When pre-effect re-attestation observes a live PR-agent lease, that merge, re-run or agent dispatch is skipped without changing the row's status, and the pass reports it as `agent_running`, not `needs_human`.
 

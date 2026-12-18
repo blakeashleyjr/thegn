@@ -1486,7 +1486,7 @@ impl serde::Serialize for MergeQueueRow {
 /// Keyed by repo, provider/project identity and number rather than worktree,
 /// because a queued PR need not have a local checkout. `status` is a
 /// [`crate::pr_queue::PrqStatus`] word and `blocker` a [`crate::pr_queue::Blocker`] word.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrQueueRow {
     /// Repo root plus provider/project identity and PR number; legacy rows may be unbound.
     pub key: String,
@@ -1524,7 +1524,6 @@ pub struct PrQueueRow {
     pub admission_refusal: Option<crate::pr_queue::AgentAdmissionRefusal>,
     /// The head OID `admission_refusal` describes. Internal bookkeeping for the
     /// clear-on-head-change rule, not part of the row's rendered surface.
-    #[serde(skip)]
     pub admission_refusal_head: Option<String>,
     pub queued_at: i64,
     pub updated_at: i64,
@@ -1541,6 +1540,26 @@ pub struct PrRebind {
 }
 
 impl PrQueueRow {
+    /// The typed headless capability reason encoded in a PR-agent hold.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if !matches!(self.status.as_str(), "blocked_ci" | "blocked_conflict") {
+            return None;
+        }
+        matches!(
+            self.admission_refusal.as_ref(),
+            Some(crate::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform { .. })
+        )
+        .then_some(crate::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+    }
+
+    /// The human-readable portion of a typed headless capability hold.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            Some(detail)
+        })
+    }
+
     /// The primary key for a repo + provider/project + PR number.
     pub fn make_key(
         repo_root: &str,
@@ -1555,6 +1574,39 @@ impl PrQueueRow {
         } else {
             format!("{repo_root}#{number}")
         }
+    }
+}
+
+impl serde::Serialize for PrQueueRow {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("PrQueueRow", 21)?;
+        state.serialize_field("key", &self.key)?;
+        state.serialize_field("repo_root", &self.repo_root)?;
+        state.serialize_field("number", &self.number)?;
+        state.serialize_field("worktree", &self.worktree)?;
+        state.serialize_field("branch", &self.branch)?;
+        state.serialize_field("base_branch", &self.base_branch)?;
+        state.serialize_field("forge", &self.forge)?;
+        state.serialize_field("pr_url", &self.pr_url)?;
+        state.serialize_field("forge_host", &self.forge_host)?;
+        state.serialize_field("project", &self.project)?;
+        state.serialize_field("checkout_gen", &self.checkout_gen)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("blocker", &self.blocker)?;
+        state.serialize_field("detail", &self.detail)?;
+        state.serialize_field("agent_attempts", &self.agent_attempts)?;
+        state.serialize_field("ci_rerun_head", &self.ci_rerun_head)?;
+        state.serialize_field("last_head_oid", &self.last_head_oid)?;
+        state.serialize_field("admission_refusal", &self.admission_refusal)?;
+        state.serialize_field("queued_at", &self.queued_at)?;
+        state.serialize_field("updated_at", &self.updated_at)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
+        state.end()
     }
 }
 

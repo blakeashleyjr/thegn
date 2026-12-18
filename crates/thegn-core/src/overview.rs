@@ -69,6 +69,7 @@ pub struct QueueView {
     pub branch: String,
     pub status: String,
     pub detail: Option<String>,
+    pub headless_hold_code: Option<crate::agent_task::HeadlessCapabilityCode>,
     pub updated_at: i64,
 }
 
@@ -400,6 +401,7 @@ mod tests {
             branch: "b".into(),
             status: "open".into(),
             detail: None,
+            headless_hold_code: None,
             updated_at: 0,
         };
         let mut global = NotificationCounts {
@@ -450,6 +452,7 @@ mod tests {
                     branch: "b".into(),
                     status: "queued".into(),
                     detail: None,
+                    headless_hold_code: None,
                     updated_at: 0,
                 })
                 .collect(),
@@ -499,6 +502,7 @@ mod tests {
                 branch: "b".into(),
                 status: "s".into(),
                 detail: Some(long.clone()),
+                headless_hold_code: None,
                 updated_at: 0,
             }],
             approvals_pending: vec![PendingApproval {

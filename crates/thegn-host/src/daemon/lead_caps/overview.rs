@@ -195,6 +195,7 @@ fn gather(
             branch: r.branch.clone(),
             status: r.status.clone(),
             detail: r.error_detail.clone(),
+            headless_hold_code: None,
             updated_at: r.updated_at,
         })
         .collect();
@@ -206,6 +207,7 @@ fn gather(
             branch: r.branch,
             status: r.status,
             detail: r.detail,
+            headless_hold_code: r.headless_hold_code(),
             updated_at: 0,
         })
         .collect();
@@ -329,6 +331,41 @@ mod tests {
         assert_eq!(reply.notifications.unread, 1);
         assert_eq!(reply.roster["code"].len(), 1);
         assert!(reply.partial.iter().any(|p| p.starts_with("activity:")));
+    }
+
+    #[test]
+    fn overview_serializes_the_trusted_pr_headless_hold_code() {
+        let db = Db::open_memory().expect("db");
+        let key = db
+            .enqueue_bound_pr(
+                "/repo",
+                7,
+                Some("/repo/wt1"),
+                "feat",
+                "main",
+                "github",
+                "https://github.com/acme/repo/pull/7",
+            )
+            .expect("PR row");
+        db.record_pr_agent_refusal(
+            &key,
+            None,
+            Some("head-7"),
+            &thegn_core::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                kind: thegn_core::agent_task::TaskKind::PrCiFailure,
+            },
+        )
+        .expect("typed refusal");
+        let facts = SessionFacts::new();
+        let cfg = thegn_core::config::CalendarConfig::default();
+        let inputs = gather(&db, &facts, &cfg, 1_700_000_000, 1_700_000_000_000, 50, 86_400);
+        let reply = overview::assemble(inputs, &OverviewRequest::default(), 1_700_000_000);
+        let value = serde_json::to_value(reply).expect("serialized overview");
+
+        assert_eq!(
+            value["pr_queue"][0]["headless_hold_code"],
+            "unsupported_headless_platform"
+        );
     }
 
     #[test]
