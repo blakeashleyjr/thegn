@@ -17,6 +17,6 @@ invitation only.
 ## Impact
 
 This delivers the listener API slice of roadmap **J 125** under programme
-**M-REL-2**. The daemon still binds in direct mode. Client relay dialing belongs
-to the `add-native-client` follow-up; daemon configuration and relay-bearing
-invitations remain follow-up work under J 125.
+**M-REL-2**. M-REL-4 (THE-3133) adds opt-in client relay dialing; invitation
+and profile wiring remains M-REL-5, alongside daemon configuration under
+roadmap J 125.

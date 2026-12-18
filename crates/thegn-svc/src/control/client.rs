@@ -28,6 +28,8 @@ use thegn_core::control_wire::{
 use thegn_core::store::ControlStore;
 
 use super::ControlErrorCode;
+#[cfg(feature = "iroh")]
+use super::iroh::RelayPolicy;
 use super::{
     CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, OpenSpec, RecordStatus,
     SessionInfo,
@@ -81,12 +83,14 @@ pub enum ControlAddr {
     /// ordinary WebPKI certificate verification; WebSockets derive `ws`/`wss`
     /// from the same origin.
     HttpOrigin { origin: String, token: String },
-    /// Direct-only authenticated Iroh control endpoint. The address is
-    /// validated again at connect time: relay and custom transports are
-    /// refused even if a caller constructs this variant directly.
+    /// Authenticated Iroh endpoint. `Disabled` is direct-only and refuses
+    /// relay addresses. `Custom` and `N0` may dial relay URLs in the address;
+    /// `Custom` permits only its listed URLs. Custom and unknown transports
+    /// are always refused, and address lookup is always cleared.
     #[cfg(feature = "iroh")]
     Iroh {
         endpoint: iroh::EndpointAddr,
+        relay: RelayPolicy,
         token: String,
     },
 }
@@ -106,10 +110,11 @@ impl std::fmt::Debug for ControlAddr {
                 .field("token", &"[REDACTED]")
                 .finish(),
             #[cfg(feature = "iroh")]
-            Self::Iroh { endpoint, .. } => f
+            Self::Iroh { endpoint, relay, .. } => f
                 .debug_struct("Iroh")
                 .field("endpoint_id", &endpoint.id)
                 .field("addresses", &endpoint.ip_addrs().collect::<Vec<_>>())
+                .field("relay", &relay.describe_relays())
                 .field("token", &"[REDACTED]")
                 .finish(),
         }
@@ -908,11 +913,11 @@ impl ControlClient {
                 send_origin_request(client, origin, token, method, path, body, max).await
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh { endpoint, relay, .. } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    iroh_control_stream(endpoint).await
+                    iroh_control_stream(endpoint, relay).await
                 })
                 .await?;
                 send_request(stream, method, path, self.token(), body, connect, max).await
@@ -1946,9 +1951,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh { endpoint, relay, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint).await?;
+                    let stream = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2125,9 +2130,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh { endpoint, relay, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint).await?;
+                    let stream = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2760,39 +2765,65 @@ async fn send_origin_request(
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 #[cfg(feature = "iroh")]
-async fn iroh_control_stream(addr: &iroh::EndpointAddr) -> Result<tokio::io::DuplexStream> {
+async fn iroh_control_stream(
+    addr: &iroh::EndpointAddr,
+    policy: &RelayPolicy,
+) -> Result<tokio::io::DuplexStream> {
     use iroh::TransportAddr;
-    use iroh::endpoint::RelayMode;
     use iroh::endpoint::presets::Minimal;
 
-    let mut direct = 0usize;
+    let mut dialable = 0usize;
     for address in &addr.addrs {
         match address {
             TransportAddr::Ip(socket) if !socket.ip().is_unspecified() && socket.port() != 0 => {
-                direct += 1
+                dialable += 1
             }
             TransportAddr::Ip(_) => {
                 anyhow::bail!("Iroh direct address must have a concrete IP and port")
             }
-            TransportAddr::Relay(_) => anyhow::bail!("Iroh direct control refuses relay addresses"),
+            TransportAddr::Relay(url) => match policy {
+                RelayPolicy::Disabled => {
+                    anyhow::bail!("Iroh direct control refuses relay addresses")
+                }
+                RelayPolicy::Custom(urls) => {
+                    anyhow::ensure!(
+                        urls.contains(url),
+                        "Iroh control relay {} is not in the custom relay policy ({})",
+                        super::iroh::describe_relay_urls([url]),
+                        policy.describe_relays()
+                    );
+                    dialable += 1;
+                }
+                RelayPolicy::N0 => dialable += 1,
+            },
             TransportAddr::Custom(_) => {
                 anyhow::bail!("Iroh direct control refuses custom addresses")
             }
             _ => anyhow::bail!("Iroh direct control refuses unknown address transports"),
         }
     }
-    anyhow::ensure!(
-        direct > 0,
-        "Iroh direct control needs an explicit IP socket address"
-    );
+    if *policy == RelayPolicy::Disabled {
+        anyhow::ensure!(
+            dialable > 0,
+            "Iroh direct control needs an explicit IP socket address"
+        );
+    } else {
+        anyhow::ensure!(
+            dialable > 0,
+            "Iroh control address needs a direct IP socket address or a relay URL"
+        );
+    }
 
-    let endpoint = iroh::Endpoint::builder(Minimal)
-        .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-        .relay_mode(RelayMode::Disabled)
-        .clear_address_lookup()
-        .bind()
-        .await
-        .context("bind direct Iroh control endpoint")?;
+    let endpoint = super::iroh::relay_tls(
+        iroh::Endpoint::builder(Minimal)
+            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
+            .relay_mode(super::iroh::relay_mode(policy)?),
+        policy,
+    )
+    .clear_address_lookup()
+    .bind()
+    .await
+    .context("bind direct Iroh control endpoint")?;
     let connection = endpoint
         .connect(addr.clone(), IROH_CONTROL_ALPN)
         .await
@@ -5650,6 +5681,7 @@ mod tests {
 
         let client = ControlClient::new(ControlAddr::Iroh {
             endpoint: address,
+            relay: RelayPolicy::Disabled,
             token: "t".into(),
         })
         .with_limits(tiny_limits());

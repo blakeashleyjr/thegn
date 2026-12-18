@@ -40,3 +40,29 @@ names the configured relays.
 - **WHEN** a relay-mode endpoint cannot reach any configured relay
 - **THEN** producing the control address fails within the bounded wait with
   an error naming the configured relay URLs
+
+### Requirement: Iroh control client dials a relay only under an explicit policy
+
+The control client SHALL default to `Disabled`, which SHALL preserve direct-only
+dialing and refuse any address containing a relay URL. Under `Custom` or `N0`,
+the client MAY dial relay URLs carried by the address, including when the
+address has no direct IP. `Custom` SHALL refuse relay URLs absent from its own
+list. Custom and unknown address transports SHALL always be refused, and
+address lookup SHALL remain cleared.
+
+#### Scenario: Default client policy refuses a relay address
+
+- **WHEN** a client uses `Disabled` with an address containing a relay URL
+- **THEN** dialing fails with the direct-control relay refusal
+
+#### Scenario: Custom client policy refuses an unlisted relay
+
+- **WHEN** a client uses `Custom` and the address carries a relay URL outside
+  its configured list
+- **THEN** dialing fails with a redacted policy mismatch error
+
+#### Scenario: Relay-only address pairs and reconnects
+
+- **WHEN** a client uses `Custom` with an address containing only its listed
+  relay URL
+- **THEN** pairing and a subsequent authenticated `me` request succeed
