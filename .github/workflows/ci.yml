@@ -539,7 +539,7 @@ jobs:
       # Native managed-SSH custody ledger semantics: cross-process locking,
       # atomic row replacement/deletion, torn JSON, and provision/revoke and
       # compare-and-swap races on the Windows filesystem.
-      - run: cargo test -p thegn-core --lib --locked managed_ssh::
+      - run: "cargo test -p thegn-core --lib --locked managed_ssh::"
       # Native long-lived Job Object ownership fixtures: setup failures,
       # leader-exits-first pipe lifetime, bounded cleanup and unverifiable
       # accounting all exercise Windows-only process code.
