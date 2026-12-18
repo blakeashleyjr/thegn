@@ -570,9 +570,12 @@ fn refresh_command(dir: &str, branch: &str, recursive_submodules: bool) -> Strin
         String::new()
     };
     format!(
-        "set -e; d={d}; record={record}; git -C \"$d\" fetch -q {bundle} HEAD; \\
+        "set -e; d={d}; record={record}; \\
+if [ -e \"$record\" ] || [ -L \"$record\" ]; then \\
+if [ -L \"$record\" ] || [ ! -f \"$record\" ]; then printf '%s\\n' 'remote synced-state identity changed; checkout retained for reconciliation' >&2; exit 3; fi; \\
+fi; \\
+git -C \"$d\" fetch -q {bundle} HEAD; \\
 if [ -e \"$record\" ]; then \\
-if [ -L \"$record\" ]; then printf '%s\\n' 'remote synced-state identity changed; checkout retained for reconciliation' >&2; exit 3; fi; \\
 expected_head=$(sed -n '2p' \"$record\"); expected_tree=$(sed -n '1p' \"$record\"); \\
 current_head=$(git -C \"$d\" rev-parse HEAD) || {{ printf '%s\\n' 'could not compute remote worktree state; checkout retained for reconciliation' >&2; exit 3; }}; \\
 current_tree=$({state_tree_command}) || {{ printf '%s\\n' 'could not compute remote worktree state; checkout retained for reconciliation' >&2; exit 3; }}; \\
@@ -610,18 +613,23 @@ fn record_command(dir: &str) -> String {
     )
 }
 
-fn cleanup_attempt_command(dir: &str, identity: &str) -> String {
+fn cleanup_attempt_command(dir: &str, identity: &str, reused: bool) -> String {
     format!(
-        "set -e; root=$(dirname {marker}); \\
+        "set -e; root=$(dirname {marker}); reused={reused}; \\
          if [ -L \"$root\" ] || [ ! -d \"$root\" ]; then printf '%s\\n' 'remote worktree root identity changed; cleanup refused' >&2; exit 1; fi; \\
-         for f in {marker} {stage_owner} {bundle_owner}; do \\
-         if [ -L \"$f\" ]; then printf '%s\\n' 'remote ownership path is a symlink; cleanup refused' >&2; exit 1; fi; \\
-         if [ -f \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" = {identity} ]; then rm -f \"$f\"; fi; \\
-         done",
+         if [ -L {marker} ] || [ ! -f {marker} ] || [ \"$(cat {marker} 2>/dev/null)\" != {identity} ]; then printf '%s\\n' 'remote incomplete marker identity changed; cleanup refused' >&2; exit 1; fi; \\
+         for f in {stage_owner} {bundle_owner}; do \\
+           if [ \"$reused\" = false ] && [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then printf '%s\\n' 'required remote ownership path is missing; cleanup refused' >&2; exit 1; fi; \\
+           if [ -e \"$f\" ] || [ -L \"$f\" ]; then \\
+             if [ -L \"$f\" ] || [ ! -f \"$f\" ] || [ \"$(cat \"$f\" 2>/dev/null)\" != {identity} ]; then printf '%s\\n' 'remote ownership path identity changed; cleanup refused' >&2; exit 1; fi; \\
+           fi; \\
+         done; \\
+         rm -f {stage_owner} {bundle_owner}; rm -f {marker}",
         marker = q(&format!("{dir}.thegn-incomplete")),
         stage_owner = q(&format!("{dir}.thegn-staging.thegn-owner")),
         bundle_owner = q(&format!("{dir}.bundle.thegn-owner")),
         identity = q(identity),
+        reused = q(if reused { "true" } else { "false" }),
     )
 }
 
@@ -986,12 +994,12 @@ fn sync_worktree_uncached(runner: &OciRunner, attempt: UncachedSync<'_>) -> Resu
     } else {
         return Err("remote destination claim returned an invalid response".to_string());
     };
-    on_claim()?;
     let staging = format!("{dir}.thegn-staging");
     let _claim_lock = SyncClaimLock {
         runner,
         destination: dir.clone(),
     };
+    on_claim()?;
     let materialized_dir = if reused { &dir } else { &staging };
     if reused {
         warnings.push(format!(
@@ -1155,7 +1163,7 @@ fn sync_worktree_uncached(runner: &OciRunner, attempt: UncachedSync<'_>) -> Resu
             }
         })?;
     runner
-        .host_exec_classified(&cleanup_attempt_command(&dir, identity), secs(30))
+        .host_exec_classified(&cleanup_attempt_command(&dir, identity, reused), secs(30))
         .map_err(|error| {
             remote_sync_pipe_error_classified(
                 placement,
@@ -1766,11 +1774,18 @@ mod tests {
 
         let result = run_sh(
             &home,
-            &super::cleanup_attempt_command("$HOME/thegn-worktrees/fresh", "attempt-a"),
+            &super::cleanup_attempt_command(
+                root.join("fresh").to_str().unwrap(),
+                "attempt-a",
+                false,
+            ),
         );
 
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("cleanup refused"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("incomplete marker identity changed")
+        );
         assert!(
             std::fs::symlink_metadata(&marker)
                 .unwrap()
@@ -1778,6 +1793,132 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read(&external).unwrap(), b"attempt-a");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_removes_matching_regular_ownership_markers() {
+        let home = temp_home("cleanup-matching-markers");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        let bundle_owner = root.join("fresh.bundle.thegn-owner");
+        for path in [&marker, &stage_owner, &bundle_owner] {
+            std::fs::write(path, "attempt-a").unwrap();
+        }
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(result.status.success());
+        assert!(!marker.exists());
+        assert!(!stage_owner.exists());
+        assert!(!bundle_owner.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_allows_absent_owners_for_reused_destination() {
+        let home = temp_home("cleanup-reused-no-owners");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        std::fs::write(&marker, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", true),
+        );
+
+        assert!(result.status.success());
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_requires_all_owners_for_new_destination() {
+        let home = temp_home("cleanup-missing-owner");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        std::fs::write(&marker, "attempt-a").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("required remote ownership path is missing")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
+        assert!(!root.join("fresh.bundle.thegn-owner").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_preserves_marker_when_later_owner_is_invalid() {
+        let home = temp_home("cleanup-invalid-later-owner");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        let bundle_owner = root.join("fresh.bundle.thegn-owner");
+        std::fs::write(&marker, "attempt-a").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+        std::fs::write(&bundle_owner, "attempt-b").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("ownership path identity changed")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&bundle_owner).unwrap(), b"attempt-b");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_preserves_marker_for_changed_attempt_identity() {
+        let home = temp_home("cleanup-changed-attempt");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        std::fs::write(&marker, "attempt-b").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("incomplete marker identity changed")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-b");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2659,7 +2800,9 @@ mod tests {
             &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
         );
         let outside_record = home.join("outside-record");
-        std::fs::write(&outside_record, "untrusted contents\n").unwrap();
+        let head = run_git_output(&checkout, &["rev-parse", "HEAD"]);
+        let tree = run_git_output(&checkout, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(&outside_record, format!("{tree}\n{head}\n")).unwrap();
         let record = home.join("checkout.thegn-synced");
         std::os::unix::fs::symlink(&outside_record, &record).unwrap();
         let bundle = format!("{}.bundle", checkout.display());
@@ -2672,12 +2815,113 @@ mod tests {
         );
 
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
+        );
         assert_eq!(
             std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
             "tracked state\n"
         );
-        assert_eq!(std::fs::read(&outside_record).unwrap(), b"untrusted contents\n");
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        assert_eq!(
+            std::fs::read_to_string(&outside_record).unwrap(),
+            format!("{tree}\n{head}\n")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_refuses_dangling_synced_record_before_fetch() {
+        let home = temp_home("refresh-dangling-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+        );
+        let record = home.join("checkout.thegn-synced");
+        let missing_record = home.join("missing-record");
+        std::os::unix::fs::symlink(&missing_record, &record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let fetch_head = checkout.join(".git/FETCH_HEAD");
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
+        );
+        assert!(!fetch_head.exists());
+        assert!(
+            std::fs::symlink_metadata(&record)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing_record.exists());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn refresh_refuses_nonregular_synced_record_before_fetch() {
+        let home = temp_home("refresh-directory-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+        );
+        let record = home.join("checkout.thegn-synced");
+        std::fs::create_dir(&record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
+        );
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        assert!(record.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 
