@@ -1571,7 +1571,6 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod user_error_tests {
     use super::{is_terminal_hangup, user_error_message};
-    use anyhow::Context as _;
 
     #[test]
     fn command_error_hides_internal_error_details() {
@@ -2381,6 +2380,31 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     })
 }
 
+fn command_channel_refusal(
+    command: &Command,
+    channel: thegn_core::channel::Channel,
+) -> Option<String> {
+    // Remote graduated for stable as a whole (THE-2633), but relay exposure
+    // remains opt-in until M-POL-15 graduates this specific mode.
+    #[cfg(feature = "iroh")]
+    if matches!(
+        command,
+        Command::Serve {
+            iroh_relay: true,
+            ..
+        }
+    ) && !relay_mode_allowed_in(channel)
+    {
+        return Some(stable_refusal_message("serve --iroh-relay", "remote"));
+    }
+    if let Some((verb, feat)) = experimental_command(command)
+        && !feat.allowed_in(channel)
+    {
+        return Some(stable_refusal_message(verb, feat.id()));
+    }
+    None
+}
+
 /// The stable-channel refusal for a dev-only verb, naming the stable
 /// alternative where one exists (direct iroh -> plain `serve`/`pair new`).
 fn stable_refusal_message(verb: &str, feature_id: &str) -> String {
@@ -2436,29 +2460,8 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // consistent view. Experimental verbs are refused in the stable build with
     // a clear pointer to the dev channel rather than silently no-op'ing.
     let channel = crate::channel_state::resolve_and_install();
-    // Remote graduated for stable as a whole (THE-2633), but relay exposure
-    // remains opt-in until M-POL-15 graduates this specific mode.
-    #[cfg(feature = "iroh")]
-    if matches!(
-        &command,
-        Command::Serve {
-            iroh_relay: true,
-            ..
-        }
-    ) && !relay_mode_allowed_in(channel)
-    {
-        return Err(crate::public_refusal(stable_refusal_message(
-            "serve --iroh-relay",
-            "remote",
-        )));
-    }
-    if let Some((verb, feat)) = experimental_command(&command)
-        && !feat.allowed_in(channel)
-    {
-        return Err(crate::public_refusal(stable_refusal_message(
-            verb,
-            feat.id(),
-        )));
+    if let Some(message) = command_channel_refusal(&command, channel) {
+        return Err(crate::public_refusal(message));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing
@@ -3002,6 +3005,8 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod stable_refusal_tests {
+    #[cfg(feature = "iroh")]
+    use super::command_channel_refusal;
     use super::stable_refusal_message;
 
     #[test]
@@ -3019,14 +3024,15 @@ mod stable_refusal_tests {
     #[cfg(feature = "iroh")]
     #[test]
     fn iroh_relay_is_dev_channel_gated() {
-        use super::{Cli, Command, experimental_command};
+        use super::{Cli, Command, experimental_command, relay_mode_allowed_in};
         use clap::Parser;
         use thegn_core::channel::{Channel, Feature};
 
         let cli = Cli::try_parse_from(["thegn", "serve", "--iroh-relay", "--no-pair-url"])
             .expect("relay serve arguments parse");
+        let command = cli.command.as_ref().expect("parsed command");
         assert!(matches!(
-            &cli.command,
+            command,
             Command::Serve {
                 iroh_relay: true,
                 iroh_direct: false,
@@ -3034,18 +3040,28 @@ mod stable_refusal_tests {
             }
         ));
         assert_eq!(
-            experimental_command(&cli.command),
+            experimental_command(command),
             Some(("serve --iroh-relay", Feature::Remote))
         );
         assert!(!relay_mode_allowed_in(Channel::Stable));
         assert!(relay_mode_allowed_in(Channel::Dev));
+        assert!(command_channel_refusal(command, Channel::Stable).is_some());
+        assert!(command_channel_refusal(command, Channel::Dev).is_none());
+
+        let direct = Cli::try_parse_from(["thegn", "serve", "--iroh-direct", "--no-pair-url"])
+            .expect("direct serve arguments parse");
+        assert!(command_channel_refusal(
+            direct.command.as_ref().expect("parsed direct command"),
+            Channel::Stable,
+        )
+        .is_none());
     }
 
     #[cfg(feature = "iroh")]
     #[test]
     fn iroh_relay_refusal_names_the_stable_alternative() {
         let message = stable_refusal_message("serve --iroh-relay", "remote");
-        assert!(message.contains("thegn serve"), "{message}");
+        assert!(message.contains("`thegn serve` to listen"), "{message}");
         assert!(message.contains("thegn pair new"), "{message}");
         assert!(message.contains("THEGN_CHANNEL=dev"), "{message}");
     }

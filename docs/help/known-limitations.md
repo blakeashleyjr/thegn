@@ -157,9 +157,10 @@ budget for <provider>` and says a new sandbox is refused while `[placement.fleet
 - **Remote offload is stable.** Sprites and Vercel environments (and `thegn
 job run` on them), SSH/mosh remote workspaces, host placement and the
   `thegn serve`/`attach`/`pair` client/server mode work on the stable channel.
-  Kubernetes placement, direct Iroh (`serve --iroh-direct`,
-  `serve --iroh-relay`, `pair direct`) and
-  providers other than Sprites and Vercel (Fly, Hetzner, Machine0, Daytona)
+  Direct Iroh (`serve --iroh-direct`, `pair direct`) is available on stable
+  but has no recorded live verification; relay mode (`serve --iroh-relay`)
+  requires the dev channel until M-POL-15 graduates it. Kubernetes placement
+  and providers other than Sprites and Vercel (Fly, Hetzner, Machine0, Daytona)
   have no recorded live verification on this release, so treat them as
   experimental. SSH remotes have no recorded paid or multi-host soak on this
   release, and mosh needs `mosh-server` on the remote host. Neither has a

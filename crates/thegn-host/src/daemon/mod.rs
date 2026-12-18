@@ -2247,7 +2247,7 @@ async fn run(
                 } else {
                     // M-REL-5: append --relay-url when pair direct supports it.
                     thegn_core::outln!(
-                        "relay-only invitations need `pair direct new --relay-url`, which is not available yet; pair over a direct address"
+                        "relay-only invitations need `pair direct new --relay-url`, which is not available yet"
                     );
                 }
                 let shutdown_direct = shutdown.clone();

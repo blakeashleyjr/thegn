@@ -84,9 +84,10 @@ Remote offload ships on the stable channel (the `remote`, `providers` and
 The panel's system → environments and hosts sections are shown on both
 channels. Real caveats remain: the **New environment…** wizard and `thegn
 fleet` (list, cost, inspect) cover Sprites and Vercel only on stable, and
-Kubernetes, direct iroh (`serve --iroh-direct`, `serve --iroh-relay`,
-`pair direct`) and the Fly / Hetzner / Machine0 / Daytona providers
-have no recorded live verification yet (see [[known-limitations]]).
+Kubernetes, stable-channel direct iroh (`serve --iroh-direct`, `pair direct`)
+and the Fly / Hetzner / Machine0 / Daytona providers have no recorded live
+verification yet. Relay mode (`serve --iroh-relay`) requires the dev channel
+until M-POL-15 graduates it. See [[known-limitations]].
 
 ## Stable features that start off or are easy to miss
 
