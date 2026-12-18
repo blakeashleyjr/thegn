@@ -13539,6 +13539,7 @@ esac
             "s1".into(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta: SessionMeta {
                     id: "s1".into(),
                     worktree: None,
@@ -13657,6 +13658,7 @@ esac
                 created_at_ms: 0,
                 pid: None,
                 forked_from: None,
+                parent_session: None,
             },
             live: Arc::new(Mutex::new(LiveMeta {
                 rows: 24,

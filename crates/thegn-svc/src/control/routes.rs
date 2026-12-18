@@ -566,6 +566,30 @@ pub(super) fn idempotent_by_key(capability: &str) -> bool {
     thegn_core::capability::lookup(capability).is_some_and(|row| verb_idempotent_by_key(row.verb))
 }
 
+/// The idempotency boundary between the two key stores.
+///
+/// Main's in-memory, per-attachment cache ([`super::idempotency::InputIdempotency`],
+/// keyed by pairing, session and key, ten-minute TTL) is authoritative for every
+/// verb main already makes idempotent: today that is session input
+/// (`sessions.input`, [`Verb::SendInput`](thegn_core::control::Verb::SendInput)),
+/// which the input handler gates itself. The native client's durable
+/// `control_idempotency` table (the [`super::idempotency_http`] middleware) is
+/// used ONLY for the remaining `by-key` verbs in `test/mutating-verbs.tsv`,
+/// the GUI's own mutations that main does not cover. A verb is never claimed in
+/// both stores: a key that the middleware claimed durably would otherwise reach
+/// the input handler already reserved and be refused or replayed twice.
+const MAIN_IN_MEMORY_KEYED: &[thegn_core::control::Verb] =
+    &[thegn_core::control::Verb::SendInput];
+
+/// Whether `capability`'s `Idempotency-Key` is claimed in the durable
+/// `control_idempotency` table. False for reads, unkeyed verbs, and verbs main's
+/// in-memory store owns (see [`MAIN_IN_MEMORY_KEYED`]).
+pub(super) fn durable_idempotency(capability: &str) -> bool {
+    thegn_core::capability::lookup(capability).is_some_and(|row| {
+        verb_idempotent_by_key(row.verb) && !MAIN_IN_MEMORY_KEYED.contains(&row.verb)
+    })
+}
+
 /// [`idempotent_by_key`] by verb: the transports that have no capability name
 /// at hand (gRPC) ask this way.
 pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
@@ -1161,6 +1185,18 @@ mod tests {
         }
         assert!(path_matches("/v1/sessions/{s}", "/v1/sessions/s-1"));
         assert!(!path_matches("/v1/sessions/{s}", "/v1/sessions/s-1/input"));
+    }
+
+    #[test]
+    fn each_keyed_verb_uses_exactly_one_idempotency_store() {
+        // Session input is main's: keyed, but never claimed durably.
+        assert!(idempotent_by_key("sessions.input"));
+        assert!(!durable_idempotency("sessions.input"));
+        // A GUI-only mutation main does not cover goes to the durable table.
+        assert!(idempotent_by_key("worktrees.create"));
+        assert!(durable_idempotency("worktrees.create"));
+        // A read is in neither store.
+        assert!(!durable_idempotency("git.status"));
     }
 
     #[test]

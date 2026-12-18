@@ -218,15 +218,19 @@ pub fn decode_message(bytes: &[u8]) -> Result<Decoded, &'static str> {
         8 => {
             let _decoded: Lagged = json(payload)?;
         }
-        10 => {
+        // The view frames moved from 10-12 to 13-15 when the native client was
+        // rebased onto main, whose SessionModel/LayoutDelta/FocusChanged own
+        // 10-12. No client with the old numbering was released, so the break
+        // is accepted and this frozen copy follows the new tags.
+        13 => {
             let (h, _) = view::<ViewSnapshot>(payload)?;
             let _decoded = h;
         }
-        11 => {
+        14 => {
             let (h, _) = view::<ViewDelta>(payload)?;
             let _decoded = h;
         }
-        12 => {
+        15 => {
             let _decoded: ViewGone = json(payload)?;
         }
         _ => return Ok(Decoded::Skipped(tag)),

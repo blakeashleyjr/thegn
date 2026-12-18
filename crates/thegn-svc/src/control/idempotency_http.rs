@@ -58,7 +58,7 @@ fn recorded_capability(request_capability: &'static str, body: &[u8]) -> &'stati
         .filter(|target| {
             // A target whose reply must never be stored keeps its own name even
             // when it is not keyed, so the wrapper cannot launder its secret.
-            super::routes::idempotent_by_key(target) || !reply_is_cacheable(target)
+            super::routes::durable_idempotency(target) || !reply_is_cacheable(target)
         })
         .unwrap_or(request_capability)
 }
@@ -94,7 +94,9 @@ pub(super) async fn middleware(
     let Some(route) = super::routes::route_row_for_request(request.method().as_str(), &path) else {
         return next.run(request).await;
     };
-    if !route.idempotent_by_key {
+    // Session input and anything else main's in-memory store owns is left to
+    // its handler; see `routes::durable_idempotency` for the boundary.
+    if !route.idempotent_by_key || !super::routes::durable_idempotency(route.capability) {
         return next.run(request).await;
     }
     let key = {

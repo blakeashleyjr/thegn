@@ -79,7 +79,7 @@ fn v1_daemon_fixtures_decode_in_current_and_frozen_clients() {
     }
     // Every tag with a golden fixture is represented. Tag 9 is the opt-in Lead
     // feed `Notice` frame (no golden fixture yet; regenerate to add one).
-    assert_eq!(covered, (0u8..=8).chain(10..=12).collect());
+    assert_eq!(covered, (0u8..=8).chain(13..=15).collect());
 }
 
 #[test]
