@@ -7,15 +7,19 @@ use std::sync::{
 use thegn_core::plugin_api::{RpcError, RpcErrorCode, RpcMessage, RpcResponse};
 use thegn_core::plugin_app::{AppEventParams, AppEventResult};
 
-#[derive(Clone, Default)]
+/// Cancellation flag shared between the RPC loop and a worker.
+#[derive(Debug, Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 impl Cancellation {
+    /// Marks the work as cancelled. Idempotent.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
+    /// Returns whether any clone has cancelled the work.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+    /// Returns the underlying flag for APIs that poll an `AtomicBool` directly.
     pub fn flag(&self) -> Arc<AtomicBool> {
         self.0.clone()
     }
@@ -24,12 +28,18 @@ impl Cancellation {
 /// Tracks the host-originating identity. This is not an authorization boundary:
 /// native plugins remain trusted local executables, and domain preconditions
 /// must still be checked by the application.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SessionContext {
     session: Option<String>,
     stopped: bool,
 }
 impl SessionContext {
+    /// Records the session identity from `activate` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the identity is missing, empty, too long, or conflicts with
+    /// an earlier activation.
     pub fn activate(&mut self, params: &Value) -> anyhow::Result<()> {
         let id = params["session"]
             .as_str()
@@ -42,17 +52,25 @@ impl SessionContext {
         self.stopped = false;
         Ok(())
     }
+    /// Returns whether `event` belongs to the active, unstopped session.
     pub fn accepts(&self, event: &AppEventParams) -> bool {
         !self.stopped && self.session.as_deref() == Some(event.session.as_str())
     }
+    /// Stops accepting events until a later activation.
     pub fn stop(&mut self) {
         self.stopped = true;
     }
+    /// Returns the active session identifier, if one is set.
     pub fn identity(&self) -> Option<&str> {
         self.session.as_deref()
     }
     /// Durable receipt keys contain the originating session, so a recycled RPC
     /// integer from a new process cannot accidentally deduplicate a new edit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is inactive or stopped, or `request_id` is not
+    /// an unsigned integer.
     pub fn receipt_key(&self, request_id: &Value) -> anyhow::Result<String> {
         let session = self
             .session
@@ -68,6 +86,10 @@ impl SessionContext {
 /// Typed `on_event` dispatch with ordinary RPC acknowledgments. The callback
 /// must finish local acceptance (including durable receipts) before returning.
 /// Notifications never acquire a synthetic acknowledgment or request identity.
+///
+/// # Panics
+///
+/// This function does not catch panics from `handler`.
 pub fn handle_app_request(
     session: &SessionContext,
     request: &RpcMessage,
@@ -120,9 +142,15 @@ pub fn handle_app_request(
     })
 }
 
+/// Builds a JSON-RPC success reply.
+///
+/// # Errors
+///
+/// Fails when `result` cannot be serialized as JSON.
 pub fn success_response(id: Value, result: &impl Serialize) -> anyhow::Result<Value> {
     Ok(json!({"id":id,"result":serde_json::to_value(result)?}))
 }
+/// Builds a JSON-RPC error reply.
 pub fn error_response(id: Value, code: RpcErrorCode, message: &str) -> Value {
     json!({"id":id,"error":{"code":code,"message":message}})
 }

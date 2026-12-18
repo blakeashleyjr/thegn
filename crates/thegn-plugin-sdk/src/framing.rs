@@ -2,17 +2,26 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 
+/// Largest NDJSON frame, including its newline, accepted or emitted.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// A strict, allocation-bounded NDJSON reader. A malformed/oversized frame is a
 /// session error; callers must close the session instead of skipping bytes.
+#[derive(Debug)]
 pub struct FrameReader<R> {
     inner: R,
 }
 impl<R: BufRead> FrameReader<R> {
+    /// Wraps a buffered reader, typically locked stdin.
     pub fn new(inner: R) -> Self {
         Self { inner }
     }
+    /// Reads a frame, returning `None` at a clean end of stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` for an unterminated, oversized, non-UTF-8, or
+    /// non-canonical frame, and passes through errors from the reader.
     pub fn read(&mut self) -> io::Result<Option<Value>> {
         let mut bytes = Vec::new();
         loop {
@@ -60,11 +69,13 @@ impl<R: BufRead> FrameReader<R> {
     }
 }
 
+#[derive(Debug)]
 pub struct FrameWriter<W> {
     inner: W,
     poisoned: bool,
 }
 impl<W: Write> FrameWriter<W> {
+    /// Wraps a writer, typically stdout.
     pub fn new(inner: W) -> Self {
         Self {
             inner,
@@ -74,6 +85,11 @@ impl<W: Write> FrameWriter<W> {
     /// Validate the complete encoded message before writing any bytes. JSON
     /// escaping counts against the budget, so a rejected frame cannot corrupt
     /// the next one on the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` without writing when the encoded frame is too
+    /// large or non-canonical, and passes through write and flush errors.
     pub fn write(&mut self, message: &impl Serialize) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::new(
@@ -111,6 +127,7 @@ impl<W: Write> FrameWriter<W> {
         }
         Ok(())
     }
+    /// Returns the underlying writer.
     pub fn into_inner(self) -> W {
         self.inner
     }

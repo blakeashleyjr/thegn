@@ -868,7 +868,7 @@ pub(crate) fn seed_from_bundle(
     seed_with_options(&t, worktree, workdir, branch, true)
 }
 
-/// [`seed_from_bundle_with`], optionally seeding an empty remote workdir with a
+/// `seed_from_bundle_with`, optionally seeding an empty remote workdir with a
 /// depth-1 pack of the branch tip instead of a full-history bundle.
 pub(crate) fn seed_with_options(
     t: &dyn SeedTransport,
