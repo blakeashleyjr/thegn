@@ -19,19 +19,7 @@ use std::sync::{
 use std::thread;
 
 use thegn_svc::provider::RemoteProvider;
-use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, controller, registry};
-
-fn scoped_key(provider: &VpsProvider) -> registry::ScopedKey {
-    let spec = provider.spec();
-    registry::ScopedKey::new(
-        spec.kind.as_str(),
-        &thegn_svc::provider::authority_key(&spec.api_base).unwrap(),
-        &provider.account().unwrap(),
-        &controller::controller_id().unwrap(),
-        &spec.name,
-    )
-    .unwrap()
-}
+use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, registry};
 
 #[derive(Clone, Debug)]
 struct Recorded {
@@ -48,24 +36,17 @@ fn start_mock() -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let rec = recorded.clone();
     let instance_present = Arc::new(AtomicBool::new(true));
     let server_instance_present = instance_present.clone();
-    let controller_id = controller::controller_id().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let rec = rec.clone();
             let instance_present = server_instance_present.clone();
-            let controller_id = controller_id.clone();
-            thread::spawn(move || handle(stream, rec, instance_present, controller_id));
+            thread::spawn(move || handle(stream, rec, instance_present));
         }
     });
     (format!("http://127.0.0.1:{port}/v2"), recorded)
 }
 
-fn handle(
-    stream: TcpStream,
-    rec: Arc<Mutex<Vec<Recorded>>>,
-    instance_present: Arc<AtomicBool>,
-    controller_id: String,
-) {
+fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, instance_present: Arc<AtomicBool>) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -118,7 +99,7 @@ fn handle(
         }
         (m, p) if m == "GET" && p.starts_with("/v2/droplets?") => {
             if instance_present.load(Ordering::Acquire) {
-                format!(r#"{{"droplets":[{{"id":101,"name":"tg-do-1","status":"active","created_at":"2026-07-01T12:00:00Z","networks":{{"v4":[{{"ip_address":"10.1.0.5","type":"private"}},{{"ip_address":"203.0.113.9","type":"public"}}]}},"tags":["tg-managed","tg-host:h1","tg-ctl:{controller_id}"]}}],"meta":{{"total":1}}}}"#)
+                r#"{"droplets":[{"id":101,"name":"tg-do-1","status":"active","created_at":"2026-07-01T12:00:00Z","networks":{"v4":[{"ip_address":"10.1.0.5","type":"private"},{"ip_address":"203.0.113.9","type":"public"}]},"tags":["tg-managed","tg-host:h1"]}],"meta":{"total":1}}"#.to_string()
             } else {
                 r#"{"droplets":[],"meta":{"total":0}}"#.to_string()
             }
@@ -182,7 +163,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         .enable_all()
         .build()
         .unwrap();
-    let p = VpsProvider::new(spec(&base, tmp.path())).with_credential_ref("DIGITALOCEAN_TOKEN");
+    let p = VpsProvider::new(spec(&base, tmp.path()));
 
     // --- create: registers our key, posts the droplet, finalizes the ledger.
     let handle = rt.block_on(p.create()).expect("create");
@@ -256,11 +237,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         "DigitalOcean create: stock image installs docker"
     );
     // Ledger finalized (skip_ready_wait ⇒ ip empty, state ready, id from create).
-    let key = scoped_key(&p);
-    let rec = registry::read_scoped_at(&registry::dir(), &key)
-        .unwrap()
-        .expect("scoped ledger record")
-        .record;
+    let rec = registry::read("tg-do-1").expect("ledger record");
     assert_eq!(
         rec.state, "ready",
         "DigitalOcean create: ledger reaches ready state"
@@ -299,11 +276,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         "DigitalOcean resolve_ip: returns public IPv4 address"
     );
     assert_eq!(
-        registry::read_scoped_at(&registry::dir(), &key)
-            .unwrap()
-            .unwrap()
-            .record
-            .ip,
+        registry::read("tg-do-1").unwrap().ip,
         "203.0.113.9",
         "DigitalOcean resolve_ip: persists public IPv4 address"
     );
@@ -321,7 +294,7 @@ fn create_list_destroy_round_trip_with_ledger() {
         "DigitalOcean destroy: confirms absence with a list after DELETE"
     );
     assert!(
-        registry::read_scoped_at(&registry::dir(), &key).unwrap().is_none(),
+        registry::read("tg-do-1").is_none(),
         "DigitalOcean destroy: clears the ledger row"
     );
 

@@ -19,23 +19,7 @@ use std::process::Command;
 use std::{fs::OpenOptions, io::Write, time::Instant};
 
 use thegn_svc::provider::{ProviderFiles, RemoteProvider};
-use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, controller, registry};
-
-fn scoped_key(provider: &VpsProvider) -> registry::ScopedKey {
-    let spec = provider.spec();
-    let authority = match spec.kind {
-        VpsKind::Hetzner => thegn_svc::vps::hetzner::DEFAULT_API_BASE,
-        VpsKind::DigitalOcean => thegn_svc::vps::digitalocean::DEFAULT_API_BASE,
-    };
-    registry::ScopedKey::new(
-        spec.kind.as_str(),
-        &thegn_svc::provider::authority_key(authority).unwrap(),
-        &provider.account().unwrap(),
-        &controller::controller_id().unwrap(),
-        &spec.name,
-    )
-    .unwrap()
-}
+use thegn_svc::vps::{VpsKind, VpsProvider, VpsSpec, registry};
 
 #[derive(serde::Serialize)]
 struct LifecycleEvidence<'a> {
@@ -177,8 +161,7 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
         pubkey,
         skip_ready_wait: false,
     };
-    let prov = VpsProvider::new(spec).with_credential_ref(token_env);
-    let key = scoped_key(&prov);
+    let prov = VpsProvider::new(spec);
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     rt.block_on(async {
@@ -194,9 +177,8 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
             eprintln!("[{name}] created");
 
             // The ledger is finalized to `ready` with the vendor id + IP.
-            let rec = registry::read_scoped_at(&registry::dir(), &key)?
-                .ok_or_else(|| anyhow::anyhow!("scoped ledger record missing after create"))?
-                .record;
+            let rec = registry::read(&name)
+                .ok_or_else(|| anyhow::anyhow!("ledger record missing after create"))?;
             anyhow::ensure!(
                 rec.state == "ready",
                 "ledger was not finalized: state={}",
@@ -252,8 +234,7 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
         let names_after_first = prov.list().await;
         let second_destroy = prov.destroy(&name).await;
         let names_after_second = prov.list().await;
-        let ledger_after =
-            registry::read_scoped_at(&registry::dir(), &key).expect("read scoped ledger");
+        let ledger_after = registry::read(&name);
 
         first_destroy.expect("destroy");
         second_destroy.expect("idempotent destroy");

@@ -267,19 +267,6 @@ fn reap_unambiguous(
                 ));
                 continue;
             }
-            match registry::has_scoped_name_at(&registry::dir(), &inst.name) {
-                Ok(true) | Err(_) => {
-                    kept.keep(
-                        &inst.name,
-                        format!(
-                            "vps reaper: quarantined {}: scoped ledger state requires the scoped reaper; no deletion attempted",
-                            inst.name
-                        ),
-                    );
-                    continue;
-                }
-                Ok(false) => {}
-            }
             if let Err(error) = crate::remote_enqueue_auth::revoke_for_sandbox(pc, &inst.name, None)
             {
                 kept.keep(&inst.name, format!(

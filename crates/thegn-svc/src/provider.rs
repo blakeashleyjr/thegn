@@ -6296,13 +6296,7 @@ impl Provider {
     /// As [`Self::ensure_exists`], also returning the exact listed or created
     /// provider object identity used by the lifecycle operation.
     pub async fn ensure_exists_with_object(&self, name: &str) -> Result<(bool, String)> {
-        if let Provider::Vps(provider) = self {
-            provider.check_scoped_owner(name).await?;
-            if let Some(instance) = provider.find_scoped_instance(name).await? {
-                return Ok((false, instance.name));
-            }
-            return Ok((true, self.create().await?.id));
-        } else if let Some(owner) = self.binding_owner() {
+        if let Some(owner) = self.binding_owner() {
             let name = name.to_owned();
             let owner = owner.to_owned();
             tokio::task::spawn_blocking(move || crate::vps::registry::check_owner(&name, &owner))

@@ -770,19 +770,6 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
             }
         };
         for inst in instances {
-            match thegn_svc::vps::registry::has_scoped_name_at(
-                &thegn_svc::vps::registry::dir(),
-                &inst.name,
-            ) {
-                Ok(true) | Err(_) => {
-                    thegn_core::msg::warn(&format!(
-                        "placement: quarantined unregistered engine host {}: scoped VPS ledger state requires the scoped reaper; not destroyed",
-                        inst.name
-                    ));
-                    continue;
-                }
-                Ok(false) => {}
-            }
             match classify_auto_orphan(&inst, &ours_ctl, &ours, rows, now) {
                 AutoOrphan::Skip => {}
                 AutoOrphan::Quarantine(reason) => thegn_core::msg::warn(&format!(
