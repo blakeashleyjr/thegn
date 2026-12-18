@@ -244,6 +244,14 @@ tree-sitter, and edges remain LSP-sourced and optional.
 - **THEN** a background crawl parses its git-listed files and writes entity
   rows for all of them, without blocking the event loop
 
+#### Scenario: Git file-list paths are parsed without lossy decoding
+
+- **WHEN** `git ls-files -z` returns a bounded, complete listing with paths
+  containing line delimiters
+- **THEN** the crawl treats each NUL-delimited path as one file identity
+- **AND** a malformed listing or a path that the UTF-8 semantic index cannot
+  represent makes the listing unavailable without pruning cached entities
+
 #### Scenario: An oversized worktree degrades to a partial index
 
 - **WHEN** a worktree's file count exceeds `index_max_files`

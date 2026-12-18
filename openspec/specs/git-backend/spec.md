@@ -337,6 +337,22 @@ unbounded subprocess response before checking the limit.
 
 The set of worktrees SHALL be derived from git, and the SQLite DB MUST act only as a cache/resurrection layer that never overrides what git reports.
 
+Worktree listings SHALL use `git worktree list --porcelain -z` and parse its
+NUL-framed fields on local, remote, provider, and bridge transports. A transport
+that cannot deliver the bounded byte stream intact SHALL return an explicit
+error instead of parsing delimiter-bearing path text.
+
+#### Scenario: Worktree paths contain line delimiters
+
+- **WHEN** Git lists a registered worktree whose path contains a newline
+- **THEN** the listing retains the complete path as one worktree record
+
+#### Scenario: A transport cannot carry the byte stream intact
+
+- **WHEN** a bridge response is missing byte-exact stdout or truncates the
+  listing
+- **THEN** worktree discovery fails without returning a partial listing
+
 #### Scenario: DB disagrees with git
 
 - **WHEN** the DB's cached worktree list differs from git's actual worktrees

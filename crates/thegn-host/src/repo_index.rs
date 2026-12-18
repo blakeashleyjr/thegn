@@ -65,23 +65,76 @@ struct GitTsFiles {
     succeeded: bool,
 }
 
+const MAX_GIT_TS_FILE_RECORDS: usize = 100_000;
+const MAX_GIT_TS_FILE_PATH_BYTES: usize = 32 * 1024;
+const MAX_GIT_TS_FILE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse the NUL-framed `git ls-files -z` response without lossy path decoding.
+/// The semantic index stores file identities as UTF-8 SQLite text, so a path
+/// outside that surface makes this listing unavailable instead of aliasing it
+/// to another path through U+FFFD replacement.
+fn parse_git_ts_files(stdout: &[u8]) -> anyhow::Result<Vec<PathBuf>> {
+    anyhow::ensure!(
+        stdout.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES,
+        "git ls-files output exceeds the path-list byte limit"
+    );
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        stdout.last() == Some(&0),
+        "git ls-files returned a truncated NUL-framed path list"
+    );
+
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for record in stdout[..stdout.len() - 1].split(|byte| *byte == 0) {
+        anyhow::ensure!(!record.is_empty(), "git ls-files returned an empty path");
+        anyhow::ensure!(
+            record.len() <= MAX_GIT_TS_FILE_PATH_BYTES,
+            "git ls-files path exceeds the path byte limit"
+        );
+        anyhow::ensure!(
+            files.len() < MAX_GIT_TS_FILE_RECORDS,
+            "git ls-files returned too many paths"
+        );
+        let path = std::str::from_utf8(record).map_err(|_| {
+            anyhow::anyhow!(
+                "git ls-files returned a non-UTF-8 path; semantic indexing cannot represent it losslessly"
+            )
+        })?;
+        anyhow::ensure!(
+            seen.insert(path.to_owned()),
+            "git ls-files returned a duplicate path"
+        );
+        files.push(PathBuf::from(path));
+    }
+    Ok(files)
+}
+
 fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
     let loc = GitLoc::for_worktree(root);
     // off-loop: callers are the crawl's blocking task and CLI/MCP processes.
-    #[expect(clippy::disallowed_methods)]
-    let out = loc.git_command(&["ls-files", "-z"]).output().ok()?;
-    if !out.status.success() {
-        return Some(GitTsFiles {
-            files: Vec::new(),
-            succeeded: false,
-        });
-    }
+    let mut policy = thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE);
+    policy.stdout_cap = MAX_GIT_TS_FILE_OUTPUT_BYTES + 1;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let stdout = match loc.git_run(&["ls-files", "-z", "--deduplicate"], &policy, &cancel) {
+        thegn_core::git_run::GitOutcome::Ok(bytes)
+            if bytes.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES => bytes,
+        thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+        thegn_core::git_run::GitOutcome::Exit { .. } => {
+            return Some(GitTsFiles {
+                files: Vec::new(),
+                succeeded: false,
+            });
+        }
+        _ => return None,
+    };
+    let files = parse_git_ts_files(&stdout).ok()?;
     Some(GitTsFiles {
-        files: String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .filter(|rel| Lang::from_path(rel).is_some())
-            .map(PathBuf::from)
+        files: files
+            .into_iter()
+            .filter(|rel| rel.to_str().and_then(Lang::from_path).is_some())
             .collect(),
         succeeded: true,
     })
@@ -433,6 +486,47 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::ExitStatus;
+
+    #[test]
+    fn ls_files_parser_keeps_delimiters_and_rejects_unsupported_records() {
+        assert_eq!(
+            parse_git_ts_files(b"src/a\nb.rs\0src/c\td.rs\0").unwrap(),
+            vec![PathBuf::from("src/a\nb.rs"), PathBuf::from("src/c\td.rs")]
+        );
+
+        for (output, expected) in [
+            (&b"src/file.rs"[..], "truncated NUL-framed"),
+            (&b"src/file.rs\0\0"[..], "empty path"),
+            (&b"src/file.rs\0src/file.rs\0"[..], "duplicate path"),
+            (&b"src/bad-\xff.rs\0"[..], "non-UTF-8 path"),
+        ] {
+            let error = parse_git_ts_files(output).unwrap_err().to_string();
+            assert!(error.contains(expected), "{output:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn ls_files_parser_enforces_path_and_record_budgets() {
+        let mut long_path = vec![b'x'; MAX_GIT_TS_FILE_PATH_BYTES + 1];
+        long_path.push(0);
+        assert!(
+            parse_git_ts_files(&long_path)
+                .unwrap_err()
+                .to_string()
+                .contains("path exceeds")
+        );
+
+        let mut too_many = Vec::with_capacity((MAX_GIT_TS_FILE_RECORDS + 1) * 2);
+        for _ in 0..=MAX_GIT_TS_FILE_RECORDS {
+            too_many.extend_from_slice(b"x\0");
+        }
+        assert!(
+            parse_git_ts_files(&too_many)
+                .unwrap_err()
+                .to_string()
+                .contains("too many paths")
+        );
+    }
 
     fn git(root: &Path, args: &[&str]) -> ExitStatus {
         #[expect(clippy::disallowed_methods)]

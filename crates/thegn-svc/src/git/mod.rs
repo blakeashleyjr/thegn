@@ -1755,7 +1755,7 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     Ok(worktrees)
 }
 
-/// Strictly parse `git worktree list --porcelain` without `-z` (remote and bridge gits; THE-376 slice e).
+/// Strictly parse the legacy line-framed worktree format for compatibility tests.
 pub(crate) fn parse_worktrees_lines(out: &str) -> Result<Vec<WorktreeInfo>> {
     if out.trim().is_empty() {
         return Ok(Vec::new());
@@ -3329,6 +3329,21 @@ impl GitBackend for CliGit {
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
         let loc = GitLoc::for_worktree(root);
+        if let Some(bridge) = crate::bridge::for_loc(&loc) {
+            let argv = bridge_git_argv(&loc, &["worktree", "list", "--porcelain", "-z"]);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let output = bridge.exec_read(&refs, None, &[])?;
+            anyhow::ensure!(
+                !output.stdout_truncated,
+                "git worktree list -z exceeded the bridge output limit"
+            );
+            anyhow::ensure!(
+                output.exit == 0,
+                "git worktree list -z failed: {}",
+                output.stderr.trim()
+            );
+            return parse_worktrees_z(&output.stdout_bytes()?);
+        }
         if local_cli(&loc) {
             let out = run_status_bytes(&loc, &["worktree", "list", "--porcelain", "-z"], true)?;
             anyhow::ensure!(
@@ -3338,7 +3353,17 @@ impl GitBackend for CliGit {
             );
             return parse_worktrees_z(&out.stdout);
         }
-        parse_worktrees_lines(&run(&loc, &["worktree", "list", "--porcelain"])?)
+        let output = loc.git_run(
+            &["worktree", "list", "--porcelain", "-z"],
+            &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let stdout = match output {
+            thegn_core::git_run::GitOutcome::Ok(stdout) => stdout,
+            thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+            outcome => anyhow::bail!("git worktree list -z failed: {outcome}"),
+        };
+        parse_worktrees_z(&stdout)
     }
 
     fn add_worktree(&self, root: &Path, branch: &str, base: &str, path: &Path) -> Result<()> {
