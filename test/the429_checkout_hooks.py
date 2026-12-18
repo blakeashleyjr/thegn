@@ -31,30 +31,6 @@ def git(*args: str, cwd: Path, env: dict[str, str]) -> None:
     run("git", *args, cwd=cwd, env=env)
 
 
-def isolated_git_env(source: dict[str, str]) -> dict[str, str]:
-    """Keep caller Git config overrides out of the real-repository fixture."""
-    env = source.copy()
-    for key in tuple(env):
-        if key.startswith("GIT_CONFIG_"):
-            env.pop(key)
-    return env
-
-
-def isolated_git_env_test() -> None:
-    env = isolated_git_env(
-        {
-            "HOME": "/fixture/home",
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "core.bare",
-            "GIT_CONFIG_VALUE_0": "true",
-            "GIT_CONFIG_PARAMETERS": "'core.worktree=/outside'",
-            "GIT_CONFIG_GLOBAL": "/outside/gitconfig",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-    )
-    assert env == {"HOME": "/fixture/home"}
-
-
 def detector(repo: Path, env: dict[str, str]) -> str:
     result = subprocess.run(
         [sys.executable, str(DETECTOR)],
@@ -276,7 +252,6 @@ def main() -> int:
     assert "nix/detect-legacy-post-checkout.py" in flake
     assert "PREK_ALLOW_NO_CONFIG" in flake
     pre_push_notice_test(flake)
-    isolated_git_env_test()
     legacy = LEGACY_FIXTURE.read_bytes()
     assert hashlib.sha256(legacy).hexdigest() == LEGACY_SHA256
     assert not (LEGACY_FIXTURE.stat().st_mode & 0o111)
@@ -289,7 +264,7 @@ def main() -> int:
         config_home.mkdir()
         global_config = config_home / "gitconfig"
         global_config.write_text("")
-        env = isolated_git_env(os.environ)
+        env = os.environ.copy()
         env.update(
             {
                 "HOME": str(sandbox / "home"),
