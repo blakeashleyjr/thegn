@@ -2,6 +2,50 @@
 
 ## Requirements
 
+### Requirement: Live-pane suspension records are isolated from provider snapshots
+
+The hibernation store SHALL persist a live-pane record separately from a
+provider snapshot record, including the exact session ID, daemon ID, and
+suspension generation. Pane intent and completion SHALL be conditional on that
+identity, and provider snapshot reads and sweeps SHALL ignore pane records.
+Existing provider snapshot rows SHALL remain readable after migration.
+Provider cleanup SHALL delete only snapshot records, even when the same path
+has since been claimed by a pane suspension intent. Offline workspace forget
+SHALL count and delete both record kinds using the existing repository and
+worktree ownership rules. The v139 migration SHALL propagate schema changes
+that fail, verify all required columns before stamping the schema version, and
+reject an incomplete v139 schema on fast open.
+
+#### Scenario: Migrating a provider snapshot row
+
+- **WHEN** a database with an existing provider snapshot row is upgraded
+- **THEN** the row remains readable as a provider snapshot
+- **AND** it remains visible to provider snapshot sweeps
+
+#### Scenario: Reading and completing a pane suspension intent
+
+- **WHEN** a pane suspension intent is stored for a session, daemon, and generation
+- **THEN** the exact identity is returned as a pane record
+- **AND** provider snapshot lookup and sweep do not return it
+- **AND** completion succeeds only for the same session, daemon, and generation
+
+#### Scenario: Delayed provider cleanup does not remove pane identity
+
+- **WHEN** provider snapshot cleanup runs for a path now occupied by a pane
+  suspension record
+- **THEN** the pane session, daemon, and generation remain stored
+
+#### Scenario: Forgetting a workspace accounts for pane records
+
+- **WHEN** an offline workspace forget is counted or applied
+- **THEN** owned snapshot and pane records are both included and removed
+- **AND** records owned by a sibling workspace remain intact
+
+#### Scenario: Opening an incomplete v139 database
+
+- **WHEN** a database stamped v139 is missing a required hibernation column
+- **THEN** opening it fails before snapshot reads can treat it as valid
+
 ### Requirement: Live local PTY sessions suspend and resume in place
 
 The host SHALL suspend and resume a daemon-owned local PTY only while its

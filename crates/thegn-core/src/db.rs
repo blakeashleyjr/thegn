@@ -272,7 +272,10 @@ mod db_open_memo;
 /// v137: worker budgets, slot leases and daily spend (THE-2879); rebuilds
 /// `cloud_workers` so its state CHECK admits `paused_budget`.
 /// v138: shared sandbox backend recheck epoch (THE-3109).
-pub const SCHEMA_VERSION: i64 = 138;
+/// v139: distinguishes provider snapshot rows from live-pane suspension rows
+/// in `worktree_hibernations`, preserving every pre-existing row as a snapshot
+/// (THE-3074).
+pub const SCHEMA_VERSION: i64 = 139;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2446,6 +2449,7 @@ impl Db {
                     crate::db_control::verify_v136_schema(&conn)?;
                     crate::db_migrate::verify_v137_schema(&conn)?;
                     crate::db_migrate::verify_v138_schema(&conn)?;
+                    crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3342,6 +3346,7 @@ impl Db {
             crate::db_control::verify_v136_schema(&conn)?;
             crate::db_migrate::verify_v137_schema(&conn)?;
             crate::db_migrate::verify_v138_schema(&conn)?;
+            crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

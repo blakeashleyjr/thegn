@@ -328,6 +328,10 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
          )",
         [],
     );
+    // v139: keep provider snapshot records distinct from live-pane suspension
+    // intents. Existing rows become snapshots via the column default; propagate
+    // failures so init cannot stamp a schema missing the identity fence.
+    migrate_hibernations_v139(conn)?;
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "ALTER TABLE worktrees ADD COLUMN provider_sandbox_id TEXT",
@@ -805,6 +809,35 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
             [],
         );
     }
+    Ok(())
+}
+
+/// Add the pane identity fence to the v39 snapshot table. The default keeps
+/// rows created before v139 visible to provider snapshot readers.
+pub(crate) fn migrate_hibernations_v139(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("record_kind", "TEXT NOT NULL DEFAULT 'snapshot'"),
+        ("session_id", "TEXT"),
+        ("daemon_id", "TEXT"),
+        ("generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "worktree_hibernations", column) {
+            conn.execute(
+                &format!("ALTER TABLE worktree_hibernations ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    verify_hibernations_v139_schema(conn)
+}
+
+pub(crate) fn verify_hibernations_v139_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT record_kind, session_id, daemon_id, generation FROM worktree_hibernations LIMIT 0",
+    )
+    .map_err(|error| {
+        anyhow::anyhow!("schema v139 worktree_hibernations is incomplete ({error})")
+    })?;
     Ok(())
 }
 
