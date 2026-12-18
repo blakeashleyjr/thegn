@@ -15,6 +15,65 @@
 
 use crate::util;
 
+/// A worktree participating in a program feature set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureWorktree {
+    /// The program member's repository name.
+    pub repo_name: String,
+    /// The checkout path reported by Git.
+    pub path: String,
+}
+
+/// Worktrees on one exact branch across the member repositories of a program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureSet {
+    /// Exact Git branch name shared by these worktrees.
+    pub branch: String,
+    /// Present members, in program membership order. Missing repositories are
+    /// intentionally omitted so feature sets can be sparse.
+    pub worktrees: Vec<FeatureWorktree>,
+}
+
+/// Derive sparse feature sets from each program member's Git worktree records.
+///
+/// `members` contains `(repository root, repository name)` pairs in the desired
+/// stable display order. `worktrees` contains `(repository root, records)`
+/// pairs gathered from Git. Detached, bare, and branchless records do not
+/// participate. Branch names are compared literally and are never normalized.
+pub fn feature_sets(
+    members: &[(String, String)],
+    worktrees: &[(String, Vec<crate::util::WorktreeEntry>)],
+) -> Vec<FeatureSet> {
+    let mut by_branch: std::collections::BTreeMap<String, Vec<FeatureWorktree>> =
+        std::collections::BTreeMap::new();
+
+    for (repo_root, repo_name) in members {
+        let Some((_, records)) = worktrees.iter().find(|(root, _)| root == repo_root) else {
+            continue;
+        };
+        for worktree in records {
+            if worktree.bare || worktree.detached {
+                continue;
+            }
+            let Some(branch) = worktree.branch.as_ref() else {
+                continue;
+            };
+            by_branch
+                .entry(branch.clone())
+                .or_default()
+                .push(FeatureWorktree {
+                    repo_name: repo_name.clone(),
+                    path: worktree.path.clone(),
+                });
+        }
+    }
+
+    by_branch
+        .into_iter()
+        .map(|(branch, worktrees)| FeatureSet { branch, worktrees })
+        .collect()
+}
+
 /// The single, literal branch name a feature uses across every member repo:
 /// `{branch_prefix}{feature}`, with the feature name used EXACTLY (THE-516).
 ///
@@ -323,5 +382,88 @@ mod tests {
         let plan = plan_batched_create("tg/x", &members, Some(&empty));
         assert!(plan.members.is_empty());
         assert!(plan.unknown_repos.is_empty());
+    }
+
+    #[test]
+    fn feature_sets_use_exact_branches_and_allow_sparse_members() {
+        let members = vec![("/api".into(), "api".into()), ("/web".into(), "web".into())];
+        let worktrees = vec![
+            (
+                "/api".into(),
+                vec![
+                    crate::util::WorktreeEntry {
+                        path: "/api/tg/retry".into(),
+                        branch: Some("tg/retry".into()),
+                        bare: false,
+                        locked: false,
+                        prunable: false,
+                        detached: false,
+                    },
+                    crate::util::WorktreeEntry {
+                        path: "/api/tg/retry-dash".into(),
+                        branch: Some("tg/retry-dash".into()),
+                        bare: false,
+                        locked: false,
+                        prunable: false,
+                        detached: false,
+                    },
+                ],
+            ),
+            (
+                "/web".into(),
+                vec![crate::util::WorktreeEntry {
+                    path: "/web/tg/retry".into(),
+                    branch: Some("tg/retry".into()),
+                    bare: false,
+                    locked: false,
+                    prunable: false,
+                    detached: false,
+                }],
+            ),
+        ];
+
+        let sets = feature_sets(&members, &worktrees);
+        assert_eq!(
+            sets.iter().map(|set| set.branch.as_str()).collect::<Vec<_>>(),
+            vec!["tg/retry", "tg/retry-dash"]
+        );
+        assert_eq!(
+            sets[0]
+                .worktrees
+                .iter()
+                .map(|worktree| worktree.repo_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["api", "web"]
+        );
+        assert_eq!(sets[1].worktrees.len(), 1);
+        assert_eq!(sets[1].worktrees[0].repo_name, "api");
+    }
+
+    #[test]
+    fn feature_sets_skip_detached_and_bare_worktrees() {
+        let members = vec![("/api".into(), "api".into())];
+        let worktrees = vec![(
+            "/api".into(),
+            vec![
+                crate::util::WorktreeEntry {
+                    path: "/api/detached".into(),
+                    branch: None,
+                    bare: false,
+                    locked: false,
+                    prunable: false,
+                    detached: true,
+                },
+                crate::util::WorktreeEntry {
+                    path: "/api/bare".into(),
+                    branch: Some("tg/ignored".into()),
+                    bare: true,
+                    locked: false,
+                    prunable: false,
+                    detached: false,
+                },
+            ],
+        )];
+
+        assert!(feature_sets(&members, &worktrees).is_empty());
     }
 }

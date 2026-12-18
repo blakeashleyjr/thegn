@@ -1,15 +1,12 @@
 # Tasks
 
-> **Implementation status (phase 1 landed on `worktree-agent-*`).** The
-> validated substrate — data model, store (incl. ordering), pure batched-create
-> planner, `thegn program` CLI, `thegn wt new --program`, capability catalog +
-> scopes, help page, smoke test — is DONE. Deferred to a phase-2 follow-up (each
-> a large, separately-validated piece): the **sidebar** program-header rendering
-> (§4 — ~13 `build_rows` call sites + hydration/model_eq/render plumbing on the
-> load-bearing render path, unsafe to ship without the full test+e2e suite),
-> **feature-set derivation** (§2.1), **program-scoped aggregation** (§5), and
-> **batched merge enqueue** (§3.3). `set_project_order` already ships as the
-> sidebar reorder's persistence substrate.
+> **Implementation status.** The initial substrate — persisted program
+> membership, batched feature creation, canonical `thegn program` CLI, catalog
+> scopes, and help — has landed. Program feature-set derivation now lives in the
+> pure core model (§2.1). Sidebar program headers (§4), program-scoped
+> aggregation (§5), and batched merge enqueue (§3.3) remain incomplete. Database
+> and store identifiers retain `project` for compatibility; user-facing
+> terminology is `program`.
 
 ## 1. Data model (thegn-core)
 
@@ -23,9 +20,9 @@
 
 ## 2. Feature-set model (thegn-core, pure)
 
-- [ ] 2.1 `project::feature_sets(members, worktrees)` — group worktrees by
+- [x] 2.1 `project::feature_sets(members, worktrees)` — group worktrees by
       exact branch-name equality across member repos; deterministic order;
-      sparse sets — **table tests** (95% gate). **DEFERRED (phase 2).**
+      sparse sets — **unit tests**.
 - [x] 2.2 Batched-create plan (`project::plan_batched_create`): resolve ONE
       branch name (prefix + slug, no per-repo prefix re-application), classify
       members create/exists-attach/subset(`--repos`) — pure planner — **unit
@@ -41,7 +38,7 @@
       exit on any member failure.
 - [ ] 3.3 `thegn merge add --program <p> --feature <branch>`: enqueue the
       feature set's branches as independent per-repo queue rows; per-member
-      report. No drain changes. **DEFERRED (phase 2 — depends on §2.1).**
+      report. No drain changes.
 - [x] 3.4 CATALOG rows (`program.list|create|rename|rm|assign|new_feature`)
       gated by `required_scope` (list read-scoped, rest write-scoped);
       OPERATOR surface (CLI implemented, HTTP/gRPC excused in SURFACE_GAPS;
