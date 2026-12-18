@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.182] — 2026-12-18
+
+### Fixed
+
+- Release admission accepts a recorded native macOS build of the release commit while the CI workflow is off. alpha.181 was tagged but never built, so this release carries everything listed under alpha.181.
+
 ## [0.1.0-alpha.181] — 2026-12-18
 
 ### Added
