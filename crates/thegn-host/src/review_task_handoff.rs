@@ -93,7 +93,8 @@ fn handle_loaded(
         return format!("review task is {}, not queued", task.status.as_str());
     }
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        return format!("review handoff held: {reason}");
+        return thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+            .hold_detail(&format!("review handoff held: {reason}"));
     }
     if task.worktree_path.trim().is_empty() {
         return "review task has no worktree to handle".into();
@@ -852,6 +853,10 @@ mod tests {
             task.clone(),
         );
         assert!(message.contains("THE-235"));
+        assert_eq!(
+            thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&message),
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        );
         assert_eq!(
             db.get_review_task(task.id).unwrap().unwrap().status,
             AgentDispatchStatus::Queued
