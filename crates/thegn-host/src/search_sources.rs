@@ -192,6 +192,7 @@ pub(crate) fn build_command_sources(
         let Some(pane) = panes.table.get(&pane_id) else {
             continue;
         };
+        let pane_instance = pane.instance_id();
         let history = &pane.history;
         let oldest = history.oldest_line_position();
         let len = history.len();
@@ -217,6 +218,7 @@ pub(crate) fn build_command_sources(
             let anchored_line_idx = (line_idx < len).then_some(line_idx);
             commands.push(SearchCommand {
                 pane_id,
+                pane_instance,
                 run_id: record.run_id,
                 line_idx: anchored_line_idx,
                 from_tail: anchored_line_idx.map(|idx| len - 1 - idx),
@@ -757,6 +759,7 @@ mod tests {
         let outcome = apply_search_jump(
             thegn_core::search::SearchMatch {
                 pane_id: 1,
+                pane_instance: 0,
                 line_idx: 1,
                 line: "cargo test".into(),
                 score: 10,

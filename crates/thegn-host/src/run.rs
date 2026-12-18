@@ -7799,6 +7799,252 @@ fn injected_command_status(queued: bool, ok: String) -> String {
     }
 }
 
+/// Queue a captured command only if its originating pane and run are still
+/// live and eligible. The run identity prevents a replaced or stale result
+/// from injecting text into an unrelated shell.
+fn rerun_search_command(
+    panes: &mut Panes,
+    selected: &thegn_core::search::SearchMatch,
+) -> Option<bool> {
+    let run_id = selected.command_run?;
+    let pane = panes.table.get_mut(&selected.pane_id)?;
+    let current_run = pane
+        .command_history()
+        .iter()
+        .find(|record| record.run_id == run_id);
+    let input = search_command_input(
+        selected,
+        pane.instance_id(),
+        pane.command_capture_available(),
+        pane.command_prompt_ready(),
+        pane.emulator().bracketed_paste(),
+        current_run,
+    )?;
+    Some(pane.write_input_owned(input).is_ok())
+}
+
+fn search_command_input(
+    selected: &thegn_core::search::SearchMatch,
+    current_pane_instance: u64,
+    capture_available: bool,
+    prompt_ready: bool,
+    bracketed_paste: bool,
+    current_run: Option<&crate::pane::CommandRecord>,
+) -> Option<Vec<u8>> {
+    let run_id = selected.command_run?;
+    let record = current_run?;
+    if current_pane_instance != selected.pane_instance
+        || !capture_available
+        || !prompt_ready
+        || record.run_id != run_id
+        || record.command != selected.line
+        || record.truncated
+    {
+        return None;
+    }
+    if !bracketed_paste && selected.line.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+        return None;
+    }
+    let mut input = crate::pane_writer::build_paste_bytes(&selected.line, bracketed_paste);
+    input.push(b'\r');
+    Some(input)
+}
+
+fn copy_search_command(
+    selected: &thegn_core::search::SearchMatch,
+    copy: impl FnOnce(&str) -> Result<(), crate::clipboard::CopyError>,
+) -> Result<(), crate::clipboard::CopyError> {
+    copy(&selected.line)
+}
+
+#[cfg(test)]
+mod search_command_input_tests {
+    use super::{copy_search_command, rerun_search_command, search_command_input};
+    use crate::pane::{CommandRecord, PtyPane};
+    use crate::panes::Panes;
+    use thegn_core::search::SearchMatch;
+
+    fn selected() -> SearchMatch {
+        SearchMatch {
+            pane_id: 41,
+            pane_instance: 3,
+            line_idx: 3,
+            line: "cargo test --lib".into(),
+            score: 1,
+            pane_label: "tab 1 · zsh".into(),
+            span: None,
+            from_tail: 2,
+            captured_at: std::time::UNIX_EPOCH,
+            repeat: 1,
+            command_run: Some(7),
+        }
+    }
+
+    #[test]
+    fn confirmed_command_input_uses_exact_command_and_enter() {
+        let record = CommandRecord {
+            command: "cargo test --lib".into(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&record)),
+            Some(b"cargo test --lib\r".to_vec())
+        );
+        assert_eq!(
+            search_command_input(&selected(), 3, true, false, true, Some(&record)),
+            None,
+            "a command cannot be injected while the shell is busy or has a draft"
+        );
+    }
+
+    #[test]
+    fn multiline_command_uses_one_literal_paste_and_is_copy_only_without_brackets() {
+        let mut command = selected();
+        command.line = "cargo test\n--lib".into();
+        let record = CommandRecord {
+            command: command.line.clone(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+
+        assert_eq!(
+            search_command_input(&command, 3, true, true, true, Some(&record)),
+            Some(b"\x1b[200~cargo test\n--lib\x1b[201~\r".to_vec())
+        );
+        assert_eq!(
+            search_command_input(&command, 3, true, true, false, Some(&record)),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_action_receives_the_exact_selected_command() {
+        let mut copied = None;
+        let result = copy_search_command(&selected(), |text| {
+            copied = Some(text.to_string());
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(copied.as_deref(), Some("cargo test --lib"));
+    }
+
+    #[test]
+    fn missing_replaced_or_ineligible_command_is_rejected() {
+        let replaced = CommandRecord {
+            command: "other command".into(),
+            run_id: 8,
+            history_position: 3,
+            truncated: false,
+        };
+        assert_eq!(search_command_input(&selected(), 3, true, true, false, None), None);
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&replaced)),
+            None
+        );
+
+        let matching = CommandRecord {
+            command: "cargo test --lib".into(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+        assert_eq!(
+            search_command_input(&selected(), 3, false, true, false, Some(&matching)),
+            None
+        );
+        assert_eq!(
+            search_command_input(&selected(), 4, true, true, false, Some(&matching)),
+            None
+        );
+        let truncated = CommandRecord {
+            truncated: true,
+            ..matching
+        };
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&truncated)),
+            None
+        );
+    }
+
+    #[test]
+    fn removed_or_replaced_origin_never_receives_input() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = Panes::new(tx);
+        assert_eq!(rerun_search_command(&mut panes, &selected()), None);
+
+        panes.insert_test_pane(41);
+        assert_eq!(
+            panes
+                .table
+                .get(&41)
+                .expect("inserted test pane")
+                .user_input_stamp(),
+            None
+        );
+        assert_eq!(rerun_search_command(&mut panes, &selected()), None);
+        assert_eq!(
+            panes
+                .table
+                .get(&41)
+                .and_then(|pane| pane.user_input_stamp()),
+            None
+        );
+    }
+
+    #[test]
+    fn rerun_writes_once_to_the_selected_origin_and_never_the_focused_pane() {
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(8);
+        let (focused_tx, mut focused_rx) = tokio::sync::mpsc::channel(8);
+        let (origin_tx, mut origin_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = Panes::new(events_tx);
+        panes.table.insert(12, PtyPane::test_stream(focused_tx, 24, 80));
+        let mut origin = PtyPane::test_stream(origin_tx, 24, 80);
+        origin.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        let instance = origin.instance_id();
+        panes.table.insert(41, origin);
+        let mut command = selected();
+        command.pane_instance = instance;
+        command.command_run = Some(1);
+
+        assert!(focused_rx.try_recv().is_err());
+        assert!(origin_rx.try_recv().is_err());
+        assert_eq!(rerun_search_command(&mut panes, &command), Some(true));
+        assert!(focused_rx.try_recv().is_err());
+        assert_eq!(origin_rx.try_recv(), Ok(thegn_svc::provider::ExecControl::Stdin(
+            b"cargo test --lib\r".to_vec()
+        )));
+        assert!(origin_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_id_replacement_with_matching_run_and_text_rejects_old_selection() {
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(8);
+        let (origin_tx, mut old_rx) = tokio::sync::mpsc::channel(8);
+        let (replacement_tx, mut replacement_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = Panes::new(events_tx);
+        let mut origin = PtyPane::test_stream(origin_tx, 24, 80);
+        origin.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        let mut command = selected();
+        command.pane_instance = origin.instance_id();
+        command.command_run = Some(1);
+        panes.table.insert(41, origin);
+
+        panes.table.remove(&41);
+        let mut replacement = PtyPane::test_stream(replacement_tx, 24, 80);
+        replacement.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        panes.table.insert(41, replacement);
+
+        assert_eq!(rerun_search_command(&mut panes, &command), None);
+        assert!(old_rx.try_recv().is_err());
+        assert!(replacement_rx.try_recv().is_err());
+    }
+}
+
 /// Persist a pure focus change (worktree/tab switch) without blocking the loop.
 ///
 /// A switch is structurally a no-op — only the active pointer moved — so it
@@ -14586,32 +14832,36 @@ async fn event_loop<T: Terminal>(
         // An Enter pressed before the first batch landed resolves here, once the
         // best hit (or an empty answer) is in.
         if let Some(outcome) = search.as_mut().and_then(|o| o.take_ready()) {
-            let walk = match &outcome {
-                crate::search::SearchOutcome::Jump(_) => search
-                    .take()
-                    .and_then(crate::search::SearchWalk::from_overlay),
-                _ => None,
-            };
-            search = None;
-            search_walk = walk;
-            if let crate::search::SearchOutcome::Jump(m) = outcome {
-                let jump = crate::search_sources::apply_search_jump(
-                    m,
-                    &mut session,
-                    &mut panes,
-                    &mut focus,
-                    &mut model,
-                    &mut sb,
-                    &mut need_relayout,
-                );
-                if jump.switched_group {
-                    search_sel_after_switch = jump.highlight;
-                } else {
-                    mouse_sel = jump.highlight;
+            if matches!(&outcome, crate::search::SearchOutcome::ChooseCommand) {
+                dirty = true;
+            } else {
+                let walk = match &outcome {
+                    crate::search::SearchOutcome::Jump(_) => search
+                        .take()
+                        .and_then(crate::search::SearchWalk::from_overlay),
+                    _ => None,
+                };
+                search = None;
+                search_walk = walk;
+                if let crate::search::SearchOutcome::Jump(m) = outcome {
+                    let jump = crate::search_sources::apply_search_jump(
+                        m,
+                        &mut session,
+                        &mut panes,
+                        &mut focus,
+                        &mut model,
+                        &mut sb,
+                        &mut need_relayout,
+                    );
+                    if jump.switched_group {
+                        search_sel_after_switch = jump.highlight;
+                    } else {
+                        mouse_sel = jump.highlight;
+                    }
+                    mouse_selection_text = None;
                 }
-                mouse_selection_text = None;
+                dirty = true;
             }
-            dirty = true;
         }
 
         let mut pending_focus: Option<thegn_core::store::IntentRow> = None;
@@ -25537,6 +25787,45 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                         crate::search::SearchOutcome::Dismiss => {
+                            search = None;
+                            search_walk = None;
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::ChooseCommand => {
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::CopyCommand(command) => {
+                            pending_clipboard_oob.offer(
+                                crate::copymode::osc52(&command.line),
+                                |bytes| writer.try_submit_host_clipboard(bytes),
+                            );
+                            let copy_result = copy_search_command(&command, crate::clipboard::copy);
+                            store_yank(
+                                &mut registers,
+                                thegn_core::registers::DEFAULT,
+                                command.line.clone(),
+                                keymap.config().clipboard.persist_registers,
+                            );
+                            model.status = match copy_result {
+                                Ok(()) => "Copying command to clipboard…".into(),
+                                Err(error) => format!("Command clipboard copy failed: {error}"),
+                            };
+                            search = None;
+                            search_walk = None;
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::RerunCommand(command) => {
+                            model.status = match rerun_search_command(&mut panes, &command) {
+                                Some(true) => "Reran captured command".into(),
+                                Some(false) => injected_command_status(
+                                    false,
+                                    "Reran captured command".into(),
+                                ),
+                                None => "Command result is stale or pane is ineligible".into(),
+                            };
                             search = None;
                             search_walk = None;
                             dirty = true;
