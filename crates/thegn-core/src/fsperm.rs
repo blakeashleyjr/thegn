@@ -1433,6 +1433,7 @@ impl PrivateDir {
     /// Check that `name` still refers to the same directory inode held by
     /// `child`, without following a replacement symlink.
     pub fn child_is_same_directory(&self, name: &str, child: &PrivateDir) -> std::io::Result<bool> {
+        #[cfg(unix)]
         let name_path = single_component(name)?;
         #[cfg(unix)]
         {
@@ -1452,11 +1453,10 @@ impl PrivateDir {
         }
         #[cfg(not(unix))]
         {
-            let _ = (name_path, child);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot compare held directory identity on this platform",
-            ))
+            let Some(current) = self.open_child_nofollow(name)? else {
+                return Ok(false);
+            };
+            Ok(current.identity_handle()? == child.identity_handle()?)
         }
     }
 
@@ -1607,6 +1607,31 @@ impl PrivateDir {
                 Err(error) => Err(error),
             }
         }
+    }
+
+    /// Exclusively create a private child directory relative to this held
+    /// directory, then open it without following a replacement symlink.
+    pub(crate) fn create_private_child_dir_exclusive(
+        &self,
+        name: &str,
+    ) -> std::io::Result<PrivateDir> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, mkdirat};
+            mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)).map_err(nix_io_error)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(self.path.join(name_path))?;
+            restrict_dir_to_owner(&self.path.join(name_path))?;
+        }
+        self.open_child_nofollow(name)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "new private child directory could not be opened without following links",
+            )
+        })
     }
 
     /// Open or create one private child directory relative to this held handle.
