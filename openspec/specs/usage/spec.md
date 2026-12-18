@@ -48,6 +48,22 @@ and prune expired samples before inserting a poll. Exhaustion forecasts SHALL
 estimate burn rate from the latest prior observation and the latest observation
 in the current run, so a preceding plateau does not dilute the climb.
 
+The Usage overlay SHALL keep ready-account reset countdowns readable at compact
+terminal widths, including when unavailable accounts have long notes. A refresh
+SHALL keep a visible history graph at the same viewport row when that graph
+remains in the refreshed content.
+
+#### Scenario: A compact overlay mixes ready and unavailable accounts
+
+- **WHEN** Usage is shown at 40×8 with a ready account and an unavailable
+  account whose note is longer than the viewport
+- **THEN** the ready account's reset countdown remains visible
+
+#### Scenario: A refresh changes content above a visible history graph
+
+- **WHEN** a ready account gains a window while its history graph is visible
+- **THEN** the graph remains at the same viewport row after refresh
+
 #### Scenario: Retention preserves a fresh equal poll
 
 - **WHEN** equal usage samples straddle the history cutoff and a poll records
