@@ -18393,18 +18393,31 @@ async fn event_loop<T: Terminal>(
         // other pre-render mirrors — `settle_scroll` runs a heights pass with a
         // `compose_detail_line` probe per worktree row, which would then land
         // on every streaming-output frame.
+        //
+        // Re-stamp the drag layout freeze FIRST, for the same reason as the
+        // focus mirror: a hydration swaps the whole FrameModel mid-gesture,
+        // which drops the lock, and settling against unlocked heights would
+        // place the window for rows that are not the ones painted.
+        model.sidebar_drag_lock = sidebar_mouse_ui.layout_lock();
         if let Some(r) = chrome.sidebar
             && (sidebar_focus_gained
                 || sidebar_dirty
                 || need_relayout
                 || sb.cursor != sb.revealed_cursor)
         {
-            sb.settle_scroll(&mut model, r);
+            // A live drag owns the viewport (edge autoscroll); following the
+            // cursor parked on the dragged row would undo every step.
+            sb.settle_scroll(&mut model, r, !sidebar_mouse_ui.drag_active());
         }
-        // Re-stamp the drag layout freeze for the same reason: a hydration
-        // swaps the whole FrameModel mid-gesture, which would otherwise drop
-        // the lock and let the rows reflow under a held pointer.
-        model.sidebar_drag_lock = sidebar_mouse_ui.layout_lock();
+        // The same swap drops the drag feedback, and may have moved rows
+        // under a held pointer: re-resolve the drop spot against the rows and
+        // window this frame paints, so the rule never blinks out and a
+        // release lands where the rule says.
+        if let Some(r) = chrome.sidebar
+            && crate::handlers::sidebar_mouse::restamp_drag(&mut sidebar_mouse_ui, &mut model, r)
+        {
+            sidebar_dirty = true;
+        }
         model.panel_focused = focus.panel();
         if panel_ui
             .git
