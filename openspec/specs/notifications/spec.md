@@ -529,6 +529,31 @@ next hydration.
 - **THEN** the live per-session attention state for that worktree is deleted and
   the worktree does not return to the needs-you state on the next hydration
 
+### Requirement: Native inbox rows stay scoped to their account
+
+The Notifications section SHALL display native inbox rows with the account
+parsed from each row's source reference. Provider item ids SHALL be scoped by
+account, so equal ids from different accounts remain distinct. A failed account
+refresh SHALL preserve its last good rows and read state, expose that account's
+error beside other accounts' rows, and leave their rows and state unchanged.
+These rows and read states SHALL remain account-scoped after the database is
+reopened.
+
+#### Scenario: Repeated item ids survive a failed refresh and restart
+
+- **WHEN** two accounts contain an item with the same provider id, one row is
+  marked read, and the other account fails its next refresh
+- **THEN** reopening the database preserves both account-specific rows and
+  their separate read states, and the Notifications section can resolve each
+  selected row to its own account and item
+
+#### Scenario: An empty account and a failed account do not hide good rows
+
+- **WHEN** one account returns no items, another account refreshes successfully,
+  and a third account fails
+- **THEN** the empty account adds no item row, the successful account's rows
+  remain visible, and the failed account's error is visible in the section
+
 ### Requirement: Per-event sound mapping
 
 `[notifications.sound.per_kind]` SHALL map the snake_case names from

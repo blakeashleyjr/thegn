@@ -507,6 +507,78 @@ mod tests {
     }
 
     #[test]
+    fn repeated_ids_keep_read_state_account_scoped_across_failed_refresh_and_reopen() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work", "personal", "empty"]);
+        let empty = InboxPage::default();
+        tick_with(
+            &TickCtx {
+                cfg: cfg.clone(),
+                now_ms: 1_000_000,
+            },
+            &|account| {
+                let page = if account.name == "empty" {
+                    empty.clone()
+                } else {
+                    page([0])
+                };
+                Ok(Box::new(Fake(Ok(page))) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+
+        let db = Db::open().unwrap();
+        let work = rows(&db)
+            .into_iter()
+            .find(|row| row.source_ref == "inbox:work:m0")
+            .unwrap();
+        assert_eq!(db.mark_notification_read(work.id).unwrap(), 1);
+
+        tick_with(
+            &TickCtx {
+                cfg,
+                now_ms: 1_300_000,
+            },
+            &|account| {
+                let result = match account.name.as_str() {
+                    "work" => Err(InboxError::Auth("expired token".into())),
+                    "personal" => Ok(page([0])),
+                    _ => Ok(empty.clone()),
+                };
+                Ok(Box::new(Fake(result)) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+        drop(db);
+
+        let reopened = Db::open().unwrap();
+        let mut rows = rows(&reopened);
+        rows.sort_by(|a, b| a.source_ref.cmp(&b.source_ref));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["inbox:personal:m0", "inbox:work:m0"]
+        );
+        assert!(!rows[0].read, "the other account's repeated id stays unread");
+        assert!(rows[1].read, "the read state survives a failed refresh and reopen");
+        assert_eq!(
+            thegn_core::inbox::parse_source_ref(&rows[0].source_ref),
+            Some(("personal", "m0")),
+            "navigation resolves the selected row to its own account and item"
+        );
+        assert_eq!(
+            reopened.inbox_state("work").unwrap().unwrap().last_error,
+            "authentication failed: expired token"
+        );
+        assert!(reopened.inbox_state("personal").unwrap().unwrap().last_error.is_empty());
+        assert!(reopened.inbox_state("empty").unwrap().unwrap().seen.is_empty());
+    }
+
+    #[test]
     fn a_replayed_new_item_is_not_inserted_or_fired_twice() {
         let _serial = SERIAL
             .lock()
