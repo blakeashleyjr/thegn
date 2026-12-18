@@ -33,34 +33,115 @@ cannot grant runner access, raise resource/spend ceilings, supply credentials,
 or enable automatic dispatch. Initial support should cover direct `run:` steps
 that map to the closed recipe vocabulary; a profile needing behavior the job
 contract cannot express is held with a concrete unsupported-feature reason.
+Admission compares the approved profile with the particular failed job's
+normalized evidence: repository identity, workflow revision, workflow/job
+identity, and effective runner OS/architecture plus every supported
+environment/setup mapping must match. A profile approved for another revision
+or job is stale even when its recipe digest is otherwise valid. Any required
+environment feature without a supported explicit mapping holds admission; it
+cannot be omitted from comparison or inferred from the runner default.
 
 ## Repair session and attempt ownership
 
-One repair session is keyed by worktree, PR-queue row (when present), CI run
-and failed job, provider attempt/context when known, head SHA, and profile
-digest. When exactly one live PR-queue row owns the worktree, the session uses
-that row's existing agent lease and attempt budget. When no live PR row owns
-the worktree, the durable repair-session ledger owns an independent
-worktree-scoped lease and attempt budget. Multiple live PR rows, a competing
-session, a stale head, changed profile, or missing redacted log holds before
-spending an attempt. This keeps the existing single-owner rule while allowing
-standalone worktree CI failures to opt into repair.
+PR-owned repairs preserve the existing `pr_ci_failure` handoff and its
+eligibility rules: exactly one live PR-queue row, open PR, enabled queue and
+configured agent, unsettled/non-merging row, matching current PR and worktree
+head, available row attempt budget, and current cached redacted failure log.
+The session uses that row's PR-agent lease and shared attempt budget. A
+standalone worktree repair is a separate trusted opt-in in user-owned Thegn
+configuration, disabled by default. It may use a worktree-scoped durable lease
+only when no live PR row owns the worktree. Multiple live PR rows or another
+owner hold either path. Repo workflow data, failure logs, task output and
+environment variables supplied by the worker cannot grant this opt-in.
 
-The admitted agent reads the cached redacted excerpt, edits the owning
-worktree, and invokes the typed profile through `thegn job run`. After each
-proven failure it may make another repair and invoke another attempt. A pass
-means the same profile exits successfully against that attempt's captured
-source snapshot; it does not claim that the forge's full workflow passed. No
-automatic push or forge rerun follows. A new head or profile starts a distinct,
-explicitly admitted session rather than inheriting stale evidence.
+Both ownership paths require a known provider context equal to the context
+captured with the current run and cached log before dispatch. Repository,
+provider host/project and authenticated account principal must match. The
+provider run-attempt identifier alone may be unknown; if it is known, it must
+match. Unknown or mismatched provider context, stale cache evidence, stale
+head, missing redacted log, changed profile, unavailable cost bounds, or a
+competing lease holds before dispatch. Cache freshness follows the CI
+inspection contract; stale presentation is never repair evidence.
 
-The durable session ledger reserves the next attempt and its maximum cost
-before dispatch. The provider's existing per-attempt ledger remains the source
-of runner execution truth. Before an attempt, the combined repair budget must
-have room for the configured maximum reservation. A completed receipt settles
-the reservation to measured or provider-estimated cost; unknown cost and
-indeterminate execution retain the reservation until reconciled. A budget
-cannot be reset by restarting the agent or replaying the failure event.
+`off` is the default and records no candidate or dispatch. `suggest` may
+present an actionable notification for either eligible ownership path, but
+requires a human keypress before admission and revalidates all evidence and
+ownership at that point. `auto` may dispatch only under the eligible PR-row
+lease, or under the standalone lease when the trusted standalone opt-in is
+enabled. The existing PR eligibility checks are unchanged. Standalone
+eligibility does not weaken the PR-owned path.
+
+The legacy `pr_ci_failure` task keeps its existing commit-and-push prompt and
+behavior for non-repair handoffs. CI fix-until-green uses a distinct
+repair-mode prompt/task contract: read only ingest-redacted cached logs, edit
+and optionally commit in the leased worktree, request verification only
+through the authenticated repair admission channel, do not push, open or
+modify a PR, trigger forge CI, or claim that a local reproduction passed the
+provider workflow. Enforce this at the process boundary: the worker receives
+no forge credentials, inherited git credential helpers are removed, forge
+network access is denied to the worker, and push-capable git operations are
+blocked there. The repair admission capability is a narrow host IPC request,
+not general forge or runner access. A not-started dispatch releases only the
+agent admission; it does not erase provider-side setup charges. A proven exit
+returns control to the repair orchestrator. A lease loss, unrelated
+worktree/head mutation, unverifiable outcome, or failed revalidation
+terminates the repair session in a held state without another dispatch.
+
+The initial failed run pins the session's source snapshot and establishes its
+per-head budget anchor. Under its exclusive lease, edits and commits produced
+by that repair agent advance the snapshot for the next attempt only after the
+host verifies the expected parent/current head and captures the new tree
+digest. Every verified repair-owned descendant snapshot remains indexed to the
+initial anchor and consumes that same aggregate budget; it cannot open a fresh
+aggregate by changing the commit SHA. An unexpected head/ref movement or tree
+change not attributable to the leased repair invalidates the session; it cannot
+silently become a new session with a fresh budget. A profile change also
+requires fresh approval and does not erase per-head accounting. A successful
+reproduction is tied to the exact advanced snapshot named by its receipt.
+
+The session identity includes worktree, owner, run, failed job, provider
+attempt/context, head and approved profile digest. Separately, a durable
+aggregate ledger is keyed by repository identity and initial failed-job head
+SHA, with durable aliases for verified repair-owned descendant snapshots. It
+accounts for all repair sessions on that head lineage, regardless of run ID,
+failed job, provider attempt, profile digest or PR/standalone session identity.
+This aggregate enforces the configured per-head attempt and compute caps;
+session budgets are sublimits and cannot create additional head budget. Duplicate
+events reuse their existing reservation. No automatic reset occurs on restart,
+new run, new job or profile approval. A trusted user may explicitly renew a
+head budget through an audited operation that shows settled spend and
+unresolved commitments, adds only a configured bounded tranche, and never
+clears prior accounting. Without that operation, exhaustion remains held.
+
+Before every paid runner dispatch, an authenticated, lease-bound host admission
+path atomically reserves one attempt and the maximum cost against both session
+and aggregate head ledgers. It serializes parallel requests and checks that the
+lease is current at reservation and dispatch. A stale or lost lease rejects
+the request. The host retains runner credentials and submits only the approved
+profile and pinned source. Repair workers have no forge or runner credentials.
+Within a repair worker's execution context, every submission route—including
+ordinary `thegn job run`, recipes and the cargo shim—must be mediated by the
+host repair admission capability or refused; none may fall through to normal
+submission, create another reservation or select a different profile. Repair
+verification is available only through that authenticated capability, which
+applies the same lease, profile, source and budget checks regardless of the
+caller path. The capability is not derived from prompt text, failure logs or
+worker-controlled environment. Normal non-repair `thegn job run` remains
+available under its existing policy.
+
+The provider attempt ledger is authoritative for dispatch, setup, transfer,
+execution and cleanup state. The outer repair ledger mirrors its measured or
+estimated spend and its still-committed reservation; it releases headroom
+only after authoritative reconciliation proves the commitment settled. A
+refusal before any provider resource or charge exists costs no runner attempt
+spend. If sandbox setup/upload was paid before a not-started refusal, the
+attempt is charged and its cap remains committed while cleanup or pricing is
+unconfirmed. A successful recipe exit with deletion pending likewise retains
+the full reservation. Once cleanup and provider pricing are authoritative,
+settle to the provider's measured/estimated total including setup, transfer,
+execution and cleanup. Unknown pricing or unconfirmed cleanup keeps the full
+cap committed. An indeterminate dispatched attempt remains charged and is
+never blindly replayed.
 
 The cap in this change is a compute cap. Agent-model usage is included only
 when the configured model path has authoritative metering; otherwise the UI
@@ -78,14 +159,26 @@ not start work or poll providers on the event loop.
 
 ## Optional agent review
 
-Review is a separate configured stage after the repair profile passes. It uses
-the existing review agent-task kind and a pinned diff/head SHA. The merge queue
-may require its structured review verdict before landing. A forge required
-check is an adapter over providers with an explicit check/status write
-capability; it is off by default, scoped to the exact repository, ref and
-head, and reports unsupported providers without pretending to publish a
-check. Review output is evidence, not a merge authorization by itself; normal
-CI and merge-queue gates remain in force.
+Review is an independent configured gate for every current eligible candidate,
+whether its CI was already green or became green after repair. The candidate
+trigger is eligibility for the merge-queue candidate under the configured
+review policy, not completion of a repair session. Review uses a new read-only
+candidate-review task contract, not the existing `PrReview` feedback task
+that edits, commits and pushes to resolve `{threads}`. The host supplies a
+pinned repository, candidate head and diff digest; the reviewer cannot edit
+the worktree, commit, push, or publish its own verdict. The host records
+structured verdict provenance (task/run identity, policy, repository, head,
+diff digest and completion status) and accepts a pass only when that trusted
+record is complete and still matches a fresh candidate head/diff check.
+
+Any candidate head or diff change invalidates the verdict and schedules a new
+review for the current eligible candidate. The merge queue requires the
+structured passing verdict when configured. A forge required check is an
+adapter over providers with an explicit check/status write capability; it is
+off by default, scoped to the exact repository, ref and head, and reports
+unsupported providers without pretending to publish a check. Review output is
+evidence, not a merge authorization by itself; normal CI and merge-queue gates
+remain in force.
 
 ## Security and failure handling
 
@@ -95,9 +188,13 @@ CI and merge-queue gates remain in force.
 - Agent and forge credentials remain on the host. Job environments contain
   only explicitly admitted non-secret values; secrets are out of scope for
   the first profile format.
-- Provider refusal before dispatch spends no attempt cost. A dispatched or
-  indeterminate attempt consumes the attempt limit and keeps its reserved
-  spend until reconciliation; it is never blindly replayed.
+- Failure logs and all other provider/task text are untrusted data; they cannot
+  grant submission authority, authorize a profile, or raise a budget.
+- Provider refusal before resource creation or charge has no runner spend. Any
+  provider setup, transfer or cleanup commitment remains in both ledgers until
+  authoritative settlement, including for not-started recipes and successful
+  exits with pending cleanup. A dispatched or indeterminate attempt consumes
+  the attempt limit and is never blindly replayed.
 - Runner setup failures, unsupported workflow features, unmetered required
   costs, and exhausted caps are infrastructure/policy holds, not code failures
   attributed to the PR.
@@ -106,14 +203,24 @@ CI and merge-queue gates remain in force.
 
 1. Freeze the typed workflow-profile schema, supported subset, trust boundary,
    digest, and fixture vectors.
-2. Add durable repair-session ownership, attempt reservations, spend settlement,
-   and the `thegn job run` profile entry point on selected runners.
-3. Connect CI failure handoff and agent iteration to that session, preserving
-   PR-queue leases and attempt accounting.
+2. Add durable session and repository/head aggregate ledgers, bounded audited
+   renewal, lease-bound host admission, provider-ledger settlement, and the
+   approved-profile selected-runner entry point.
+3. Connect PR and trusted-opt-in standalone CI failure handoffs to a distinct
+   no-push repair task, advancing only verified repair-owned snapshots and
+   preserving legacy `pr_ci_failure` behavior.
 4. Project session state and actions into the right-panel CI view.
-5. Add the optional merge-queue review gate, then provider-specific required
-   check adapters only where write capability is verified.
+5. Schedule a separate read-only candidate review for each current eligible
+   candidate regardless of repair, add the optional merge-queue review gate,
+   then provider-specific required-check adapters only where write capability
+   is verified.
 
-Each slice has independent fixtures and ratchets. Live provider qualification
+Each slice has independent fixtures. They cover profile/job mismatch and
+unsupported environment holds; both ownership paths under `off`, `suggest`,
+and unknown/mismatched provider context; repair-owned multi-attempt snapshot
+advancement with no forge mutation; parallel, stale-lease and alternate-path
+submission; per-head accounting across changed run/job/profile identities;
+paid pre-dispatch and pending-cleanup settlement; and initially green review
+plus review invalidation after candidate change. Live provider qualification
 and proof of cancellation, indeterminate recovery, and budget settlement are
 release gates before enabling automatic mode.

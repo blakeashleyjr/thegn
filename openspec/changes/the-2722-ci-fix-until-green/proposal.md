@@ -18,9 +18,11 @@ job, or have the merge queue require an agent review.
 - Draft an explicit, reviewable job profile from supported CI workflow fields;
   run only the approved typed profile through `thegn job run` and existing
   selected-runner admission, snapshot, receipt, cancellation, and cost paths.
-- Bound a repair session by a durable per-head attempt limit and compute spend
-  cap. Reserve budget before each remote attempt and retain reservations when
-  an outcome is indeterminate.
+- Bound each repair session and the aggregate repository/head across all runs,
+  jobs, profiles and ownership paths by durable attempt and compute spend caps.
+  Reserve budget before each remote attempt and retain provider commitments
+  until authoritative settlement. Only an explicit audited trusted operation
+  may add a bounded budget tranche to an exhausted head.
 - Show reproduction and repair progress in the right-panel CI view, including
   the job profile, attempt count, cost, and why a session is held or complete.
 - Add an optional agent-review policy that can be required by the merge queue
