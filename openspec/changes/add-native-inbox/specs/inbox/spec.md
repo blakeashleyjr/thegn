@@ -117,7 +117,8 @@ the requested item limit or its pagination cap leaves another page unfetched.
 
 #### Scenario: Repeated Todoist refresh
 
-- **WHEN** the daemon refreshes the same Todoist task more than once
+- **WHEN** the daemon first sees a Todoist task after its account baseline,
+  notification routing records its row, and the daemon refreshes it again
 - **THEN** one durable inbox row and one new-item event exist for that task
 
 #### Scenario: Todoist rate limit recovers

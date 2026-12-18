@@ -224,7 +224,7 @@ async fn page_cap_with_a_pending_cursor_is_truncated() {
         .await
         .unwrap();
     assert_eq!(seen.lock().unwrap().len(), MAX_PAGES);
-    assert_eq!(page.items.len(), MAX_PAGES);
+    assert_eq!(page.items.len(), 1, "repeated ids are returned once");
     assert!(page.truncated, "pages were left unfetched");
 }
 

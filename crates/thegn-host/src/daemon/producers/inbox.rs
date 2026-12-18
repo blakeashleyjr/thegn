@@ -534,23 +534,133 @@ mod tests {
     }
 
     #[test]
-    fn todoist_item_stays_one_durable_row_across_repeated_refreshes() {
+    fn todoist_backend_refreshes_durably_and_surfaces_revoked_credentials() {
+        use std::io::{Read, Write};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let token = "todoist-lane-token-2215";
+        let _state = crate::testenv::IsolatedState::with_env(&[(
+            "THE_2215_TODOIST_TOKEN",
+            token,
+        )]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let served_requests = requests.clone();
+        let responses = [
+            (
+                "200 OK",
+                r#"{"results":[{"id":"old","content":"baseline"}],"next_cursor":null}"#,
+            ),
+            (
+                "200 OK",
+                concat!(
+                    r#"{"results":[{"id":"old","content":"baseline"},"#,
+                    r#"{"id":"new","content":"after baseline"}],"next_cursor":null}"#,
+                ),
+            ),
+            (
+                "200 OK",
+                concat!(
+                    r#"{"results":[{"id":"old","content":"baseline"},"#,
+                    r#"{"id":"new","content":"after baseline"}],"next_cursor":null}"#,
+                ),
+            ),
+            ("401 Unauthorized", "{}"),
+        ];
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                served_requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n\
+                     content-type: application/json\r\n\
+                     content-length: {}\r\n\
+                     connection: close\r\n\
+                     \r\n\
+                     {body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
         let mut todoist = (*cfg(&["tasks"])).clone();
         todoist.inbox.accounts[0].kind = InboxKind::Todoist;
-        todoist.inbox.accounts[0].token = "keyring:todoist-work".into();
+        todoist.inbox.accounts[0].token = "env:THE_2215_TODOIST_TOKEN".into();
+        todoist.inbox.accounts[0].base_url = base_url;
         let todoist = Arc::new(todoist);
+        let submitted = RefCell::new(Vec::new());
+        let submit = |kind, key, _wt, msg, facts| {
+            assert_eq!(kind, AutomationEventKind::InboxItem);
+            submitted.borrow_mut().push((key, facts, msg));
+        };
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
 
-        run(&todoist, 0, Ok(page([0])));
-        let (first_refresh, submitted) = run(&todoist, 300_000, Ok(page([0, 1])));
-        assert_eq!(first_refresh, TickOutcome::Done { work: 1 });
+        let tick = |now_ms| {
+            tick_with(
+                &TickCtx {
+                    cfg: todoist.clone(),
+                    now_ms,
+                },
+                &thegn_svc::inbox::backend_for,
+                &submit,
+            )
+        };
+        assert_eq!(tick(0), TickOutcome::Done { work: 0 });
+        assert!(submitted.borrow().is_empty(), "baseline submits no fact");
+        assert_eq!(tick(300_000), TickOutcome::Done { work: 1 });
+        assert_eq!(tick(600_000), TickOutcome::Done { work: 0 });
+        assert_eq!(tick(900_000), TickOutcome::Done { work: 0 });
+        server.join().unwrap();
+
+        let submitted = submitted.into_inner();
         assert_eq!(submitted.len(), 1);
-        let (second_refresh, submitted) = run(&todoist, 600_000, Ok(page([0, 1])));
-        assert_eq!(second_refresh, TickOutcome::Done { work: 0 });
-        assert!(submitted.is_empty());
+        assert_eq!(submitted[0].0, "inbox:tasks:new");
+        assert_eq!(submitted[0].1.inbox.as_ref().unwrap().item_id, "new");
 
         let db = Db::open().unwrap();
         let durable = rows(&db);
@@ -558,10 +668,21 @@ mod tests {
         assert_eq!(
             durable
                 .iter()
-                .filter(|row| row.source_ref == "inbox:tasks:m1")
+                .filter(|row| row.source_ref == "inbox:tasks:new")
                 .count(),
             1
         );
+        let state = db.inbox_state("tasks").unwrap().unwrap();
+        assert_eq!(state.last_error, "authentication failed: HTTP 401");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|request| {
+            request.to_ascii_lowercase().contains(&format!("bearer {token}"))
+        }));
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("inbox fetch failed"), "log: {log}");
+        assert!(!log.contains(token), "token leaked into logs: {log}");
     }
 
     #[test]
