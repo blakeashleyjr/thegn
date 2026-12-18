@@ -43,8 +43,7 @@
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
         "harden-remote-teardown-proof",
-        "self-maintaining-state",
-        "verify-stage-worker-containment"
+        "self-maintaining-state"
       ]
     },
     {
@@ -1072,6 +1071,13 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "add-agent-harness-seam"
+      ]
+    },
+    {
+      "issue": "THE-2457",
+      "project": "Spec & Tracker Reconciliation",
+      "changes": [
+        "verify-stage-worker-containment"
       ]
     },
     {
