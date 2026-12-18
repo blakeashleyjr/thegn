@@ -1522,7 +1522,7 @@ fn container_shell_cmd(bin: &str, container: &str, stdin: bool, script: &str) ->
 
 fn untar_into_script(dest: &str) -> String {
     format!(
-        "mkdir -p -- {d} && tar -x -o -f - -C {d}",
+        "umask 000 && mkdir -p -- {d} && tar -x -o -f - -C {d}",
         d = thegn_core::util::sh_quote(dest)
     )
 }
