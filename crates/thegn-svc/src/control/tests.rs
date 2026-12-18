@@ -82,6 +82,10 @@ struct FakeApi {
     split_specs: Mutex<Vec<OpenSpec>>,
     next_attachment: std::sync::atomic::AtomicU64,
     current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// The principal each attachment id was attached as. A same-client
+    /// attach replaces only that principal's attachment, as the daemon's
+    /// `(principal, client_id)` subscriptions do.
+    attachment_principals: Mutex<std::collections::HashMap<u64, String>>,
     attachment_senders:
         Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::Sender<EventFrame>>>,
     /// Every daemon subscription id `attach` / `detach` saw (THE-3213).
@@ -114,6 +118,86 @@ impl super::ViewControl for NoopViews {
 }
 
 impl FakeApi {
+    #[allow(clippy::too_many_arguments)]
+    fn attach_for<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.record(&format!("attach:{kind:?}"));
+        if self.refuse_attach.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(super::ControlError::Conflict("held elsewhere".into())) });
+        }
+        Box::pin(async move {
+            if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
+                self.attach_started.notify_one();
+                self.release_attach.notified().await;
+            }
+            self.attached_ids.lock().unwrap().push(client_id.to_owned());
+            *self.active_attachments.lock().unwrap() += 1;
+            let attachment_id = self
+                .next_attachment
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            let previous = self
+                .current_attachments
+                .lock()
+                .unwrap()
+                .insert((session.to_string(), client_id.to_string()), attachment_id);
+            let replaced = previous.filter(|previous| {
+                self.attachment_principals
+                    .lock()
+                    .unwrap()
+                    .get(previous)
+                    .is_some_and(|owner| owner == principal)
+            });
+            self.attachment_principals
+                .lock()
+                .unwrap()
+                .insert(attachment_id, principal.to_owned());
+            // Replacing this principal's own attachment closes the old
+            // stream; another principal's attachment under the same client
+            // id is left alone.
+            if let Some(previous) = replaced
+                && let Some(old) = self.attachment_senders.lock().unwrap().remove(&previous)
+            {
+                self.attach_frames
+                    .lock()
+                    .unwrap()
+                    .retain(|tx| !tx.same_channel(&old));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if self
+                .keep_attach_open
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                *self.attach_sender.lock().unwrap() = Some(tx.clone());
+            }
+            // Held so an attach stream stays open until the test ends it.
+            self.attach_frames.lock().unwrap().push(tx.clone());
+            self.attachment_senders
+                .lock()
+                .unwrap()
+                .insert(attachment_id, tx);
+            Ok(AttachReply {
+                attachment_id,
+                snapshot: EventFrame::PaneSnapshot {
+                    session: "s1".into(),
+                    seq: 0,
+                    cols: 80,
+                    rows: 24,
+                    bytes: vec![],
+                },
+                frames: rx,
+                subscription: Some(7),
+            })
+        })
+    }
     fn record(&self, call: &str) {
         self.calls.lock().unwrap().push(call.to_string());
     }
@@ -813,59 +897,11 @@ impl ControlApi for FakeApi {
         client_id: &'a str,
         session: &'a str,
         kind: AttachKind,
-        _rows: u16,
-        _cols: u16,
-        _history: bool,
+        rows: u16,
+        cols: u16,
+        history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        self.record(&format!("attach:{kind:?}"));
-        if self.refuse_attach.load(std::sync::atomic::Ordering::SeqCst) {
-            return Box::pin(async { Err(super::ControlError::Conflict("held elsewhere".into())) });
-        }
-        Box::pin(async move {
-            if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
-                self.attach_started.notify_one();
-                self.release_attach.notified().await;
-            }
-            self.attached_ids.lock().unwrap().push(client_id.to_owned());
-            *self.active_attachments.lock().unwrap() += 1;
-            let attachment_id = self
-                .next_attachment
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            let previous = self
-                .current_attachments
-                .lock()
-                .unwrap()
-                .insert((session.to_string(), client_id.to_string()), attachment_id);
-            if let Some(previous) = previous {
-                self.attachment_senders.lock().unwrap().remove(&previous);
-            }
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            if self
-                .keep_attach_open
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                *self.attach_sender.lock().unwrap() = Some(tx.clone());
-            }
-            // Held so an attach stream stays open until the test ends it.
-            self.attach_frames.lock().unwrap().push(tx.clone());
-            self.attachment_senders
-                .lock()
-                .unwrap()
-                .insert(attachment_id, tx);
-            Ok(AttachReply {
-                attachment_id,
-                snapshot: EventFrame::PaneSnapshot {
-                    session: "s1".into(),
-                    seq: 0,
-                    cols: 80,
-                    rows: 24,
-                    bytes: vec![],
-                },
-                frames: rx,
-                subscription: Some(7),
-            })
-        })
+        self.attach_for(super::LOCAL_PRINCIPAL, client_id, session, kind, rows, cols, history)
     }
     fn attach_as<'a>(
         &'a self,
@@ -881,7 +917,7 @@ impl ControlApi for FakeApi {
             .lock()
             .unwrap()
             .push(format!("attach:{principal}"));
-        self.attach(client_id, session, kind, rows, cols, history)
+        self.attach_for(principal, client_id, session, kind, rows, cols, history)
     }
     fn detach_as<'a>(
         &'a self,
