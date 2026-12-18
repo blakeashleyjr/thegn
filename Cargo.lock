@@ -1516,7 +1516,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -7708,7 +7708,7 @@ dependencies = [
  "libc",
  "log",
  "neo_frizbee",
- "nix 0.31.4",
+ "nix 0.32.0",
  "once_cell",
  "regex",
  "rusqlite",
@@ -7779,7 +7779,7 @@ dependencies = [
  "keyring",
  "libc",
  "neo_frizbee",
- "nix 0.31.4",
+ "nix 0.32.0",
  "notify",
  "portable-pty",
  "pprof",
@@ -7875,7 +7875,7 @@ version = "0.1.0-alpha.182"
 dependencies = [
  "core-foundation",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "regex",
  "starship-battery",
  "sysinfo",
@@ -7914,7 +7914,7 @@ name = "thegn-proc"
 version = "0.1.0-alpha.182"
 dependencies = [
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "tempfile",
  "windows-sys 0.101.0",
 ]
