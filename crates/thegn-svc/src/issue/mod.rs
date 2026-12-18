@@ -935,7 +935,10 @@ impl IssueRouter {
                     backend.inner.provider_id(),
                 );
                 Err(IssueError::PartialList {
-                    issues: stamp_issues(valid.into_iter().take(limit).collect(), &backend.account),
+                    // The partial rows are the only payload the provider gave
+                    // us. Keep all valid rows so daemon aggregation can buffer
+                    // the tail when its aggregate limit is smaller.
+                    issues: stamp_issues(valid, &backend.account),
                     reason,
                 })
             }
@@ -987,10 +990,10 @@ impl IssueRouter {
                     backend.inner.provider_id(),
                 );
                 return Err(IssueError::PartialList {
-                    issues: stamp_issues(
-                        valid.into_iter().skip(offset).take(limit).collect(),
-                        &backend.account,
-                    ),
+                    // A partial legacy result has no provider cursor. Keep its
+                    // complete usable payload so daemon callers can retain
+                    // rows beyond their aggregate page boundary.
+                    issues: stamp_issues(valid, &backend.account),
                     reason,
                 });
             }
@@ -2992,7 +2995,7 @@ mod tests {
     }
 
     #[test]
-    fn account_page_bounds_partial_legacy_rows_and_checks_native_page_size() {
+    fn account_page_preserves_partial_legacy_rows_and_checks_native_page_size() {
         let mut legacy = IssueRouter::from_config(&IssuesConfig::default());
         legacy
             .push_backend(
@@ -3035,7 +3038,9 @@ mod tests {
         assert!(matches!(
             partial,
             Err(IssueError::PartialList { issues, reason: "test partial page" })
-                if issues.len() == 1 && issues[0].number == "THE-3"
+                if issues.len() == 100
+                    && issues[0].number == "THE-1"
+                    && issues[99].number == "THE-100"
         ));
 
         let page = runtime
