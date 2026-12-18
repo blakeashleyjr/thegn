@@ -3,8 +3,9 @@
 # Trigger: push a `v*` tag (e.g. `v0.1.0-alpha.1`). Builds the `thegn` binary for
 # the supported targets and attaches per-target archives, checksums, provenance,
 # rendered manager metadata, and standalone Linux packages to a GitHub Release.
-# Release publication is protected manual; Homebrew publication follows it
-# only through the paired, protected `publish-external` operation.
+# Release publication is protected manual; Homebrew publication follows its
+# success in the same run. AUR remains in the paired `publish-external`
+# operation.
 # Uses taiki-e/upload-rust-binary-action, whose archive
 # naming (`thegn-<tag>-<target>.{tar.gz,zip}`) matches the `[package.metadata.
 # binstall]` pkg-url in crates/thegn-host/Cargo.toml, so a future `cargo binstall`
@@ -51,7 +52,7 @@ on:
         required: true
         type: string
       operation:
-        description: "Build a draft, publish the verified release and Homebrew, or publish AUR metadata"
+        description: "Build a draft, publish the verified release and Homebrew, or publish external metadata"
         required: true
         type: choice
         default: build
@@ -1276,7 +1277,11 @@ jobs:
             fi
           done
   publish-homebrew:
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' &&
+      (inputs.operation == 'publish-external' ||
+      (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
+    needs: [publish-release]
     runs-on: ubuntu-latest
     environment: package-publication-homebrew
     outputs:
@@ -1351,7 +1356,7 @@ jobs:
           if [ "${#missing[@]}" -ne 0 ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "::warning title=Homebrew publication pending::Nothing was pushed; missing: ${missing[*]}"
-            checklist="Setup checklist: (1) create public homebrew-thegn;"
+            checklist="Setup checklist: (1) confirm public homebrew-thegn exists;"
             checklist+=" (2) add its write-scoped deploy key to package-publication-homebrew"
             checklist+=" with a required reviewer; (3) set HOMEBREW_TAP_REPOSITORY;"
             checklist+=" (4) set PACKAGE_PUBLICATION_ENABLED=true."
