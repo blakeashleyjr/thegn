@@ -5455,6 +5455,8 @@ fn pr_status_row_and_pushed_note_serde_round_trip() {
         body: "there".into(),
         urgency: Some("alert".into()),
         source: Some("ci".into()),
+        kind: None,
+        worktree: None,
         automation_origin: None,
     };
     let back: super::PushedNote =
@@ -5466,6 +5468,8 @@ fn pr_status_row_and_pushed_note_serde_round_trip() {
     assert!(minimal.body.is_empty());
     assert_eq!(minimal.urgency, None);
     assert_eq!(minimal.source, None);
+    assert_eq!(minimal.kind, None);
+    assert_eq!(minimal.worktree, None);
     assert_eq!(minimal.automation_origin, None);
 }
 
@@ -7678,6 +7682,12 @@ async fn http_mutating_handlers_audit_their_target_resource() {
         (
             Verb::NotifyPush,
             "/v1/notify",
+            r#"{"title":"cli","body":"","source":"pipeline","worktree":"/w-cli"}"#,
+            "/w-cli",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
             r#"{"title":"ordinary","body":""}"#,
             "",
         ),
@@ -7720,8 +7730,8 @@ async fn http_mutating_handlers_audit_their_target_resource() {
     }
     assert_eq!(
         audit_resources(&recs, Verb::NotifyPush, "ok"),
-        vec!["/w-hook".to_string(), "".to_string()],
-        "agent-hook and ordinary notifications: {recs:?}"
+        vec!["/w-hook".to_string(), "/w-cli".to_string(), "".to_string()],
+        "agent-hook, explicit-worktree, and ordinary notifications: {recs:?}"
     );
 }
 

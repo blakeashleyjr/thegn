@@ -678,8 +678,8 @@ pub(crate) fn hook_note(
     }
 }
 
-/// The source ref a hook push carries: the daemon reads the worktree after
-/// the `@` (see `notify_push`), since the wire note has no worktree field.
+/// The source ref a hook push carries. The explicit worktree field is
+/// authoritative; the daemon parses this legacy encoding when it is absent.
 pub(crate) fn hook_source(agent: &str, worktree: &str) -> String {
     format!("agent-hook:{agent}@{worktree}")
 }
@@ -726,6 +726,8 @@ fn hook(cfg: &Config, agent: &str, event: &str, payload: &[String]) {
         body: String::new(),
         urgency: urgency.map(str::to_string),
         source: Some(hook_source(agent, &worktree)),
+        kind: None,
+        worktree: Some(worktree),
         automation_origin: None,
     };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()

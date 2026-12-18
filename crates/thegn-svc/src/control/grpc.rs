@@ -1434,6 +1434,8 @@ impl Control for GrpcControl {
                 body: r.body,
                 urgency: (!r.urgency.is_empty()).then_some(r.urgency),
                 source: (!r.source.is_empty()).then_some(r.source),
+                kind: None,
+                worktree: None,
                 automation_origin: r.automation_origin.map(|origin| super::AutomationOrigin {
                     root_event_id: origin.root_event_id,
                     rule_id: origin.rule_id,

@@ -588,6 +588,9 @@ async fn notify_target(
         body: format!("{worktree}: {source_profile} → {target_profile}"),
         urgency: None,
         source: Some("session_migration".to_string()),
+        kind: None,
+        // Preserve the legacy host-global scope for migration notices.
+        worktree: None,
         automation_origin: None,
     };
     notify_with_control(client.as_ref(), note, &target_daemon_scopes(target_db_path)).await
@@ -1154,6 +1157,8 @@ mod tests {
             body: "body".into(),
             urgency: None,
             source: Some("session_migration".into()),
+            kind: None,
+            worktree: None,
             automation_origin: None,
         };
 
@@ -1173,6 +1178,8 @@ mod tests {
             body: "sensitive worktree and profile names".into(),
             urgency: None,
             source: Some("session_migration".into()),
+            kind: None,
+            worktree: None,
             automation_origin: None,
         };
 

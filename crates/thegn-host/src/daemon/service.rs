@@ -5122,6 +5122,8 @@ impl ControlApi for DaemonService {
                 .with_db(move |db| {
                     let kind = if note.automation_origin.is_some() {
                         "automation"
+                    } else if let Some(kind) = note.kind.as_deref() {
+                        kind
                     } else {
                         match note.urgency.as_deref() {
                             Some("alert") | Some("critical") => "agent_attention",
@@ -5129,9 +5131,12 @@ impl ControlApi for DaemonService {
                         }
                     };
                     let source = note.source.as_deref().unwrap_or("api");
-                    // `thegn agent hook` carries its worktree as
-                    // `agent-hook:<agent>@<path>`: the wire note has no field.
-                    let worktree = thegn_svc::control::agent_hook_worktree(source)
+                    // Legacy agent-hook notes encode their worktree in the
+                    // source; explicit worktree fields take precedence.
+                    let worktree = note
+                        .worktree
+                        .as_deref()
+                        .or_else(|| thegn_svc::control::agent_hook_worktree(source))
                         .map(str::to_string)
                         .unwrap_or_default();
                     let message = if note.body.is_empty() {
@@ -14383,9 +14388,9 @@ mod tests {
         assert!(r.fetched_at > 0, "cache stamp survives the projection");
     }
 
-    /// `notify.push` appends a tray row like any other producer: alert
-    /// urgency lands on the red-flag kind, the default on the notice kind,
-    /// the source falls back to "api", and the returned id is the row's.
+    /// `notify.push` appends a tray row like any other producer: explicit
+    /// kinds and worktrees survive, while legacy urgency and source defaults
+    /// remain compatible.
     #[tokio::test]
     async fn notify_push_stores_a_tray_row_with_urgency_mapped_to_kind() {
         use thegn_core::store::NotificationStore;
@@ -14396,6 +14401,8 @@ mod tests {
                 body: "all green".into(),
                 urgency: None,
                 source: None,
+                kind: None,
+                worktree: None,
                 automation_origin: None,
             })
             .await
@@ -14406,15 +14413,30 @@ mod tests {
                 body: String::new(),
                 urgency: Some("alert".into()),
                 source: Some("ci".into()),
+                kind: None,
+                worktree: None,
+                automation_origin: None,
+            })
+            .await
+            .unwrap();
+        let id3 = svc
+            .notify_push(thegn_svc::control::PushedNote {
+                title: "pipeline finished".into(),
+                body: String::new(),
+                urgency: None,
+                source: Some("pipeline:THE-1".into()),
+                kind: Some("pipeline_custom".into()),
+                worktree: Some("/worktrees/issue-1".into()),
                 automation_origin: None,
             })
             .await
             .unwrap();
         assert_ne!(id, id2);
+        assert_ne!(id2, id3);
 
         let db = svc.db.lock().unwrap();
         let all = db.get_all_notifications(10).unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         let normal = all.iter().find(|n| n.id == id).unwrap();
         assert_eq!(normal.kind.as_str(), "agent_done");
         assert_eq!(normal.source_ref, "api");
@@ -14423,6 +14445,11 @@ mod tests {
         assert_eq!(alert.kind.as_str(), "agent_attention");
         assert_eq!(alert.source_ref, "ci");
         assert_eq!(alert.message, "build broke", "empty body ⇒ title only");
+        let custom = all.iter().find(|n| n.id == id3).unwrap();
+        assert_eq!(custom.kind.as_str(), "pipeline_custom");
+        assert_eq!(custom.source_ref, "pipeline:THE-1");
+        assert_eq!(custom.message, "pipeline finished");
+        assert_eq!(custom.worktree_path, "/worktrees/issue-1");
     }
 
     /// `calendar.events` reads the cache through the service and rejects a

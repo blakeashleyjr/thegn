@@ -3927,6 +3927,8 @@ mod tests {
                     body: String::new(),
                     urgency: None,
                     source: None,
+                    kind: None,
+                    worktree: None,
                     automation_origin: None,
                 })
                 .await
@@ -5786,6 +5788,8 @@ mod tests {
                         body: String::new(),
                         urgency: None,
                         source: None,
+                        kind: None,
+                        worktree: None,
                         automation_origin: None,
                     })
                     .await

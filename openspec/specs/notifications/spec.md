@@ -6,6 +6,38 @@ The aggregated notification and event bus: user-defined routing rules, DND / qui
 
 ## Requirements
 
+### Requirement: Pipeline sandboxes receive a worktree-bound notification grant
+
+The `pipeline` sandbox SHALL receive a notification-only daemon grant bound to
+the worktree that launched it. The grant SHALL accept only the CLI notification
+fields and the notification push operation. The daemon SHALL derive the
+authorized worktree from the grant and reject an explicit different worktree
+before persistence or event emission. `thegn notify push` inside the sandbox
+SHALL return the persisted notification id while the host database remains
+read-only and the general control socket remains unavailable in the sandbox.
+The ordinary host-side CLI SHALL retain its existing local database behavior.
+
+#### Scenario: Pipeline worker pushes a notification
+
+- **WHEN** a pipeline worker runs `thegn notify push` with its authorized
+  worktree
+- **THEN** the daemon persists one notification with the submitted kind,
+  source, message, and authorized worktree, emits its notification event, and
+  returns that row's id
+
+#### Scenario: Pipeline worker names a different worktree
+
+- **WHEN** a pipeline worker submits a notification with an explicit worktree
+  different from the worktree bound to its launch grant
+- **THEN** the daemon refuses the request without persisting a row or emitting
+  an event
+
+#### Scenario: Notification grant cannot call another operation
+
+- **WHEN** a pipeline worker uses its notification grant for another daemon
+  operation
+- **THEN** the daemon refuses the request without notification side effects
+
 ### Requirement: Desktop delivery attempts to terminate overdue helpers
 
 Desktop notifications SHALL run on the dedicated dispatcher thread. When an
