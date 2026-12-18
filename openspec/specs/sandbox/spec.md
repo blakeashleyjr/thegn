@@ -3290,10 +3290,38 @@ with `\`, `"`, `$` and backtick backslash-escaped, so systemd's parser reads
 each value back byte-for-byte (no quote stripping, escape processing or
 whitespace trimming).
 
+The Linux systemd secret-exec helper SHALL read its payload from the explicitly
+assigned descriptor, with a limit of 128 variables and 64 KiB. It SHALL refuse
+missing descriptors, malformed records, and oversized payloads before starting
+the target command. Secret values SHALL NOT appear in the helper arguments or
+diagnostics. The helper SHALL close the descriptor before replacing itself
+with the target command, preserving the command's standard input, output, and
+error streams.
+
+The producer SHALL pass the payload on an open file descriptor above 2, with
+EOF marking completion. The payload SHALL be UTF-8 `NAME=value\n` records, one
+per variable, with unique shell-identifier names and a final LF. The producer
+SHALL keep the payload descriptor separate from the command's standard input,
+output, and error descriptors.
+
 #### Scenario: Systemd env-file preserves a quoted, backslashed secret
 
 - **WHEN** a local systemd pane inherits a host secret `TOKEN='ab\cd'`
 - **THEN** the env-file holds `TOKEN="'ab\\cd'"` and the pane sees `'ab\cd'`
+
+#### Scenario: Systemd secret helper refuses invalid descriptor payloads
+
+- **WHEN** the Linux systemd secret-exec helper receives a missing descriptor,
+  a malformed payload, or a payload larger than its bound
+- **THEN** it exits before the target command runs and emits no secret value in
+  its diagnostics
+
+#### Scenario: Systemd secret helper closes its descriptor before exec
+
+- **WHEN** the Linux systemd secret-exec helper accepts a valid secret payload
+- **THEN** the target command receives the validated values in its environment,
+  inherits standard input, output, and error, and cannot access the secret
+  descriptor
 
 #### Scenario: Multi-line secret is omitted, not split
 
