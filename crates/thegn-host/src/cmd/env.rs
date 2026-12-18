@@ -913,6 +913,17 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("provider check failed: {e}"))?
         .len();
     outln!("✓ env '{name}' reachable — {n} managed sandbox(es) visible");
+    if let thegn_svc::provider::Provider::Machine0(machine0) = &provider {
+        let listed = crate::agent::block_on_provider(|| async { machine0.list_tools().await })
+            .map_err(|error| anyhow::anyhow!("machine0 tools/list failed: {error}"))?;
+        let missing = thegn_svc::machine0::tool_drift(&listed);
+        for tool in &missing {
+            eprintln!("error: machine0 MCP tool '{tool}' not found in tools/list");
+        }
+        if !missing.is_empty() {
+            return Err(anyhow::anyhow!("machine0 MCP tool drift detected"));
+        }
+    }
     Ok(())
 }
 

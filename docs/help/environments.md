@@ -78,6 +78,8 @@ is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 
+`thegn env test <env>` reports machine0 MCP tools that the server no longer lists.
+
 Headless agent launches stop when their selected remote env cannot start by
 default. To opt `agent run` into a sandboxed local retry for one remote env,
 set `agent_failover = "local"` in that env's `[env.<name>]` table. Thegn picks
