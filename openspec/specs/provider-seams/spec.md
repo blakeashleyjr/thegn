@@ -367,6 +367,35 @@ MUST NOT silently fall back to a bare identifier.
 - **THEN** the bridge accepts it in the plugin namespace and applies no
   built-in path-segment grammar to the business key
 
+### Requirement: Kaneo device authorization honors the server polling policy
+
+The Kaneo device-token poller SHALL honor the server-provided minimum polling
+interval and add five seconds to that interval after each `slow_down` response.
+The authorization expiry SHALL bound each complete token poll, including
+request transmission and response-body reading, and no poll SHALL begin when
+its required wait reaches the expiry. Unexpected token responses SHALL report
+the HTTP status and a fixed diagnostic without echoing response content.
+
+#### Scenario: A slow token response exceeds authorization expiry
+
+- **WHEN** a token response body stalls after headers until the device
+  authorization expires
+- **THEN** login times out and does not accept a token received after expiry
+
+#### Scenario: A server requests a long polling interval
+
+- **WHEN** the device-code response sets an interval longer than the local
+  polling default
+- **THEN** the next poll waits at least that interval, and `slow_down` adds
+  five seconds without overflowing the interval arithmetic
+
+#### Scenario: An unexpected response contains credential-like text
+
+- **WHEN** a token endpoint returns an unexpected status or OAuth error with
+  credential-like response content
+- **THEN** the diagnostic names the HTTP status and does not include that
+  content
+
 ### Requirement: Control identities use one path encoding
 
 The control client SHALL encode a complete issue identity once as one path
