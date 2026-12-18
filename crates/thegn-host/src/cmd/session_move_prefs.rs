@@ -325,8 +325,10 @@ mod tests {
     #[test]
     fn selection_matches_whole_segments_only() {
         let selection = Selection::select(&source_prefs(), &groups(&["api"]));
-        assert_eq!(selection.collapsed, ["api", "api/feature"]);
-        assert_eq!(selection.pins, ["api", "api/feature"]);
+        // Exact group names only (main's `sidebar_key_matches`): `api/feature`
+        // is its own group, not a child of `api`.
+        assert_eq!(selection.collapsed, ["api"]);
+        assert_eq!(selection.pins, ["api"]);
         assert!(Selection::select(&source_prefs(), &groups(&["zzz"])).is_empty());
         assert!(Selection::select(&source_prefs(), &[]).is_empty());
     }
@@ -341,8 +343,8 @@ mod tests {
         let once = target.clone();
         selection.merge_into(&mut target).unwrap();
         assert_eq!(target, once);
-        assert_eq!(target.sidebar.pins, ["mine", "api", "api/feature"]);
-        assert!(target.sidebar.collapsed.contains("api/feature"));
+        assert_eq!(target.sidebar.pins, ["mine", "api"]);
+        assert!(!target.sidebar.collapsed.contains("api/feature"));
     }
 
     #[test]
@@ -419,7 +421,7 @@ mod tests {
 
         let leg_one = leg(&source_store, &target_store);
         let mut audit = leg_one.audit();
-        assert_eq!((audit.pins, audit.collapsed), (2, 2));
+        assert_eq!((audit.pins, audit.collapsed), (1, 1));
         leg_one.carry(&mut audit).unwrap();
         // Retry before the source is released (the cleanup failed last time).
         leg(&source_store, &target_store).carry(&mut audit).unwrap();
@@ -428,18 +430,17 @@ mod tests {
         assert_eq!(audit.warning, None);
 
         let target = target_store.load().unwrap().unwrap();
-        assert_eq!(target.sidebar.pins, ["mine", "api", "api/feature"]);
+        assert_eq!(target.sidebar.pins, ["mine", "api"]);
         assert!(target.sidebar.collapsed.contains("api"));
-        assert!(target.sidebar.collapsed.contains("api/feature"));
+        assert!(!target.sidebar.collapsed.contains("api/feature"));
         assert_eq!(target.sidebar.cols, Some(60), "unrelated target state kept");
         assert!(!target.sidebar.collapsed.contains("api-v2"));
 
         let source = source_store.load().unwrap().unwrap();
-        assert_eq!(source.sidebar.pins, ["other", "api-v2"]);
-        assert_eq!(
-            source.sidebar.collapsed.iter().collect::<Vec<_>>(),
-            ["api-v2"]
-        );
+        assert_eq!(source.sidebar.pins, ["other", "api/feature", "api-v2"]);
+        assert!(!source.sidebar.collapsed.contains("api"));
+        assert!(source.sidebar.collapsed.contains("api/feature"));
+        assert!(source.sidebar.collapsed.contains("api-v2"));
         assert_eq!(source.sidebar.cols, Some(44), "unrelated source state kept");
         assert!(source.is_migrated(SIDEBAR_GROUP));
     }

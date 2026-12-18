@@ -5706,7 +5706,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             task.await.unwrap(),
-            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false HTTP/1.1"
+            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false&resize=keep HTTP/1.1"
         );
     }
 

@@ -13,3 +13,4 @@ crates/thegn-proto/src/control_dto.rs::SidebarReorderReq | Request enum: unknown
 crates/thegn-proto/src/view.rs::ViewCommand | Client command enum: unknown commands must be rejected rather than misapplied.
 crates/thegn-proto/src/control_dto.rs::BindingKind | Request enum (bindings.set): an unknown binding kind must be refused with 422, never mapped to another binding.
 crates/thegn-proto/src/control_dto.rs::SessionProgram | Request enum (sessions.open): an unknown daemon-chosen program must be refused, never launched as another program.
+crates/thegn-proto/src/control_wire.rs::LayoutApplyReply | Reply enum (main's layout.apply): an outcome this build cannot name must not be read as a known one; a new outcome ships behind a Hello feature.

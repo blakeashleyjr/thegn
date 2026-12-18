@@ -9,6 +9,7 @@
 # shrink-only ratchet; until then, edit it with the spec table.
 apply-layout	Session	ApplyLayout
 attention-next	Session	ActivateGroup
+branch-from-issue	Catalog	worktrees.create
 break-pane-to-tab	Session	BreakPaneToTab
 clone-open	CatalogMissing	workspaces.clone
 close	Session	ClosePane|CloseTab
@@ -45,6 +46,7 @@ jump-lead	CatalogMissing	lead.open
 launch-menu	Local	-
 lazygit	Session	OpenToolTab
 mark-all-read	Catalog	notify.mark_all_read
+mark-unread	Local	-
 media-chapter-next	HostOnly	-
 media-chapter-prev	HostOnly	-
 media-fullscreen	HostOnly	-
@@ -92,15 +94,22 @@ open-calendar	Local	-
 open-ci	Local	-
 open-in-ide	Catalog	editor.open
 open-info	Catalog	info.get
+open-keys	Local	-
+open-logs	Local	-
 open-merge-queue	Local	-
 open-monitor	Local	-
 open-pipeline-board	Local	-
 open-pr-queue	Local	-
+open-repo-map	Local	-
 open-shares	Local	-
 open-usage	Local	-
 palette	Local	-
+palette-content	Local	-
+palette-files	Local	-
 paste-image	CatalogMissing	files.paste_image
 paste-register	Catalog	sessions.input
+placement-explain	Local	-
+placement-plan	Local	-
 plugin-app-drafts	HostOnly	-
 plugin-app-requests	HostOnly	-
 pr-queue-add	Catalog	pr_queue.add
@@ -119,6 +128,8 @@ resize-right	Session	ResizePane
 resize-up	Session	ResizePane
 retry-pullbacks	CatalogMissing	env.sync_retry
 rollback	Catalog	git.discard
+rotate-split-ccw	Session	RotateSplit
+rotate-split-cw	Session	RotateSplit
 sandbox-profile	Catalog	worktrees.sandbox_profile_set
 save-layout	CatalogMissing	layouts.save
 scroll-down	Local	-

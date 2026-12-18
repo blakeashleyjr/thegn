@@ -106,3 +106,23 @@ NotificationsList	cli-only: reached by a thegn CLI verb or the Lead's MCP tool s
 OverviewGet	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
 ProducersStatus	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
 AgentDispatch	mcp-only: reached through the MCP server's agent.dispatch tool, which writes its roster row in the MCP process; the compositor never calls it
+AgentRun	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+ApplyLayout	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+CalendarIngest	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+IssuesCreate	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+LayoutRead	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+LayoutWrite	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+SearchSessions	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+SessionModel	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+SubscribeLayout	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersApprove	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersCancel	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersCollect	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersInterrupt	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersList	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersSend	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersSpawn	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersStatus	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+WorkersTranscript	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+ZoneAssign	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
+ZonesList	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it

@@ -1844,7 +1844,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(listing.base, "main");
+        // Main resolves the base to a full ref.
+        assert_eq!(listing.base, "refs/heads/main");
         assert_eq!(listing.total_files, 2, "{listing:?}");
         let a = listing.files.iter().find(|f| f.path == "a.txt").unwrap();
         assert_eq!((a.additions, a.deletions, a.hunks), (1, 0, 1));
@@ -2149,7 +2150,9 @@ mod tests {
         let repo = root.clone();
         r.svc
             .with_db(move |db| {
-                for (i, p) in rows.iter().enumerate() {
+                // Registration is newest-first (main): register c, b, a so the
+                // starting order is a, b, c.
+                for (i, p) in rows.iter().enumerate().rev() {
                     db.put_worktree(&format!("app/{i}"), &repo, p, &format!("b{i}"), None, None)?;
                 }
                 db.create_folder(&repo, "F")?;

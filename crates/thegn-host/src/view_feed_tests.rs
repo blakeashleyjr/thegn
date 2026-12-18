@@ -81,11 +81,8 @@ fn weather_cfg() -> Config {
 fn nothing_is_wanted_until_a_widget_needs_a_topic() {
     let sidebar = [TopicId::Sidebar, TopicId::Worktrees];
     assert_eq!(wanted_topics(&bare_cfg()), sidebar);
-    // Usage is on by default, so a default config wants it.
-    assert_eq!(
-        wanted_topics(&Config::default()),
-        [TopicId::Sidebar, TopicId::Worktrees, TopicId::Usage]
-    );
+    // Usage is opt-in on main, so a default config does not want it.
+    assert_eq!(wanted_topics(&Config::default()), sidebar);
     assert_eq!(
         wanted_topics(&weather_cfg()),
         [TopicId::Sidebar, TopicId::Worktrees, TopicId::Weather]

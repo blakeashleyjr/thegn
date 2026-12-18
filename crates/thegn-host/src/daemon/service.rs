@@ -556,7 +556,7 @@ impl DaemonService {
     }
 
     fn layout_admin(ctx: &thegn_svc::control::auth::AuthCtx) -> bool {
-        ctx.pairing_id == "local"
+        ctx.is_local_owner()
             && ctx.label == "local unix-socket peer"
             && ctx.scopes.allows(thegn_core::control::Scope::Admin)
     }
@@ -9748,7 +9748,7 @@ pub(crate) mod tests {
     fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
         let source = include_str!("service.rs");
         // Split at the test module: test-only impls sit above it.
-        let production = source.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
+        let production = source.split_once("\n#[cfg(test)]\npub(crate) mod tests {").unwrap().0;
         let start = production.find("    fn open_with(").unwrap();
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];

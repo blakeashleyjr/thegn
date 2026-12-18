@@ -6752,39 +6752,15 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "schemars"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
-dependencies = [
- "dyn-clone",
- "schemars_derive 0.8.22",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "schemars"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
- "schemars_derive 1.2.3",
+ "schemars_derive",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "schemars_derive"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_derive_internals 0.29.1",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6795,7 +6771,7 @@ checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals 0.30.0",
+ "serde_derive_internals",
  "syn 3.0.10",
 ]
 
@@ -6932,17 +6908,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_derive_internals"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -7679,7 +7644,7 @@ dependencies = [
  "hex",
  "libc",
  "prost",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "sha2 0.11.3",
  "tempfile",
@@ -7731,7 +7696,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "same-file",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -7806,7 +7771,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "same-file",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -7847,7 +7812,7 @@ name = "thegn-job-spec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -7945,7 +7910,7 @@ dependencies = [
 name = "thegn-proto"
 version = "0.1.0-alpha.180"
 dependencies = [
- "schemars 0.8.22",
+ "schemars",
  "serde",
  "serde_json",
  "unicode-width 0.2.3",
@@ -8006,7 +7971,7 @@ dependencies = [
  "rustls",
  "rusty-s3",
  "same-file",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8040,6 +8005,7 @@ version = "0.1.0-alpha.180"
 dependencies = [
  "alacritty_terminal",
  "thegn-core",
+ "thegn-proto",
  "web-time",
 ]
 

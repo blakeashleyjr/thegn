@@ -250,7 +250,6 @@ fn read_only_post_routes_keep_request_timeout_errors() {
         Err(timeout.clone()),
         Err(timeout.clone()),
         Err(timeout.clone()),
-        Err(timeout.clone()),
     ]);
     block_on(async {
         let client = Client::new(t);
@@ -258,7 +257,6 @@ fn read_only_post_routes_keep_request_timeout_errors() {
             "/v1/search/query?worktree=%2Fw",
             "/v1/sessions/s1/wait",
             "/v1/automations/test",
-            "/v1/preview/fetch",
         ] {
             assert_eq!(
                 client
@@ -788,7 +786,7 @@ fn input_and_resize_ride_the_attach_and_resize_sticks_across_reconnect() {
         log.sent,
         vec![
             WsOutgoing::Binary(b"ls\r".to_vec()),
-            WsOutgoing::Text(r#"{"cols":132,"rows":50,"type":"resize"}"#.into()),
+            WsOutgoing::Text(r#"{"type":"resize","rows":50,"cols":132}"#.into()),
         ]
     );
     assert!(log.paths[1].contains("&rows=50&cols=132&"));

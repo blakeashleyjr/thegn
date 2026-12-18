@@ -715,3 +715,17 @@ occupant, which may be a configured tool rather than yazi.
 
 Every other one of the 158 ids has exactly one live arm, and every id parses
 through `Action::from_key`.
+
+### Rows added when the stack was rebased onto main (alpha.180)
+
+Main added 11 action specs after the audit base. Each now has a row in
+`test/action-routes.tsv` (169 rows in all); the tables and counts above still
+describe the original 158. All 11 are judgement calls, not yet audited arm by arm:
+
+- `branch-from-issue`: Catalog `worktrees.create` (the picker ends in a
+  worktree create).
+- `rotate-split-cw`, `rotate-split-ccw`: Session, proposed `RotateSplit` (they
+  rewrite the `CenterTree`; no `SessionOp` variant exists yet).
+- `mark-unread`, `open-keys`, `open-logs`, `open-repo-map`, `palette-content`,
+  `palette-files`, `placement-explain`, `placement-plan`: Local (overlays,
+  pickers and per-client sidebar presentation).

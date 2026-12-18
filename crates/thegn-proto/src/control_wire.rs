@@ -229,6 +229,9 @@ where
         .filter_map(|name| {
             serde_json::from_value::<Scope>(serde_json::Value::String(name.clone())).ok()
         })
+        // `Scope::Unknown` is the decode-only catch-all: a scope this build
+        // does not know grants nothing, so it is dropped here too.
+        .filter(|scope| *scope != Scope::Unknown)
         .collect())
 }
 

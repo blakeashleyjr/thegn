@@ -652,7 +652,9 @@ impl CenterTree {
             return false;
         };
         if pa == pb {
-            return self.swap_within_stack(&pa, a, b);
+            // Both are members of the same stack: one positional unit (main,
+            // 36e4d5c05e). A swap never reorders a stack's members.
+            return false;
         }
         if pa.starts_with(&pb) || pb.starts_with(&pa) {
             return false;
@@ -750,26 +752,6 @@ impl CenterTree {
             CenterTree::Split { children, .. } => children.get_mut(i)?.child.node_at_mut(rest),
             CenterTree::Leaf(_) | CenterTree::Stack { .. } => None,
         }
-    }
-
-    /// Trade two members of the stack at `path`, keeping the same pane expanded.
-    fn swap_within_stack(&mut self, path: &[usize], a: PaneId, b: PaneId) -> bool {
-        let Some(CenterTree::Stack { panes, active }) = self.node_at_mut(path) else {
-            return false;
-        };
-        let (Some(ia), Some(ib)) = (
-            panes.iter().position(|p| *p == a),
-            panes.iter().position(|p| *p == b),
-        ) else {
-            return false;
-        };
-        panes.swap(ia, ib);
-        if *active == ia {
-            *active = ib;
-        } else if *active == ib {
-            *active = ia;
-        }
-        true
     }
 
     /// Exchange the nodes at two disjoint, non-nested paths, via split borrows
@@ -2127,30 +2109,6 @@ mod tests {
         let mut t = split(Dir::Col, vec![leaf(1), leaf(2)]);
         assert!(!t.anchor(1, 9, Side::Top));
         assert_eq!(t, split(Dir::Col, vec![leaf(1), leaf(2)]));
-    }
-
-    #[test]
-    fn swap_within_one_stack_reorders_members() {
-        // Root stack.
-        let mut t = stack(&[1, 2, 3], 0);
-        assert!(t.swap(1, 3));
-        assert_eq!(
-            t,
-            stack(&[3, 2, 1], 2),
-            "the expanded pane (1) moved with it"
-        );
-        // Nested stack: `active` follows the pane id, not the index.
-        let mut t = split(Dir::Row, vec![leaf(9), stack(&[1, 2, 3], 1)]);
-        assert!(t.swap(1, 2));
-        assert_eq!(
-            t,
-            split(Dir::Row, vec![leaf(9), stack(&[2, 1, 3], 0)]),
-            "pane 2 was expanded and still is"
-        );
-        // Neither member expanded: `active` is untouched.
-        let mut t = stack(&[1, 2, 3], 2);
-        assert!(t.swap(1, 2));
-        assert_eq!(t, stack(&[2, 1, 3], 2));
     }
 
     #[test]

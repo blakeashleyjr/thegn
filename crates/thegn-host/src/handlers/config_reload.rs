@@ -467,12 +467,14 @@ mod tests {
             ),
             (
                 ReloadHook::Bars,
-                "[usage]\nenabled = false\n",
+                // `[usage]` is opt-in on main, so the edit that changes
+                // something is turning it on.
+                "[usage]\nenabled = true\n",
                 |fx, out, _, _| {
                     // The badge and the panel section follow `[usage]` at once;
                     // the gather itself is the service's (`view_feed` drops the
                     // topic when the widget is off).
-                    out.bars_dirty && !fx.model.usage_cfg.enabled
+                    out.bars_dirty && fx.model.usage_cfg.enabled
                 },
             ),
             (

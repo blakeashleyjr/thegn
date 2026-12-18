@@ -37,7 +37,8 @@ pub struct CallOptions {
 const READ_ONLY_POSTS: &[&str] = &[
     "/v1/search/query",
     "/v1/automations/test",
-    "/v1/preview/fetch",
+    // `preview.fetch` is audited and needs write on main: a timeout on it is
+    // an unknown outcome, so it is not listed here.
     "/v1/auth/ws-ticket",
     // The Lead tool surface's read-scoped POSTs (overview, notification and
     // approval listings, run history, producer status, a profile's env).

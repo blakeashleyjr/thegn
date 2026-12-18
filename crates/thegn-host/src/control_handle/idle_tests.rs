@@ -16,7 +16,7 @@ use super::fixture::hosted;
 use super::{Next, StreamCommand};
 use crate::testenv::IsolatedState;
 
-const PROBE: &str = "tg-idle-probe";
+const PROBE: &str = "thegn-idleprob";
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()

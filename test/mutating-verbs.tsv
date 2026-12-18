@@ -9,6 +9,8 @@
 verb	audited	pokes	precondition	idempotent	confirm	long_running
 ActionsInvoke	yes	none:the target verb pokes its own topics	none:per target; most targets have none	by-key	n/a	no
 AgentDispatch	yes	none:MCP-only, no HTTP route; the roster write happens in the MCP process	none:issue and agent resolve at call time; a retry dispatches again	naturally	no	yes
+AgentRun	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
+ApplyLayout	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 ApprovalsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
 ApprovalsRedeem	yes	none:answers an approval row; the notifications view is not poked by this verb	none:single-use push nonce; a replay is refused as used	naturally	no	no
 ApprovalsRequest	yes	none:files an unread attention notification row; the notifications view is not poked by this verb yet	none:a retry files a second request row (R8 P1: needs a key)	naturally	no	no
@@ -45,10 +47,12 @@ GitSync	yes	panel:git	none:worktree reservation only; no expected head, so a rep
 GitUnstage	yes	panel:git;sidebar	none:paths only; unstaging twice is harmless	naturally	no	no
 IssuePairing	yes	none:pairing state rides the events feed, not a view	none:a retry issues a second code	by-key	no	no
 IssuesComment	yes	none:issues are not a view topic	none:a retry posts a duplicate comment (R8 P1: needs a key)	by-key	no	no
+IssuesCreate	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 IssuesUpdate	yes	none:issues are not a view topic	none:the same patch twice is the same state	naturally	no	no
 KillSession	yes	sessions	none:session id; a retry answers not_found	naturally	no	no
 LaunchOpen	yes	sessions	none:catalog id; a retry launches a second agent (R8 P1: needs a key)	by-key	no	yes
 LaunchPreset	yes	sessions	none:preset name; CLI-local, a retry launches again	by-key	no	yes
+LayoutWrite	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 ListPairings	yes	none:read-only under admin scope	none:read	naturally	no	no
 McpProxyProfileEnv	no	none:read over POST, no state change	none:read over POST; answered only for the Lead's own profile or an admin caller	naturally	no	no
 McpProxyReload	yes	none:no view carries the proxy hub	none:reconcile again is harmless	naturally	no	no
@@ -95,6 +99,15 @@ SkillsSeed	yes	none:writes skill files into a worktree, no view	none:local workt
 Split	yes	sessions	none:a retry creates a second pane (R8 P1: needs a key)	by-key	no	no
 ToolsRun	yes	sessions	none:tool name; a retry runs the tool again (R8 P1: needs a key)	by-key	no	yes
 Wait	no	none:read over POST, no state change	none:read over POST	naturally	no	yes
+WorkersApprove	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersCancel	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersCollect	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersInterrupt	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersList	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersSend	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersSpawn	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
+WorkersStatus	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersTranscript	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkspacesAdd	yes	sidebar;worktrees	none:path; adding twice upserts	naturally	no	no
 WorkspacesRemove	yes	sidebar;worktrees	none:workspace path; a retry answers not_found	naturally	no	no
 WorktreeCreate	yes	worktrees;sidebar	none:a retry after a lost response creates foo-2 (R8 P1: needs a key)	by-key	no	yes
@@ -102,3 +115,4 @@ WorktreeRemove	yes	worktrees;sidebar	none:registry row; a retry answers not_foun
 WorktreeRename	yes	worktrees;sidebar	old path must exist (a retry answers not_found)	by-precondition	no	no
 WorktreeSandboxProfileSet	yes	none:no view carries sandbox profiles	none:the same profile twice is the same state	naturally	no	no
 WsTicket	no	none:mints a single-use ticket, no view	none:a retry mints another harmless ticket	by-key	no	no
+ZoneAssign	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no

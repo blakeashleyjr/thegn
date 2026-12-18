@@ -178,15 +178,17 @@ mod tests {
     #[test]
     fn a_remote_caller_never_sees_the_cause_of_an_internal_failure() {
         let cause = || ControlError::Internal(anyhow::anyhow!("open /state/thegn.db: locked"));
-        let remote = scrub_for_remote(cause(), false).to_string();
+        // `ControlError::Internal`'s Display is generic on main; the cause
+        // travels in the inner error, so inspect that.
+        let inner = |e: ControlError| match e {
+            ControlError::Internal(cause) => format!("{cause:#}"),
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        let remote = inner(scrub_for_remote(cause(), false));
         assert!(remote.contains(REMOTE_BUILD_FAILED), "{remote}");
         assert!(!remote.contains("thegn.db"), "{remote}");
         // The entitled caller keeps the cause; other classes pass through.
-        assert!(
-            scrub_for_remote(cause(), true)
-                .to_string()
-                .contains("thegn.db")
-        );
+        assert!(inner(scrub_for_remote(cause(), true)).contains("thegn.db"));
         assert!(matches!(
             scrub_for_remote(ControlError::NotFound("no worktree".into()), false),
             ControlError::NotFound(_)

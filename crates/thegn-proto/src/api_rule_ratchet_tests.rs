@@ -142,29 +142,33 @@ fn mutating_request_types() -> BTreeSet<String> {
 /// open with the reason in the ratchet header).
 #[test]
 fn open_request_dtos_only_shrink() {
-    let sources: Vec<(String, Vec<String>)> =
-        ["crates/thegn-proto/src", "crates/thegn-svc/src/control"]
-            .iter()
-            .flat_map(|dir| {
-                let mut files: Vec<_> = fs::read_dir(root().join(dir))
-                    .expect("read source dir")
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-                    .collect();
-                files.sort();
-                files
-            })
-            .map(|path| {
-                let rel = path
-                    .strip_prefix(root())
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = fs::read_to_string(&path).expect("read source");
-                (rel, text.lines().map(str::to_owned).collect())
-            })
+    // `crates/thegn-core/src`: main's shared-layout request types live there.
+    let sources: Vec<(String, Vec<String>)> = [
+        "crates/thegn-proto/src",
+        "crates/thegn-svc/src/control",
+        "crates/thegn-core/src",
+    ]
+    .iter()
+    .flat_map(|dir| {
+        let mut files: Vec<_> = fs::read_dir(root().join(dir))
+            .expect("read source dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
             .collect();
+        files.sort();
+        files
+    })
+    .map(|path| {
+        let rel = path
+            .strip_prefix(root())
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&path).expect("read source");
+        (rel, text.lines().map(str::to_owned).collect())
+    })
+    .collect();
     let mut open = BTreeSet::new();
     for name in mutating_request_types() {
         let mut found = false;
@@ -194,7 +198,7 @@ fn open_request_dtos_only_shrink() {
         }
         assert!(
             found,
-            "request type {name} from the route table has no definition in thegn-proto or thegn-svc/control"
+            "request type {name} from the route table has no definition in thegn-proto, thegn-svc/control or thegn-core"
         );
     }
     ratchet(

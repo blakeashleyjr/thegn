@@ -220,7 +220,7 @@ fn literal_scan(
     limit: usize,
 ) -> Vec<LineMatch> {
     let mut out = Vec::new();
-    if needle.is_empty() || limit == 0 {
+    if needle.is_empty() {
         return out;
     }
     let hay_bytes = line.as_bytes();

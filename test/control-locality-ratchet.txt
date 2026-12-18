@@ -50,3 +50,7 @@ thegn-svc/src/control/stream_guard.rs::revokes::.is_local() = 1  # a Revoked fra
 thegn-svc/src/control/stream_guard.rs::still_authorised::.is_local() = 2  # no pairing row to re-verify (free fn and ReauthCache); an admitted caller is refused before this check
 thegn-svc/src/control/stream_guard.rs::timer_only::.is_local() = 1  # PairingWatch: no re-verification timer for a ctx without a pairing row
 thegn-svc/src/control/ws_ticket.rs::may_mint_ticket::.is_local() = 1  # a ticket carries only a stored pairing identity; local transport authority must stay local (the admitted case is refused in the handler too)
+thegn-svc/src/control/grpc.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
+thegn-svc/src/control/grpc.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
+thegn-svc/src/control/http.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
+thegn-svc/src/control/http.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket

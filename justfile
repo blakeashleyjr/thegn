@@ -199,7 +199,7 @@ check-wasm:
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
       exit 0
     fi
-  crates=(thegn-proto thegn-ui-core thegn-term thegn-client)
+    crates=(thegn-proto thegn-ui-core thegn-term thegn-client)
     if [ "${#crates[@]}" -eq 0 ]; then
       echo "check-wasm: no shared crates yet — nothing to check." >&2
       exit 0

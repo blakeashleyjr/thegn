@@ -727,14 +727,6 @@
       "summary": "GUI catch-up programme (epic THE-3198): carve the parity native client onto main in 68 slices; shared crates, control plane, contract, GUI workspace, daemon-owned layout via session.apply, missing verbs."
     },
     {
-      "change": "add-native-client",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [],
-      "untracked_rationale": "Native client programme carried from the pre-rewrite history (THE-40 reopened). No single Linear issue owns the whole programme; its slices are tracked in openspec/changes/add-native-client/tasks.md.",
-      "summary": "One control API for every interface: shared proto, UI-core and client crates, the native GUI and the browser client, with a TUI action-parity ledger."
-    },
-    {
       "change": "add-native-inbox",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
