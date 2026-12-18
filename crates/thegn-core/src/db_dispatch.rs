@@ -67,6 +67,25 @@ pub const MAX_PIPELINE_LEASE_ROWS: i64 = 10_000;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
 
+/// Immutable stage-open intent persisted before the daemon is asked to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageLaunchIntent {
+    /// Roster row being launched.
+    pub dispatch_id: i64,
+    /// Client-generated idempotency key.
+    pub launch_id: String,
+    /// Exact roster run generation at claim time.
+    pub run_gen: i64,
+    /// Canonical local worktree path recorded on the row.
+    pub worktree_path: String,
+    /// Configured pipeline stage recorded on the row.
+    pub stage: String,
+    /// Effective stage configuration fingerprint.
+    pub config_digest: String,
+    /// Agent identity that issued the stage launch.
+    pub issuer: String,
+}
+
 fn store_dispatch_lead_proof(
     conn: &rusqlite::Connection,
     id: i64,
@@ -728,6 +747,144 @@ fn after_evidence_issue_alias_is_unambiguous(
 }
 
 impl Db {
+    /// Persist a stage launch identity against the exact roster run before
+    /// opening a session. An exact retry returns the stored intent; changed
+    /// claims, stale run generations, and row identity mismatches are refused.
+    pub fn claim_stage_launch_intent(
+        &self,
+        intent: &StageLaunchIntent,
+        worker_agent: &str,
+    ) -> Result<StageLaunchIntent> {
+        if intent.launch_id.len() != 32
+            || !intent
+                .launch_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || intent.config_digest.is_empty()
+            || intent.stage.is_empty()
+            || intent.issuer.is_empty()
+        {
+            anyhow::bail!("stage launch id or binding fields are invalid");
+        }
+        let conn = self.conn();
+        let tx = rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let result = (|| -> Result<StageLaunchIntent> {
+            let stored: Option<StageLaunchIntent> = conn
+                .query_row(
+                    "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+                     stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches \
+                     WHERE id=?1 AND stage_launch_id IS NOT NULL",
+                    [intent.dispatch_id],
+                    |row| {
+                        Ok(StageLaunchIntent {
+                            dispatch_id: row.get(0)?,
+                            launch_id: row.get(1)?,
+                            run_gen: row.get(2)?,
+                            worktree_path: row.get(3)?,
+                            stage: row.get(4)?,
+                            config_digest: row.get(5)?,
+                            issuer: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(stored) = stored {
+                let row: (i64, String, Option<String>, String) = tx.query_row(
+                    "SELECT run_gen, status, session_id, agent_name \
+                     FROM agent_dispatches WHERE id=?1",
+                    [intent.dispatch_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                if stored == *intent
+                    && row.0 == intent.run_gen
+                    && row.1 == AgentDispatchStatus::Queued.as_str()
+                    && row.2.is_none()
+                    && row.3 == worker_agent
+                {
+                    return Ok(stored);
+                }
+                anyhow::bail!(
+                    "stage launch intent is no longer launchable or is bound differently"
+                );
+            }
+            let row: Option<(i64, String, String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT run_gen, worktree_path, COALESCE(stage,''), agent_name, status, \
+                     session_id \
+                     FROM agent_dispatches WHERE id=?1",
+                    [intent.dispatch_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((run_gen, worktree, stage, row_agent, status, session_id)) = row else {
+                anyhow::bail!("dispatch row {} does not exist", intent.dispatch_id);
+            };
+            if run_gen != intent.run_gen {
+                anyhow::bail!(
+                    "stage launch run generation is stale (presented {}, current {run_gen})",
+                    intent.run_gen
+                );
+            }
+            if worktree != intent.worktree_path
+                || stage != intent.stage
+                || row_agent != worker_agent
+                || status != AgentDispatchStatus::Queued.as_str()
+                || session_id.is_some()
+            {
+                anyhow::bail!(
+                    "stage launch intent does not match a launchable roster reservation"
+                );
+            }
+            tx.execute(
+                "UPDATE agent_dispatches SET stage_launch_id=?1, stage_launch_run_gen=?2, \
+                 stage_launch_config_digest=?3, stage_launch_issuer=?4 WHERE id=?5 \
+                 AND stage_launch_id IS NULL AND run_gen=?2",
+                rusqlite::params![
+                    intent.launch_id,
+                    intent.run_gen,
+                    intent.config_digest,
+                    intent.issuer,
+                    intent.dispatch_id,
+                ],
+            )?;
+            let stored = tx.query_row(
+                "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+                 stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches WHERE id=?1",
+                [intent.dispatch_id],
+                |row| {
+                    Ok(StageLaunchIntent {
+                        dispatch_id: row.get(0)?,
+                        launch_id: row.get(1)?,
+                        run_gen: row.get(2)?,
+                        worktree_path: row.get(3)?,
+                        stage: row.get(4)?,
+                        config_digest: row.get(5)?,
+                        issuer: row.get(6)?,
+                    })
+                },
+            )?;
+            if stored != *intent {
+                anyhow::bail!("stage launch intent changed while it was being claimed");
+            }
+            Ok(stored)
+        })();
+        let intent = result?;
+        tx.commit()?;
+        Ok(intent)
+    }
+
     /// Read only active rows plus terminal rows for this issue/worktree pair.
     /// Wide human and worker text is deliberately excluded from admission.
     pub fn admission_rows(
@@ -3123,6 +3280,193 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         (db, dir)
+    }
+
+    fn launch_row(db: &Db) -> i64 {
+        db.put_agent_dispatch(crate::issue::NewDispatch {
+            stage: Some("review"),
+            ..crate::issue::NewDispatch::new("linear:THE-272", "/wt/launch", "claude")
+        })
+        .unwrap()
+    }
+
+    fn launch_intent(dispatch_id: i64, launch_id: &str) -> StageLaunchIntent {
+        StageLaunchIntent {
+            dispatch_id,
+            launch_id: launch_id.to_string(),
+            run_gen: 0,
+            worktree_path: "/wt/launch".into(),
+            stage: "review".into(),
+            config_digest: "config-a".into(),
+            issuer: "claude".into(),
+        }
+    }
+
+    #[test]
+    fn stage_launch_intent_is_returned_for_exact_retry_and_rejects_reuse() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        let intent = launch_intent(row, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            db.claim_stage_launch_intent(&intent, "claude").unwrap(),
+            intent
+        );
+        assert_eq!(
+            db.claim_stage_launch_intent(&intent, "claude").unwrap(),
+            intent
+        );
+        for changed in [
+            StageLaunchIntent {
+                run_gen: 1,
+                ..intent.clone()
+            },
+            StageLaunchIntent {
+                issuer: "codex".into(),
+                ..intent.clone()
+            },
+            StageLaunchIntent {
+                config_digest: "config-b".into(),
+                ..intent.clone()
+            },
+        ] {
+            assert!(db.claim_stage_launch_intent(&changed, "claude").is_err());
+        }
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET run_gen=run_gen+1 WHERE id=?1",
+                [row],
+            )
+            .unwrap();
+        assert!(db.claim_stage_launch_intent(&intent, "claude").is_err());
+    }
+
+    #[test]
+    fn stage_launch_claim_rejects_stale_generation_before_first_intent() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET run_gen=run_gen+1 WHERE id=?1",
+                [row],
+            )
+            .unwrap();
+        assert!(
+            db.claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stage_launch_claim_rejects_same_generation_closed_reservation() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute("UPDATE agent_dispatches SET status='done' WHERE id=?1", [row])
+            .unwrap();
+        assert!(db
+            .claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn concurrent_stage_launch_claims_return_one_durable_intent() {
+        let (db, dir) = temp_db();
+        let row = launch_row(&db);
+        let intents = [
+            launch_intent(row, "fedcba9876543210fedcba9876543210"),
+            launch_intent(row, "0123456789abcdef0123456789abcdef"),
+        ];
+        let path = dir.path().join("thegn.db");
+        let connections = [Db::open_at(&path).unwrap(), Db::open_at(&path).unwrap()];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let results = std::thread::scope(|scope| {
+            let workers = intents
+                .into_iter()
+                .zip(connections)
+                .map(|(intent, other)| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        other.claim_stage_launch_intent(&intent, "claude")
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("launch claim worker must finish"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let winner = results
+            .iter()
+            .find_map(|result| result.as_ref().ok())
+            .cloned()
+            .unwrap();
+        let fresh = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let stored: StageLaunchIntent = fresh.conn().query_row(
+            "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+             stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches WHERE id=?1",
+            [row],
+            |record| {
+                Ok(StageLaunchIntent {
+                    dispatch_id: record.get(0)?,
+                    launch_id: record.get(1)?,
+                    run_gen: record.get(2)?,
+                    worktree_path: record.get(3)?,
+                    stage: record.get(4)?,
+                    config_digest: record.get(5)?,
+                    issuer: record.get(6)?,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(stored, winner);
+    }
+
+    #[test]
+    fn stage_launch_commit_failure_rolls_back_and_releases_connection() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+             CREATE TEMP TABLE launch_commit_parent (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE launch_commit_child (
+                 parent_id INTEGER REFERENCES launch_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TEMP TRIGGER stage_launch_commit_failure
+             AFTER UPDATE OF stage_launch_id ON main.agent_dispatches
+             BEGIN
+                 INSERT INTO launch_commit_child(parent_id) VALUES (99);
+             END;",
+            )
+            .unwrap();
+        assert!(db
+            .claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+            .is_err());
+        assert!(db
+            .conn()
+            .query_row(
+                "SELECT stage_launch_id FROM agent_dispatches WHERE id=?1",
+                [row],
+                |record| record.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .is_none());
+        let tx = db.conn().unchecked_transaction().unwrap();
+        tx.rollback().unwrap();
     }
 
     #[test]

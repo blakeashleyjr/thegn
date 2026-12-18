@@ -3030,6 +3030,57 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v141: persist the immutable client intent for a stage launch on its roster row.
+pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("stage_launch_id", "TEXT"),
+        ("stage_launch_run_gen", "INTEGER"),
+        ("stage_launch_config_digest", "TEXT"),
+        ("stage_launch_issuer", "TEXT"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_dispatch_stage_launch_id \
+         ON agent_dispatches(stage_launch_id) WHERE stage_launch_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v141_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "stage_launch_id",
+        "stage_launch_run_gen",
+        "stage_launch_config_digest",
+        "stage_launch_issuer",
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v141 migration did not add agent_dispatches.{column}");
+        }
+    }
+    let index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' \
+             AND name='idx_agent_dispatch_stage_launch_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let normalized_index = index_sql.unwrap_or_default().to_ascii_lowercase();
+    if !normalized_index.contains("create unique index")
+        || !normalized_index.contains("on agent_dispatches(stage_launch_id)")
+        || !normalized_index.contains("where stage_launch_id is not null")
+    {
+        bail!("schema v141 migration did not add the unique stage launch id index");
+    }
+    Ok(())
+}
+
 /// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
 /// printable non-whitespace ASCII and 128-byte contract, then enforce it in
 /// SQLite as well. Quarantine stores the original identity bytes so malformed
@@ -9368,5 +9419,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(legacy_attempt_key, 3);
+    }
+
+    #[test]
+    fn v141_adds_immutable_stage_launch_identity_columns_and_unique_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(super::verify_v141_schema(&conn).is_err());
+        super::migrate_v141(&conn).unwrap();
+        super::migrate_v141(&conn).unwrap();
+        super::verify_v141_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (1, 'launch-1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (2, 'launch-1')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn open_at_upgrades_populated_v124_database_and_enforces_unique_launch_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let row_id = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-272",
+                "/wt/legacy",
+                "claude",
+            ))
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_agent_dispatch_stage_launch_id;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_issuer;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_config_digest;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_run_gen;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_id;
+                 PRAGMA user_version=124;",
+            )
+            .unwrap();
+        drop(db);
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let legacy: (String, String, String) = upgraded
+            .conn()
+            .query_row(
+                "SELECT issue_id, worktree_path, agent_name FROM agent_dispatches WHERE id=?1",
+                [row_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "linear:THE-272".into(),
+                "/wt/legacy".into(),
+                "claude".into()
+            )
+        );
+        upgraded
+            .conn()
+            .execute(
+                "UPDATE agent_dispatches SET stage_launch_id='launch-1' WHERE id=?1",
+                [row_id],
+            )
+            .unwrap();
+        assert!(upgraded
+            .conn()
+            .execute(
+                "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
+                 dispatched_at_ms, status, stage_launch_id) \
+                 VALUES ('linear:THE-273', '/wt/other', 'codex', 1, 'queued', 'launch-1')",
+                [],
+            )
+            .is_err());
     }
 }

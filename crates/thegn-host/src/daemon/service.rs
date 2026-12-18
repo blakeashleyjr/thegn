@@ -1162,6 +1162,7 @@ pub(crate) fn session_identity_env(
             k != "THEGN_SESSION_ID"
                 && k != "THEGN_CONTROL_SOCKET"
                 && k != super::stage_launch::STAGE_LAUNCH_ENV
+                && k != super::stage_launch::STAGE_RUN_GEN_ENV
                 && k != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         })
         .cloned()
@@ -17217,6 +17218,18 @@ mod identity_env_tests {
         assert!(out.iter().all(|(key, _)| {
             key != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         }));
+    }
+
+    #[test]
+    fn session_identity_env_strips_the_stage_run_generation() {
+        let env = vec![(
+            super::super::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            "17".into(),
+        )];
+        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
+        assert!(out
+            .iter()
+            .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV));
     }
 }
 

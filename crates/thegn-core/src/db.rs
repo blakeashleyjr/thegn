@@ -276,7 +276,8 @@ mod db_open_memo;
 /// in `worktree_hibernations`, preserving every pre-existing row as a snapshot
 /// (THE-3074).
 /// v140: CI log rows are keyed by provider run attempt as well as job identity.
-pub const SCHEMA_VERSION: i64 = 140;
+/// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
+pub const SCHEMA_VERSION: i64 = 141;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1619,6 +1620,7 @@ impl serde::Serialize for PrQueueRow {
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
 pub use crate::db_dispatch::ResumeDispatchConflict;
+pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
 pub use crate::db_dispatch::{DispatchOverride, FORCE_REASON_MAX_CHARS};
 pub use crate::db_dispatch::{
@@ -2452,6 +2454,7 @@ impl Db {
                     crate::db_migrate::verify_v138_schema(&conn)?;
                     crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     crate::db_migrate::verify_v140_schema(&conn)?;
+                    crate::db_migrate::verify_v141_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3220,6 +3223,7 @@ impl Db {
         crate::db_migrate::migrate_v137(&conn)?;
         crate::db_migrate::migrate_v138(&conn)?;
         crate::db_migrate::migrate_v140(&conn)?;
+        crate::db_migrate::migrate_v141(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3287,6 +3291,7 @@ impl Db {
         crate::db_migrate::verify_v123_schema(&conn)?;
         crate::db_migrate::verify_v132_schema(&conn)?;
         crate::db_migrate::verify_v140_schema(&conn)?;
+        crate::db_migrate::verify_v141_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3352,6 +3357,7 @@ impl Db {
             crate::db_migrate::verify_v138_schema(&conn)?;
             crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             crate::db_migrate::verify_v140_schema(&conn)?;
+            crate::db_migrate::verify_v141_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
