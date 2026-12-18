@@ -605,6 +605,7 @@ fn section_ctx<'a>(
     header_len: usize,
 ) -> SectionCtx<'a> {
     SectionCtx {
+        pipeline_lane: crate::panel::scope::pipeline_lane(),
         model,
         ui,
         cols: cols.saturating_sub(3),
@@ -971,6 +972,7 @@ fn build_full(
     }
 
     let ctx = SectionCtx {
+        pipeline_lane: crate::panel::scope::pipeline_lane(),
         model,
         ui,
         cols: cols.saturating_sub(2),

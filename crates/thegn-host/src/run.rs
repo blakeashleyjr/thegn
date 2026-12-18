@@ -15663,6 +15663,8 @@ async fn event_loop<T: Terminal>(
         // both cases, so neither adds a wake source.
         {
             let board_live = board.as_ref().is_some_and(|b| b.wants_dispatches());
+            let panel_pipeline_live =
+                want_panel && panel_ui.open == crate::panel::Section::Pipeline;
             let roster_stale = crate::monitor_pipeline::take_roster_dirty();
             // Consecutive failures stretch the cadence (bounded backoff).
             let every = crate::monitor_pipeline::RosterFence::backoff(
@@ -15674,7 +15676,13 @@ async fn event_loop<T: Terminal>(
             // until a roster row exists, which nothing would ever discover
             // otherwise), then on every roster change, then on cadence while
             // the board is being watched.
-            if roster_stale || dispatch_sampled_at.is_none() || (board_live && due) {
+            if crate::monitor_pipeline::sample_demand(
+                dispatch_sampled_at.is_some(),
+                roster_stale,
+                board_live,
+                panel_pipeline_live,
+                due,
+            ) {
                 // At most one read in flight; a dirty signal during one is
                 // remembered and re-issued when it lands.
                 if let Some(generation) = roster_fence.request(roster_stale) {
@@ -15828,6 +15836,9 @@ async fn event_loop<T: Terminal>(
                         generation,
                         &suggested,
                     ) {
+                        // Accepted damage decision: roster changes recompose
+                        // chrome through the existing dirty path. Samples are
+                        // throttled and only applied when row/stale state moves.
                         dirty = true;
                     }
                 }
@@ -17210,17 +17221,7 @@ async fn event_loop<T: Terminal>(
                     }
                     if accepted.changed {
                         dirty = true;
-                        if model.dispatches.stale.is_none() {
-                            let lane_keys: Vec<String> =
-                                crate::sidebar_pipeline::lanes_with_persisted_paths(
-                                    &model.dispatches.rows,
-                                    &[],
-                                )
-                                .into_iter()
-                                .map(|lane| lane.key)
-                                .collect();
-                            dirty |= crate::panel::scope::retain_pipeline_lane(&lane_keys);
-                        }
+                        crate::panel::scope::reconcile_pipeline_lane(&model.dispatches);
                         // The board caches its folded rows (and its row-identity
                         // cursor) at rebuild, so a moved roster has to be pushed
                         // into it — the model swap alone would repaint the old
@@ -20414,6 +20415,7 @@ async fn event_loop<T: Terminal>(
                 }
                 if let Some(action) = detail_act {
                     bar_detail = CiActionCtx {
+                        pipeline_lane: crate::panel::scope::pipeline_lane(),
                         session: &mut session,
                         panes: &mut panes,
                         model: &mut model,
@@ -23029,6 +23031,7 @@ async fn event_loop<T: Terminal>(
                             ) {
                                 Ok(()) => {
                                     bar_detail = CiActionCtx {
+                                        pipeline_lane: crate::panel::scope::pipeline_lane(),
                                         session: &mut session,
                                         panes: &mut panes,
                                         model: &mut model,
@@ -23052,6 +23055,7 @@ async fn event_loop<T: Terminal>(
                         // keeps it open (returns the overlay) to fill in place.
                         crate::detail::DetailOutcome::Act(action) => {
                             bar_detail = CiActionCtx {
+                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                 session: &mut session,
                                 panes: &mut panes,
                                 model: &mut model,
@@ -27354,6 +27358,37 @@ async fn event_loop<T: Terminal>(
                                 panel_ui.row_mode = true;
                                 {
                                     match panel_ui.open {
+                                        Section::Pipeline => {
+                                            if panel_ui.width == crate::layout::PanelWidth::Normal {
+                                                model.status =
+                                                    "Expand pipeline to select a lane".into();
+                                                dirty = true;
+                                                continue;
+                                            }
+                                            let lanes = &model.dispatches.lanes;
+                                            let selected = if panel_ui.cursor == lanes.len() {
+                                                None
+                                            } else {
+                                                lanes
+                                                    .get(panel_ui.cursor)
+                                                    .map(|lane| lane.key.as_str())
+                                            };
+                                            let next = if crate::panel::scope::pipeline_lane()
+                                                == selected.map(str::to_string)
+                                            {
+                                                None
+                                            } else {
+                                                selected
+                                            };
+                                            let available: Vec<String> =
+                                                lanes.iter().map(|lane| lane.key.clone()).collect();
+                                            crate::panel::scope::set_pipeline_lane(
+                                                next, &available,
+                                            );
+                                            panel_ui.cursor = 0;
+                                            panel_ui.sync_section_cursors();
+                                            dirty = true;
+                                        }
                                         Section::Changes => {
                                             // Conflict files open the editor, entity
                                             // rows drill into their def, the footer
@@ -28009,6 +28044,7 @@ async fn event_loop<T: Terminal>(
                                             // Enter drills into the selected run in-place;
                                             // detail/log work stays off the compositor.
                                             CiActionCtx {
+                                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                                 session: &mut session,
                                                 panes: &mut panes,
                                                 model: &mut model,
@@ -29854,6 +29890,7 @@ async fn event_loop<T: Terminal>(
                             ) =>
                         {
                             CiActionCtx {
+                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                 session: &mut session,
                                 panes: &mut panes,
                                 model: &mut model,

@@ -109,6 +109,54 @@ navigates.
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Ambient Pipeline section with lane-scoped expansions
+
+The Work tab SHALL include a `pipeline` section that renders the dispatch
+roster through the shared `monitor_pipeline::ordered_rows` model and uses the
+sidebar's lane identity. Normal width SHALL show lane and stage counts with a
+waiting-human cue; Half width SHALL list lanes with their active row, age, and
+stage; Full width SHALL show lane rows, worktrees, artifact pointers, verdicts,
+and composed My Work, merge queue, CI, and tasks sections. The section SHALL
+remain a read-only view and SHALL NOT start, advance, stop, enforce
+concurrency, or time out pipeline rows.
+
+Selecting a lane SHALL scope available worktree-linked rows to that lane, and
+clearing the selection SHALL restore the repository view. Selection SHALL be
+reconciled against the latest fresh roster, while a failed sample SHALL retain
+the last-known selection and rows. A closed Pipeline section SHALL add no
+sampling demand; while open, it SHALL share the board's fenced sampler and
+cadence. Roster changes SHALL use the existing full chrome recomposition path.
+This accepts that cost because roster changes occur at agent or human pace,
+while preserving the existing render-decision work shape for unchanged samples.
+The one-open-section accordion invariant SHALL remain unchanged.
+Configured task runs do not carry a lane or worktree identity, so the lane-
+scoped tasks body SHALL state that no task run is linked to the selected lane
+rather than showing unrelated repository-wide run state.
+
+#### Scenario: Read the pipeline without opening an overlay
+
+- **WHEN** the Pipeline section is open and the board overlay is closed
+- **THEN** the panel shows its width-specific lane view and samples through the
+  existing roster fence
+
+#### Scenario: Select and clear a lane
+
+- **WHEN** the operator selects a lane in the Pipeline section
+- **THEN** Full width composes the available work sections using that lane's
+  worktree scope
+- **AND** selecting it again or choosing clear scope restores repo-scoped rows
+
+#### Scenario: Selected lane vanishes from a fresh roster
+
+- **WHEN** a fresh roster removes the selected lane
+- **THEN** the selection is cleared and the Pipeline section safely renders the
+  remaining lanes
+
+#### Scenario: Roster sample fails
+
+- **WHEN** a roster sample fails while a lane is selected
+- **THEN** the last-known rows and selection remain visible with stale status
+
 ### Requirement: Telemetry marks unavailable CPU readings
 
 The Telemetry section SHALL render an unavailable CPU percentage as `—` in
