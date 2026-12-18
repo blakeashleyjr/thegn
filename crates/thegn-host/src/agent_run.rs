@@ -1239,7 +1239,7 @@ fn agent_floor_gate_with_effective_check_and_db(
     if let Some(miss) = thegn_core::sandbox_floor::home_gate(&spec) {
         return AgentDispatch::InfraHold(miss);
     }
-    let best = spec.capabilities().isolation;
+    let best = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
     let resolved = Some(best);
     let global_gate = queue_agent_gate(&global, floor, on_miss, resolved, best);
     let effective_gate = queue_agent_gate(&effective, floor, on_miss, resolved, best);
@@ -2823,6 +2823,42 @@ mod tests {
                 AgentGate::RunDegraded("effective".into())
             ),
             AgentGate::RunDegraded(reason) if reason == "global"
+        ));
+    }
+
+    #[test]
+    fn compose_open_class_is_refused_or_degraded_by_the_queue_floor_policy() {
+        use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
+
+        let spec = thegn_core::sandbox::SandboxSpec {
+            compose: Some("compose.yml".into()),
+            ..thegn_core::sandbox::SandboxSpec::default()
+        };
+        let effective = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
+        assert_eq!(
+            effective,
+            thegn_core::capabilities::IsolationClass::HostProcess
+        );
+        let fail = thegn_core::config::SandboxConfig::default();
+        assert!(matches!(
+            queue_agent_gate(
+                &fail,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Fail,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::InfraHold(_)
+        ));
+        assert!(matches!(
+            queue_agent_gate(
+                &fail,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Degrade,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::RunDegraded(_)
         ));
     }
 

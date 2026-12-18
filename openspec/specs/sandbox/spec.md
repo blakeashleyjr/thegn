@@ -899,6 +899,15 @@ treated as unverified; hardened or sealed Compose launches SHALL refuse
 unverified or weaker runtime state. A stale or weaker running project SHALL be
 safely recreated and re-attested before pane entry, or refused when recreation
 cannot be verified.
+Docker Compose, rootless Podman Compose, and rootful Podman Compose SHALL use
+separate capability rows for runtime inspection and hardening support. Backend
+mode alone does not identify the selected Compose implementation, including a
+Podman external provider. Container listing, inspection, policy verification,
+and service identity claims SHALL remain unsupported until the selected
+implementation's command and output contracts are verified. Requested
+hardening that Compose cannot enforce SHALL be refused before launch, while
+open launches SHALL report host-process isolation. Unrecognized engine/provider
+combinations SHALL remain unsupported for inspection and isolation claims.
 OCI preflight and Compose startup refusals SHALL retain distinct timeout,
 output-limit, spawn, supervision, wait, and read failure classes; captured output
 exceeding its bound SHALL be reported as an output-limit refusal. A nonzero

@@ -1102,7 +1102,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 )?;
                 let admission = crate::sandbox_admission::admit(
                     &sb,
-                    spec.capabilities().isolation,
+                    thegn_core::sandbox_compose::compose_admission_isolation(&spec),
                     worktree,
                     force_host_requested(worktree),
                     &mut warnings,
@@ -1224,7 +1224,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             let admission = match crate::sandbox_admission::admit_candidate(
                 &sb,
                 candidate_floor_in_force(&sb, worktree),
-                spec.capabilities().isolation,
+                thegn_core::sandbox_compose::compose_admission_isolation(&spec),
                 worktree,
                 &mut warnings,
             ) {
