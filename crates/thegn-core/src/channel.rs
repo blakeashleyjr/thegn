@@ -84,10 +84,11 @@ pub enum Feature {
     /// The remote surface: remote worktrees over SSH/mosh (`[sandbox.remote]`,
     /// `[env.*] placement = "ssh"`), Kubernetes placements
     /// (`[env.*] placement = "k8s"`) and the direct-iroh control listener
-    /// (`serve --iroh-direct`, `pair direct`). Graduated to
+    /// (`serve --iroh-direct`, `serve --iroh-relay`, `pair direct`). Graduated to
     /// [`Stable`](Stability::Stable) with remote offload (THE-2633): the clamp
-    /// keeps all of it and the verbs run on stable. The gate stays so the
-    /// verbs remain intent-tagged and doctor can report it.
+    /// keeps all of it. Direct mode and pairing run on stable; relay mode has
+    /// an additional dev-only gate until M-POL-15. The gate stays so the verbs
+    /// remain intent-tagged and doctor can report it.
     Remote,
     /// Cloud execution providers (Sprites / Vercel / Fly / DO / VPS / Machine0 /
     /// Daytona / custom) and the managed host pool (`[host.*]`, `thegn host`).

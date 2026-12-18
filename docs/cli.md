@@ -694,6 +694,19 @@ relevant UDP traffic allowed). This mode does not use Tailscale, a relay,
 endpoint lookup, or the sandbox `ExecReq` transport. Existing HTTP pairing is
 unchanged.
 
+Relay mode uses `[serve.iroh]` and remains dev-channel only. With `relay =
+"custom"` it uses the configured `relay_urls`; with `relay = "n0"` startup
+prints the relay URL and warns that n0's relays see connection metadata, not
+content. `relay = "off"` refuses with the `serve.iroh.relay` config key.
+Startup prints the peer ID, any direct addresses and the relay URL. Relay mode
+cannot be combined with `--iroh-direct`.
+Until `pair direct new` accepts `--relay-url`, an invitation still needs a
+direct address:
+
+```sh
+thegn serve --iroh-relay --no-pair-url
+```
+
 On the server, use the printed peer ID and addresses to create a protected
 invitation file. This command mints the existing scoped one-time code and
 writes it directly to an owner-only file:

@@ -1998,6 +1998,13 @@
       ]
     },
     {
+      "issue": "THE-3132",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "serve-iroh-relay-flag"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [

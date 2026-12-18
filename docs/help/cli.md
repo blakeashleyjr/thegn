@@ -167,9 +167,10 @@ reported with its error while the rest are still cleaned up, and the command
 then exits non-zero. After a crash leaves a write-ahead log without its `-shm`
 index, the preview reads the main database file alone.
 
-Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
-`pair direct`) are stable along with `serve`, `attach`, `pair`, `session` and
-`events`; see [[release-channels]].
+Remote offload verbs (`host`, `placement`, `serve --iroh-direct`, `pair direct`)
+are stable along with `serve`, `attach`, `pair`, `session` and `events`.
+Relay mode (`serve --iroh-relay`) is dev-channel only until M-POL-15; see
+[[release-channels]].
 
 `thegn api` is the capability catalog as a client: `api list` prints every
 capability (scope, surfaces), `api schema` the control wire contract, and
@@ -420,6 +421,15 @@ the printed direct address. Transfer the file securely. On the receiving peer,
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
+
+**Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
+control listener with the `[serve.iroh]` relay policy: `custom` uses
+`relay_urls`, `n0` uses n0's public relays (startup warns that they see
+connection metadata, not content), and `off` refuses to start and names
+`serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
+relay URL. This mode cannot be combined with `--iroh-direct` and is available
+on the dev channel only. Invitations still need a direct address until
+`pair direct new` gains `--relay-url`.
 
 ## Which worktree am I acting on?
 

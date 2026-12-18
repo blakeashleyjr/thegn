@@ -3717,6 +3717,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-serialize-validate-frp-configuration/"
     },
     {
+      "change": "serve-iroh-relay-flag",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3132",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Wire the serve Iroh relay flag to [serve.iroh], keeping relay mode dev-channel only and direct mode unchanged."
+    },
+    {
       "change": "share-issue-feed-across-repo-worktrees",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
