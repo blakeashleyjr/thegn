@@ -864,8 +864,8 @@ remote status files SHALL be retained for recovery.
 - **WHEN** the builder starts the recipe but the launch reply is lost
 - **THEN** the receipt identifies the persisted attempt, which stays pending
   with its original remote job ID and status files available for recovery
-- **AND** because SSH jobs do not reattach, the runner stops the recipe and
-  releases the queue slot only when that stop is confirmed
+- **AND** startup recovery queries the saved remote job ID and records an
+  observed exit status without launching the recipe again
 
 #### Scenario: Stop acknowledgement is lost
 
@@ -874,6 +874,14 @@ remote status files SHALL be retained for recovery.
 - **THEN** the runner reports a terminal outcome only after polling or another
   acknowledgement proves the process has exited; otherwise the attempt stays
   pending and its remote status files remain available
+
+#### Scenario: Pending SSH attempt is reconciled after reconnect
+
+- **WHEN** startup recovery reconnects to an attempt whose stop intent was
+  persisted but whose reply was lost
+- **THEN** it confirms cancellation or timeout only after the remote process
+  group is proven stopped
+- **AND** an unreachable or still-running job remains pending
 
 #### Scenario: Known exit is recorded before cleanup
 
@@ -888,7 +896,8 @@ and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
 untracked Git repositories while preserving timestamps for unchanged tracked
 files. Thegn SHALL release an admitted queue slot only after the recipe exits or
 the remote process group is confirmed stopped. SSH recipes inherit the builder's
-login environment and home, and SSH jobs do not reattach after thegn restarts.
+login environment and home. After restart, thegn reconciles saved remote job
+IDs without launching or reattaching recipes.
 
 #### Scenario: A named SSH host conflicts with inline settings
 

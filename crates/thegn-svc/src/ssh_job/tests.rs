@@ -163,11 +163,8 @@ impl Rig {
         write_exec(
             &self.ssh,
             &format!(
-                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'kill -TERM'*|*'STATE '*) matched=1 ;; esac\n\\
-                 if [ \"$matched\" != 1 ]; then exec '{real}' \"$@\"; fi\n\\
-                 output=$('{real}' \"$@\"); code=$?\n\\
-                 case \"$all\" in *'kill -TERM'*) exit 255;; *'STATE '*) exit 255;; esac\n\\
-                 printf '%s\\n' \"$output\"; exit \"$code\"\n",
+                "#!/bin/sh\n{DECODE_ARGS}case \"$all\" in *'kill -TERM'*|*'STATE '*) exit 255 ;; esac\n\\
+                 exec '{real}' \"$@\"\n",
                 real = real.display(),
             ),
         );
@@ -782,6 +779,131 @@ fn a_lost_launch_reply_keeps_the_attempt_and_remote_status_files() {
 }
 
 #[test]
+fn a_fresh_runner_reconciles_the_original_exit_without_relaunching() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new(
+        "#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\necho complete\nexit 7\n",
+    );
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&rig.ssh, &real).unwrap();
+    write_exec(
+        &rig.ssh,
+        &format!(
+            r#"#!/bin/sh
+{DECODE_ARGS}
+case "$all" in
+  *'STARTED '*)
+    output=$('{real}' "$@")
+    i=0
+    while [ $i -lt 300 ]; do
+      for f in '{runs}'/*/exit; do [ -f "$f" ] && exit 255; done
+      i=$((i+1))
+      sleep 0.01
+    done
+    exit 255
+    ;;
+  *) exec '{real}' "$@" ;;
+esac
+"#,
+            real = real.display(),
+            runs = rig.base().join("runs/demo").display(),
+        ),
+    );
+    let attempts = rig.attempts.clone();
+    let result = submit(
+        &rig.runner().with_attempt_dir(attempts.clone()),
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("lost launch reply retains attempt id");
+
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&real, &rig.ssh).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ssh_job::tests::ssh_reconcile_child_process",
+            "--nocapture",
+        ])
+        .env("THEGN_TEST_SSH_ATTEMPTS", &attempts)
+        .env("THEGN_TEST_SSH_WORK", &rig.work)
+        .env("THEGN_TEST_SSH_STAGE", &rig.stage)
+        .env("THEGN_TEST_SSH_PROGRAM", &rig.ssh)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    assert_eq!(
+        fresh_runner.load_attempt(&id).unwrap().outcome.as_deref(),
+        Some("exited:7")
+    );
+    assert_eq!(fresh_runner.reconcile_pending().unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(rig.home.join("recipe-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn ssh_reconcile_child_process() {
+    let Ok(attempts) = std::env::var("THEGN_TEST_SSH_ATTEMPTS") else {
+        return;
+    };
+    let work = std::env::var("THEGN_TEST_SSH_WORK").unwrap();
+    let stage = std::env::var("THEGN_TEST_SSH_STAGE").unwrap();
+    let ssh = std::env::var("THEGN_TEST_SSH_PROGRAM").unwrap();
+    let runner = SshSelectedRunner::new(SshRunnerSpec {
+        env: "Mac Builder".to_owned(),
+        project: "demo".to_owned(),
+        target: Rig::target(None),
+        max_heavy: 1,
+        root: PathBuf::from(work),
+    })
+    .unwrap()
+    .with_programs(ssh, "git")
+    .with_stage_dir(stage)
+    .with_attempt_dir(attempts)
+    .with_timing(fast());
+    assert_eq!(runner.reconcile_pending().unwrap(), 1);
+}
+
+#[test]
+fn unreachable_ssh_reconciliation_keeps_the_attempt_pending() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    rig.drop_launch_reply();
+    let attempts = rig.attempts.clone();
+    let result = submit(
+        &rig.runner().with_attempt_dir(attempts.clone()),
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    let id = result.attempt_id.expect("pending reply keeps attempt id");
+    let reachable = rig.runner().with_attempt_dir(attempts.clone());
+    assert_eq!(reachable.reconcile_pending().unwrap(), 0);
+    assert!(reachable.load_attempt(&id).unwrap().outcome.is_none());
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&rig.ssh, &real).unwrap();
+    write_exec(&rig.ssh, "#!/bin/sh\nexit 255\n");
+
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    assert_eq!(fresh_runner.reconcile_pending().unwrap(), 0);
+    assert!(fresh_runner.load_attempt(&id).unwrap().outcome.is_none());
+}
+
+#[test]
 fn a_refusal_write_failure_keeps_attempt_identity_and_skips_cleanup() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -836,6 +958,99 @@ fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
     let remote = rig.base().join("runs/demo").join(id);
     assert!(remote.join("pid").is_file());
     assert!(remote.join("log").is_file());
+}
+
+#[test]
+fn recovering_one_aged_run_preserves_other_pending_remote_evidence() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    rig.drop_poll_replies();
+    let attempts = rig.attempts.clone();
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let mut ids = Vec::new();
+    for code in [3, 7] {
+        std::fs::write(rig.home.join("cargo-exit"), code.to_string()).unwrap();
+        let result = submit(
+            &runner,
+            &rig,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+        .unwrap();
+        ids.push(result.attempt_id.expect("dropped poll retains attempt id"));
+    }
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&real, &rig.ssh).unwrap();
+    for id in &ids {
+        let run = rig.base().join("runs/demo").join(id);
+        let aged = std::process::Command::new("touch")
+            .args(["-d", "6 days ago"])
+            .arg(&run)
+            .status()
+            .unwrap();
+        assert!(aged.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        attempts.join(format!("{}.json", ids[0])),
+        attempts.join("unsafe-row.json"),
+    )
+    .unwrap();
+    let fresh = rig.runner().with_attempt_dir(attempts.clone());
+    assert_eq!(fresh.reconcile_pending().unwrap(), 2);
+    for (id, code) in ids.iter().zip([3, 7]) {
+        assert_eq!(
+            fresh.load_attempt(id).unwrap().outcome.as_deref(),
+            Some(format!("exited:{code}").as_str())
+        );
+    }
+    #[cfg(unix)]
+    assert!(attempts.join("unsafe-row.json").is_symlink());
+}
+
+#[test]
+fn recovery_and_a_live_stop_intent_writer_cannot_regress_a_saved_exit() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    rig.drop_poll_replies();
+    let attempts = rig.attempts.clone();
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    let id = result.attempt_id.expect("lost poll keeps attempt id");
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&real, &rig.ssh).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let recovery_runner = runner.clone();
+    let recovery_barrier = barrier.clone();
+    let recovery = std::thread::spawn(move || {
+        recovery_barrier.wait();
+        recovery_runner.reconcile_pending().unwrap()
+    });
+    let intent_runner = runner.clone();
+    let intent_id = id.clone();
+    let intent_barrier = barrier.clone();
+    let intent = std::thread::spawn(move || {
+        intent_barrier.wait();
+        intent_runner.record_stop_intent(&intent_id, "cancelled").unwrap();
+    });
+    barrier.wait();
+    let settled = recovery.join().unwrap();
+    intent.join().unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(
+        runner.load_attempt(&id).unwrap().outcome.as_deref(),
+        Some("exited:0")
+    );
 }
 
 #[test]
@@ -910,6 +1125,117 @@ fn an_unproven_stop_remains_pending_after_reopening_the_store() {
 }
 
 #[test]
+fn a_deferred_cancel_is_confirmed_after_reconnect_and_recovery_is_idempotent() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\nsleep 60\n");
+    rig.drop_stop_and_poll_replies();
+    let attempts = rig.attempts.clone();
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let start_marker = rig.home.join("recipe-starts");
+    let canceller = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            if start_marker.is_file() {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        trigger.cancel();
+    });
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("deferred cancel keeps attempt id");
+    assert_eq!(
+        runner.load_attempt(&id).unwrap().stop_intent.as_deref(),
+        Some("cancelled")
+    );
+
+    // Leave the leader dead while its child remains in the original group.
+    // Recovery must verify and stop that group before settling the intent.
+    let run = rig.base().join("runs/demo").join(&id);
+    let pid = std::fs::read_to_string(run.join("pid"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(!run.join("cancelled").exists());
+
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&real, &rig.ssh).unwrap();
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    assert_eq!(fresh_runner.reconcile_pending().unwrap(), 1);
+    assert_eq!(
+        fresh_runner.load_attempt(&id).unwrap().outcome.as_deref(),
+        Some("cancelled")
+    );
+    assert!(rig.base().join("runs/demo").join(&id).join("cancelled").is_file());
+    assert_eq!(fresh_runner.reconcile_pending().unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(rig.home.join("recipe-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_local_stop_intent_write_still_attempts_remote_stop() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\nsleep 60\n");
+    let attempts = rig.attempts.clone();
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let home = rig.home.clone();
+    let interrupter = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            if home.join("recipe-starts").is_file() {
+                let row = std::fs::read_dir(&attempts)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find(|entry| {
+                        entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                    })
+                    .map(|entry| entry.path());
+                if let Some(row) = row {
+                    let blocked = row.with_extension("saved");
+                    if std::fs::rename(&row, blocked).is_ok()
+                        && std::fs::create_dir(&row).is_ok()
+                    {
+                        trigger.cancel();
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger.cancel();
+    });
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    interrupter.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("failed intent write remains identifiable");
+    let remote = rig.base().join("runs/demo").join(id);
+    assert!(remote.join("cancelled").is_file(), "best-effort stop ran remotely");
+}
+
+#[test]
 fn a_lost_stop_ack_is_reconciled_from_the_remote_cancel_marker() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -951,6 +1277,48 @@ fn a_lost_stop_ack_is_reconciled_from_the_remote_cancel_marker() {
             .join(id)
             .join("cancelled")
             .is_file()
+    );
+}
+
+#[test]
+fn a_natural_exit_racing_stop_survives_a_dropped_post_stop_poll() {
+    if cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new("#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\nexit 9\n");
+    rig.drop_poll_replies();
+    let attempts = rig.attempts.clone();
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let runs = rig.base().join("runs/demo");
+    let canceller = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            let exited = std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|job| job.path().join("exit").is_file());
+            if exited {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger.cancel();
+    });
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("dropped post-stop poll stays pending");
+    let real = rig.ssh.with_file_name("ssh-real");
+    std::fs::rename(&real, &rig.ssh).unwrap();
+    let fresh = rig.runner().with_attempt_dir(attempts);
+    assert_eq!(fresh.reconcile_pending().unwrap(), 1);
+    assert_eq!(
+        fresh.load_attempt(&id).unwrap().outcome.as_deref(),
+        Some("exited:9")
     );
 }
 
@@ -1017,7 +1385,7 @@ fn cleanup_preserves_aged_pending_runs_while_removing_completed_runs() {
     let rig = Rig::new(QUICK_CARGO);
     let runs = rig.base().join("runs/demo");
     let pending = runs.join("aged-pending");
-    let completed = runs.join("aged-completed");
+    let completed = runs.join("cleanup-trigger");
     std::fs::create_dir_all(&pending).unwrap();
     std::fs::create_dir_all(&completed).unwrap();
     std::fs::write(pending.join("pid"), "123\n").unwrap();

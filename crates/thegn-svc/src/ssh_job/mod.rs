@@ -57,6 +57,7 @@ const EXEC_CAP: usize = 256 * 1024;
 const MAX_EXEC_FAILURES: u32 = 5;
 /// How long a launched job may stay without a pid before it is called lost.
 const START_GRACE: Duration = Duration::from_secs(60);
+const ATTEMPT_LIMIT: u64 = 64 * 1024;
 
 /// Intervals and limits. The defaults suit a LAN builder; tests shrink them.
 #[derive(Debug, Clone)]
@@ -281,6 +282,13 @@ fn new_job_id(now_ms: i64) -> String {
     )
 }
 
+fn valid_job_id(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 /// The durable identity needed to inspect a remote SSH job after its caller
 /// loses the launch, poll, or stop acknowledgement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +303,8 @@ struct SshAttempt {
     recipe: Recipe,
     source: Digest,
     outcome: Option<String>,
+    #[serde(default)]
+    stop_intent: Option<String>,
 }
 
 impl SshSelectedRunner {
@@ -526,9 +536,84 @@ impl SshSelectedRunner {
         Ok(())
     }
 
+    fn attempt_lock(&self, attempt_id: &str) -> anyhow::Result<std::fs::File> {
+        if !valid_job_id(attempt_id) {
+            anyhow::bail!("invalid SSH attempt id");
+        }
+        std::fs::create_dir_all(&self.attempt_dir)?;
+        thegn_core::fsperm::ensure_private_dir(&self.attempt_dir)?;
+        let directory = thegn_core::fsperm::open_private_dir(&self.attempt_dir)?;
+        let name = format!(".{attempt_id}.lock");
+        let path = self.attempt_dir.join(&name);
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if directory.read_regular(&name, 0)?.is_none() {
+                    anyhow::bail!("SSH attempt lock disappeared");
+                }
+                thegn_core::fsperm::open_regular_file_nofollow(&path)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn read_attempt(
+        &self,
+        directory: &thegn_core::fsperm::PrivateDir,
+        name: &str,
+    ) -> anyhow::Result<SshAttempt> {
+        let bytes = directory
+            .read_regular(name, ATTEMPT_LIMIT)?
+            .ok_or_else(|| anyhow::anyhow!("SSH attempt disappeared"))?;
+        let attempt: SshAttempt = serde_json::from_slice(&bytes)?;
+        let expected = name.strip_suffix(".json").unwrap_or_default();
+        if !valid_job_id(expected)
+            || attempt.attempt_id != expected
+            || attempt.remote_id != expected
+            || !valid_job_id(&attempt.remote_id)
+            || !safe_word(&attempt.target.host, "ssh host").is_ok()
+            || attempt
+                .target
+                .jump_host
+                .as_deref()
+                .is_some_and(|host| !safe_word(host, "ssh jump host").is_ok())
+            || attempt.target_key.is_empty()
+            || !attempt
+                .target_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || attempt.stop_intent.as_deref().is_some_and(|intent| {
+                intent != "cancelled" && intent != "timed-out"
+            })
+            || attempt.target.ssh_config.as_deref().is_some_and(|path| {
+                !safe_word(path, "ssh config path").is_ok()
+            })
+            || attempt.target.identity.as_deref().is_some_and(|path| {
+                !safe_word(path, "ssh identity path").is_ok()
+            })
+            || attempt
+                .target
+                .extra_args
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control))
+        {
+            anyhow::bail!("SSH attempt row identity or target is invalid");
+        }
+        Ok(attempt)
+    }
+
     fn load_attempt(&self, attempt_id: &str) -> anyhow::Result<SshAttempt> {
-        let path = self.attempt_dir.join(format!("{attempt_id}.json"));
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        if !valid_job_id(attempt_id) {
+            anyhow::bail!("invalid SSH attempt id");
+        }
+        let directory = thegn_core::fsperm::open_private_dir(&self.attempt_dir)?;
+        self.read_attempt(&directory, &format!("{attempt_id}.json"))
     }
 
     fn finalize_attempt(&self, job: &str, completion: SelectedCompletion) -> anyhow::Result<()> {
@@ -543,12 +628,107 @@ impl SshSelectedRunner {
     }
 
     fn mark_attempt(&self, job: &str, outcome: &str) -> anyhow::Result<()> {
-        let mut attempt = self.load_attempt(job)?;
+        let _lock = self.attempt_lock(job)?;
+        let attempt = self.load_attempt(job)?;
+        self.mark_attempt_locked(attempt, outcome)
+    }
+
+    fn mark_attempt_locked(&self, mut attempt: SshAttempt, outcome: &str) -> anyhow::Result<()> {
         if attempt.outcome.is_none() {
             attempt.outcome = Some(outcome.to_owned());
             self.save_attempt(&attempt)?;
         }
         Ok(())
+    }
+
+    fn record_stop_intent(&self, job: &str, outcome: &str) -> anyhow::Result<()> {
+        let _lock = self.attempt_lock(job)?;
+        let mut attempt = self.load_attempt(job)?;
+        if attempt.outcome.is_none() && attempt.stop_intent.is_none() {
+            attempt.stop_intent = Some(outcome.to_owned());
+            self.save_attempt(&attempt)?;
+        }
+        Ok(())
+    }
+
+    /// Inspect saved attempts without ever submitting their recipes again.
+    /// A stop request is retried only when the original process recorded why
+    /// it was trying to stop the remote job.
+    pub fn reconcile_pending(&self) -> anyhow::Result<usize> {
+        let directory = match thegn_core::fsperm::open_private_dir(&self.attempt_dir) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let entries = match directory.file_names() {
+            Ok(entries) => entries,
+            Err(error) => return Err(error.into()),
+        };
+        let mut settled = 0;
+        for entry in entries {
+            let Some(name) = entry.to_str() else { continue };
+            if name.strip_suffix(".json").is_none() {
+                continue;
+            }
+            let attempt = match self.read_attempt(&directory, name) {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    tracing::warn!(%error, entry = name, "ssh job: refusing unsafe attempt row");
+                    continue;
+                }
+            };
+            if attempt.outcome.is_some()
+                || attempt.runner != self.alias
+                || attempt.project != self.project
+            {
+                continue;
+            }
+            let _lock = self.attempt_lock(&attempt.attempt_id)?;
+            let attempt = match self.read_attempt(&directory, name) {
+                Ok(attempt) if attempt.outcome.is_none() => attempt,
+                _ => continue,
+            };
+            let mut original_runner = self.clone();
+            original_runner.target = attempt.target.clone();
+            original_runner.target_key = attempt.target_key.clone();
+            let status = match original_runner.poll(&attempt.remote_id) {
+                Some(status) => status,
+                None => continue,
+            };
+            let outcome = match status.state {
+                RunState::Exited => status.exit.map(|code| format!("exited:{code}")),
+                RunState::Cancelled => Some(
+                    attempt
+                        .stop_intent
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".to_owned()),
+                ),
+                RunState::Starting | RunState::Running | RunState::Dead
+                    if attempt.stop_intent.is_some() =>
+                {
+                    original_runner.stop(&attempt.remote_id);
+                    match original_runner.poll(&attempt.remote_id) {
+                        Some(Polled {
+                            state: RunState::Exited,
+                            exit: Some(code),
+                            ..
+                        }) => Some(format!("exited:{code}")),
+                        Some(Polled {
+                            state: RunState::Cancelled,
+                            ..
+                        }) => attempt.stop_intent.clone(),
+                        _ => None,
+                    }
+                }
+                RunState::Starting | RunState::Running | RunState::Dead | RunState::Missing => None,
+            };
+            if let Some(outcome) = outcome {
+                self.mark_attempt_locked(attempt.clone(), &outcome)?;
+                original_runner.clean(&attempt.remote_id);
+                settled += 1;
+            }
+        }
+        Ok(settled)
     }
 
     fn push(&self, commit: &str, job: &str) -> Result<(), RunnerRefusal> {
@@ -736,6 +916,17 @@ impl SshSelectedRunner {
         };
         loop {
             if cancel.is_cancelled() {
+                let intent_saved = match self.record_stop_intent(job, "cancelled") {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            job,
+                            "ssh job: cancellation intent could not be persisted"
+                        );
+                        false
+                    }
+                };
                 let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
                 if let Some(polled) = polled.as_ref()
@@ -756,11 +947,7 @@ impl SshSelectedRunner {
                         true,
                     );
                 }
-                if stopped
-                    || polled
-                        .as_ref()
-                        .is_some_and(|p| p.state == RunState::Cancelled)
-                {
+                if polled.as_ref().is_some_and(|p| p.state == RunState::Cancelled) {
                     return (
                         finish(SelectedCompletion::Cancelled, polled.as_ref(), ""),
                         true,
@@ -772,10 +959,21 @@ impl SshSelectedRunner {
                         polled.as_ref(),
                         "thegn: cancellation is unconfirmed; recovery is pending",
                     ),
-                    stopped,
+                        stopped && intent_saved,
                 );
             }
             if started.elapsed() >= deadline {
+                let intent_saved = match self.record_stop_intent(job, "timed-out") {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            job,
+                            "ssh job: deadline intent could not be persisted"
+                        );
+                        false
+                    }
+                };
                 let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
                 if let Some(polled) = polled.as_ref()
@@ -796,11 +994,7 @@ impl SshSelectedRunner {
                         true,
                     );
                 }
-                if stopped
-                    || polled
-                        .as_ref()
-                        .is_some_and(|p| p.state == RunState::Cancelled)
-                {
+                if polled.as_ref().is_some_and(|p| p.state == RunState::Cancelled) {
                     return (
                         finish(SelectedCompletion::TimedOut, polled.as_ref(), ""),
                         true,
@@ -812,7 +1006,7 @@ impl SshSelectedRunner {
                         polled.as_ref(),
                         "thegn: deadline stop is unconfirmed; recovery is pending",
                     ),
-                    stopped,
+                    stopped && intent_saved,
                 );
             }
             match self.poll(job) {
@@ -1153,6 +1347,7 @@ impl SelectedRunner for SshSelectedRunner {
             recipe,
             source: source.clone(),
             outcome: None,
+            stop_intent: None,
         };
         self.save_attempt(&attempt)
             .map_err(|error| not_started(format!("cannot persist SSH attempt: {error:#}")))?;
