@@ -79,7 +79,9 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    workflow independently checks for a successful `macos` job from a
    `workflow_dispatch` CI run on its resolved commit before admitting any
    release operation, so a missing or failed Darwin result also blocks release
-   admission. `just smoke` remains
+   admission. While `ci.yml` is disabled, a native `cargo build -p thegn-host
+   --bin thegn` on a Mac at that commit can stand in: record it with
+   `gh api repos/OWNER/thegn/statuses/<sha> -f state=success -f context=darwin-native-build`. `just smoke` remains
    the ordinary local and pre-push gate; the container-only release check is
    run by this pre-tag workflow so ordinary Linux development does not require
    Docker.

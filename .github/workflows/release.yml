@@ -75,6 +75,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
@@ -153,7 +154,15 @@ jobs:
               exit 0
             fi
           done <<< "$runs"
-          echo "::error::no successful macos job for $RELEASE_SHA; dispatch ci.yml with extras=true before tagging" >&2
+          # While ci.yml is disabled, a native build on the maintainer Mac is
+          # recorded as a `darwin-native-build` commit status on the commit.
+          if gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_SHA/statuses?per_page=100" \
+            --jq 'any(.[]; .context == "darwin-native-build" and .state == "success")' \
+            | grep -qx true; then
+            echo "Found successful darwin-native-build status for $RELEASE_SHA."
+            exit 0
+          fi
+          echo "::error::no successful macos job or darwin-native-build status for $RELEASE_SHA; dispatch ci.yml with extras=true or record a native Mac build before tagging" >&2
           exit 1
   # Create the draft before the read-only build legs start. The trusted upload
   # broker publishes verified artifacts here after every build leg succeeds.
