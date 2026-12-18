@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::git_run::{GitOutcome, GitTextError};
+use thegn_core::git_run::{GitOutcome, GitPolicy, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
@@ -68,6 +68,124 @@ pub struct PruneArgs {
 }
 
 const MAX_CHERRY_COMMITS: usize = 256;
+const STATUS_STDOUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Read complete porcelain records without text trimming or output truncation.
+fn read_status(git: &GitLoc) -> Result<String> {
+    let status = run_raw_status_command(
+        git,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ],
+    )?;
+    let status = String::from_utf8(status).context("git status output is not valid UTF-8")?;
+    validate_status_output(&status)?;
+
+    // Detect index-only staged renames from blobs, avoiding worktree conversion
+    // filters in status's rename detector.
+    let renames = run_raw_status_command(
+        git,
+        &[
+            "diff",
+            "--cached",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            "--",
+        ],
+    )?;
+    let renames =
+        String::from_utf8(renames).context("git staged rename output is not valid UTF-8")?;
+    let mut combined = staged_rename_records(&renames)?;
+    combined.push_str(&status);
+    anyhow::ensure!(
+        wt_prune::status_is_well_formed(&combined),
+        "git status and staged rename output are malformed"
+    );
+    Ok(combined)
+}
+
+fn validate_status_output(status: &str) -> Result<()> {
+    anyhow::ensure!(
+        wt_prune::status_is_well_formed(status),
+        "git status returned malformed porcelain output"
+    );
+    Ok(())
+}
+
+fn run_raw_status_command(git: &GitLoc, args: &[&str]) -> Result<Vec<u8>> {
+    let guarded_args = guarded_raw_git_args(args);
+    let mut command = git.git_command(&guarded_args);
+    let mut policy = GitPolicy::read(std::time::Duration::from_secs(60));
+    policy.stdout_cap = STATUS_STDOUT_CAP;
+    match thegn_core::git_run::run_command(
+        &mut command,
+        &policy,
+        &std::sync::atomic::AtomicBool::new(false),
+    ) {
+        GitOutcome::Ok(bytes) => Ok(bytes),
+        GitOutcome::EmptyOk => Ok(Vec::new()),
+        outcome => Err(anyhow!(GitTextError::Failed(outcome))),
+    }
+}
+
+fn guarded_raw_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut guarded_args = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    guarded_args.extend_from_slice(args);
+    guarded_args
+}
+
+fn staged_rename_records(diff: &str) -> Result<String> {
+    let content = if diff.is_empty() {
+        ""
+    } else {
+        diff.strip_suffix('\0')
+            .ok_or_else(|| anyhow!("git diff returned unterminated name-status output"))?
+    };
+    if content.is_empty() {
+        return Ok(String::new());
+    }
+    let mut fields = content.split('\0');
+    let mut records = String::new();
+    while let Some(code) = fields.next() {
+        if code.is_empty() {
+            anyhow::bail!("git diff returned an empty name-status code");
+        }
+        let Some(kind) = code.as_bytes().first().copied() else {
+            anyhow::bail!("git diff returned an empty name-status code");
+        };
+        if matches!(kind, b'R' | b'C') {
+            let source = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow!("git diff returned a rename without a source"))?;
+            let destination = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow!("git diff returned a rename without a destination"))?;
+            records.push_str("R  ");
+            records.push_str(destination);
+            records.push('\0');
+            records.push_str(source);
+            records.push('\0');
+        } else if fields.next().is_none() {
+            anyhow::bail!("git diff returned a path without a name-status code");
+        }
+    }
+    Ok(records)
+}
 
 fn add_live_holds(db: &Db, path: &str, facts: &mut PruneFacts) -> Result<()> {
     let mut aliases = vec![path.to_string()];
@@ -572,14 +690,7 @@ fn facts_for_tips(
     let ancestor_of_target =
         ancestor_from_inventory || (contained_enabled && merge_class == MergeClass::Contained);
     let status = if inspect_status {
-        GitLoc::Local(dir.to_path_buf())
-            .git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ])
+        read_status(&GitLoc::Local(dir.to_path_buf()))
             .map_err(|error| anyhow!("git status --porcelain: {error}"))?
     } else {
         String::new()
@@ -1225,14 +1336,7 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                     &revalidate,
                     Some(&|| {
                         revalidate()?;
-                        let status = GitLoc::Local(Path::new(path).to_path_buf())
-                            .git_text(&[
-                                "status",
-                                "--porcelain=v1",
-                                "-z",
-                                "--no-renames",
-                                "--untracked-files=all",
-                            ])
+                        let status = read_status(&GitLoc::Local(Path::new(path).to_path_buf()))
                             .map_err(|error| error.to_string())?;
                         let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
                             .git_text(&["ls-files", "--stage", "-z", "--"])
@@ -1881,13 +1985,7 @@ fn apply_plan_with_options(
             let has_expected_parent = parent_line
                 .as_deref()
                 .is_some_and(|line| line.split_whitespace().nth(1) == planned_tip.as_deref());
-            let status = git.git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ]);
+            let status = read_status(&git);
             let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"]);
             if !matches!(head.as_deref(), Ok(head) if head == expected_head)
                 || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
@@ -1977,6 +2075,135 @@ mod tests {
             "160000 abcdef0123456789 0\tmodules/lib\0",
             false
         ));
+    }
+
+    #[test]
+    fn raw_status_read_keeps_local_git_safety_fences() {
+        let args = guarded_raw_git_args(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ]);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.hooksPath=/dev/null"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.fsmonitor=false"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "submodule.recurse=false"])
+        );
+        assert!(args.contains(&"--ignore-submodules=dirty"));
+        assert!(args.contains(&"--no-renames"));
+    }
+
+    #[test]
+    fn malformed_raw_status_is_rejected_before_wip_planning() {
+        let status = "?? .thegn/a\0?? .thegn/b";
+        let mut staging_attempted = false;
+        let gathered = gather_candidate(Path::new("."), || {
+            validate_status_output(status)?;
+            staging_attempted = true;
+            Ok(())
+        });
+        assert!(gathered.is_err());
+        assert!(
+            !staging_attempted,
+            "malformed status reached stale-WIP staging"
+        );
+    }
+
+    #[test]
+    fn prune_plan_names_whitespace_and_staged_rename_destination() {
+        let repo = repo();
+        let whitespace_name = " leading and trailing ";
+        std::fs::write(repo.path().join(whitespace_name), "tracked\n").unwrap();
+        std::fs::write(repo.path().join("before.txt"), "tracked\n").unwrap();
+        git(repo.path(), &["add", "--", whitespace_name, "before.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "tracked file"]);
+        let candidate = merged_lane(repo.path(), "prune-check");
+        let candidate_s = candidate.to_string_lossy().into_owned();
+
+        let whitespace_path = candidate.join(whitespace_name);
+        std::fs::write(&whitespace_path, "dirty\n").unwrap();
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "tg/prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some(whitespace_name));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
+
+        std::fs::write(&whitespace_path, "tracked\n").unwrap();
+        git(&candidate, &["mv", "before.txt", "after.txt"]);
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "tg/prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some("after.txt"));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
+    }
+
+    #[test]
+    fn status_planning_does_not_run_worktree_clean_filters() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = repo();
+        let marker = repo.path().join("filter-ran");
+        std::fs::write(repo.path().join(".gitattributes"), "*.txt filter=watch\n").unwrap();
+        git(repo.path(), &["add", ".gitattributes"]);
+        git(
+            repo.path(),
+            &[
+                "config",
+                "filter.watch.clean",
+                &format!("sh -c 'touch {} ; cat'", marker.display()),
+            ],
+        );
+        std::fs::write(repo.path().join("before.txt"), "same content\n").unwrap();
+        git(repo.path(), &["add", "before.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "filter fixture"]);
+        let candidate = merged_lane(repo.path(), "filter-prune");
+        let source = candidate.join("before.txt");
+        let destination = candidate.join("after.txt");
+        std::fs::rename(source, destination).unwrap();
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        let status = read_status(&GitLoc::Local(candidate)).unwrap();
+
+        assert!(
+            !marker.exists(),
+            "status planning invoked a configured clean filter"
+        );
+        assert!(wt_prune::status_is_well_formed(&status));
+        assert!(status.contains("D  before.txt\0"));
+        assert!(status.contains("?? after.txt\0"));
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -2109,9 +2336,7 @@ mod tests {
         let metadata = repo.path().join(".thegn/state.json");
         std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
         std::fs::write(&metadata, "local handoff\n").unwrap();
-        let status = GitLoc::Local(repo.path().to_path_buf())
-            .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
-            .unwrap();
+        let status = read_status(&GitLoc::Local(repo.path().to_path_buf())).unwrap();
         assert!(wt_prune::only_thegn_dirt(&status, true));
         assert_eq!(wt_prune::status_dirty_path(&status, true), None);
 
