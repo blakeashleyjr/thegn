@@ -1308,12 +1308,20 @@ pub(crate) fn build_account_palette(
     use thegn_core::account;
     let mut items = Vec::new();
     for p in account::providers() {
-        for a in account::list(cfg, db, p.id) {
-            let mark = if a.authed { "✓" } else { "• needs login" };
-            items.push(PaletteItem::new(
-                format!("account:{}:{}", p.id, a.name),
-                format!("◈ {} · {} {mark}", p.id, a.name),
-            ));
+        match account::list_checked(cfg, db, p.id) {
+            Ok(accounts) => {
+                for a in accounts {
+                    let mark = if a.authed { "✓" } else { "• needs login" };
+                    items.push(PaletteItem::new(
+                        format!("account:{}:{}", p.id, a.name),
+                        format!("◈ {} · {} {mark}", p.id, a.name),
+                    ));
+                }
+            }
+            Err(error) => items.push(PaletteItem::new(
+                format!("account-error:{}", p.id),
+                format!("◈ {} accounts unavailable: {error:#}", p.id),
+            )),
         }
         items.push(PaletteItem::new(
             format!("account-add:{}", p.id),
