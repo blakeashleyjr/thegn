@@ -8,9 +8,9 @@
 use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::ExitStatus;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -517,8 +517,11 @@ fn run_lead_state_isolation_guest(fixture: Fixture, backend: &str, probe_dir: Pa
     let repo = dev_home.join("worktrees/disposable-repo");
     std::fs::create_dir_all(&repo).expect("create registered fixture repo");
     let unregistered_dev_home_sentinel = dev_home.join("unregistered-home-sentinel");
-    std::fs::write(&unregistered_dev_home_sentinel, "unregistered-dev-home-sentinel\n")
-        .expect("seed unregistered dev home sentinel");
+    std::fs::write(
+        &unregistered_dev_home_sentinel,
+        "unregistered-dev-home-sentinel\n",
+    )
+    .expect("seed unregistered dev home sentinel");
 
     let active_db_path = active.join("thegn.db");
     let active_db = thegn_core::db::Db::open_at(&active_db_path).expect("create active fixture DB");
@@ -627,7 +630,7 @@ fn run_lead_state_isolation_guest(fixture: Fixture, backend: &str, probe_dir: Pa
         ));
     }
     script.push_str(&format!(
-        "IFS= read -r _marker < {} && [ \"$_marker\" = 'approved repo marker' ] || exit 22\nif printf 'write-attempt' > {} 2>/dev/null; then exit 23; fi\n_report_tmp={}.tmp.$$\nprintf 'backend=%s state-deny=file-read*/file-write*:[%s,%s,%s] repo-allow=file-read*:%s repo-write=denied\\nall-assertions-passed\\n' {} {} {} {} {} {} > \"$_report_tmp\"\nmv \"$_report_tmp\" {}\n",
+        "IFS= read -r _marker < {} && [ \"$_marker\" = 'approved repo marker' ] || exit 22\nif printf 'write-attempt' > {} 2>/dev/null; then exit 23; fi\n_report_tmp={}.tmp.$$\nprintf 'backend=%s state-deny=file-read*/file-write*:[%s,%s,%s] repo-allow=file-read*:%s repo-write=denied\\nall-assertions-passed\\n' {} {} {} {} {} > \"$_report_tmp\"\nmv \"$_report_tmp\" {}\n",
         thegn_core::util::sh_quote(&marker.to_string_lossy()),
         thegn_core::util::sh_quote(&writes.to_string_lossy()),
         thegn_core::util::sh_quote(&result.to_string_lossy()),
@@ -638,10 +641,8 @@ fn run_lead_state_isolation_guest(fixture: Fixture, backend: &str, probe_dir: Pa
         thegn_core::util::sh_quote(&repo.to_string_lossy()),
         thegn_core::util::sh_quote(&result.to_string_lossy()),
     ));
-    std::fs::write(&probe, script)
-        .expect("write fixture-only Lead agent probe");
-    thegn_core::fsperm::make_executable_for_test(&probe)
-        .expect("make guest probe executable");
+    std::fs::write(&probe, script).expect("write fixture-only Lead agent probe");
+    thegn_core::fsperm::make_executable_for_test(&probe).expect("make guest probe executable");
 
     let config_dir = fixture.root.path().join("config/thegn");
     std::fs::create_dir_all(&config_dir).expect("create isolated config directory");

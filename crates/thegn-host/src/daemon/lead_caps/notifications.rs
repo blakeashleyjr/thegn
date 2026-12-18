@@ -23,17 +23,19 @@ fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_js
         .into_iter()
         .map(|mut n| {
             n.message = thegn_core::notification_query::clip_message(&n.message);
-            let code = crate::ci_autofix::candidate_from_notification(&n).and_then(|candidate| {
-                pr_rows
-                    .iter()
-                    .find(|row| {
-                        row.worktree.as_deref() == Some(candidate.worktree.as_str())
-                            && row.admission_refusal_head.as_deref()
-                                == Some(candidate.head_sha.as_str())
-                            && row.headless_hold_code().is_some()
-                    })
-                    .and_then(|row| row.headless_hold_code())
-            });
+            let code = crate::ci_refresh::ci_autofix::candidate_from_notification(&n).and_then(
+                |candidate| {
+                    pr_rows
+                        .iter()
+                        .find(|row| {
+                            row.worktree.as_deref() == Some(candidate.worktree.as_str())
+                                && row.admission_refusal_head.as_deref()
+                                    == Some(candidate.head_sha.as_str())
+                                && row.headless_hold_code().is_some()
+                        })
+                        .and_then(|row| row.headless_hold_code())
+                },
+            );
             let mut value = serde_json::to_value(n)?;
             value["headless_hold_code"] = serde_json::to_value(code)?;
             Ok(value)
@@ -186,17 +188,17 @@ mod tests {
     fn list_projects_only_a_trusted_ci_hold_code_as_structured_data() {
         let db = Db::open_memory().unwrap();
         let worktree = "/repo/wt";
-        let key = db
-            .enqueue_bound_pr(
-                "/repo",
-                7,
-                Some(worktree),
-                "feature",
-                "main",
-                "github",
-                "https://github.com/acme/repo/pull/7",
-            )
-            .unwrap();
+        db.enqueue_bound_pr(
+            "/repo",
+            7,
+            Some(worktree),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/acme/repo/pull/7",
+        )
+        .unwrap();
+        let key = db.list_pr_queue().unwrap().remove(0).key;
         db.record_pr_agent_refusal(
             &key,
             None,

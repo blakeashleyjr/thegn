@@ -136,7 +136,7 @@ fn seatbelt_repo_exception_covers_children_but_keeps_nested_denials() {
     let plan = LeadMountPlan {
         state_masked: vec![fixture.path().join(".thegn-devel/home"), private_dir],
         masked_files: vec![private_file],
-        readable: vec![repo.clone(), marker],
+        readable: vec![repo.clone(), marker.clone()],
         ..LeadMountPlan::default()
     };
     let runtime_dir = fixture.path().join("runtime");
@@ -156,7 +156,10 @@ fn seatbelt_repo_exception_covers_children_but_keeps_nested_denials() {
     .unwrap();
     lint(&profile).unwrap();
     let repo_allow = profile
-        .find(&format!("(allow file-read*\n    (subpath \"{}\")", repo.display()))
+        .find(&format!(
+            "(allow file-read*\n    (subpath \"{}\")",
+            repo.display()
+        ))
         .unwrap();
     let marker_allow = profile
         .find(&format!("(literal \"{}\")", marker.display()))
@@ -224,18 +227,20 @@ fn seatbelt_temp_grant_obeys_writable_path_overlaps() {
             temp_dir: runtime_dir.join("tmp"),
             runtime_dir,
         };
-        seatbelt_profile(&plan, &net, &LeadSeatbeltAliases::default(), home, roots, false)
+        seatbelt_profile(
+            &plan,
+            &net,
+            &LeadSeatbeltAliases::default(),
+            home,
+            roots,
+            false,
+        )
     };
 
-    let unrelated_state_descendant =
-        "/home/u/.local/state/thegn/unrelated-temp/launch-1";
-    let error = render(
-        unrelated_state_descendant,
-        Some(Path::new("/home/u")),
-        &[],
-    )
-    .unwrap_err()
-    .to_string();
+    let unrelated_state_descendant = "/home/u/.local/state/thegn/unrelated-temp/launch-1";
+    let error = render(unrelated_state_descendant, Some(Path::new("/home/u")), &[])
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("overlaps masked state"), "{error}");
     let error = render("/home/u", Some(Path::new("/home/u/tmp")), &[])
         .unwrap_err()

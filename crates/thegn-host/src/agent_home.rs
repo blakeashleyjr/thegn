@@ -171,7 +171,7 @@ pub(crate) fn resolve_personal_dotfiles_selected(
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
-                if let Some(c) = text {
+                if let Some(c) = &contents {
                     for r in store_roots_in(c) {
                         if !roots.contains(&r) {
                             roots.push(r);
@@ -185,7 +185,7 @@ pub(crate) fn resolve_personal_dotfiles_selected(
             }
             ShellStrategy::Portable | ShellStrategy::ToolParity => {
                 if home.portable_dotfiles_only
-                    && let Some(c) = text
+                    && let Some(c) = &contents
                 {
                     let absent: Vec<String> = scan_dotfile(&name, c, &home.tools)
                         .into_iter()

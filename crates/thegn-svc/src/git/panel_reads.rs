@@ -232,7 +232,7 @@ pub fn panel_hunks(
         result => result,
     };
     match diff {
-        Ok(diff) if cancelled(cancel) => PanelGitRead::Cancelled,
+        Ok(_) if cancelled(cancel) => PanelGitRead::Cancelled,
         Ok(diff) => PanelGitRead::Ready(parse_unified_hunks(&diff, max_lines)),
         Err(error) => promote(error),
     }
@@ -350,7 +350,7 @@ pub fn panel_submodule_preview(
         policy,
         cancel,
     ) {
-        Ok(output) if cancelled(cancel) => PanelGitRead::Cancelled,
+        Ok(_) if cancelled(cancel) => PanelGitRead::Cancelled,
         Ok(output) => PanelGitRead::Ready(SubmoduleSummary::bounded(
             direction,
             output
@@ -387,7 +387,7 @@ pub fn panel_submodule_scan(
 fn panel_submodule_scan_with(
     loc: &GitLoc,
     base: &str,
-    policy: &GitPolicy,
+    _policy: &GitPolicy,
     cancel: &AtomicBool,
     mut read: impl FnMut(&[&str]) -> Result<String, PanelGitRead<()>>,
 ) -> PanelGitRead<PanelSubmoduleScan> {

@@ -1,9 +1,9 @@
 //! Private startup workers and inert executables. No production controller reset.
 use super::*;
+use std::path::Path;
 #[cfg(unix)]
 use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Point {
@@ -155,7 +155,7 @@ impl DevcontainerProvider for RejectedAfterCleanup {
     }
     fn verify_start(
         &self,
-        _handle: &super::super::DevcontainerHandle,
+        _handle: &mut super::super::DevcontainerHandle,
         _stdout: &[u8],
         _oversized: bool,
         _failed_up: bool,
@@ -649,6 +649,7 @@ mod unix {
                 "#!{}\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then [ \"$2\" = --include-merged-configuration ] && [ \"$3\" = --docker-path ] && [ \"$4\" = \"{}\" ] && [ \"$5\" = --workspace-folder ] && [ \"$7\" = --config ] || exit 90; printf 'preflight %s %s\\n' \"$HOME\" \"$XDG_RUNTIME_DIR\" >> \"$6/env-values\"; if [ -f \"$6/unsupported\" ]; then printf 'unknown option\\n' >&2; exit 2; fi; if [ -f \"$6/oversized\" ]; then head -c 1048577 /dev/zero; exit 0; fi; cat \"$6/merged.json\"; exit 0; fi\n[ \"$#\" = 9 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = \"{}\" ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] && [ \"$8\" = --id-label ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\nprintf 'up %s %s\\n' \"$HOME\" \"$XDG_RUNTIME_DIR\" >> \"$5/env-values\"\n( {body} ); result=$?; if [ \"$result\" = 0 ]; then printf '{{\"containerId\":\"{}\"}}'; fi; exit \"$result\"\n",
                 tool("sh").display(),
                 workspace.join("fake-engine").display(),
+                workspace.join("fake-engine").display(),
                 "0123456789abcdef".repeat(4)
             ),
         )
@@ -776,7 +777,8 @@ exit 1
             oversized: bool,
             failed_up: bool,
         ) -> super::super::super::StartupVerification {
-            self.inner.verify_start(handle, stdout, oversized, failed_up)
+            self.inner
+                .verify_start(handle, stdout, oversized, failed_up)
         }
         fn exec_argv(
             &self,
@@ -1383,9 +1385,8 @@ exit 1
     #[test]
     fn verification_disposition_keeps_cleanup_reason_with_delayed_stderr() {
         let sleep = tool("sleep").display().to_string();
-        let body = format!(
-            "({sleep} 0.2; printf 'late stderr failure\\n' >&2) >/dev/null & exit 0"
-        );
+        let body =
+            format!("({sleep} 0.2; printf 'late stderr failure\\n' >&2) >/dev/null & exit 0");
         let mut h = harness(&body);
         let executable = h.directory.path().join("devcontainer");
         Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
@@ -1397,7 +1398,8 @@ exit 1
             h.fixture.pending(Duration::from_secs(3)),
             Err(StartFailure::NotStarted(StartReason::Verification))
         ));
-        let diagnostic = h.fixture.operation().diagnostic.lock().unwrap();
+        let operation = h.fixture.operation();
+        let diagnostic = operation.diagnostic.lock().unwrap();
         let text = String::from_utf8_lossy(&diagnostic.bytes[..diagnostic.len]);
         assert!(text.contains("fixture mismatch"), "{text}");
         assert!(text.contains("late stderr failure"), "{text}");
@@ -1450,7 +1452,7 @@ exit 1
 
     #[test]
     fn endpoint_environment_is_preserved_through_preflight_up_inspect_and_cleanup() {
-        let h = harness("exit 0");
+        let mut h = harness("exit 0");
         let home = h.directory.path().join("fixture-home");
         let runtime = h.directory.path().join("fixture-runtime");
         std::fs::create_dir(&home).unwrap();
@@ -1469,11 +1471,21 @@ exit 1
         );
         let expected = format!(
             "preflight {} {}\nup {} {}\ninspect-owner {} {}\ninspect {} {}\nremove {} {}\n",
-            home.display(), runtime.display(), home.display(), runtime.display(),
-            home.display(), runtime.display(), home.display(), runtime.display(),
-            home.display(), runtime.display()
+            home.display(),
+            runtime.display(),
+            home.display(),
+            runtime.display(),
+            home.display(),
+            runtime.display(),
+            home.display(),
+            runtime.display(),
+            home.display(),
+            runtime.display()
         );
-        assert_eq!(std::fs::read_to_string(h.directory.path().join("env-values")).unwrap(), expected);
+        assert_eq!(
+            std::fs::read_to_string(h.directory.path().join("env-values")).unwrap(),
+            expected
+        );
     }
 
     #[test]

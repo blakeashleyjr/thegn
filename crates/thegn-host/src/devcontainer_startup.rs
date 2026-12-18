@@ -762,10 +762,20 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
         }
     };
     {
-        match provider.verify_start(&mut prepared.handle, &stdout.bytes, stdout.overflow, !status.success()) {
+        match provider.verify_start(
+            &mut prepared.handle,
+            &stdout.bytes,
+            stdout.overflow,
+            !status.success(),
+        ) {
             super::StartupVerification::Verified(id) if status.success() => {
                 prepared.handle.container_id = Some(id);
-                if let Some(session) = operation.retained.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if let Some(session) = operation
+                    .retained
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
                     session.handle = prepared.handle.clone();
                 }
             }
@@ -774,9 +784,18 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
                 return;
             }
             super::StartupVerification::Rejected(message) => {
-                resources.read = match resources.reader.take().expect("retained stderr reader").join() {
+                resources.read = match resources
+                    .reader
+                    .take()
+                    .expect("retained stderr reader")
+                    .join()
+                {
                     Ok(read) => Some(read),
-                    Err(payload) => { resources.panic = Some(payload); operation.held(StartReason::Panic); return; }
+                    Err(payload) => {
+                        resources.panic = Some(payload);
+                        operation.held(StartReason::Panic);
+                        return;
+                    }
                 };
                 summarize_verification(operation, &message);
                 if Instant::now() < operation.deadline {
@@ -787,9 +806,18 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
                 return;
             }
             super::StartupVerification::CleanupFailed(message) => {
-                resources.read = match resources.reader.take().expect("retained stderr reader").join() {
+                resources.read = match resources
+                    .reader
+                    .take()
+                    .expect("retained stderr reader")
+                    .join()
+                {
                     Ok(read) => Some(read),
-                    Err(payload) => { resources.panic = Some(payload); operation.held(StartReason::Panic); return; }
+                    Err(payload) => {
+                        resources.panic = Some(payload);
+                        operation.held(StartReason::Panic);
+                        return;
+                    }
                 };
                 summarize_verification(operation, &message);
                 operation.held(StartReason::Verification);

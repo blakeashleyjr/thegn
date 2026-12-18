@@ -588,15 +588,20 @@ impl SshSelectedRunner {
                 .target_key
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || attempt.stop_intent.as_deref().is_some_and(|intent| {
-                intent != "cancelled" && intent != "timed-out"
-            })
-            || attempt.target.ssh_config.as_deref().is_some_and(|path| {
-                !safe_word(path, "ssh config path").is_ok()
-            })
-            || attempt.target.identity.as_deref().is_some_and(|path| {
-                !safe_word(path, "ssh identity path").is_ok()
-            })
+            || attempt
+                .stop_intent
+                .as_deref()
+                .is_some_and(|intent| intent != "cancelled" && intent != "timed-out")
+            || attempt
+                .target
+                .ssh_config
+                .as_deref()
+                .is_some_and(|path| !safe_word(path, "ssh config path").is_ok())
+            || attempt
+                .target
+                .identity
+                .as_deref()
+                .is_some_and(|path| !safe_word(path, "ssh identity path").is_ok())
             || attempt
                 .target
                 .extra_args
@@ -660,10 +665,7 @@ impl SshSelectedRunner {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error.into()),
         };
-        let entries = match directory.file_names() {
-            Ok(entries) => entries,
-            Err(error) => return Err(error.into()),
-        };
+        let entries = directory.file_names()?;
         let mut settled = 0;
         for entry in entries {
             let Some(name) = entry.to_str() else { continue };
@@ -947,7 +949,10 @@ impl SshSelectedRunner {
                         true,
                     );
                 }
-                if polled.as_ref().is_some_and(|p| p.state == RunState::Cancelled) {
+                if polled
+                    .as_ref()
+                    .is_some_and(|p| p.state == RunState::Cancelled)
+                {
                     return (
                         finish(SelectedCompletion::Cancelled, polled.as_ref(), ""),
                         true,
@@ -959,7 +964,7 @@ impl SshSelectedRunner {
                         polled.as_ref(),
                         "thegn: cancellation is unconfirmed; recovery is pending",
                     ),
-                        stopped && intent_saved,
+                    stopped && intent_saved,
                 );
             }
             if started.elapsed() >= deadline {
@@ -994,7 +999,10 @@ impl SshSelectedRunner {
                         true,
                     );
                 }
-                if polled.as_ref().is_some_and(|p| p.state == RunState::Cancelled) {
+                if polled
+                    .as_ref()
+                    .is_some_and(|p| p.state == RunState::Cancelled)
+                {
                     return (
                         finish(SelectedCompletion::TimedOut, polled.as_ref(), ""),
                         true,

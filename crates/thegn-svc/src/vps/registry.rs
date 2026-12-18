@@ -3613,7 +3613,10 @@ mod tests {
 
         drop(guard);
 
-        assert_eq!(read_scoped_at(dir, &intent.key).unwrap(), Some(replacement));
+        assert_eq!(
+            read_scoped_at(dir, &intent.key).unwrap(),
+            Some(replacement.clone())
+        );
         assert!(compare_remove_scoped_at(dir, &intent.key, &replacement).unwrap());
         reserve_scoped_at(dir, &intent, 1).unwrap();
         drop(ScopedIntentGuard::for_record_at(dir, &intent));

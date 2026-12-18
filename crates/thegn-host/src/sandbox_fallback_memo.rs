@@ -150,6 +150,7 @@ pub(crate) fn reusable_failure(
     result
 }
 
+#[cfg(test)]
 pub(crate) fn remember_failure(generation: u64, key: Key, backend: &str, warning: &str) {
     #[cfg(test)]
     ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

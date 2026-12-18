@@ -742,6 +742,37 @@ struct CliProvider {
 }
 
 impl CliProvider {
+    fn attribute_container(
+        &self,
+        handle: &DevcontainerHandle,
+        reported_id: Option<&str>,
+    ) -> Option<String> {
+        let mut list = Command::new(&handle.endpoint.executable);
+        list.args(["ps", "-aq", "--filter"])
+            .arg(format!("label=thegn.owner={}", handle.ownership_label));
+        apply_endpoint_command(handle, &mut list);
+        let limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::HeadOrFail { cap: 16 * 1024 },
+            stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+            ..thegn_proc::Limits::silent(START_TIMEOUT)
+        };
+        let result = thegn_proc::run(&mut list, &limits, &AtomicBool::new(false));
+        if !result.success() || result.error().is_some() || result.stdout.truncated {
+            return None;
+        }
+        let ids: Vec<_> = String::from_utf8(result.stdout.bytes)
+            .ok()?
+            .lines()
+            .map(str::trim)
+            .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if ids.len() != 1 || reported_id.is_some_and(|id| !id.eq_ignore_ascii_case(&ids[0])) {
+            return None;
+        }
+        Some(ids[0].clone())
+    }
+
     fn discover() -> Self {
         Self {
             executable: thegn_core::util::which_pathbuf(CLI_NAME),
@@ -901,10 +932,13 @@ impl DevcontainerProvider for CliProvider {
         oversized: bool,
         failed_up: bool,
     ) -> StartupVerification {
-        let reported_id = (!oversized).then(|| parse_up_container_id(stdout)).flatten();
+        let reported_id = (!oversized)
+            .then(|| parse_up_container_id(stdout))
+            .flatten();
         let Some(container_id) = self.attribute_container(handle, reported_id.as_deref()) else {
             return StartupVerification::CleanupFailed(
-                "could not uniquely attribute a full container ID to this devcontainer invocation".into(),
+                "could not uniquely attribute a full container ID to this devcontainer invocation"
+                    .into(),
             );
         };
         let mut inspect = Command::new(&handle.endpoint.executable);
@@ -950,7 +984,11 @@ impl DevcontainerProvider for CliProvider {
             );
         }
         if failed_up {
-            return self.remove_rejected_container(handle, &container_id, "devcontainer up exited unsuccessfully");
+            return self.remove_rejected_container(
+                handle,
+                &container_id,
+                "devcontainer up exited unsuccessfully",
+            );
         }
         let env_value = |name: &str| {
             handle
@@ -1000,37 +1038,6 @@ impl DevcontainerProvider for CliProvider {
         verification
     }
 
-    fn attribute_container(
-        &self,
-        handle: &DevcontainerHandle,
-        reported_id: Option<&str>,
-    ) -> Option<String> {
-        let mut list = Command::new(&handle.endpoint.executable);
-        list.args(["ps", "-aq", "--filter"])
-            .arg(format!("label=thegn.owner={}", handle.ownership_label));
-        apply_endpoint_command(handle, &mut list);
-        let limits = thegn_proc::Limits {
-            stdout: thegn_proc::Stream::HeadOrFail { cap: 16 * 1024 },
-            stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
-            ..thegn_proc::Limits::silent(START_TIMEOUT)
-        };
-        let result = thegn_proc::run(&mut list, &limits, &AtomicBool::new(false));
-        if !result.success() || result.error().is_some() || result.stdout.truncated {
-            return None;
-        }
-        let ids: Vec<_> = String::from_utf8(result.stdout.bytes)
-            .ok()?
-            .lines()
-            .map(str::trim)
-            .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if ids.len() != 1 || reported_id.is_some_and(|id| !id.eq_ignore_ascii_case(&ids[0])) {
-            return None;
-        }
-        Some(ids[0].clone())
-    }
-
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>> {
         ensure_config_identity(
             &handle.workspace_folder,
@@ -1044,9 +1051,10 @@ impl DevcontainerProvider for CliProvider {
         // The CLI accepts the command after the workspace/config options. Keep
         // it as one shell command so the core's normalized command semantics
         // and init hooks remain unchanged.
-        let id = handle.container_id.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("devcontainer session has no verified container ID")
-        })?;
+        let id = handle
+            .container_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("devcontainer session has no verified container ID"))?;
         Ok(vec![
             cli_path_string(&handle.executable)?,
             "exec".into(),
@@ -1086,7 +1094,10 @@ impl CliProvider {
         } else {
             StartupVerification::CleanupFailed(format!(
                 "{reason}; `rm -f` failed with {}",
-                output.error().map(|error| error.to_string()).unwrap_or_else(|| "unknown process error".into())
+                output
+                    .error()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "unknown process error".into())
             ))
         }
     }
@@ -1438,10 +1449,7 @@ fn probe_command(executable: &Path, command: Command, timeout: Duration) -> Prob
             version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
             reason: Some(format!(
                 "`{CLI_NAME} --version` exited with {}",
-                output
-                    .error()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "unknown process error".into())
+                output.status
             )),
         },
         Err(error) => ProbeReport {
@@ -1638,9 +1646,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         (
             dir,
@@ -1665,9 +1673,11 @@ mod tests {
         ));
         handle.container_id = Some(id.clone());
         let entry = provider.exec_argv(&handle, "true").unwrap();
-        assert!(entry
-            .windows(2)
-            .any(|pair| pair[0] == "--container-id" && pair[1] == id));
+        assert!(
+            entry
+                .windows(2)
+                .any(|pair| pair[0] == "--container-id" && pair[1] == id)
+        );
         assert!(dir.path().exists());
         assert!(engine.exists());
     }
@@ -1697,7 +1707,9 @@ mod tests {
         let (_dir, mut handle, provider, _engine) = verification_fixture(&script);
         let report = format!("{{\"containerId\":\"{id}\"}}");
         let result = provider.verify_start(&mut handle, report.as_bytes(), false, false);
-        assert!(matches!(result, StartupVerification::CleanupFailed(message) if message.contains("rm -f")));
+        assert!(
+            matches!(result, StartupVerification::CleanupFailed(message) if message.contains("rm -f"))
+        );
     }
 
     #[test]
@@ -1848,9 +1860,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         assert_eq!(
             provider.exec_argv(&handle, "printf ok").unwrap(),
@@ -2063,9 +2075,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         std::fs::write(&config_path, "{\"image\":\"changed\"}").unwrap();
 
@@ -2097,9 +2109,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         let outside = dir.path().join("outside");
         std::fs::rename(ws.join(".devcontainer"), &outside).unwrap();
@@ -2133,9 +2145,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         let outside = dir.path().join("outside.json");
         std::fs::write(&outside, content).unwrap();
@@ -3229,9 +3241,9 @@ mod tests {
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
-        engine_env: Vec::new(),
-        ownership_label: "fixture".into(),
-        container_id: Some("0".repeat(64)),
+            engine_env: Vec::new(),
+            ownership_label: "fixture".into(),
+            container_id: Some("0".repeat(64)),
         };
         let result =
             CliProvider::with_executable("/bin/devcontainer").exec_argv(&handle, "printf ok");

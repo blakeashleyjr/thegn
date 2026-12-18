@@ -377,9 +377,7 @@ fn consider_candidate_with_forge_result(
     entry: &CiLogEntry,
     human_authorized: bool,
     selected_forge: Option<&dyn Forge>,
-    mut unsupported_hold: Option<
-        &mut Option<thegn_core::agent_task::HeadlessCapabilityCode>,
-    >,
+    unsupported_hold: Option<&mut Option<thegn_core::agent_task::HeadlessCapabilityCode>>,
 ) {
     let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
         .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
@@ -689,13 +687,11 @@ fn consider_candidate_with_forge_result(
         let code = crate::agent_run::headless_capability()
             .task_kinds
             .into_iter()
-            .find(|capability| {
-                capability.kind == thegn_core::agent_task::TaskKind::PrCiFailure
-            })
+            .find(|capability| capability.kind == thegn_core::agent_task::TaskKind::PrCiFailure)
             .and_then(|capability| capability.reason_code);
         let detail = code.map_or(reason.clone(), |code| code.hold_detail(&reason));
         notify(format!("CI autofix for PR #{} held: {detail}", item.number));
-        if let Some(code) = code {
+        if code.is_some() {
             if let Err(error) = db.update_pr_status(
                 &item.key,
                 PrqStatus::BlockedCi.as_str(),
@@ -715,7 +711,7 @@ fn consider_candidate_with_forge_result(
                 },
             );
         }
-        if let Some(hold) = unsupported_hold.as_deref_mut() {
+        if let Some(hold) = unsupported_hold {
             *hold = code;
         }
         return;
@@ -1382,7 +1378,7 @@ mod tests {
     #[test]
     fn suggest_mode_notifies_without_claiming_or_spending_until_authorized() {
         let fixture = Fixture::new();
-        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
 
         consider(&handoff, false);
 
@@ -1911,7 +1907,7 @@ mod tests {
     #[test]
     fn changed_hold_reason_replaces_the_candidate_notification() {
         let fixture = Fixture::new();
-        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         let row = handoff.db.list_pr_queue().unwrap().remove(0);
         handoff
             .db
@@ -2016,13 +2012,16 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
@@ -2189,13 +2188,16 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Off, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(handoff.db.get_unread_notifications().unwrap().is_empty());
         assert!(!handoff.sentinel.exists());
@@ -2244,13 +2246,16 @@ mod tests {
             Some(&handoff.forge),
         );
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         let notifications = handoff.db.get_unread_notifications().unwrap();
         assert_eq!(notifications.len(), 1);
@@ -2269,13 +2274,16 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            None,
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                None,
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
@@ -2299,13 +2307,16 @@ mod tests {
         let fixture = Fixture::new();
         let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
@@ -2330,13 +2341,16 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/repo".into();
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 1);
@@ -2349,13 +2363,16 @@ mod tests {
         let fixture = Fixture::new();
         let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
 
-        assert!(authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            None,
-            Some(&handoff.forge),
-        ).is_none());
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                None,
+                Some(&handoff.forge),
+            )
+            .is_none()
+        );
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
@@ -3137,9 +3154,9 @@ mod tests {
                     .iter()
                     .any(|notification| {
                         notification.message.contains("THE-235")
-                            && notification.message.contains(
-                                "[thegn-headless-hold:v1:unsupported_headless_platform]",
-                            )
+                            && notification
+                                .message
+                                .contains("[thegn-headless-hold:v1:unsupported_headless_platform]")
                     })
             );
         }
@@ -3148,7 +3165,7 @@ mod tests {
     #[test]
     fn human_ci_autofix_action_projection_reports_typed_unsupported_platform_hold() {
         let fixture = Fixture::new();
-        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         handoff.config.pr_queue.own_prs_only = false;
         handoff.entry.context = "fixture-provider-context".into();
         let candidate = handoff.entry.candidate();
@@ -3181,7 +3198,11 @@ mod tests {
         );
         drop(unsupported);
 
-        assert!(result.unwrap_err().contains("unsupported_headless_platform"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("unsupported_headless_platform")
+        );
         assert!(!handoff.sentinel.exists());
         let row = handoff.db.list_pr_queue().unwrap().remove(0);
         assert_eq!(row.agent_attempts, 0);
@@ -3197,7 +3218,7 @@ mod tests {
     #[test]
     fn supported_human_ci_autofix_ignores_a_prior_unsupported_notification() {
         let fixture = Fixture::new();
-        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         handoff.config.pr_queue.own_prs_only = false;
         handoff.entry.context = "fixture-provider-context".into();
         let candidate = handoff.entry.candidate();

@@ -456,7 +456,7 @@ fn supervise_transfer_command_with_deadline_hook<F, H>(
     progress: &mut dyn FnMut(u64, Option<u64>),
     label: &'static str,
     transfer: F,
-    mut deadline_hook: H,
+    deadline_hook: H,
 ) -> Result<(), ClassifiedErr>
 where
     F: FnOnce(
@@ -932,7 +932,7 @@ fn supervise_rsync_command(
                     }
                     Ok(_) if !token.is_empty() => {
                         if let Some(count) = parse_rsync_progress(&token) {
-                            let _ = observed.fetch_update(
+                            let _ = observed.try_update(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                                 |current| (count > current).then_some(count),
@@ -940,6 +940,7 @@ fn supervise_rsync_command(
                         }
                         token.clear();
                     }
+                    Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if cancelled.load(Ordering::Relaxed) {
                             return Err(ClassifiedErr::transient(

@@ -2239,15 +2239,16 @@ static ISSUE_LIST_CURSOR_STATES: std::sync::OnceLock<Mutex<HashMap<String, Issue
 
 fn issue_list_cursor_encode(cursor: &IssueListCursor) -> ControlResult<String> {
     let mut random = [0_u8; 24];
-    getrandom::fill(&mut random)
-        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
+    getrandom::fill(&mut random).map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
     let token = format!("issues-v1.{}", thegn_core::util::hex_lower(random));
     let states = ISSUE_LIST_CURSOR_STATES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut states = states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if states.len() >= 4096 {
-        if let Some(oldest) = states.keys().next().cloned() {
-            states.remove(&oldest);
-        }
+    let mut states = states
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if states.len() >= 4096
+        && let Some(oldest) = states.keys().next().cloned()
+    {
+        states.remove(&oldest);
     }
     states.insert(token.clone(), cursor.clone());
     Ok(token)
@@ -2283,8 +2284,7 @@ fn normalized_issue_list_filters(
     normalized.statuses.dedup();
     normalized.labels.sort();
     normalized.labels.dedup();
-    serde_json::to_value(normalized)
-        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))
+    serde_json::to_value(normalized).map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))
 }
 
 fn issue_list_cursor_scope_matches(
@@ -5706,9 +5706,9 @@ impl ControlApi for DaemonService {
                 return Err(ControlError::Unimplemented("no issue tracker configured"));
             }
             let mut state = match filter.cursor.as_deref() {
-                Some(_) => cursor_state.ok_or_else(|| ControlError::InvalidArgument(
-                    "issues.list cursor is invalid".into(),
-                ))?,
+                Some(_) => cursor_state.ok_or_else(|| {
+                    ControlError::InvalidArgument("issues.list cursor is invalid".into())
+                })?,
                 None => IssueListCursor {
                     version: 1,
                     workspace: repo.map(str::to_owned),
@@ -5754,7 +5754,7 @@ impl ControlApi for DaemonService {
                 provider_reads += 1;
                 let page_result = tokio::time::timeout_at(
                     deadline,
-                    router.list_account_page(account, filter, limit.min(200).max(1), continuation),
+                    router.list_account_page(account, filter, limit.clamp(1, 200), continuation),
                 )
                 .await;
                 match page_result {
@@ -5770,9 +5770,8 @@ impl ControlApi for DaemonService {
                             }
                         }));
                         if let Some(next) = page.next_cursor {
-                            let cursor_fingerprint = thegn_core::util::hex_lower(
-                                sha2::Sha256::digest(next.as_bytes()),
-                            );
+                            let cursor_fingerprint =
+                                thegn_core::util::hex_lower(sha2::Sha256::digest(next.as_bytes()));
                             if position.seen_cursors.contains(&cursor_fingerprint)
                                 || position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
                             {
@@ -5780,7 +5779,8 @@ impl ControlApi for DaemonService {
                                     account: account.display_account.clone(),
                                     provider: account.provider.clone(),
                                     kind: "partial".into(),
-                                    reason: if position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET {
+                                    reason: if position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
+                                    {
                                         "provider account page budget exhausted".into()
                                     } else {
                                         "provider continuation cycled".into()
@@ -5798,9 +5798,14 @@ impl ControlApi for DaemonService {
                             state.traversal_index += 1;
                         }
                     }
-                    Ok(Err(thegn_svc::issue::IssueError::PartialList { issues: rows, reason })) => {
+                    Ok(Err(thegn_svc::issue::IssueError::PartialList {
+                        issues: rows,
+                        reason,
+                    })) => {
                         state.buffered.extend(rows.into_iter().filter_map(|issue| {
-                            thegn_svc::issue::validate_issue_identity(&issue).ok().map(|_| issue)
+                            thegn_svc::issue::validate_issue_identity(&issue)
+                                .ok()
+                                .map(|_| issue)
                         }));
                         state.incomplete.push(IssueListGap {
                             account: account.display_account.clone(),
@@ -5849,10 +5854,7 @@ impl ControlApi for DaemonService {
                 let remaining = limit.saturating_sub(issues.len());
                 issues.extend(state.buffered.drain(..).take(remaining));
             }
-            if has_linear_filter
-                && issues.is_empty()
-                && unsupported_accounts == accounts.len()
-            {
+            if has_linear_filter && issues.is_empty() && unsupported_accounts == accounts.len() {
                 return Err(issue_router_control_error(
                     "list",
                     "filters",
@@ -5872,8 +5874,8 @@ impl ControlApi for DaemonService {
             }
             let cursor = (state.positions.iter().any(|position| !position.complete)
                 || !state.buffered.is_empty())
-                .then(|| issue_list_cursor_encode(&state))
-                .transpose()?;
+            .then(|| issue_list_cursor_encode(&state))
+            .transpose()?;
             Ok(IssueListing {
                 issues,
                 complete: cursor.is_none() && state.incomplete.is_empty(),
@@ -10190,9 +10192,7 @@ mod tests {
             Err(ControlError::InvalidArgument(_))
         ));
         assert!(issue_list_cursor_decode("issues-v1.!").is_err());
-        assert!(
-            issue_list_cursor_decode(&"x".repeat(ISSUE_LIST_CURSOR_MAX_BYTES + 1)).is_err()
-        );
+        assert!(issue_list_cursor_decode(&"x".repeat(ISSUE_LIST_CURSOR_MAX_BYTES + 1)).is_err());
     }
 
     #[test]

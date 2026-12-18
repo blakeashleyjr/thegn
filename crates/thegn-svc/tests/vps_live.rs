@@ -252,7 +252,8 @@ fn run_lifecycle(kind: VpsKind, token_env: &str) {
         let names_after_first = prov.list().await;
         let second_destroy = prov.destroy(&name).await;
         let names_after_second = prov.list().await;
-        let ledger_after = registry::read_scoped_at(&registry::dir(), &key)?;
+        let ledger_after =
+            registry::read_scoped_at(&registry::dir(), &key).expect("read scoped ledger");
 
         first_destroy.expect("destroy");
         second_destroy.expect("idempotent destroy");

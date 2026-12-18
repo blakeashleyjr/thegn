@@ -201,14 +201,17 @@ fn gather(
         .collect();
     let pr_queue = pr_rows
         .into_iter()
-        .map(|r| QueueView {
-            id: r.key,
-            worktree: r.worktree,
-            branch: r.branch,
-            status: r.status,
-            detail: r.detail,
-            headless_hold_code: r.headless_hold_code(),
-            updated_at: 0,
+        .map(|r| {
+            let headless_hold_code = r.headless_hold_code();
+            QueueView {
+                id: r.key,
+                worktree: r.worktree,
+                branch: r.branch,
+                status: r.status,
+                detail: r.detail,
+                headless_hold_code,
+                updated_at: 0,
+            }
         })
         .collect();
 
@@ -336,17 +339,17 @@ mod tests {
     #[test]
     fn overview_serializes_the_trusted_pr_headless_hold_code() {
         let db = Db::open_memory().expect("db");
-        let key = db
-            .enqueue_bound_pr(
-                "/repo",
-                7,
-                Some("/repo/wt1"),
-                "feat",
-                "main",
-                "github",
-                "https://github.com/acme/repo/pull/7",
-            )
-            .expect("PR row");
+        db.enqueue_bound_pr(
+            "/repo",
+            7,
+            Some("/repo/wt1"),
+            "feat",
+            "main",
+            "github",
+            "https://github.com/acme/repo/pull/7",
+        )
+        .expect("PR row");
+        let key = db.list_pr_queue().unwrap().remove(0).key;
         db.record_pr_agent_refusal(
             &key,
             None,
@@ -358,7 +361,15 @@ mod tests {
         .expect("typed refusal");
         let facts = SessionFacts::new();
         let cfg = thegn_core::config::CalendarConfig::default();
-        let inputs = gather(&db, &facts, &cfg, 1_700_000_000, 1_700_000_000_000, 50, 86_400);
+        let inputs = gather(
+            &db,
+            &facts,
+            &cfg,
+            1_700_000_000,
+            1_700_000_000_000,
+            50,
+            86_400,
+        );
         let reply = overview::assemble(inputs, &OverviewRequest::default(), 1_700_000_000);
         let value = serde_json::to_value(reply).expect("serialized overview");
 

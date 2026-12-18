@@ -265,6 +265,7 @@ fn matching_ssh_key(keys: Vec<(i64, String)>, pubkey: &str) -> Option<i64> {
 /// A provider name is the key used by lifecycle and ledger operations. Keep
 /// the inventory non-authoritative if two immutable provider IDs claim the
 /// same canonical name.
+#[cfg(test)]
 fn reject_duplicate_names(inventory: Inventory<VpsInstance>) -> Inventory<VpsInstance> {
     let Inventory::Complete(rows) = inventory else {
         return inventory;
@@ -1115,29 +1116,19 @@ impl VpsProvider {
     async fn find_by_name(&self, name: &str) -> Result<Option<VpsInstance>> {
         registry::checked_name(name)?;
         let key = self.scoped_key(name, None).await?;
-        Ok(self
-            .list_detailed()
-            .await?
-            .into_iter()
-            .find(|s| {
-                s.name == name
-                    && s.labels.get(CONTROLLER_KEY).map(String::as_str)
-                        == Some(key.controller())
-            }))
+        Ok(self.list_detailed().await?.into_iter().find(|s| {
+            s.name == name
+                && s.labels.get(CONTROLLER_KEY).map(String::as_str) == Some(key.controller())
+        }))
     }
 
     async fn find_by_name_priority(&self, name: &str) -> Result<Option<VpsInstance>> {
         registry::checked_name(name)?;
         let key = self.scoped_key(name, None).await?;
-        Ok(self
-            .list_detailed_priority()
-            .await?
-            .into_iter()
-            .find(|s| {
-                s.name == name
-                    && s.labels.get(CONTROLLER_KEY).map(String::as_str)
-                        == Some(key.controller())
-            }))
+        Ok(self.list_detailed_priority().await?.into_iter().find(|s| {
+            s.name == name
+                && s.labels.get(CONTROLLER_KEY).map(String::as_str) == Some(key.controller())
+        }))
     }
 
     /// Confirm that a deleted instance is absent from the complete managed inventory.
@@ -3543,6 +3534,7 @@ mod tests {
                 let request_count = request_count.clone();
                 let started_tx = started_tx.clone();
                 let release_rx = release_rx.clone();
+                let server_controller_id = server_controller_id.clone();
                 tokio::spawn(async move {
                     let mut bytes = vec![0_u8; 8192];
                     let length = socket.read(&mut bytes).await.unwrap_or(0);
@@ -3560,7 +3552,12 @@ mod tests {
                             if let Some(receiver) = release_rx.lock().await.take() {
                                 let _ = receiver.await;
                             }
-                            (200, format!(r#"{{"servers":[{{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{{"ipv4":{{"ip":"192.0.2.42"}}}},"labels":{{"tg-ctl":"{server_controller_id}"}}}}],"meta":{{"pagination":{{"next_page":null,"total_entries":1}}}}}}"#))
+                            (
+                                200,
+                                format!(
+                                    r#"{{"servers":[{{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{{"ipv4":{{"ip":"192.0.2.42"}}}},"labels":{{"tg-ctl":"{server_controller_id}"}}}}],"meta":{{"pagination":{{"next_page":null,"total_entries":1}}}}}}"#
+                                ),
+                            )
                         } else {
                             (200, r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#.to_string())
                         }
@@ -3579,7 +3576,10 @@ mod tests {
         let provider = std::sync::Arc::new(
             destroy_test_provider(name, base).with_credential_ref("test-account-a"),
         );
-        let key = provider.scoped_key(name, Some(controller_id)).await.unwrap();
+        let key = provider
+            .scoped_key(name, Some(controller_id))
+            .await
+            .unwrap();
         let record = registry::ScopedRecord::new(
             key.clone(),
             registry::VpsRecord {
@@ -3606,7 +3606,11 @@ mod tests {
         provider.destroy(name).await.unwrap();
         release_tx.send(()).unwrap();
         assert!(resolving.await.unwrap().is_err());
-        assert!(registry::read_scoped_at(&registry::dir(), &key).unwrap().is_none());
+        assert!(
+            registry::read_scoped_at(&registry::dir(), &key)
+                .unwrap()
+                .is_none()
+        );
         assert!(provider.resolve_ip(name).await.is_err());
         server.abort();
     }
@@ -4177,7 +4181,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
+        assert!(
+            registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap()
+        );
 
         assert_eq!(
             provider.resolve_ip("tg-vps-scoped-cache").await.unwrap(),
@@ -4215,7 +4221,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
+            assert!(
+                registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row)
+                    .unwrap()
+            );
         }
 
         assert_eq!(first.resolve_ip(name).await.unwrap(), "192.0.2.31");
@@ -4257,7 +4266,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row).unwrap());
+            assert!(
+                registry::refresh_scoped_address_at(&registry::dir(), &row.key, None, &row)
+                    .unwrap()
+            );
         }
 
         assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.41");

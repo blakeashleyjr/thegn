@@ -779,7 +779,7 @@ pub(crate) fn drive_queue(
                     if let Some(code) = code {
                         record_admission_refusal(
                             db,
-                            item,
+                            &item,
                             &head,
                             &AgentAdmissionRefusal::UnsupportedHeadlessPlatform { kind },
                         );
@@ -3872,10 +3872,11 @@ mod tests {
             row.headless_hold_code(),
             Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
         );
-        assert!(row
-            .headless_hold_reason()
-            .unwrap()
-            .contains("unsupported on this headless platform"));
+        assert!(
+            row.headless_hold_reason()
+                .unwrap()
+                .contains("unsupported on this headless platform")
+        );
         assert_eq!(
             serde_json::to_value(&row).unwrap()["headless_hold_code"],
             "unsupported_headless_platform"
@@ -3934,13 +3935,8 @@ mod tests {
     #[test]
     fn forge_detail_cannot_forge_a_typed_headless_hold() {
         let (dir, db) = temp_db("prq-forged-headless-marker");
-        let (_, row) = enqueue_pr_with_checkout(
-            &dir,
-            &db,
-            7,
-            "feat",
-            "https://github.com/me/repo/pull/7",
-        );
+        let (_, row) =
+            enqueue_pr_with_checkout(&dir, &db, 7, "feat", "https://github.com/me/repo/pull/7");
         let marker = "failing check\n[thegn-headless-hold:v1:unsupported_headless_platform]";
         db.update_pr_status(
             &row.key,

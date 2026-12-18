@@ -980,6 +980,7 @@ impl BridgeClient {
     }
 
     /// Run an acknowledged read under caller limits, capped by bridge limits.
+    #[allow(clippy::too_many_arguments)]
     pub fn exec_read_cancellable_while_with_limits(
         &self,
         argv: &[&str],

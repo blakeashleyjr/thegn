@@ -797,9 +797,8 @@ fn a_fresh_runner_reconciles_the_original_exit_without_relaunching() {
     if cfg!(windows) {
         return;
     }
-    let rig = Rig::new(
-        "#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\necho complete\nexit 7\n",
-    );
+    let rig =
+        Rig::new("#!/bin/sh\necho started >> \"$HOME/recipe-starts\"\necho complete\nexit 7\n");
     let real = rig.ssh.with_file_name("ssh-real");
     std::fs::rename(&rig.ssh, &real).unwrap();
     write_exec(
@@ -834,7 +833,9 @@ esac
     )
     .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
-    let id = result.attempt_id.expect("lost launch reply retains attempt id");
+    let id = result
+        .attempt_id
+        .expect("lost launch reply retains attempt id");
 
     let real = rig.ssh.with_file_name("ssh-real");
     std::fs::rename(&real, &rig.ssh).unwrap();
@@ -1055,7 +1056,9 @@ fn recovery_and_a_live_stop_intent_writer_cannot_regress_a_saved_exit() {
     let intent_barrier = barrier.clone();
     let intent = std::thread::spawn(move || {
         intent_barrier.wait();
-        intent_runner.record_stop_intent(&intent_id, "cancelled").unwrap();
+        intent_runner
+            .record_stop_intent(&intent_id, "cancelled")
+            .unwrap();
     });
     barrier.wait();
     let settled = recovery.join().unwrap();
@@ -1192,7 +1195,13 @@ fn a_deferred_cancel_is_confirmed_after_reconnect_and_recovery_is_idempotent() {
         fresh_runner.load_attempt(&id).unwrap().outcome.as_deref(),
         Some("cancelled")
     );
-    assert!(rig.base().join("runs/demo").join(&id).join("cancelled").is_file());
+    assert!(
+        rig.base()
+            .join("runs/demo")
+            .join(&id)
+            .join("cancelled")
+            .is_file()
+    );
     assert_eq!(fresh_runner.reconcile_pending().unwrap(), 0);
     assert_eq!(
         std::fs::read_to_string(rig.home.join("recipe-starts"))
@@ -1229,9 +1238,7 @@ fn a_failed_local_stop_intent_write_still_attempts_remote_stop() {
                     .map(|entry| entry.path());
                 if let Some(row) = row {
                     let blocked = row.with_extension("saved");
-                    if std::fs::rename(&row, blocked).is_ok()
-                        && std::fs::create_dir(&row).is_ok()
-                    {
+                    if std::fs::rename(&row, blocked).is_ok() && std::fs::create_dir(&row).is_ok() {
                         trigger.cancel();
                         return;
                     }
@@ -1244,9 +1251,14 @@ fn a_failed_local_stop_intent_write_still_attempts_remote_stop() {
     let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
     interrupter.join().unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
-    let id = result.attempt_id.expect("failed intent write remains identifiable");
+    let id = result
+        .attempt_id
+        .expect("failed intent write remains identifiable");
     let remote = rig.base().join("runs/demo").join(id);
-    assert!(remote.join("cancelled").is_file(), "best-effort stop ran remotely");
+    assert!(
+        remote.join("cancelled").is_file(),
+        "best-effort stop ran remotely"
+    );
 }
 
 #[test]
@@ -1325,7 +1337,9 @@ fn a_natural_exit_racing_stop_survives_a_dropped_post_stop_poll() {
     let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
     canceller.join().unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
-    let id = result.attempt_id.expect("dropped post-stop poll stays pending");
+    let id = result
+        .attempt_id
+        .expect("dropped post-stop poll stays pending");
     let real = rig.ssh.with_file_name("ssh-real");
     std::fs::rename(&real, &rig.ssh).unwrap();
     let fresh = rig.runner().with_attempt_dir(attempts);

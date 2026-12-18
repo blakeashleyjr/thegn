@@ -2107,11 +2107,13 @@ mod tests {
                     lease
                 }
                 Ok(None) => {
-                    acquired_tx.send(Err("lease unexpectedly unavailable".to_string())).unwrap();
+                    acquired_tx
+                        .send(Err("lease unexpectedly unavailable".to_string()))
+                        .unwrap();
                     return;
                 }
                 Err(error) => {
-                    acquired_tx.send(Err(error)).unwrap();
+                    acquired_tx.send(Err(error.to_string())).unwrap();
                     return;
                 }
             };
@@ -2132,7 +2134,10 @@ mod tests {
             drop(lease);
         });
 
-        acquired_rx.recv().expect("worker acquisition result").unwrap();
+        acquired_rx
+            .recv()
+            .expect("worker acquisition result")
+            .unwrap();
         gate.wait();
         assert!(
             acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
@@ -2333,7 +2338,9 @@ mod tests {
             .expect("independently inspect extracted file");
         thegn_core::msg::info(&format!(
             "host-provision OCI smoke extraction: success={} stdout={} stderr={}",
-            attested.0, attested.1.trim(), attested.2.trim()
+            attested.0,
+            attested.1.trim(),
+            attested.2.trim()
         ));
         assert!(attested.0, "file attestation: {}", attested.2);
         check_delivery(&attested.1, &[".fixture-dotfile".into()])
