@@ -22,6 +22,14 @@ identity contract.
 - **THEN** it emits a `pr_checks` event with the typed check-result field and a
   stable coalescing key
 
+#### Scenario: Overlapping PR refreshes emit one state transition
+
+- **WHEN** the UI and daemon refresh the same PR revision from the same cached
+  state during lease handover
+- **THEN** only the refresh that wins the cache compare-and-set emits the
+  persisted state-change notification and automation fact
+- **AND** a later revision can emit its own distinct transition
+
 #### Scenario: Issue matched events require tracker identity
 
 - **WHEN** live intake or a dry-run fixture supplies an `issue_matched` event

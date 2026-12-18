@@ -6009,6 +6009,99 @@ mod pr_cas_tests {
         assert_eq!(emits, 1);
     }
 
+    /// A UI/daemon handover may outlive one process and leave an old read in
+    /// flight. Only the pass that advances the persisted revision records the
+    /// transition; a later revision can still record its own transition.
+    #[test]
+    fn overlapping_pr_passes_persist_one_event_per_revision_across_restart() {
+        use thegn_core::notification::Priority;
+        use thegn_core::store::{CacheStore, NotificationStore};
+
+        fn persist_transition(
+            db: &thegn_core::db::Db,
+            cas: &anyhow::Result<bool>,
+            message: &str,
+        ) {
+            if pr_cas_should_emit(cas) {
+                crate::automation_events::insert_routed(
+                    db,
+                    "pr_state_changed",
+                    "pr:42",
+                    message,
+                    "/wt/a",
+                    crate::automation_events::EventFacts::default(),
+                    &thegn_core::notification_route::RouteDecision {
+                        record: true,
+                        effective_priority: Priority::Notice,
+                        desktop: false,
+                        toast: false,
+                        push_sinks: Vec::new(),
+                        sound: None,
+                    },
+                    false,
+                )
+                .unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.put_pr_cache("/wt/a", "br", "{\"state\":\"OPEN\",\"head\":\"r0\"}")
+            .unwrap();
+        let first_read = db.get_pr_cache("/wt/a").unwrap().unwrap();
+        drop(db);
+
+        // Reopening models the UI and daemon resuming against the same durable
+        // cache after a restart, each holding the same pre-fetch observation.
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        let expected = Some((first_read.0.as_str(), first_read.1));
+        let ui = db.put_pr_cache_if(
+            "/wt/a",
+            "br",
+            "{\"state\":\"MERGED\",\"head\":\"r0\"}",
+            expected,
+        );
+        let daemon = db.put_pr_cache_if(
+            "/wt/a",
+            "br",
+            "{\"state\":\"MERGED\",\"head\":\"r0\"}",
+            expected,
+        );
+        let ui_won = ui.as_ref().is_ok_and(|written| *written);
+        let daemon_won = daemon.as_ref().is_ok_and(|written| *written);
+        assert_ne!(ui_won, daemon_won);
+        persist_transition(&db, &ui, "PR #42 OPEN → MERGED");
+        persist_transition(&db, &daemon, "PR #42 OPEN → MERGED");
+
+        let first_events = db.get_all_notifications(10).unwrap();
+        assert_eq!(first_events.len(), 1);
+        assert_eq!(first_events[0].message, "PR #42 OPEN → MERGED");
+        let stale = db.put_pr_cache_if(
+            "/wt/a",
+            "br",
+            "{\"state\":\"CLOSED\",\"head\":\"r0\"}",
+            expected,
+        );
+        assert!(!pr_cas_should_emit(&stale));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+
+        let current = db.get_pr_cache("/wt/a").unwrap().unwrap();
+        let next_expected = Some((current.0.as_str(), current.1));
+        let next_revision = db.put_pr_cache_if(
+            "/wt/a",
+            "br",
+            "{\"state\":\"CLOSED\",\"head\":\"r1\"}",
+            next_expected,
+        );
+        persist_transition(&db, &next_revision, "PR #42 MERGED → CLOSED");
+
+        let events = db.get_all_notifications(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].id, events[1].id);
+        assert_ne!(events[0].message, events[1].message);
+    }
+
     /// Source-order pin: in `pr_refresh_blocking_fenced` the CAS write and its
     /// `Skipped` early return precede the review-cache write and every event
     /// (`submit_fact`, `emit_with_facts`, `take_merge_origin`, move-on-merge),
