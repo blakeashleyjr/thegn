@@ -1475,8 +1475,11 @@ is required.
 
 - **WHEN** a DigitalOcean droplet is created
 - **THEN** an intent record is ledgered before the create call and the
-  label/tag-scoped reaper enforces `max_lifetime_secs` while the name-only
-  reapers quarantine droplets whose scoped ledger state they cannot verify
+  label/tag-scoped reaper enforces `max_lifetime_secs` only for a readable
+  ledger record whose provider kind, account and immutable object id match;
+  unledgered managed droplets are quarantined for reconciliation, and the
+  name-only reapers quarantine droplets whose scoped ledger state they cannot
+  verify
 
 ### Requirement: Fly.io is a CLI-free managed sandbox provider
 
