@@ -15,29 +15,54 @@ Evidence labels distinguish vendor documentation from live verification.
   translation from Thegn's SSH workflow.
 - **Decision:** **Pursue a bounded live evaluation; defer integration and any
   supported-provider claim.** The current docs show a plausible fit and
-  address create-timeout recovery, but they do not establish live ownership
-  behavior, PTY resizing, SSH exit status, or billing cleanup.
+  document useful ownership and recovery controls, but they do not establish
+  live ownership behavior, PTY resizing, SSH exit status, or billing cleanup.
 - **Authentication:** The API accepts bearer API keys. The CLI and docs provide
   a `ci` key preset for sandbox create/use/delete, and scoped keys can be
   restricted by actions and sandbox IDs. This supports noninteractive API
   requests after a user creates the credential. Initial account setup uses
   browser sign-in, and a paid plan requires a card. No service credential was
   tested.
-- **Ownership and cleanup:** The API lists personal-account sandboxes; in an
-  organization scope, its list includes every sandbox the organization pays
-  for, regardless of creator. It exposes creator and access fields and filters
-  such as creator ID, but that is not a worktree ownership boundary. Deletion
-  requires an exact sandbox ID confirmation and completes asynchronously.
-  The docs distinguish sandbox snapshots from separately saved snapshots;
-  saved snapshots have their own list/delete operations and deletion releases
-  their storage. Therefore Thegn would need to persist its created IDs, avoid
-  deleting unrecorded sandboxes, and separately track and delete saved
-  snapshots. Live same-account and organization ownership checks remain open.
+- **Ownership and cleanup:** API keys have scopes. Newly issued `ci` keys
+  include `sandbox.delete-own`, which limits sandbox deletion to sandboxes
+  created with that API key. The sandbox inventory supports the
+  `createdByApiKeyId` filter. Organization keys have a fixed organization
+  scope; account keys can select a wallet. These controls define provider-side
+  key ownership and inventory visibility, not Thegn's worktree ownership: Thegn
+  still must persist its own resource ID and account fingerprint before create,
+  and must preserve that ownership record regardless of provider filtering.
+  Sandbox deletion completes asynchronously. Separately saved snapshots have
+  their own list/delete operations and survive deletion of their source
+  sandbox. Cleanup must record saved snapshot name and scope, and use a
+  credential that remains valid after VM deletion because Boat removes keys
+  restricted exclusively to that sandbox. Live checks must verify the
+  creator-key filter and attempt ownership-restricted deletion with disposable
+  sandboxes created by different keys, then confirm async deletion completion
+  before attributing cleanup.
 - **Create recovery:** The API documents `Idempotency-Key` for sandbox create.
   A retry with the same account, key, and body returns the same sandbox after a
   lost response; an in-progress retry returns `409 idempotency_in_progress`.
-  Keys are retained for 24 hours. Confirm the recovery path against a real
-  timeout and verify that no duplicate sandbox is billed.
+  Keys are retained for 24 hours. A lost response can leave Thegn without the
+  returned sandbox ID, including across a client restart. Consistent with the
+  remote-provider recipe, Thegn would need to persist the account/wallet
+  fingerprint, unique worktree label, and full create intent (idempotency key
+  and request body) before sending create. Qualification must recover from
+  that retained intent, exercise an immediate same-key retry, and after the
+  24-hour deduplication window reconcile the labeled inventory before any
+  fresh create. A fresh create without that reconciliation could duplicate a
+  still-existing billable sandbox.
+- **Lifecycle and SSH continuity:** The default auto-stop deadline is one hour
+  from create or resume and can interrupt active user commands; paid accounts
+  can configure the deadline. Boat guarantees retention of the latest
+  automatic snapshot for at least 14 days after stop. Restoring disk on a new
+  machine does not preserve hand-started processes or open connections. SSH
+  requires a running sandbox, and resume or fork can change its address and
+  host key. Boat documents retrieving the host key through the authenticated
+  API for pinning with an independent SSH client; the CLI recipe uses trust on
+  first connection. These limits affect session continuity and safe
+  reconnection. Qualification must stop and resume a sandbox containing a
+  dirty worktree, reconnect using the refreshed address and host key, and
+  verify the worktree contents and expected process/connection loss.
 - **SSH and command results:** The CLI documents `boat ssh <id>` and
   `boat scp`, and automatically creates/authorizes its SSH key and checks the
   host key. The SSH guide does not specify PTY allocation or resize semantics.
@@ -51,35 +76,59 @@ Evidence labels distinguish vendor documentation from live verification.
   billed by the second. Extra starts cost $0.03 to $0.07 depending on the
   included-start bracket. New accounts need the $100/month plan to save
   snapshots; that plan includes 50, and each saved snapshot above the included
-  count costs $0.0448 per day. Deleting a sandbox stops its VM billing, while
-  separately saved snapshots require their own deletion to stop storage
-  charges. These published prices and plan terms can change; recheck before a
-  trial or implementation.
+  count costs $0.0448 per day. One saved snapshot on a fresh $100 plan occupies
+  one included slot, so it demonstrates retention and slot release but
+  produces no metered snapshot overage by itself. Confirming that a snapshot
+  charge stops requires an account with chargeable snapshot usage or equivalent
+  billing evidence. Deleting a sandbox stops its VM billing, while separately
+  saved snapshots survive source deletion and require their own deletion. For
+  a charge cleanup trial, record the snapshot name and scope, wait until it is
+  ready before VM deletion, and use a cleanup credential that remains valid
+  after VM deletion. Confirm asynchronous VM deletion is complete before
+  interpreting billing changes. These published prices and plan terms can
+  change; recheck before a trial or implementation.
 - **Evidence and remaining limits:** Vendor documentation only; no Boat
   account, API key, sandbox, SSH session, PTY resize, exit status, or charge
   cleanup was exercised. The $0.056/day snapshot figure in the issue brief is
   stale against the current pricing page. Review sources: [Quickstart](https://docs.boat.dev/quickstart)
   for API keys and CLI/API create/use; [API overview](https://docs.boat.dev/api/v1)
   for idempotent creation, command exit codes, listing and deletion;
-  [SSH](https://docs.boat.dev/ssh-access) for SSH/SCP setup and host-key
-  handling; [List sandboxes](https://docs.boat.dev/api/reference/sandboxes/list-sandboxes)
-  for personal and organization inventory scope;
+  [API keys](https://docs.boat.dev/api-keys) and
+  [API key scopes](https://docs.boat.dev/api-keys/scopes) for organization and
+  account key scope and sandbox deletion permissions;
+  [SSH](https://docs.boat.dev/ssh-access) for SSH/SCP setup, host-key handling,
+  and authenticated host-key retrieval; [Auto-stop](https://docs.boat.dev/long-running-tasks/auto-stop)
+  and [Snapshots](https://docs.boat.dev/snapshots) for deadlines, retention,
+  and restoration behavior;
+  [List sandboxes](https://docs.boat.dev/api/reference/sandboxes/list-sandboxes)
+  for creator-key filtering and inventory scope;
   [Delete sandbox](https://docs.boat.dev/api/reference/sandboxes/permanently-delete-sandbox-data)
-  and [Delete a saved snapshot](https://docs.boat.dev/api/reference/snapshots/delete-saved-snapshot)
+  and [Saved snapshots](https://docs.boat.dev/snapshots/templates) for
+  retention after source deletion; [Delete a saved snapshot](https://docs.boat.dev/api/reference/snapshots/delete-saved-snapshot)
+  and [Deletion operation](https://docs.boat.dev/api/reference/account/get-deletion-operation)
   for cleanup; and [Pricing](https://docs.boat.dev/pricing) and
   [Limits and errors](https://docs.boat.dev/limits) for rates, included usage,
   starts, and saved snapshot limits.
-- **Qualification plan:** With a short-lived scoped credential and a unique
-  worktree label, (1) create and list the sandbox noninteractively; (2) verify
-  the account and organization lists, creator/access fields, and safe
-  ID-specific deletion in the presence of unrelated resources; (3) force a
-  lost create response and retry with the same idempotency key, checking that
-  exactly one sandbox exists and is billed; (4) connect over SSH, resize the
-  PTY, and run commands with known zero and nonzero statuses; (5) save a
-  snapshot, delete the sandbox, and verify its compute charge ends while the
-  saved snapshot remains listed and chargeable; then delete the saved snapshot
-  separately and verify its charge ends. Record the date, plan, key scopes,
-  sandbox and snapshot IDs, observed results, and billing evidence.
+- **Qualification plan:** With disposable sandboxes, distinct keys, and a
+  unique worktree label, (1) create and list noninteractively; (2) verify the
+  `createdByApiKeyId` filter and test `sandbox.delete-own` against sandboxes
+  created by each key, while confirming Thegn's own ownership record remains
+  authoritative; (3) persist a create intent before create, simulate losing the
+  response, restart the client and recover from the retained intent, then test
+  an immediate retry with the same idempotency key; (4) after 24 hours,
+  reconcile inventory by the unique label before any new create and confirm a
+  surviving sandbox is not duplicated; (5) connect over SSH, resize the PTY,
+  and run commands with known zero and nonzero statuses; (6) stop and resume a
+  sandbox with a dirty worktree, reconnect with the current address and pinned
+  host key, and check retained files alongside expected process and connection
+  loss; (7) save a snapshot, record its name and scope, wait for readiness,
+  delete the VM, and verify asynchronous deletion completion. Confirm saved
+  snapshot retention and included-slot release separately from charges. To
+  verify that snapshot charges stop, use chargeable snapshot usage or equivalent
+  billing evidence, a cleanup credential valid after VM deletion, and delete
+  the saved snapshot by name. Record date, plan, key scopes, sandbox and
+  snapshot identifiers, observed results, async deletion completion, and
+  billing evidence.
 - **Revisit integration when:** The live checks establish reliable SSH
   interaction and resize, exit-status behavior, idempotent recovery, safe
   resource ownership/deletion, and independent sandbox/snapshot billing
