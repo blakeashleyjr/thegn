@@ -6,7 +6,6 @@
 # THEGN_UPDATE_RATCHETS=1 cargo test -p thegn-proto open_request_dtos_only_shrink.
 ActionInvokeReq
 AutomationTestRequest
-CalendarIngestBody
 CiCancelReq
 CiRerunReq
 CommentBody

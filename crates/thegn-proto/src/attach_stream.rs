@@ -1108,10 +1108,11 @@ mod tests {
                 EventFrame::ViewGone { .. } => 12,
                 EventFrame::InputAck { .. } => 9,
                 EventFrame::Notice { .. } => 13,
-                EventFrame::Unknown { .. } => 14,
-                EventFrame::SessionModel(_) => 15,
-                EventFrame::LayoutDelta(_) => 16,
-                EventFrame::FocusChanged(_) => 17,
+                EventFrame::SessionModel(_) => 14,
+                EventFrame::LayoutDelta(_) => 15,
+                EventFrame::FocusChanged(_) => 16,
+                // Decode-only catch-all: no valid fixture, outside the range.
+                EventFrame::Unknown { .. } => 17,
             }
         }
         const VARIANTS: usize = 17;

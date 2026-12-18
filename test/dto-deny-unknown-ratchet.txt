@@ -24,3 +24,8 @@ crates/thegn-proto/src/control_dto.rs::WorkspaceAddReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceRemoveReq
 crates/thegn-proto/src/control_dto.rs::WorktreeRemoveReq
 crates/thegn-proto/src/control_dto.rs::WorktreeRenameReq
+crates/thegn-proto/src/control_wire.rs::ApplyLayoutRequest
+crates/thegn-proto/src/control_wire.rs::FocusChanged
+crates/thegn-proto/src/control_wire.rs::LayoutApplyReply
+crates/thegn-proto/src/control_wire.rs::LayoutDelta
+crates/thegn-proto/src/control_wire.rs::SessionModel
