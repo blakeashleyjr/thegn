@@ -146,6 +146,8 @@ fn ct_eq(a: &str, b: &str) -> bool {
 pub struct Minted {
     pub token: String,
     pub row: PairingRow,
+    /// Parsed inherited policy, validated before consuming a phone code.
+    pub device_policy: Option<thegn_core::device_policy::DevicePolicy>,
 }
 
 /// Mint a credential of `kind` with `scope`, returning the plaintext token and
@@ -186,7 +188,11 @@ pub fn mint(
         device_policy: None,
         bound_peer: None,
     };
-    Minted { token, row }
+    Minted {
+        token,
+        row,
+        device_policy: None,
+    }
 }
 
 /// Verify a presented bearer token against the store. `None` covers every
@@ -368,6 +374,18 @@ pub fn redeem(
     } else {
         None
     };
+    let device_policy = if row.device_kind.as_deref() == Some("phone") {
+        let policy_json = row
+            .device_policy
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("phone pairing code has no device policy"))?;
+        Some(
+            thegn_core::device_policy::DevicePolicy::from_json(policy_json)
+                .map_err(|error| anyhow::anyhow!("invalid stored device policy: {error}"))?,
+        )
+    } else {
+        None
+    };
     // Atomic single-use consume (rejects expired/revoked/already-redeemed).
     let Some(code_row) = store.redeem_pairing_code(&parts.id, now_ms)? else {
         return Ok(None);
@@ -388,6 +406,7 @@ pub fn redeem(
         minted.row.device_policy = code_row.device_policy;
         minted.row.bound_peer = phone_peer;
         minted.row.approved_at = None;
+        minted.device_policy = device_policy;
     }
     store.put_pairing(&minted.row)?;
     Ok(Some(minted))

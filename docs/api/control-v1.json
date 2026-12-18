@@ -618,6 +618,12 @@
     "PairBody": {
       "$ref": "#/definitions/PairBody"
     },
+    "PairReply": {
+      "$ref": "#/definitions/PairReply"
+    },
+    "DevicePolicySummary": {
+      "$ref": "#/definitions/DevicePolicySummary"
+    },
     "IssueBody": {
       "$ref": "#/definitions/IssueBody"
     },
@@ -2627,6 +2633,67 @@
       "required": [
         "code"
       ]
+    },
+    "PairReply": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "pairing_id": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "string"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "device_kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DevicePolicySummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "token",
+        "pairing_id",
+        "scopes",
+        "approved"
+      ],
+      "description": "Reply returned when a pairing code is redeemed."
+    },
+    "DevicePolicySummary": {
+      "type": "object",
+      "properties": {
+        "capability_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "worktree_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "capability_ids",
+        "worktree_count"
+      ],
+      "description": "The inherited device policy details safe for a pairing response."
     },
     "IssueBody": {
       "type": "object",

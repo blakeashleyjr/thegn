@@ -911,6 +911,26 @@ pub struct PairBody {
     label: String,
 }
 
+/// Reply returned when a pairing code is redeemed.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct PairReply {
+    pub token: String,
+    pub pairing_id: String,
+    pub scopes: String,
+    pub approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_policy: Option<DevicePolicySummary>,
+}
+
+/// The inherited device policy details safe for a pairing response.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct DevicePolicySummary {
+    pub capability_ids: Vec<String>,
+    pub worktree_count: usize,
+}
+
 /// Longest device label a redeemer may choose, in bytes.
 const MAX_PAIR_LABEL_BYTES: usize = 128;
 
@@ -983,12 +1003,19 @@ pub(super) async fn pair(
     match minted {
         Ok(Some(m)) => {
             let approved = m.row.approved_at.is_some();
-            axum::Json(json!({
-                "token": m.token,
-                "pairing_id": m.row.pairing_id,
-                "scopes": m.row.scope,
-                "approved": approved,
-            }))
+            let device_policy = m.device_policy.map(|policy| DevicePolicySummary {
+                capability_ids: policy.capabilities.into_iter().collect(),
+                worktree_count: policy.worktrees.len(),
+            });
+            let device_kind = m.row.device_kind;
+            axum::Json(PairReply {
+                token: m.token,
+                pairing_id: m.row.pairing_id,
+                scopes: m.row.scope,
+                approved,
+                device_kind,
+                device_policy,
+            })
             .into_response()
         }
         Ok(None) => error_json(

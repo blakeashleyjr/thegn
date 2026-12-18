@@ -81,8 +81,11 @@ diagnostics `thegn doctor` reports.
     topology; tunnel mode correctly advertises its client-local HTTP endpoint.
 - Redeem: `POST /v1/pair {code, label}` (unauthenticated — possession of the
   single-use code is the credential) → `{token, pairing_id, scopes, approved}`.
-  With `[serve] require_approval` the token parks (`approved: false`) until
-  `thegn pair approve <id>` / an in-app approval.
+  Phone replies also include `device_kind` and `device_policy`, whose
+  `capability_ids` and `worktree_count` summarize the inherited policy;
+  ordinary replies omit both device fields. A phone token is always parked
+  (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
+  ordinary tokens follow `[serve] require_approval`.
 - Revoke: `DELETE /v1/pairings/{id}` (admin) or `thegn pair revoke <id>`.
 - Approve/revoke answer `404` for an unknown id and `409` when the pairing
   exists but cannot move (approve: already approved, revoked, expired, or a
@@ -151,7 +154,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/notifications/list`            | `notifications.list`            | `read`      | `stable`  | `http cli mcp`             | `{kind, unread, since, worktree, limit}`                                | `{notifications:[Notification], unread_total}`                             | List notifications filtered by kind, unread state, age and worktree                                               |
 | `POST /v1/notify`                        | `notify.push`                   | `write`     | `stable`  | `http grpc cli mcp plugin` | `PushedNote`                                                            | `{id}`                                                                     | Push a notification into the tray                                                                                 |
 | `POST /v1/overview`                      | `overview.get`                  | `read`      | `stable`  | `http cli mcp`             | `{workspace, limit}`                                                    | `{OverviewReply}`                                                          | One-call cross-workspace overview: worktrees, agents, queues, attention                                           |
-| `POST /v1/pair`                          | `—`                             | `—`         | —         | —                          | —                                                                       | —                                                                          | redeem a pairing code (unauthenticated; possession of the single-use code is the credential)                      |
+| `POST /v1/pair`                          | `—`                             | `—`         | —         | —                          | `PairBody`                                                              | `PairReply`                                                                | redeem a pairing code (unauthenticated; device replies also include kind and policy summary)                      |
 | `GET /v1/pairings`                       | `pairings.list`                 | `admin`     | `stable`  | `http cli`                 | —                                                                       | `{pairings}`                                                               | List pairings                                                                                                     |
 | `POST /v1/pairings`                      | `pairings.issue`                | `admin`     | `stable`  | `http cli`                 | `IssueBody`                                                             | `{pairing_id, code, scopes, expires_at}`                                   | Mint a single-use pairing code                                                                                    |
 | `DELETE /v1/pairings/{id}`               | `pairings.revoke`               | `admin`     | `stable`  | `http cli`                 | —                                                                       | `{revoked}`                                                                | Revoke a pairing                                                                                                  |

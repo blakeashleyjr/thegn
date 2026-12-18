@@ -368,9 +368,12 @@ device kind and policy to its token, bind that token to the redeeming endpoint,
 and leave the token pending approval regardless of `[serve] require_approval`.
 TCP and Unix submissions SHALL be refused with HTTP 401 and SHALL leave the
 phone code unredeemed. A successful phone redemption returns the existing
-`/v1/pair` response shape with `approved: false`, and the listener SHALL publish the
-`PairingState::Requested` frame. Ordinary pairing codes retain their configured
-approval behavior on each listener and do not require an Iroh identity.
+`/v1/pair` response fields with `approved: false`, `device_kind`, and a
+`device_policy` summary containing the inherited `capability_ids` and
+`worktree_count`. The listener SHALL publish the `PairingState::Requested`
+frame. Ordinary pairing codes retain their configured approval behavior on
+each listener and do not require an Iroh identity; their replies omit the
+device-specific fields.
 
 #### Scenario: Phone code without an authenticated peer remains usable
 
