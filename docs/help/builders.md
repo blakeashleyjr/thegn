@@ -13,11 +13,12 @@ to it. A host needs SSH access and a container runtime such as Podman or Docker
 for sandboxed work. You can install and configure the runtime yourself, or
 allow thegn to install one with `install_runtime = "auto"`.
 
-An SSH environment can also run pinned build and test jobs. Select it with
+An SSH environment can also run pinned build, test and lint jobs, including
+`cargo-clippy` and `cargo-nextest`. Select it with
 `[jobs].runner` or `thegn job run --runner <env>`. Thegn stages the pinned
 commit on the builder, queues heavy jobs on the builder one at a time by
-default, and runs the recipe without exposing the SSH key to a sandboxed agent.
-SSH configuration including jump hosts stays on the host running thegn.
+default, and runs the recipe through a closed allowlist. SSH configuration
+including jump hosts stays with the host process running the command.
 
 ## macOS host
 

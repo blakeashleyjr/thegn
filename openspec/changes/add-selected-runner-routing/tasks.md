@@ -28,11 +28,14 @@
 ## 3. Follow-up (not this change)
 
 - [x] 3.1 Configured-runner adapter that invokes the route: a factory builds
-      the Sprites or Vercel executor from the env's provider config
+      the Sprites, Vercel or SSH executor from the env's config
       (`thegn-host` `selected_runner`), and `thegn job run [--runner <env>]
-[--deadline <secs>] <cargo-build|cargo-test>` snapshots the worktree,
+      [--deadline <secs>]
+      `<cargo-build|cargo-test|cargo-clippy|cargo-nextest>` dispatches to one
+      configured runner,
       pins the digest, submits through `submit_selected` with Ctrl-C wired to
       `SelectedCancel`, prints the receipt and exits with the job's exit code.
+      SSH submissions pin the worktree's immutable `HEAD` commit.
       Interception of arbitrary terminal commands stays out of scope (a recipe
       is chosen by name, never parsed from a command line).
 - [x] 3.2 Config lookup for the selected runner (`[jobs] runner`, validated to
@@ -114,6 +117,22 @@
 - [x] 3.3 Per-project runner binding (`[project.<slug>.jobs] runner`, resolved by
       `Config::repo_job_runner`) and the `thegn job route [--json]` inspector.
       Interception of stock agent commands (shell adapter) remains out of scope.
+
+## THE-2740 fix pass
+
+- [x] 6.1 Add the fixed `cargo-clippy` and `cargo-nextest` recipes to the job
+      contract, CLI value enum, SSH argv and published schema, with fake-SSH
+      command and receipt-readback coverage.
+- [x] 6.2 Pin SSH submissions to the submitting worktree's resolved `HEAD`
+      object ID and use the exact-commit source for both admission and staging.
+- [x] 6.3 Add bounded SSH job-runner readiness lines to doctor for each SSH
+      environment, using the effective target and queue capacity.
+- [ ] 6.4 Route the agent-facing command through an authenticated host-side
+      authority so sandboxed agents do not need SSH credentials. The current
+      CLI still constructs the executor in its caller; this acceptance item
+      remains open.
+- [ ] 6.5 Run the Mac builder acceptance flow for clippy, nextest and queue
+      serialization. It was not run in this no-build lane.
 
 ## 5. Automatic route (THE-2416 slice B)
 

@@ -27,6 +27,8 @@ impl SelectedRunner for FixtureRunner {
         match recipe {
             Recipe::CargoBuild => assert_eq!(recipe.argv(), ["cargo", "build"]),
             Recipe::CargoTest => assert_eq!(recipe.argv(), ["cargo", "test"]),
+            Recipe::CargoClippy => assert_eq!(recipe.argv(), ["cargo", "clippy"]),
+            Recipe::CargoNextest => assert_eq!(recipe.argv(), ["cargo", "nextest", "run"]),
         }
         Ok(SelectedJobResult {
             attempt_id: None,
@@ -328,7 +330,7 @@ fn schemas_and_a_terminal_result_are_available_without_a_daemon() {
     assert!(input["properties"]["steps"]["minItems"].is_null());
     assert_eq!(
         input["definitions"]["Recipe"]["enum"],
-        serde_json::json!(["cargo-build", "cargo-test"])
+        serde_json::json!(["cargo-build", "cargo-test", "cargo-clippy", "cargo-nextest"])
     );
     let output = serde_json::to_value(result_schema()).unwrap();
     assert!(output["properties"]["artifacts"].is_object());

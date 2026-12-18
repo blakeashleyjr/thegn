@@ -705,8 +705,8 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::fleet::Action,
     },
-    /// Run a typed build/test recipe on the project's explicitly selected
-    /// Sprites or Vercel runner (`[jobs] runner`) and exit with its exit code.
+    /// Run a typed build/test/lint recipe on the project's selected runner
+    /// (`[jobs] runner`) and exit with its exit code.
     Job {
         #[command(subcommand)]
         action: cmd::job::Action,

@@ -235,6 +235,33 @@ const QUICK_CARGO: &str = "#!/bin/sh\necho \"cargo $*\"\necho \"target=$CARGO_TA
 echo \"marker=$THEGN_SELECTED_JOB\"\necho \"cwd=$(pwd)\"\n\
 [ -f \"$HOME/cargo-exit\" ] && exit \"$(cat \"$HOME/cargo-exit\")\"\nexit 0\n";
 
+#[test]
+fn clippy_and_nextest_run_through_the_allowlisted_ssh_recipes() {
+    if cfg!(windows) {
+        return;
+    }
+    for (recipe, command) in [
+        (Recipe::CargoClippy, "cargo clippy"),
+        (Recipe::CargoNextest, "cargo nextest run"),
+    ] {
+        let rig = Rig::new(QUICK_CARGO);
+        let runner = rig.runner();
+        let source = rig.digest();
+        let result = runner
+            .submit(
+                runner.alias(),
+                recipe,
+                &source,
+                Duration::from_secs(60),
+                &SelectedCancel::new(),
+            )
+            .unwrap();
+        assert_eq!(result.recipe, recipe);
+        assert_eq!(result.completion, SelectedCompletion::Exited(0));
+        assert!(result.log_tail.contains(command), "{}", result.log_tail);
+    }
+}
+
 fn submit(
     runner: &SshSelectedRunner,
     rig: &Rig,
@@ -582,18 +609,29 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
 
     let source = crate::selected_job::ExactCommitSource::new(&rig.work, &claimed);
     let digest = source.capture().unwrap().digest().unwrap();
-    let runner = rig.runner().with_exact_commit_source(source);
-    let result = runner
-        .submit(
-            runner.alias(),
-            Recipe::CargoBuild,
-            &digest,
-            Duration::from_secs(60),
-            &SelectedCancel::new(),
-        )
-        .unwrap();
+    let runner = rig
+        .runner()
+        .with_exact_commit_source(source.clone());
+    let result = crate::selected_job::run_selected_commit(
+        &runner,
+        runner.alias(),
+        Recipe::CargoBuild,
+        &source,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    assert_eq!(result.source, digest);
     assert_eq!(result.log_tail, "committed bytes\n");
+    let readback = crate::selected_job::selected_job_readback("agent-run-1", Ok(result));
+    assert!(matches!(
+        readback.status,
+        thegn_job_spec::JobStatus::Succeeded
+    ));
+    assert_eq!(readback.log_tail, "committed bytes\n");
 }
 
 #[test]

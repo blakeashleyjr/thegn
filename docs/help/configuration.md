@@ -257,9 +257,10 @@ that queue observes a real merge.
 ### Selected job runner
 
 `[jobs] runner = "<env name>"` selects where `thegn job run` executes a typed
-build or test recipe. It must name an `[env.<name>]` whose provider is
+build, test or lint recipe. It must name an `[env.<name>]` whose provider is
 `sprites` or `vercel`, or whose placement is `ssh`; `thegn config validate`
-refuses any other name. It is empty by default, and
+refuses any other name. An SSH placement must resolve to a usable SSH target
+through its `host` binding or inline SSH settings. It is empty by default, and
 `thegn job run --runner <env>` overrides it for one run. The choice is
 explicit: there is no placement fallback to another runner.
 
@@ -290,11 +291,13 @@ intercepts nothing). It is per project only, has no global spelling, and does
 nothing without a runner; `thegn job route` shows it as `automatic`. See
 `thegn help cli` (automatic route) for what is covered.
 
-The runner uses that env's own provider settings and token reference. A
-Sprites env needs `id` set to the one Sprite bound to the project (not a
-`{worktree}` template). A Vercel env needs `team_id` and `project_id`, and
-honors `template`, `region` and `size`. The token is resolved on this machine
-and never enters the recipe's environment. See [[cli]] for `thegn job run`.
+Sprites and Vercel runners use that env's provider settings and token
+reference. A Sprites env needs `id` set to the one Sprite bound to the project
+(not a `{worktree}` template). A Vercel env needs `team_id` and `project_id`,
+and honors `template`, `region` and `size`. Their token is resolved on this
+machine and never enters the recipe's environment. An SSH runner uses the
+env's resolved SSH host binding and keeps its SSH configuration on the host.
+See [[cli]] for `thegn job run`.
 
 ## Database migration ownership
 
