@@ -130,11 +130,21 @@ impl ControlApi for MockApi {
             Ok(AttachReply {
                 snapshot: snapshot(session, script.snapshot_seq),
                 frames: rx,
+                attachment_id: 1,
                 subscription: None,
             })
         })
     }
     fn detach<'a>(&'a self, client_id: &'a str, _s: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        self.detaches.lock().unwrap().push(client_id.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        _s: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
         self.detaches.lock().unwrap().push(client_id.to_owned());
         Box::pin(async { Ok(()) })
     }
@@ -263,6 +273,8 @@ async fn daemon(scripts: Vec<Script>) -> Daemon {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        shutdown: Default::default(),
+        input_idempotency: Default::default(),
     };
     let BindOutcome::Bound(listener) =
         IpcListener::bind_exclusive(&IpcEndpoint::for_socket_path(&socket))

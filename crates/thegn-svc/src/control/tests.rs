@@ -4702,6 +4702,7 @@ async fn attach_websocket_closes_when_hello_exceeds_wire_cap_and_cleans_admissio
     );
     assert_eq!(*r.api.active_attachments.lock().unwrap(), 0);
     assert_eq!(*r.api.active_layout_admissions.lock().unwrap(), 0);
+    server.abort();
 }
 
 #[tokio::test]
@@ -5899,6 +5900,7 @@ async fn approve_and_revoke_refuse_unmatched_pairings_without_publishing() {
         device_kind: None,
         device_policy: None,
         bound_peer: None,
+        allow_topics: Vec::new(),
     };
     {
         let db = r.db.lock().unwrap();
@@ -6689,6 +6691,9 @@ async fn grpc_refuses_an_idempotency_key_on_a_keyed_verb_and_does_not_advertise_
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "admin");
@@ -11337,7 +11342,7 @@ type ClientWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Serve the real router on a loopback port and return its `ws://` base.
-async fn attach_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+async fn attach_base_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(r.state.clone());
@@ -11407,7 +11412,7 @@ async fn wait_for_call(api: &FakeApi, call: &str) {
 async fn read_scope_observer_attach_streams_hello_and_snapshot() {
     let r = rig(false);
     let read = token(&r, "read");
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = attach_base_server(&r).await;
     let mut ws = connect_attach(&base, &read, true)
         .await
         .expect("read scope may observe");
@@ -11422,7 +11427,7 @@ async fn read_scope_interactive_attach_is_forbidden_before_the_api() {
     let r = rig(false);
     let read = token(&r, "read");
     let none = token(&r, "");
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = attach_base_server(&r).await;
     assert_eq!(
         connect_attach(&base, &read, false).await.err(),
         Some(StatusCode::FORBIDDEN),
@@ -11447,7 +11452,7 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
     for scope in ["read", "write"] {
         let r = rig(false);
         let bearer = token(&r, scope);
-        let (base, server) = attach_server(&r).await;
+        let (base, server) = attach_base_server(&r).await;
         let mut ws = connect_attach(&base, &bearer, true).await.unwrap();
         receive_hello_and_snapshot(&mut ws).await;
         let upstream = [
@@ -11493,7 +11498,7 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
     use tokio_tungstenite::tungstenite::Message;
     let r = rig(false);
     let write = token(&r, "write");
-    let (base, server) = attach_server(&r).await;
+    let (base, server) = attach_base_server(&r).await;
     let mut ws = connect_attach(&base, &write, false).await.unwrap();
     receive_hello_and_snapshot(&mut ws).await;
     ws.send(Message::Binary(b"typed".to_vec().into()))
@@ -11525,6 +11530,9 @@ async fn grpc_attach_scope_follows_the_observer_flag() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let req = |scope: &str, observer: bool| {
@@ -12269,6 +12277,9 @@ fn grpc_for(r: &Rig) -> super::grpc::GrpcControl {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     }
 }

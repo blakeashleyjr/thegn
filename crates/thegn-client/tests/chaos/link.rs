@@ -40,7 +40,7 @@ pub enum Fault {
 /// Take one unit of a one-shot counter, returning whether there was one.
 fn take(counter: &AtomicU32) -> bool {
     counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
 }
 

@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response, sse},
 };
 use base64::Engine as _;
-use futures_util::StreamExt;
+use futures_util::{SinkExt as _, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,7 +35,7 @@ use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
-use super::stream_guard::{PairingWatch, ReauthCache, revokes, still_authorised};
+use super::stream_guard::{PairingWatch, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
@@ -672,6 +672,7 @@ async fn dispatch_in_process(
                 error: "streaming capabilities cannot be dispatched in-process".into(),
                 code: ControlErrorCode::BadRequest,
                 retryable: false,
+                request_id: None,
                 retry_after_ms: None,
             })
             .expect("ErrorBody serialization is infallible"),
@@ -848,30 +849,6 @@ pub(super) async fn authed_shaped(
         target,
         false,
         shape,
-    )
-    .await
-}
-
-/// `authed_target` with the required scope given explicitly, only for verbs
-/// whose scope depends on the request — today only attach, whose observer
-/// form needs read (`required_attach_scope`). Everything else in the chain
-/// (admitted capability, route-to-host, Lead confinement, audit) is unchanged.
-#[allow(clippy::result_large_err)]
-async fn authed_needing(
-    state: &ControlState,
-    headers: &HeaderMap,
-    verb: Verb,
-    need: Scope,
-    target: &str,
-) -> Result<AuthCtx, Response> {
-    authed_with(
-        state,
-        headers,
-        verb,
-        &[need],
-        target,
-        false,
-        &RequestShape::Opaque,
     )
     .await
 }
@@ -2316,7 +2293,7 @@ async fn pump_layout(
     model: SessionModel,
     mut rx: tokio::sync::broadcast::Receiver<Arc<EventFrame>>,
 ) {
-    let Some(_connection) = state.event_streams.try_admit() else {
+    let Some(_connection) = state.event_streams.try_admit(&ctx) else {
         let _ = socket
             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                 code: axum::extract::ws::close_code::POLICY,
@@ -2652,6 +2629,7 @@ fn control_error_status(error: &ControlError) -> StatusCode {
         ControlError::ResourceExhausted(_) => StatusCode::PAYLOAD_TOO_LARGE,
         ControlError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         ControlError::Unimplemented(_) => StatusCode::NOT_IMPLEMENTED,
+        ControlError::ActionRouteRefused { .. } => StatusCode::NOT_IMPLEMENTED,
         ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -3965,7 +3943,7 @@ pub(super) async fn pr_queue_add(
         Some(number) => format!("{}#{number}", body.0.worktree),
         None => body.0.worktree.clone(),
     };
-    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueAdd, &target) {
+    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueAdd, &target).await {
         return r;
     }
     match state.api.pr_queue_add(body.0).await {
@@ -3981,7 +3959,7 @@ pub(super) async fn pr_queue_refresh(
     headers: HeaderMap,
     body: axum::Json<super::PrQueueRefreshReq>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueRefresh, &body.0.repo) {
+    if let Err(r) = authed_target(&state, &headers, Verb::PrQueueRefresh, &body.0.repo).await {
         return r;
     }
     match state.api.pr_queue_refresh(body.0).await {
@@ -4004,7 +3982,7 @@ pub(super) async fn info_get(
         .clone()
         .or_else(|| query.workspace.clone())
         .unwrap_or_default();
-    let ctx = match authed_target(&state, &headers, Verb::InfoGet, &target) {
+    let ctx = match authed_target(&state, &headers, Verb::InfoGet, &target).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -4834,6 +4812,8 @@ mod error_tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 ControlErrorCode::Unavailable,
                 "unavailable: provider is offline",
+            ),
+            (
                 ControlError::ResourceExhausted("request exceeds limit".into()),
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ControlErrorCode::ResourceExhausted,

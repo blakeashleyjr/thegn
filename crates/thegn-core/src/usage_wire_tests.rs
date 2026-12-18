@@ -13,7 +13,13 @@ fn account(state: UsageState) -> AccountUsage {
             UsageWindow::new("weekly", 12.0, None),
         ],
         state,
+        fetched_at: Some(1_799_999_000),
+        observed_at: Some(1_799_999_500),
+        stale: true,
         note: Some("a note".into()),
+        reason: UsageReason::RateLimited {
+            retry_after: Some("30s".into()),
+        },
         key: "acct-1".into(),
         email: Some("a@example.test".into()),
         org: Some("Org".into()),

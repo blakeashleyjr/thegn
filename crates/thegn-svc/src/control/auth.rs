@@ -873,6 +873,59 @@ mod tests {
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
         }
+        fn pending_pairing(
+            &self,
+            pairing_id: &str,
+            now_ms: i64,
+        ) -> anyhow::Result<Option<PairingRow>> {
+            self.0.pending_pairing(pairing_id, now_ms)
+        }
+        fn pairing_code(&self, pairing_id: &str) -> anyhow::Result<Option<PairingRow>> {
+            self.0.pairing_code(pairing_id)
+        }
+    }
+
+    impl thegn_core::store::IdempotencyStore for NoScanStore {
+        fn idempotency_record(
+            &self,
+            identity: &thegn_core::idempotency::IdempotencyKey,
+        ) -> anyhow::Result<Option<thegn_core::idempotency::IdempotencyRecord>> {
+            self.0.idempotency_record(identity)
+        }
+        fn insert_idempotency_if_absent(
+            &self,
+            row: &thegn_core::idempotency::IdempotencyRecord,
+        ) -> anyhow::Result<bool> {
+            self.0.insert_idempotency_if_absent(row)
+        }
+        fn complete_idempotency(
+            &self,
+            row: &thegn_core::idempotency::IdempotencyRecord,
+            completed_ms: i64,
+        ) -> anyhow::Result<bool> {
+            self.0.complete_idempotency(row, completed_ms)
+        }
+        fn release_idempotency(
+            &self,
+            row: &thegn_core::idempotency::IdempotencyRecord,
+        ) -> anyhow::Result<bool> {
+            self.0.release_idempotency(row)
+        }
+        fn mark_idempotency_unknown(
+            &self,
+            identity: &thegn_core::idempotency::IdempotencyKey,
+        ) -> anyhow::Result<bool> {
+            self.0.mark_idempotency_unknown(identity)
+        }
+        fn evict_idempotency(
+            &self,
+            now_ms: i64,
+        ) -> anyhow::Result<Vec<thegn_core::idempotency::IdempotencyKey>> {
+            self.0.evict_idempotency(now_ms)
+        }
+        fn delete_idempotency_principal(&self, principal: &str) -> anyhow::Result<usize> {
+            self.0.delete_idempotency_principal(principal)
+        }
     }
 
     #[test]
@@ -1406,6 +1459,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: String::new(),
             scopes: ScopeSet::parse("admin"),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
@@ -1433,6 +1487,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: "x".into(),
             scopes: ScopeSet::parse("merge_add"),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
@@ -1449,6 +1504,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: String::new(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
@@ -1463,6 +1519,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: "phone".into(),
             scopes: ScopeSet::parse("read,write"),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
@@ -1489,6 +1546,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: String::new(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: false,
             allow_topics: vec!["weather".into()],
             admitted: None,

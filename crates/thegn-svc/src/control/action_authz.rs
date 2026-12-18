@@ -59,6 +59,7 @@ mod tests {
             pairing_id: "0123456789abcdef".into(),
             label: "test".into(),
             scopes: ScopeSet::of(scopes),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,

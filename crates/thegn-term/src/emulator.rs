@@ -1707,13 +1707,13 @@ mod tests {
     fn kitty_flags_follow_the_active_screen_stack() {
         let mut emulator = AlacrittyEmulator::new(4, 20, 100);
         emulator.advance(b"\x1b[>5u");
-        assert_eq!(emulator.kitty_flags(), 5);
+        assert_eq!(emulator.kitty_flags().bits(), 5);
 
         emulator.advance(b"\x1b[?1049h");
-        assert_eq!(emulator.kitty_flags(), 0);
+        assert_eq!(emulator.kitty_flags().bits(), 0);
 
         emulator.advance(b"\x1b[?1049l");
-        assert_eq!(emulator.kitty_flags(), 5);
+        assert_eq!(emulator.kitty_flags().bits(), 5);
     }
 
     #[test]

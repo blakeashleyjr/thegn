@@ -327,6 +327,7 @@ mod tests {
             pairing_id: id.into(),
             label: String::new(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,

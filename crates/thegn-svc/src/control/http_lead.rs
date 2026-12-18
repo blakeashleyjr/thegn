@@ -199,6 +199,7 @@ mod tests {
             pairing_id: "p".into(),
             label: label.into(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined,
             allow_topics: allow_topics.iter().map(|t| (*t).to_string()).collect(),
             admitted: None,

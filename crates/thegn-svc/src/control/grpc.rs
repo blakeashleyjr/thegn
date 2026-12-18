@@ -400,10 +400,6 @@ fn grpc_features(api: &dyn super::ControlApi) -> Vec<String> {
     features
 }
 
-fn default_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
-}
-
 fn scopes_csv(ctx: &AuthCtx) -> String {
     ctx.scopes.to_csv()
 }

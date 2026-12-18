@@ -187,6 +187,14 @@ impl ControlApi for MockApi {
     fn detach<'a>(&'a self, _c: &'a str, _s: &'a str) -> BoxFuture<'a, ControlResult<()>> {
         unimplemented()
     }
+    fn detach_attachment<'a>(
+        &'a self,
+        _c: &'a str,
+        _s: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        unimplemented()
+    }
     fn send_input<'a>(&'a self, _s: &'a str, _b: Vec<u8>) -> BoxFuture<'a, ControlResult<()>> {
         unimplemented()
     }
@@ -319,6 +327,8 @@ async fn daemon() -> Daemon {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        shutdown: Default::default(),
+        input_idempotency: Default::default(),
     };
     let BindOutcome::Bound(listener) =
         IpcListener::bind_exclusive(&IpcEndpoint::for_socket_path(&socket))

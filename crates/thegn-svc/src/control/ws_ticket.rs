@@ -293,6 +293,7 @@ mod tests {
                 pairing_id: "abcd0123".into(),
                 label: "browser".into(),
                 scopes: ScopeSet::parse(scopes),
+                device: None,
                 lead_confined: false,
                 allow_topics: Vec::new(),
                 admitted: None,
