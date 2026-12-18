@@ -884,6 +884,29 @@ mod tests {
     }
 
     #[test]
+    fn literal_null_is_rejected_for_required_numeric_repo_fields() {
+        for (format, body) in [
+            (
+                OverlayFormat::Yaml,
+                "notifications:\n  sound:\n    volume: null\n",
+            ),
+            (
+                OverlayFormat::Json,
+                r#"{"notifications":{"sound":{"volume":null}}}"#,
+            ),
+        ] {
+            let errors = validate_repo_overlay(body, format);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.path == "notifications.sound.volume"
+                        && error.message.contains("expected number")),
+                "{format}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn discovery_reports_shadowed_candidates_in_precedence_order() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

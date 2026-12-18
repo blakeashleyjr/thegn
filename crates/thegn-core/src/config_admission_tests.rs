@@ -106,6 +106,83 @@ fn trusted_deny_ref_rejects_invalid_glob() {
     assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
 }
 
+#[test]
+fn metrics_aliases_compose_across_base_and_profile_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval-secs = 7.5\nmax-body-bytes = 4096\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[metrics]\ntimeout-ms = 250\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("declared metrics aliases are admitted");
+    assert_eq!(admitted.config().metrics.interval_secs, 7.5);
+    assert_eq!(admitted.config().metrics.timeout_ms, 250);
+    assert_eq!(admitted.config().metrics.max_body_bytes, 4096);
+}
+
+#[test]
+fn duplicate_metrics_aliases_in_one_source_are_still_refused() {
+    let env = TestEnv::default();
+    let result = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval_secs = 7.5\ninterval-secs = 8.0\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
+#[test]
+fn non_finite_display_floats_are_warned_and_kept_in_admitted_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[media]\nvolume_step = nan\n[stats]\nrefresh_rates = [1.0, inf]\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[stats]\nrefresh_rates = [inf]\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("non-finite display values are retained with warnings");
+    assert!(admitted.config().media.volume_step.is_nan());
+    assert_eq!(admitted.config().stats.refresh_rates.len(), 1);
+    assert!(admitted.config().stats.refresh_rates[0].is_infinite());
+    let admitted = admitted.with_hosts(&hosts()).expect("empty host composition");
+    let warnings: Vec<_> = admitted
+        .trace()
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert!(warnings.iter().any(|message| message.contains("media.volume_step")));
+    assert!(warnings.iter().any(|message| message.contains("stats.refresh_rates[0]")));
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
 }
