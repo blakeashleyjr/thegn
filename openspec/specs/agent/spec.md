@@ -1337,7 +1337,12 @@ notification inbox, and in tracked dispatch history when tracking is enabled.
 `agent result` SHALL retry a missing session against the same configured
 daemon for a bounded interval before reporting `unknown`. A session absent
 after that interval remains `unknown`; absence alone SHALL NOT be reported as
-a process exit.
+a process exit. A result selected by dispatch row SHALL retain that row's
+session and run generation, and may use its terminal exit stamp only while the
+row still names that exact run. JSON results SHALL expose the matching row,
+issue, session, run generation, and available terminal dispatch evidence.
+Session and dispatch lookup SHALL remain confined to the caller's active
+profile and selected daemon scope.
 
 #### Scenario: Concurrent native launch becomes visible after a roster gap
 
@@ -1359,6 +1364,26 @@ a process exit.
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+#### Scenario: A tracked terminal run survives daemon tombstone eviction
+
+- GIVEN the selected profile's dispatch row names session `<id>` and run
+  generation `<generation>` with a recorded exit stamp
+- WHEN that profile's daemon roster no longer contains `<id>`
+- THEN `agent result --row <row>` reports the dispatch's terminal status and
+  exit code only while the row still names `<id>` at `<generation>`
+- AND its JSON identifies the row, issue, session, and run generation
+- AND a session or dispatch belonging to another profile is never used as
+  evidence
+
+#### Scenario: Headless CLI acceptance covers native parallel dispatch
+
+- WHEN isolated headless fixture processes run parallel distinct issues,
+  transiently omit and restore a native session, and evict a terminal
+  tombstone
+- THEN normal `agent run`, `dispatch list`, and `agent result --session` /
+  `--row` agree on session and terminal evidence without model calls
+- AND concurrent launches for the same tracked issue admit at most one worker
 
 ### Requirement: A blank-prompt headless resume is refused
 

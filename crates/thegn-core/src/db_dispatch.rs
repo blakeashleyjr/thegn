@@ -728,6 +728,40 @@ fn after_evidence_issue_alias_is_unambiguous(
 }
 
 impl Db {
+    /// Insert a plain dispatch only when no active row already owns the issue.
+    /// The issue check and insert share one write transaction so concurrent
+    /// tracked-session publishers cannot both claim the same issue.
+    pub fn put_plain_dispatch_if_issue_inactive(
+        &self,
+        new: crate::issue::NewDispatch<'_>,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Option<i64>> {
+            let mut stmt = conn.prepare(
+                "SELECT issue_id FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    AgentDispatchStatus::Queued.as_str(),
+                    AgentDispatchStatus::Spawning.as_str(),
+                    AgentDispatchStatus::Running.as_str(),
+                    AgentDispatchStatus::WaitingHuman.as_str(),
+                    AgentDispatchStatus::PrOpen.as_str(),
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            for issue in rows {
+                if crate::pipeline_identity::same_issue(&issue?, new.issue_id) {
+                    return Ok(None);
+                }
+            }
+            self.put_agent_dispatch(new).map(Some)
+        })();
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
+    }
+
     /// Read only active rows plus terminal rows for this issue/worktree pair.
     /// Wide human and worker text is deliberately excluded from admission.
     pub fn admission_rows(
