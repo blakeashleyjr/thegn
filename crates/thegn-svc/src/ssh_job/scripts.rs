@@ -289,19 +289,18 @@ exit 0
     )
 }
 
-/// After durable settlement: drop this job's queue entry, ref and terminal run.
-/// Arguments: project, job id.
+/// After a result was read: drop the job's queue entry and ref, and delete
+/// run logs older than three days. Arguments: project, job id.
 pub fn clean() -> String {
     format!(
         r#"{PRELUDE}repo="$base/repos/$1.git"
 rm -f "$base/queue/$2"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
-run="$base/runs/$1/$2"
-# This call follows durable local settlement of this exact attempt. Never
-# sweep sibling run directories: their outcomes may still be pending locally.
-if [ -d "$run" ] && {{ [ -s "$run/exit" ] || [ -e "$run/cancelled" ]; }}; then
-    rm -rf "$run"
-fi
+for run in "$base/runs/$1"/*; do
+    [ -d "$run" ] || continue
+    [ -e "$run/exit" ] || [ -e "$run/cancelled" ] || continue
+    find "$run" -maxdepth 0 -type d -mtime +3 -exec rm -rf {{}} + 2>/dev/null
+done
 echo cleaned
 exit 0
 "#
