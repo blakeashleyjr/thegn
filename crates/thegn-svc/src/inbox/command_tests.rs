@@ -128,6 +128,12 @@ echo '{"method":"items","params":{"items":[{"id":"c"}]}}'
 }
 
 #[test]
+fn an_oversized_command_output_line_is_rejected() {
+    let why = parse_err(block_on(script("printf '%9000000s' x", &[]).fetch("", 10)));
+    assert!(why.contains("output exceeded"), "{why}");
+}
+
+#[test]
 fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
     let mut s = sink(true, 10);
     assert!(!s.line(r#"{"method":"events","params":{}}"#));
@@ -381,6 +387,56 @@ fn a_timeout_kills_the_process_group() {
         assert!(
             std::time::Instant::now() < deadline,
             "timed-out inbox command left child {child_pid} alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Unix-only: dropping a fetch is the daemon's cancellation path and must kill
+// the command's process group, just like its deadline path.
+#[cfg(unix)]
+#[test]
+fn cancelling_a_fetch_kills_the_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let backend = CommandBackend::new(&account(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "sleep 120 & echo $! > \"$1\"; wait".into(),
+            "sh".into(),
+            pid_file.to_string_lossy().into_owned(),
+        ],
+        &[],
+    ));
+
+    block_on(async {
+        let fetch = tokio::spawn(async move { backend.fetch("", 5).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "command did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fetch.abort();
+        assert!(fetch.await.unwrap_err().is_cancelled());
+    });
+
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: signal 0 only checks whether this pid still exists.
+        if unsafe { libc::kill(child_pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled inbox command left child {child_pid} alive"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

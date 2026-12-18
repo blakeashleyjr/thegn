@@ -136,7 +136,9 @@ daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
 credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
 SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
 display SHALL use only the first mailbox and ignore comments when identifying
-its address or display name.
+its address or display name. A command stream that exceeds the subprocess
+output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
+cancel and reap its process group without publishing a partial page.
 
 #### Scenario: Endless pagination
 
@@ -155,3 +157,13 @@ its address or display name.
 
 - **WHEN** a `command` account sets `cwd` to a path that does not exist
 - **THEN** its fetch fails with `cwd not found` and its probe is unavailable
+
+#### Scenario: Oversized command output
+
+- **WHEN** a command writes a line beyond the subprocess output limit
+- **THEN** the fetch fails as incomplete instead of returning a partial page
+
+#### Scenario: Cancelled command fetch
+
+- **WHEN** the daemon cancels a command fetch by dropping its future
+- **THEN** the subprocess group is killed and no partial page is published
