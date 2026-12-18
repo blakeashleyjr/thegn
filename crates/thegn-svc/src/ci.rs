@@ -819,6 +819,7 @@ struct LogCollector {
     discard_line: bool,
     discard_line_last_marker: Option<bool>,
     in_pem: bool,
+    quoted_secret: Option<char>,
     seen_begin: bool,
     unmatched_end_redacted: bool,
     marker_tail: Vec<u8>,
@@ -834,6 +835,7 @@ impl LogCollector {
             discard_line: false,
             discard_line_last_marker: None,
             in_pem: false,
+            quoted_secret: None,
             seen_begin: false,
             unmatched_end_redacted: false,
             marker_tail: Vec::with_capacity(b"-----BEGIN ".len()),
@@ -907,6 +909,7 @@ impl LogCollector {
                     &self.line,
                     &mut self.truncated,
                     &mut self.in_pem,
+                    &mut self.quoted_secret,
                     &mut self.seen_begin,
                     &mut self.unmatched_end_redacted,
                 );
@@ -928,6 +931,7 @@ impl LogCollector {
                 &self.line,
                 &mut self.truncated,
                 &mut self.in_pem,
+                &mut self.quoted_secret,
                 &mut self.seen_begin,
                 &mut self.unmatched_end_redacted,
             );
@@ -958,6 +962,7 @@ fn push_log_line(
     line: &[u8],
     truncated: &mut bool,
     in_pem: &mut bool,
+    quoted_secret: &mut Option<char>,
     seen_begin: &mut bool,
     unmatched_end_redacted: &mut bool,
 ) {
@@ -966,6 +971,11 @@ fn push_log_line(
         return;
     };
     let (line, marker) = thegn_core::ci_log::redact_stream_line_tracked(line.as_bytes(), in_pem);
+    let line = thegn_core::ci_log::redact_stream_line_with_quote_state(
+        line.as_bytes(),
+        in_pem,
+        quoted_secret,
+    );
     if marker == Some(true) {
         *seen_begin = true;
     } else if marker == Some(false) && !*seen_begin && !*unmatched_end_redacted {
