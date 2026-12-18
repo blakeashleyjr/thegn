@@ -4,10 +4,11 @@
 
 `AutomationEvent` is the only trigger input. It carries a closed event kind,
 stable ID/key/time, optional typed facts, and optional `AutomationOrigin`.
-Producers normalize existing notification, daemon activity, PR/merge, idle,
-and disk facts at authoritative chokepoints. Future session-state, session-exit,
-and schedule support must add ordinary event kinds/producers; it may not create
-a second scheduler-to-executor path.
+Producers normalize notification, daemon activity, PR/merge, idle, disk,
+session-exit, and scheduled-due facts at authoritative chokepoints. The
+session-state-change producer remains outstanding. It must add an ordinary
+event kind at the authoritative transition edge; it may not create a second
+scheduler-to-executor path.
 
 ## Trusted rules and closed actions
 
@@ -52,11 +53,13 @@ and failures emit origin-tagged `automation_failed` notifications.
 
 ## Surfaces
 
-Shipped `list` and pure `test` are catalog-backed and projected through CLI,
-HTTP, gRPC, and MCP. `test` opens no runtime/store and executes nothing.
-History, enable/disable, and explicit run/dry-run remain future catalog
-capabilities; they must reuse the same admission, execution, origin, and audit
-paths. Doctor must separately report config/trust and daemon-dependent inert
+`automations.list` and pure `automations.test` are catalog-backed. The CLI also
+supports listing, pure fixture evaluation, stored Lead-class rules, audited
+history, and global pause/resume. The control/catalog surfaces include
+persistent per-rule enable/disable and history. Explicit named run remains
+outstanding and must reuse the same admission, execution, origin, and audit
+paths; dry-run must execute nothing. Per-rule enable/disable still needs a CLI
+surface. Doctor must separately report config/trust and daemon-dependent inert
 rules.
 
 ## Schedule judgment

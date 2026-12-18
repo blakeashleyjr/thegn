@@ -72,7 +72,7 @@
           "project": "Spec & Tracker Reconciliation"
         }
       ],
-      "summary": "Reconcile the shipped typed-event automation engine with its accepted contract."
+      "summary": "Typed-event and catalog-action contract recorded; session-state production, explicit run, per-rule CLI overrides, doctor diagnostics, end-to-end coverage, and docs reconciliation remain."
     },
     {
       "change": "add-batteries-included-bundles",
