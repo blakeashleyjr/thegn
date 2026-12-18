@@ -1752,7 +1752,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("prior_old=", script)
                 self.assertIn("candidate_bundle", script)
                 self.assertIn("resuming=true", script)
-                self.assertIn("--force-with-lease=refs/heads/$branch:$approved_old", script)
+                self.assertIn('--force-with-lease="refs/heads/$branch:$approved_old"', script)
                 self.assertIn("diverged from the approved old tip and candidate", script)
                 self.assertLess(
                     script.index("cat-file blob HEAD:"),
