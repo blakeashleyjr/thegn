@@ -190,6 +190,8 @@ impl fmt::Display for ExpansionError {
     }
 }
 
+impl std::error::Error for ExpansionError {}
+
 impl fmt::Display for ExpansionLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

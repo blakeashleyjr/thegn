@@ -8,8 +8,21 @@ fn assert_error<E: Error + Send + Sync + 'static>() {}
 
 #[test]
 fn public_error_types_implement_std_error() {
+    assert_error::<thegn_core::calendar::admission::AdmissionConfigError>();
+    assert_error::<thegn_core::calendar::ExpansionError>();
+    assert_error::<thegn_core::calendar::recur::RecurError>();
+    assert_error::<thegn_core::ci::CiError>();
+    assert_error::<thegn_core::config_budget::BudgetError>();
+    assert_error::<thegn_core::config_compat::NormalizeError>();
+    assert_error::<thegn_core::egress_nft::ProxyRulesError>();
+    assert_error::<thegn_core::help::frontmatter::FrontmatterError>();
+    assert_error::<thegn_core::help::registry::ValidationError>();
     assert_error::<thegn_core::pipeline_chunk::MatchError>();
     assert_error::<thegn_core::fsperm::SecretFileError>();
+    assert_error::<thegn_core::pipeline_report::NoteError>();
+    assert_error::<thegn_core::pipeline_report::ReportError>();
+    assert_error::<thegn_core::pipeline_run::WaitSelectError>();
+    assert_error::<thegn_core::plugin_api::PluginApiError>();
     assert_error::<thegn_core::worktree::AddError>();
     assert_error::<thegn_core::proxy::attribution::AttrError>();
     assert_error::<thegn_core::mcp::protocol::JsonRpcError>();

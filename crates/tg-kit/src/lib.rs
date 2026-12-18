@@ -28,6 +28,11 @@
 //! `tg_kit::ratatui` (never a direct `ratatui` dep at a different version), so
 //! the shared [`ratatui::buffer::Buffer`] is one type everywhere and drift is a
 //! compile error rather than a silent mis-render.
+// No unsafe code, and none may be added: unsafe belongs in the per-OS leaf
+// crates behind a safe API (Google Rust style guide, "Unsafe code").
+#![forbid(unsafe_code)]
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 
 pub use ratatui;
 

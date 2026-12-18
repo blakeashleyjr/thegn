@@ -1,3 +1,8 @@
+//! Bounded process-group supervision and output capture: spawn a command in its
+//! own process group, feed its stdin, capture stdout and stderr up to a byte
+//! budget, and kill the whole group on timeout or cancellation.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 pub use std::process::ExitStatus;
 use std::{
     io::{self, Read},
@@ -63,6 +68,12 @@ pub struct TreeOwner {
     _private: (),
 }
 
+impl std::fmt::Debug for TreeOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeOwner").finish_non_exhaustive()
+    }
+}
+
 impl TreeOwner {
     #[cfg(all(test, windows))]
     pub(crate) fn test_leader_exited(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -99,12 +110,14 @@ impl TreeOwner {
 }
 
 /// A contained child with its requested pipes and generation-bound owner.
+#[derive(Debug)]
 pub struct OwnedChild {
     pub owner: TreeOwner,
     pub pipes: OwnedPipes,
 }
 
 /// A contained child whose stdout and stderr reader threads both started.
+#[derive(Debug)]
 pub struct StreamingChild {
     pub owner: TreeOwner,
     pub stdout_reader: JoinHandle<()>,
@@ -113,6 +126,7 @@ pub struct StreamingChild {
 
 /// Exposes at most [`STREAMING_READER_BYTE_LIMIT`] bytes to a reader starter,
 /// then drains and discards the rest until EOF.
+#[derive(Debug)]
 pub struct BoundedOutputReader<R> {
     inner: R,
     remaining: usize,

@@ -11,7 +11,7 @@ pub const MAX_PENDING_REQUESTS: usize = 32;
 pub enum RequestLimit {
     /// The maximum number of requests are already pending.
     Full,
-    /// All request identifiers have been used; identifiers are never reused.
+    /// The counter reached its increment limit; identifiers are never reused.
     IdsExhausted,
 }
 
@@ -53,7 +53,8 @@ impl RequestTracker {
     /// # Errors
     ///
     /// Returns [`RequestLimit::Full`] at capacity or
-    /// [`RequestLimit::IdsExhausted`] after all identifiers have been used.
+    /// [`RequestLimit::IdsExhausted`] when the counter cannot be incremented
+    /// without wrapping.
     pub fn begin(&mut self, deadline: Instant) -> Result<u64, RequestLimit> {
         if self.pending.len() >= MAX_PENDING_REQUESTS {
             return Err(RequestLimit::Full);

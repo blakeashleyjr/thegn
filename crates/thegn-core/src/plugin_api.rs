@@ -614,6 +614,8 @@ impl Display for PluginApiError {
     }
 }
 
+impl std::error::Error for PluginApiError {}
+
 /// A negotiated load session: the host's answer to the manifest.
 #[derive(Debug, Clone, Default)]
 pub struct NegotiatedManifest {

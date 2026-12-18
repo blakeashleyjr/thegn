@@ -69,6 +69,7 @@ impl<R: BufRead> FrameReader<R> {
     }
 }
 
+/// Writes canonical, size-bounded NDJSON frames to a stream.
 #[derive(Debug)]
 pub struct FrameWriter<W> {
     inner: W,
@@ -88,8 +89,10 @@ impl<W: Write> FrameWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidData` without writing when the encoded frame is too
-    /// large or non-canonical, and passes through write and flush errors.
+    /// Returns `InvalidData` without writing when serialization fails, the
+    /// encoded frame is too large, or it is non-canonical. Write and flush
+    /// errors are passed through; after one occurs, later writes return
+    /// `BrokenPipe` because the stream may contain a partial frame.
     pub fn write(&mut self, message: &impl Serialize) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::new(

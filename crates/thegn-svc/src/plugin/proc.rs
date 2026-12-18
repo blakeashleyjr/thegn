@@ -109,6 +109,8 @@ impl std::fmt::Display for PluginError {
     }
 }
 
+impl std::error::Error for PluginError {}
+
 fn timeout_error(secs: u64, outcome: RunOutcome) -> PluginError {
     #[cfg(test)]
     LAST_TIMEOUT_OUTCOME.with(|last| last.set(Some(outcome)));

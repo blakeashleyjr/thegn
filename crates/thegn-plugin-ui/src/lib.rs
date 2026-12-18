@@ -1,4 +1,9 @@
 //! Shared deterministic plugin controller and renderer. No I/O or terminal ownership.
+// No unsafe code, and none may be added: unsafe belongs in the per-OS leaf
+// crates behind a safe API (Google Rust style guide, "Unsafe code").
+#![forbid(unsafe_code)]
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 mod editor;
 mod paint;
 pub use editor::{Editor, FIELD_BYTES};
@@ -114,6 +119,15 @@ pub struct UiEngine {
     scopes: VecDeque<String>,
     glyphs: &'static thegn_core::termcaps::GlyphSet,
 }
+
+impl std::fmt::Debug for UiEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiEngine")
+            .field("focus", &self.focus)
+            .finish_non_exhaustive()
+    }
+}
+
 impl UiEngine {
     pub fn new(theme: Theme) -> Self {
         Self {

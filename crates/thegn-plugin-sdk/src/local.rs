@@ -74,12 +74,14 @@ impl CredentialStore for OsCredentialStore {
     }
 }
 
+/// Opens validated authorization URLs in the user's browser.
 pub trait Browser {
     /// Opens an HTTPS URL in the user's browser.
     ///
     /// # Errors
     ///
-    /// Fails when the URL is refused or no browser could be started.
+    /// Fails when the URL is refused (including URLs with embedded
+    /// credentials) or no browser could be started.
     fn open(&self, url: &url::Url) -> Result<()>;
 }
 /// The platform's URL opener. It accepts only HTTPS URLs with a host.

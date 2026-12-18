@@ -383,6 +383,7 @@ help-ratchet-update:
 ratchet-update:
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-host ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core platform_ratchet
+    THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test safety_comment_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-svc platform_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-media platform_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-metrics platform_ratchet
