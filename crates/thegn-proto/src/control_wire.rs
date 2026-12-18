@@ -2189,7 +2189,8 @@ mod tests {
     fn future_scope_in_hello_decodes_as_non_authorizing_unknown() {
         let hello: Hello =
             serde_json::from_str(r#"{"proto":1,"server":"new","scopes":["observe"]}"#).unwrap();
-        assert_eq!(hello.scopes, vec![Scope::Unknown]);
+        // Main drops a scope this build cannot name (it grants nothing).
+        assert!(hello.scopes.is_empty());
         assert_eq!(hello.version_range(), (PROTO_VERSION, PROTO_VERSION));
     }
 

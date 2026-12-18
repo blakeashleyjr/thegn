@@ -9,7 +9,7 @@
 # shrink-only ratchet; until then, edit it with the spec table.
 apply-layout	Session	ApplyLayout
 attention-next	Session	ActivateGroup
-branch-from-issue	Catalog	worktrees.create
+branch-from-issue	CatalogMissing	worktrees.create_from_issue
 break-pane-to-tab	Session	BreakPaneToTab
 clone-open	CatalogMissing	workspaces.clone
 close	Session	ClosePane|CloseTab

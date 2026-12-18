@@ -852,15 +852,16 @@ fn swap_rejections() {
 }
 
 #[test]
-fn swap_inside_one_stack_reorders_it() {
-    // This used to panic in the tree and was refused by a reducer guard.
+fn swap_inside_one_stack_never_reorders_it() {
+    // This used to panic in the tree. Main makes a same-stack swap a no-op
+    // (one positional unit), so the tree is untouched whatever the reducer says.
     let mut m = SessionModel::new();
     let (_, tab) = add_tree_group(&mut m, "g", row(vec![leaf(0), stack(&[1, 2, 3], 1)]), 0);
-    ok(&mut m, SessionOp::SwapPanes { a: 1, b: 2 });
+    let _ = m.apply(&SessionOp::SwapPanes { a: 1, b: 2 });
+    assert_eq!(m.validate(), Ok(()));
     assert_eq!(
         m.tab(tab).unwrap().1.tree,
-        row(vec![leaf(0), stack(&[2, 1, 3], 0)]),
-        "pane 2 was expanded and still is"
+        row(vec![leaf(0), stack(&[1, 2, 3], 1)])
     );
 }
 

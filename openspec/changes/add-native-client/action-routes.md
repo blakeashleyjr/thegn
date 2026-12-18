@@ -722,8 +722,8 @@ Main added 11 action specs after the audit base. Each now has a row in
 `test/action-routes.tsv` (169 rows in all); the tables and counts above still
 describe the original 158. All 11 are judgement calls, not yet audited arm by arm:
 
-- `branch-from-issue`: Catalog `worktrees.create` (the picker ends in a
-  worktree create).
+- `branch-from-issue`: CatalogMissing, proposed `worktrees.create_from_issue` (the
+  issue link has no catalog row; `worktrees.create` alone would drop it).
 - `rotate-split-cw`, `rotate-split-ccw`: Session, proposed `RotateSplit` (they
   rewrite the `CenterTree`; no `SessionOp` variant exists yet).
 - `mark-unread`, `open-keys`, `open-logs`, `open-repo-map`, `palette-content`,
