@@ -20,8 +20,7 @@ use crate::autopilot::AutopilotState;
 use crate::db::Db;
 use crate::issue::AgentDispatchStatus;
 use crate::store::{
-    AutopilotStore, HibernationStore, NotificationStore, PoolStore, WorkspaceStore,
-    WorktreeAuxStore,
+    AutopilotStore, NotificationStore, PoolStore, WorkspaceStore, WorktreeAuxStore,
 };
 
 /// Actor recorded on the merge-queue history events this prune writes.

@@ -4,8 +4,8 @@ use crate::db::Db;
 use crate::issue::{AgentDispatchStatus, NewDispatch};
 use crate::models::{GroupTabRow, TabGroupRow};
 use crate::store::{
-    AutopilotStore, ClaimOutcome, HibernationRow, HibernationStore, NotificationStore, PoolStore,
-    PaneHibernationRow, RepoTrustStore, WorkspaceStore, WorktreeAuxStore,
+    AutopilotStore, ClaimOutcome, HibernationRow, HibernationStore, NotificationStore,
+    PaneHibernationRow, PoolStore, RepoTrustStore, WorkspaceStore, WorktreeAuxStore,
 };
 use rusqlite::params;
 
@@ -180,7 +180,10 @@ fn forget_prunes_every_owned_row_and_keeps_the_sibling_intact() {
         .forget_workspace_offline(&target("/r/app", "app"))
         .unwrap();
     assert_eq!(applied, counts_with_pane);
-    assert_eq!(db.pane_hibernation_for(&app_pane.worktree_path).unwrap(), None);
+    assert_eq!(
+        db.pane_hibernation_for(&app_pane.worktree_path).unwrap(),
+        None
+    );
     assert_eq!(
         db.pane_hibernation_for(&keep_pane.worktree_path)
             .unwrap()

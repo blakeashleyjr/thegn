@@ -3,8 +3,8 @@
 //! from `agent.rs` (kept flat); re-exported from
 //! `crate::agent` so call sites are unchanged.
 
+use std::io;
 use std::path::Path;
-use std::{io, path::PathBuf};
 
 use crate::agent::default_dotfiles;
 
