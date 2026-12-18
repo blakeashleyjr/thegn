@@ -1427,6 +1427,7 @@ jobs:
         if: steps.publication.outputs.ready == 'true'
         env:
           TAG: ${{ inputs.tag }}
+          PUBLICATION_OPERATION: ${{ inputs.operation }}
           TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
         run: |
@@ -1452,6 +1453,11 @@ jobs:
             --release-run-attempt "$(jq -er '.run_attempt' "$RUNNER_TEMP/release-workflow-run.json")"
             --repository "$GITHUB_REPOSITORY"
           )
+          if [ "$PUBLICATION_OPERATION" = publish-release ]; then
+            required_targets=(--require-target homebrew)
+          else
+            required_targets=(--require-target homebrew --require-target aur)
+          fi
           prior_ledger="$(python3 packaging/release.py publication-ledger-read \
             --remote "$ledger_remote" --tag "$TAG" 2>/dev/null || true)"
           prior_candidate="$(jq -r '.targets.homebrew.candidate_oid // empty' <<< "$prior_ledger")"
@@ -1521,12 +1527,13 @@ jobs:
                 | awk '{print $1}')"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
-                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                "${required_targets[@]}")"
               [ "$ready" = true ] && break
               sleep 5
             done
             [ "${ready:-false}" = true ] || {
-              echo "::error::Both publication intents were not durably approved."
+              echo "::error::Required publication intents for this operation were not durably approved."
               exit 1
             }
             ledger_armed=true
@@ -1566,12 +1573,13 @@ jobs:
                 | awk '{print $1}')"
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
-                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                "${required_targets[@]}")"
               [ "$ready" = true ] && break
               sleep 5
             done
             [ "${ready:-false}" = true ] || {
-              echo "::error::Both publication intents were not durably approved."
+              echo "::error::Required publication intents for this operation were not durably approved."
               exit 1
             }
             ledger_armed=true

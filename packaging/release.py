@@ -3713,9 +3713,10 @@ def _run(args: argparse.Namespace) -> None:
         return
     if args.command == "publication-ledger-ready":
         ledger = read_publication_ledger(args.remote, tag=args.tag)
+        required_targets = args.require_target or list(PUBLICATION_LEDGER_TARGETS)
         ready = ledger["generation"] == args.manifest_sha256 and all(
             isinstance(ledger["targets"][target], dict)
-            for target in PUBLICATION_LEDGER_TARGETS
+            for target in required_targets
         )
         print("true" if ready else "false")
         return
@@ -4056,6 +4057,10 @@ def build_parser() -> argparse.ArgumentParser:
                 choices=("committed", "unchanged", "old", "missing", "conflict", "unknown")
             )
             ledger_command.add_argument("--observed-oid", required=True)
+        else:
+            ledger_command.add_argument(
+                "--require-target", choices=PUBLICATION_LEDGER_TARGETS, action="append"
+            )
     ledger_read_parser = subparsers.add_parser("publication-ledger-read")
     ledger_read_parser.add_argument("--remote", required=True)
     ledger_read_parser.add_argument("--tag", required=True)

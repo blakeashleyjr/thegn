@@ -263,9 +263,12 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
 9. **Publish AUR metadata only after the draft is published.**
    The `publish-release` operation automatically verifies and publishes the
    formula to `blakeashleyjr/homebrew-thegn` in the same workflow run. Approve
-   the `package-publication-homebrew` environment when prompted. To publish AUR,
-   run one `publish-external` dispatch; it prepares both Homebrew and AUR intents
-   before either publisher can push, and the Homebrew update is idempotent.
+   the `package-publication-homebrew` environment when prompted. It durably
+   records and verifies Homebrew's own intent and outcome; it does not wait for
+   an AUR intent. To publish AUR, run one `publish-external` dispatch; it
+   prepares both Homebrew and AUR intents before either paired publisher can
+   push, and safely resumes the Homebrew generation already recorded by
+   `publish-release`.
    These operations are isolated from `create-release`, so they cannot change
    any release asset. Each publisher refuses to proceed unless the release
    manifest is present, its attestation verifies, it names the requested tag,
@@ -319,8 +322,10 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
      `ssh-keygen -lf`.
    - Only after the Homebrew rehearsal passes, set repository variable
      `PACKAGE_PUBLICATION_ENABLED=true`; the next `publish-release` operation
-     will publish the formula. After AUR rehearsal, `publish-external` publishes
-     AUR metadata (and safely rechecks Homebrew).
+     will publish the formula and record a Homebrew-only ledger intent and
+     outcome. After AUR rehearsal, `publish-external` records the AUR intent,
+     requires both intents before either paired update, and safely verifies
+     Homebrew against its previously recorded generation.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It
