@@ -1034,6 +1034,14 @@
       "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
     },
     {
+      "issue": "THE-2367",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-lead-headless-producers",
+        "add-sandboxed-merge-gate"
+      ]
+    },
+    {
       "issue": "THE-2379",
       "project": "Workspace Product & Observability",
       "changes": [
