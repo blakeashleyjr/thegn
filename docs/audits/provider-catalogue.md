@@ -210,7 +210,117 @@ the entry says it was exercised.
 
 | Candidate | Candidate use | Decision | Evidence |
 | --- | --- | --- | --- |
+| [Agent37 Cloud](#agent37-cloud) | Headless shell jobs and persistent Linux workspaces; SSH and PTY | Pursue bounded live qualification; defer Thegn integration | Vendor docs reviewed 2026-12-18; initial THE-2305 review was 2026-11-18; no live account available |
 | [Tesser](#tesser) | Worktree build/test jobs; CLI and sync | Pursue headless build/test qualification; defer remote agent editing until safe round-trip behavior is demonstrated | Vendor docs reviewed 2026-11-18 per THE-2308 brief; current docs rechecked 2026-12-12; Thegn source reviewed |
+
+## Agent37 Cloud
+
+### Candidate and decision
+
+Agent37 Cloud provisions persistent Linux sandboxes and full VMs through an
+instance API. Pursue a bounded live qualification for headless shell jobs and
+persistent workspaces. Defer a Thegn provider integration until a live run
+establishes timeout cancellation, file round-trip, lifecycle and billing
+behavior. This catalogue entry does not add a runtime provider.
+
+### Supported use cases from vendor documentation
+
+- **Headless shell jobs:** `POST /v1/instances/{id}/exec` runs a shell command
+  through `sh -c` and returns an exit code, stdout and stderr independently of
+  the hosted agent chat API. Each output stream is capped at 512 KiB. A request
+  waits up to 900 seconds; after that it returns `504 try_again` while the
+  command continues running. Blindly retrying can start a duplicate command.
+  A background command returns its PID and runs without a time limit; its
+  output must be redirected if it needs to be retained. A later exec can signal
+  the process group. A named request is deduplicated while running and for five
+  minutes after completion, not as a durable job record.
+- **File transfer:** SSH supports `scp` and `sftp` for every template. The
+  agent-template Files API can read and write individual raw-byte files and
+  download directories as tar archives, but it is unavailable on the base
+  template and has no folder-upload operation. Uploading a tree through that
+  API requires a write per file. Verify bytes and metadata on a representative
+  round-trip; documentation does not establish Thegn worktree sync semantics.
+- **Persistence and sleep:** the instance disk persists across stop, start,
+  restart and resize. Auto-sleep can checkpoint memory, releasing CPU and
+  memory charges while retaining the disk charge. A running process or
+  outbound request does not count as activity, so an unattended long job can
+  sleep. A wake normally restores processes but can cold-boot instead, in
+  which case files remain and processes and memory are lost. The job must
+  tolerate that recovery path.
+- **Interactive terminal:** the vendor documents SSH through its CLI tunnel as
+  a supported OpenSSH transport, including interactive shells with a PTY,
+  `scp`, `sftp`, port forwarding and VS Code Remote SSH on any template. The
+  tunnel is a WebSocket authenticated by a workspace API key; the SSH server
+  separately checks a registered public key. Workspace keys can reach all
+  current and future instances. PTY transport is therefore documented, but
+  resize fidelity and reconnecting to an existing shell still need a live
+  check before proposing interactive panes.
+- **Image and runtime choice:** instances can use vendor templates or custom
+  Docker images. Standard sandboxes use shared host resources; full VMs cost
+  2.5 times the standard compute rate and are the documented option when a
+  full VM runtime is needed. Image, template, resource shape, shell/tooling,
+  and worktree setup should be recorded in any qualification.
+
+### Commercial terms and evidence
+
+The current Cloud pricing page lists approximately $0.0011 per vCPU-hour,
+$0.00096 per GB-hour of RAM and $0.00011 per GB-hour of disk, metered by the
+minute. At 2 vCPU and 4 GB RAM, running compute is about $0.00604 per hour
+before disk. A retained 4 GB disk adds about $0.00044 per hour. Compute stops
+when the instance sleeps or stops; disk is billed until deletion. The current
+pricing page presents the disk unit rounded to five decimal places, while the
+2026-11-18 issue brief quoted $0.00012. Recheck the dashboard's effective rate
+and units before a purchase or cost comparison. These rates do not include
+models, tools, taxes or measured workload costs.
+
+Vendor documentation reviewed on 2026-12-18:
+
+- [Cloud product and pricing](https://www.agent37.com/cloud) — instance API,
+  public unit rates and compute/disk metering.
+- [REST API reference](https://www.agent37.com/docs/agents-api/overview.md),
+  [run commands](https://www.agent37.com/docs/agents-api/exec.md) and
+  [instance lifecycle](https://www.agent37.com/docs/agents-api/instance-lifecycle.md)
+  — shell command, output, timeout, background process and persistence
+  behavior.
+- [SSH](https://www.agent37.com/docs/agents-api/ssh.md) and
+  [Files API](https://www.agent37.com/docs/agents-api/files.md) — PTY,
+  transfer mechanisms and credential scope.
+- [Auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md),
+  [billing](https://www.agent37.com/docs/agents-api/billing.md) and
+  [privacy policy](https://www.agent37.com/privacy) — sleep billing, deletion
+  billing and retained recovery copies. The privacy policy says a deleted
+  Cloud instance's recovery copy remains for seven days before permanent purge;
+  verify the account's disk charges and deletion outcome separately.
+
+**Live qualification status (2026-12-18): blocked; no trial results.** This
+worktree has no `AGENT37_API_KEY` and no `agent37` CLI, so no instance was
+created and no live shell, cancellation, file transfer, sleep/wake, deletion,
+or disk-retention behavior is claimed as passed. Documentation review is the
+only evidence here. Keep THE-2305 open until an account-backed run records:
+
+1. The workspace plan and effective rates, image/template, instance type,
+   resource shape and configured disk size.
+2. A shell workload independent of hosted chat that returns known stdout,
+   stderr and exit status.
+3. A command that exceeds the 900-second request wait: confirm it continues,
+   cancel the process group, and verify the command and its children have
+   stopped. Also retry a named request after a dropped response and verify
+   whether it reuses the existing command within the documented window.
+4. Upload and download a known file through SSH/SCP or the documented file
+   endpoint; compare bytes and relevant metadata.
+5. Sleep and wake a named process and marker file, then distinguish successful
+   memory restoration from a cold-boot fallback.
+6. Delete the instance, verify billing stops and determine the actual retained
+   disk/recovery-copy behavior and any post-delete charges.
+7. Open an SSH PTY, resize it, disconnect and reconnect, recording whether the
+   original shell and process survive.
+
+Pursue a Thegn integration only if the trial demonstrates useful independent
+shell execution, recoverable file transfer, safe timeout handling and an
+acceptable deletion/retention model. Documentation confirms a supported PTY
+transport, but interactive-pane support remains deferred pending the terminal
+resize and reconnect checks. No account-backed behavior is established by this
+review.
 
 ## Tesser
 
