@@ -812,13 +812,15 @@ report ordinary success.
 ### Requirement: CI job logs are cached bounded and pre-redacted
 
 The store SHALL carry a `ci_log_cache` table keyed by (worktree, run id, job
-id) holding redacted log text, a truncation flag, and `fetched_at`, with the
+id, attempt key) holding redacted log text, a truncation flag, and `fetched_at`, with the
 schema `user_version` bumped for its introduction. Rows MUST only ever contain
 text that has passed the CI redaction chokepoint; retention MUST evict the
 oldest runs' rows per worktree beyond the configured `[ci] log_cache_runs`
 count; and the table remains a cache — deleting it loses nothing the CI
-provider cannot restore, and a terminal run's row is authoritative enough to
-skip re-fetching (finished-job logs are immutable upstream).
+provider cannot restore. A known attempt is stored under its positive attempt
+key and the unknown-attempt sentinel is reserved for providers that omit
+attempt metadata; an attempt value that cannot fit the SQLite key is not cached.
+An exact attempt lookup never falls back to the unknown-attempt row.
 
 #### Scenario: A cached log round-trips
 

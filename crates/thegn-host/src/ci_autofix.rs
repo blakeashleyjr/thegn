@@ -49,7 +49,12 @@ fn authorize_with_forge(
     if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
         return Ok(());
     }
-    let entry = match db.get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id) {
+    let entry = match db.get_ci_log_for_attempt(
+        &candidate.worktree,
+        &candidate.run_id,
+        &candidate.job_id,
+        candidate.attempt,
+    ) {
         Ok(Some(entry)) if entry.candidate() == *candidate && !entry.text.trim().is_empty() => {
             entry
         }

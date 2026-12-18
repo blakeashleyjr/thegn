@@ -721,10 +721,21 @@ pub fn pr_repair_excerpt(
         return None;
     }
 
-    let mut matching: Vec<&CiLogEntry> = entries
+    let mut latest_by_job = std::collections::BTreeMap::<(&str, &str), &CiLogEntry>::new();
+    for entry in entries
         .iter()
         .filter(|entry| entry.head_sha == head_sha && !entry.text.trim().is_empty())
-        .collect();
+    {
+        let key = (entry.run_id.as_str(), entry.job_id.as_str());
+        let replace = latest_by_job.get(&key).is_none_or(|current| {
+            (entry.attempt.unwrap_or(0), entry.fetched_at)
+                > (current.attempt.unwrap_or(0), current.fetched_at)
+        });
+        if replace {
+            latest_by_job.insert(key, entry);
+        }
+    }
+    let mut matching: Vec<&CiLogEntry> = latest_by_job.into_values().collect();
     matching.sort_by(|left, right| {
         right
             .fetched_at
@@ -1661,6 +1672,25 @@ mod tests {
         let excerpt = pr_repair_excerpt(&entries, "abc", 1024).unwrap();
         assert!(excerpt.contains("current log"));
         assert!(!excerpt.contains("old log"));
+    }
+
+    #[test]
+    fn pr_repair_excerpt_uses_only_the_latest_attempt_for_each_job() {
+        let entries = [
+            pr_repair_entry("abc", "run", "job", "tests", "old attempt failure", 20),
+            CiLogEntry {
+                attempt: Some(1),
+                ..pr_repair_entry("abc", "run", "job", "tests", "old attempt failure", 20)
+            },
+            CiLogEntry {
+                attempt: Some(2),
+                ..pr_repair_entry("abc", "run", "job", "tests", "current attempt failure", 10)
+            },
+        ];
+        let excerpt = pr_repair_excerpt(&entries, "abc", 1024).unwrap();
+        assert!(excerpt.contains("current attempt failure"));
+        assert!(!excerpt.contains("old attempt failure"));
+        assert_eq!(excerpt.matches("--- job tests").count(), 1);
     }
 
     #[test]

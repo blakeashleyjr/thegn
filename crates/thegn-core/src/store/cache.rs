@@ -45,12 +45,20 @@ pub trait CacheStore {
     /// Replace the CI run-history cache for a worktree.
     fn put_ci_cache(&self, worktree: &str, branch: &str, json: &str) -> Result<()>;
 
-    /// One bounded, redacted cached CI job log.
+    /// The highest-attempt bounded, redacted cached CI job log for compatibility readers.
     fn get_ci_log(
         &self,
         worktree: &str,
         run_id: &str,
         job_id: &str,
+    ) -> Result<Option<crate::ci_log::CiLogEntry>>;
+    /// Read a log for one exact provider run attempt (`None` denotes an unknown attempt).
+    fn get_ci_log_for_attempt(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        attempt: Option<u64>,
     ) -> Result<Option<crate::ci_log::CiLogEntry>>;
     /// All cached CI logs for a worktree, newest fetched entries first.
     fn list_ci_logs(&self, worktree: &str) -> Result<Vec<crate::ci_log::CiLogEntry>>;
