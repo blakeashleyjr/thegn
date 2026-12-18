@@ -4,6 +4,84 @@ This catalogue records remote execution candidates that have a concrete
 provider fit but need evidence before Thegn adopts a provider integration.
 Evidence labels distinguish vendor documentation from live verification.
 
+## DigitalOcean Harness Runtime
+
+- **Reviewed:** 2026-12-18; vendor documentation rechecked after the
+  2026-11-18 baseline review. No account-backed or live test was run.
+- **Priority:** pursue a bounded live evaluation; defer integration.
+- **Candidate use:** headless jobs that need arbitrary commands, file and
+  directory transfer, or access to a sandbox service, operated through
+  `doctl` or the API. The `harness: none` sandbox starts without an agent and
+  exposes `exec`, `upload`, `download`, and `port-forward`.
+- **Create and execute:** `doctl harness-runtime create --template sandbox`
+  creates a no-harness sandbox and waits until it is ready. `exec` runs a
+  command in `/workspace` by default and returns output and exit status; calls
+  are independent, so working-directory changes do not persist. The API can
+  keep stdin open for a running command. An individual `exec` can be used for
+  command jobs, but the interactive stdin feature is not evidence of a PTY.
+- **Transfer and networking:** files and directories move both ways, with a
+  maximum size of 50 GiB per file. Port forwarding makes a guest TCP port
+  available through an authenticated local tunnel; it is not a public URL.
+  Transfers are staged. Confirm behavior and limits for a representative
+  worktree archive during qualification.
+- **Lifecycle and retained state:** pause suspends compute while preserving
+  sandbox state; resume continues it, and remove ends the session. No-harness
+  sandboxes do not honor `idle_timeout` or `keep_warm`, so the documented
+  automatic-idle-pause policy for agent sessions does not establish a
+  no-harness timeout. The run-sandbox guide says checkpoint, fork, and rollback
+  work as for other sessions, while the Agent Adapters guide says these are
+  unavailable when `harness: none` is set. Treat fork and checkpoint support
+  as unresolved and verify it before relying on retained state or fork-based
+  settlement. Creating a sandbox also saves an Environment Config; removing
+  the session does not delete that config, so cleanup must account for it.
+- **PTY:** not established by the reviewed documentation. `keep_stdin_open`
+  allows stdin to be written to a command; the docs do not promise a terminal
+  device, terminal resize, or shell reattachment. The terminal attached by
+  `doctl harness-runtime launch` is an agent-session interface and does not
+  prove a general-purpose PTY for `harness: none`. See the [interactive stdin
+  contract](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+- **Commercial terms and account controls:** at full allocation, the published
+  rates are $0.0535/hour for 1 vCPU / 1 GB and $0.126/hour for 2 vCPU / 4 GB.
+  CPU is charged on actual consumption, memory on allocated capacity, and
+  session storage separately at $0.05/GiB-month; public egress is
+  $0.01/GiB. A funded Agent Droplets subscription balance, promotional credit,
+  Inference and Agents balance, or general prepay balance is required to start
+  sessions. Harness Runtime has no per-session or per-product spend limit.
+  When all applicable balances are empty, sessions pause at a safe stopping
+  point, but retained checkpoints continue to incur storage charges. Thegn
+  would need to supply funded balance/payment arrangements and its own spend
+  monitoring and stop policy; the service does not supply a Harness Runtime
+  spend cap.
+- **Evidence and remaining limits:** vendor docs only; no account, sandbox,
+  API credential, or `doctl` lifecycle was exercised. Review covered the
+  [harness-free sandbox guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/run-sandbox/),
+  [session concepts](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/sessions/),
+  [API reference](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/reference/api/harness-runtime/),
+  [file transfers](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/transfer-files/),
+  [port forwarding](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/forward-ports/),
+  [Agent Adapters](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/agent-adapters/),
+  [limits](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/limits/),
+  [pricing](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/),
+  and [how balances pay for usage](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/pay-for-harness-runtime/).
+  Current published limits include up to 100 concurrent sessions per team,
+  depending on account tier/history, a 744-hour monthly active-compute cap per
+  session, and a 900-second maximum timeout for streaming exec with open stdin.
+  Rates and account-specific limits can change.
+- **Qualification still needed:** with a funded account, create a tagged
+  no-harness session; exercise create, upload/download byte equality, command
+  stdout/stderr and non-zero exit status, port forwarding, pause/resume state
+  retention, and removal. Record whether a PTY can be allocated and resized,
+  whether a command survives client disconnect, the effective API scopes and
+  account limits, actual spend controls, and all retained resources after
+  removal. Resolve the docs' fork/checkpoint conflict using the no-harness
+  template specifically; compare session and storage settlement with a
+  Droplet for the target job.
+- **Decision:** pursue that bounded evaluation only; defer integration and
+  any claim of PTY support. The documented execution and transfer surface is a
+  credible headless-job fit, but missing PTY evidence, lack of service spend
+  limits, unresolved fork/checkpoint behavior, and absent live lifecycle
+  results leave key Thegn requirements unsettled.
+
 ## Jcode Cloud
 
 - **Reviewed:** 2026-12-12; refreshes the evidence date in THE-2314's brief.
