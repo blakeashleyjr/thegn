@@ -1463,6 +1463,7 @@ mod landed_row_tests {
         destroys: std::cell::Cell<usize>,
         clears: std::cell::Cell<usize>,
         said: std::cell::RefCell<Vec<String>>,
+        worktrees: std::cell::RefCell<Vec<String>>,
     }
 
     impl Default for FakeRelease {
@@ -1481,6 +1482,7 @@ mod landed_row_tests {
                 destroys: std::cell::Cell::new(0),
                 clears: std::cell::Cell::new(0),
                 said: std::cell::RefCell::new(Vec::new()),
+                worktrees: std::cell::RefCell::new(Vec::new()),
             }
         }
         fn said(&self) -> String {
@@ -1489,15 +1491,18 @@ mod landed_row_tests {
     }
 
     impl super::SandboxRelease for FakeRelease {
-        fn target(&self, _worktree: &str) -> Result<(String, String), String> {
+        fn target(&self, worktree: &str) -> Result<(String, String), String> {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             Ok(("sprite".into(), "tg-lane-abc".into()))
         }
-        fn destroy(&self, _worktree: &str, env: &str) -> DestroyOutcome {
+        fn destroy(&self, worktree: &str, env: &str) -> DestroyOutcome {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             assert_eq!(env, "sprite");
             self.destroys.set(self.destroys.get() + 1);
             self.destroy_outcome.clone()
         }
-        fn clear_location(&self, _worktree: &str) -> Result<(), String> {
+        fn clear_location(&self, worktree: &str) -> Result<(), String> {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             self.clears.set(self.clears.get() + 1);
             self.clear_error.clone().map_or(Ok(()), Err)
         }
@@ -1531,6 +1536,10 @@ mod landed_row_tests {
             Release::Released
         );
         assert_eq!((fake.destroys.get(), fake.clears.get()), (1, 1));
+        assert_eq!(
+            fake.worktrees.borrow().as_slice(),
+            &[wt.to_string(), wt.to_string(), wt.to_string()]
+        );
         assert!(
             fake.said().contains("released sandbox tg-lane-abc"),
             "{}",

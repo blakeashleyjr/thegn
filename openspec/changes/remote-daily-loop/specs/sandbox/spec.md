@@ -53,7 +53,9 @@ warning after "landed", not an error.
 #### Scenario: Successful land preserves or releases the bound allocation
 
 - **WHEN** a provider worktree lands after its sandbox commits are pulled home
-- **THEN** the default path reports the named sandbox as kept and retains its provider location; `--release-sandbox` reports the named sandbox released and clears only that worktree's registry location after destruction is confirmed
+- **THEN** the default path reports the named sandbox as kept and retains its provider location; `--release-sandbox` reports the named sandbox released and clears only that worktree's registry location after a complete inventory proves it gone or destruction is confirmed
+- **AND** if release is refused or unconfirmed, land reports the sandbox as kept and retains its provider location
+- **AND** if a proved warm-pool recycle succeeds, land reports the sandbox returned to the pool and clears only that worktree's registry location without destroying the recycled sandbox
 
 ### Requirement: Pull single-flight
 
