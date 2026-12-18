@@ -176,6 +176,30 @@ fn captures_file_replacing_tracked_directory_as_a_deletion_and_addition() {
     );
 }
 
+#[test]
+fn captures_directory_replacing_a_tracked_file_as_a_deletion() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::write(worktree.path().join("node"), b"old file").unwrap();
+    git(worktree.path(), &["add", "node"]);
+
+    fs::remove_file(worktree.path().join("node")).unwrap();
+    fs::create_dir(worktree.path().join("node")).unwrap();
+    fs::write(worktree.path().join("node/child"), b"new descendant").unwrap();
+
+    let captured = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
+    assert!(
+        captured
+            .objects()
+            .contains_key(Digest::of(b"new descendant").hash())
+    );
+    assert!(
+        !captured
+            .objects()
+            .contains_key(Digest::of(b"old file").hash())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn accepts_directory_link_targets_and_exposes_file_directory_suffix_bug() {
@@ -210,6 +234,24 @@ fn refuses_symlinks_that_escape_or_target_protected_inputs() {
     fs::write(worktree.path().join(".env"), b"secret").unwrap();
     symlink(".env", worktree.path().join("secret-link")).unwrap();
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[test]
+fn refuses_replaced_ancestor_symlink_before_reading_tracked_payload() {
+    let worktree = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("inputs")).unwrap();
+    fs::write(worktree.path().join("inputs/payload"), b"workspace input").unwrap();
+    fs::write(outside.path().join("payload"), b"outside secret").unwrap();
+    git(worktree.path(), &["add", "inputs/payload"]);
+
+    fs::remove_file(worktree.path().join("inputs/payload")).unwrap();
+    fs::remove_dir(worktree.path().join("inputs")).unwrap();
+    symlink(outside.path(), worktree.path().join("inputs")).unwrap();
+
+    let result = capture_worktree(worktree.path(), &CapturePolicy::default());
+    assert!(result.is_err(), "capture must reject unknown path ancestry");
 }
 
 #[test]

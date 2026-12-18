@@ -8,6 +8,17 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    fs::File,
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+};
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{Digest, Entry, ObjectStore, encode_directory};
@@ -72,17 +83,61 @@ pub fn capture_worktree(
 ) -> Result<CapturedRoot> {
     validate_policy(policy)?;
     let worktree = fs::canonicalize(worktree).context("resolve worktree")?;
+    #[cfg(unix)]
+    let root = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&worktree)
+            .context("open worktree root")?
+    };
+    #[cfg(unix)]
+    let root_signature = Signature::new(&root.metadata()?);
     let before_paths = git_paths(&worktree, git)?;
+    #[cfg(unix)]
+    ensure!(
+        root_signature == Signature::new(&fs::metadata(&worktree)?),
+        "worktree root changed before capture"
+    );
     let mut files = BTreeMap::<PathBuf, Captured>::new();
     let mut absent = BTreeSet::new();
+    let mut stamps = BTreeMap::new();
 
     for relative in &before_paths {
         if excluded(relative, policy) {
             continue;
         }
-        let path = worktree.join(relative);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
+        let stamp = match workspace_stamp(
+            &worktree,
+            relative,
+            #[cfg(unix)]
+            &root,
+        ) {
+            Ok(stamp) => Some(stamp),
+            Err(error) if is_absent(&error) => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat {}", relative.display()));
+            }
+        };
+        stamps.insert(relative.clone(), stamp);
+    }
+
+    for relative in &before_paths {
+        if excluded(relative, policy) {
+            continue;
+        }
+        if stamps.get(relative).is_some_and(Option::is_none) {
+            absent.insert(relative.clone());
+            continue;
+        }
+        let input = match workspace_input(
+            &worktree,
+            relative,
+            #[cfg(unix)]
+            &root,
+        ) {
+            Ok(input) => input,
             Err(error) if is_absent(&error) => {
                 // A tracked path absent from the worktree is a deletion,
                 // including one whose parent directory became a file.
@@ -93,36 +148,13 @@ pub fn capture_worktree(
                 return Err(error).with_context(|| format!("stat {}", relative.display()));
             }
         };
-        let signature = Signature::new(&metadata);
-        let input = if metadata.file_type().is_symlink() {
-            let target = fs::read_link(&path)?;
-            let after = fs::symlink_metadata(&path)?;
-            ensure!(
-                signature == Signature::new(&after),
-                "symlink changed while capturing: {}",
-                relative.display()
-            );
-            let target = target
-                .to_str()
-                .context("non-UTF-8 symlink target")?
-                .to_owned();
-            Captured::Symlink { target, signature }
-        } else if metadata.is_file() {
-            let bytes = fs::read(&path).with_context(|| format!("read {}", relative.display()))?;
-            let after = fs::symlink_metadata(&path)?;
-            ensure!(
-                signature == Signature::new(&after),
-                "file changed while capturing: {}",
-                relative.display()
-            );
-            Captured::File {
-                bytes,
-                executable: executable(&metadata),
-                signature,
-            }
-        } else {
-            bail!("unsupported workspace input kind: {}", relative.display());
-        };
+        ensure!(
+            stamps
+                .get(relative)
+                .is_some_and(|stamp| stamp.as_ref().is_some_and(|stamp| stamp.matches(&input))),
+            "input changed before its payload was read: {}",
+            relative.display()
+        );
         files.insert(relative.clone(), input);
     }
 
@@ -136,7 +168,7 @@ pub fn capture_worktree(
     let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
     for (link, target) in &links {
         ensure!(
-            safe_link(&worktree, link, target, policy, &links, &captured_paths),
+            safe_link(link, target, policy, &links, &captured_paths),
             "unsafe symlink target: {}",
             link.display()
         );
@@ -146,18 +178,32 @@ pub fn capture_worktree(
         before_paths == git_paths(&worktree, git)?,
         "workspace path inventory changed while capturing"
     );
+    #[cfg(unix)]
+    ensure!(
+        root_signature == Signature::new(&fs::metadata(&worktree)?),
+        "worktree root changed while capturing"
+    );
     for (relative, captured) in &files {
-        let path = worktree.join(relative);
-        let metadata = fs::symlink_metadata(&path)?;
         ensure!(
-            captured.still_matches(&path, &metadata)?,
+            captured.still_matches(
+                &worktree,
+                relative,
+                #[cfg(unix)]
+                &root
+            )?,
             "input changed before capture completed: {}",
             relative.display()
         );
     }
     for relative in absent {
         ensure!(
-            fs::symlink_metadata(worktree.join(&relative)).is_err_and(|e| is_absent(&e)),
+            workspace_input(
+                &worktree,
+                &relative,
+                #[cfg(unix)]
+                &root
+            )
+            .is_err_and(|e| is_absent(&e)),
             "deleted input reappeared: {}",
             relative.display()
         );
@@ -179,6 +225,17 @@ fn is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn unsupported_kind(metadata: &fs::Metadata) -> std::io::Error {
+    std::io::Error::new(
+        if metadata.is_dir() {
+            std::io::ErrorKind::NotADirectory
+        } else {
+            std::io::ErrorKind::InvalidData
+        },
+        "unsupported workspace input kind",
     )
 }
 
@@ -206,20 +263,260 @@ enum Captured {
     },
     Symlink {
         target: String,
-        signature: Signature,
     },
 }
 
-impl Captured {
-    fn still_matches(&self, path: &Path, metadata: &fs::Metadata) -> Result<bool> {
-        match self {
-            Self::File {
-                bytes, signature, ..
-            } => Ok(signature == &Signature::new(metadata)
-                && fs::read(path)?.as_slice() == bytes.as_slice()),
-            Self::Symlink { target, signature } => Ok(signature == &Signature::new(metadata)
-                && fs::read_link(path)?.to_str() == Some(target)),
+enum InputStamp {
+    File {
+        signature: Signature,
+        executable: bool,
+    },
+    Symlink(String),
+}
+
+impl InputStamp {
+    fn matches(&self, input: &Captured) -> bool {
+        match (self, input) {
+            (
+                Self::File {
+                    signature,
+                    executable,
+                },
+                Captured::File {
+                    signature: current,
+                    executable: current_executable,
+                    ..
+                },
+            ) => signature == current && executable == current_executable,
+            (Self::Symlink(target), Captured::Symlink { target: current }) => target == current,
+            _ => false,
         }
+    }
+}
+
+#[cfg(unix)]
+fn workspace_stamp(_worktree: &Path, relative: &Path, root: &File) -> std::io::Result<InputStamp> {
+    let (parent, name) = open_parent(root, relative)?;
+    if let Some(target) = read_link_at(&parent, &name)? {
+        return Ok(InputStamp::Symlink(target));
+    }
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(unsupported_kind(&metadata));
+    }
+    Ok(InputStamp::File {
+        signature: Signature::new(&metadata),
+        executable: executable(&metadata),
+    })
+}
+
+#[cfg(not(unix))]
+fn workspace_stamp(worktree: &Path, relative: &Path) -> std::io::Result<InputStamp> {
+    let path = worktree.join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(path)?.into_string().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+        })?;
+        Ok(InputStamp::Symlink(target))
+    } else if metadata.is_file() {
+        Ok(InputStamp::File {
+            signature: Signature::new(&metadata),
+            executable: executable(&metadata),
+        })
+    } else {
+        Err(unsupported_kind(&metadata))
+    }
+}
+
+impl Captured {
+    fn still_matches(
+        &self,
+        worktree: &Path,
+        relative: &Path,
+        #[cfg(unix)] root: &File,
+    ) -> Result<bool> {
+        let current = workspace_input(
+            worktree,
+            relative,
+            #[cfg(unix)]
+            root,
+        )?;
+        Ok(match (self, current) {
+            (
+                Self::File {
+                    bytes,
+                    executable,
+                    signature,
+                },
+                Self::File {
+                    bytes: current_bytes,
+                    executable: current_executable,
+                    signature: current_signature,
+                },
+            ) => {
+                signature == &current_signature
+                    && executable == &current_executable
+                    && bytes == &current_bytes
+            }
+            (Self::Symlink { target }, Self::Symlink { target: current }) => target == &current,
+            _ => false,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn workspace_input(_worktree: &Path, relative: &Path, root: &File) -> std::io::Result<Captured> {
+    let (parent, name) = open_parent(root, relative)?;
+    if let Some(target) = read_link_at(&parent, &name)? {
+        return Ok(Captured::Symlink { target });
+    }
+
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(descriptor) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(unsupported_kind(&metadata));
+    }
+    let signature = Signature::new(&metadata);
+    let executable = executable(&metadata);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    if signature != Signature::new(&after) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "file changed while capturing",
+        ));
+    }
+    Ok(Captured::File {
+        bytes,
+        executable,
+        signature,
+    })
+}
+
+#[cfg(unix)]
+fn read_link_at(parent: &File, name: &CString) -> std::io::Result<Option<String>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buffer = vec![0_u8; 256];
+    loop {
+        let length = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if length >= 0 {
+            let length = length as usize;
+            if length < buffer.len() {
+                buffer.truncate(length);
+                let target = std::ffi::OsString::from_vec(buffer);
+                let target = target.into_string().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+                })?;
+                return Ok(Some(target));
+            }
+            if buffer.len() >= 4096 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "symlink target exceeds capture limit",
+                ));
+            }
+            buffer.resize((buffer.len() * 2).min(4096), 0);
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+}
+
+#[cfg(unix)]
+fn open_parent(root: &File, relative: &Path) -> std::io::Result<(File, CString)> {
+    let mut components = relative.components().peekable();
+    let mut current = root.try_clone()?;
+    let mut leaf = None;
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "workspace path is not relative and normalized",
+            ));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in workspace path")
+        })?;
+        if components.peek().is_none() {
+            leaf = Some(name);
+            break;
+        }
+        if read_link_at(&current, &name)?.is_some() {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let descriptor = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if descriptor < 0 {
+            let error = std::io::Error::last_os_error();
+            if read_link_at(&current, &name)?.is_some() {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            return Err(error);
+        }
+        current = unsafe { File::from_raw_fd(descriptor) };
+    }
+    leaf.map(|name| (current, name)).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty workspace path")
+    })
+}
+
+#[cfg(not(unix))]
+fn workspace_input(worktree: &Path, relative: &Path) -> std::io::Result<Captured> {
+    let path = worktree.join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(path)?.into_string().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+        })?;
+        Ok(Captured::Symlink { target })
+    } else if metadata.is_file() {
+        Ok(Captured::File {
+            bytes: fs::read(path)?,
+            executable: executable(&metadata),
+            signature: Signature::new(&metadata),
+        })
+    } else {
+        Err(unsupported_kind(&metadata))
     }
 }
 
@@ -308,10 +605,15 @@ struct Signature {
     modified: Option<SystemTime>,
     executable: bool,
     kind: u8,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
 impl Signature {
     fn new(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let kind = if metadata.file_type().is_symlink() {
             2
         } else if metadata.is_file() {
@@ -324,6 +626,13 @@ impl Signature {
             modified: metadata.modified().ok(),
             executable: executable_mode(metadata),
             kind,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
         }
     }
 }
@@ -428,7 +737,6 @@ fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
 }
 
 fn safe_link(
-    worktree: &Path,
     link: &Path,
     target: &str,
     policy: &CapturePolicy,
@@ -465,19 +773,13 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             continue;
         }
         if component == ".." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             if !resolved.pop() {
@@ -485,21 +787,14 @@ fn safe_link(
             }
             continue;
         }
-        if !resolved.as_os_str().is_empty()
-            && !fs::symlink_metadata(worktree.join(&resolved))
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
+        if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
             return false;
         }
         resolved.push(component);
         if excluded(&resolved, policy) {
             return false;
         }
-        let metadata = match fs::symlink_metadata(worktree.join(&resolved)) {
-            Ok(metadata) => metadata,
-            Err(_) => return false,
-        };
-        if metadata.file_type().is_symlink() {
+        if links.contains_key(&resolved) {
             let Some(link_target) = links.get(&resolved) else {
                 // An ignored or excluded intermediate symlink is outside the
                 // captured tree and cannot safely participate in resolution.
@@ -516,7 +811,7 @@ fn safe_link(
             }
             target_components.append(&mut pending);
             pending = target_components;
-        } else if !pending.is_empty() && !metadata.is_dir() {
+        } else if !pending.is_empty() && !captured_directory(&resolved, captured_paths) {
             // A file cannot be traversed as a directory, even if a later
             // lexical `..` would otherwise make the final path look safe.
             return false;
@@ -527,15 +822,13 @@ fn safe_link(
     if resolved.as_os_str().is_empty() {
         return true;
     }
-    let final_path = worktree.join(&resolved);
-    let Ok(metadata) = fs::symlink_metadata(final_path) else {
-        return false;
-    };
-    (metadata.is_file() && captured_paths.contains(&resolved))
-        || (metadata.is_dir()
-            && captured_paths
-                .iter()
-                .any(|path| path.starts_with(&resolved)))
+    captured_paths.contains(&resolved) || captured_directory(&resolved, captured_paths)
+}
+
+fn captured_directory(path: &Path, captured_paths: &BTreeSet<PathBuf>) -> bool {
+    captured_paths
+        .iter()
+        .any(|candidate| candidate != path && candidate.starts_with(path))
 }
 
 #[cfg(unix)]
