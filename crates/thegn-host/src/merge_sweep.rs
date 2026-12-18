@@ -725,11 +725,6 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
         }
         if !force
             && let crate::merge_lifecycle::CleanupOutcome::Refused { class, .. } = &outcome
-            && !matches!(
-                *class,
-                crate::merge_lifecycle::CleanupRefusal::ClaimBusy
-                    | crate::merge_lifecycle::CleanupRefusal::MergeClaimed
-            )
         {
             record_retry_deferral(db, &row, *class, &mut report);
         }
@@ -3100,10 +3095,9 @@ mod retry_tests {
     }
 
     #[test]
-    fn cleanup_retry_claim_busy_refusal_writes_no_marker() {
+    fn cleanup_retry_claim_busy_refusal_records_marker_and_defers_next_sweep() {
         let fixture = refused_fixture("retry-claim-busy");
         clear_dispatch(&fixture);
-        let before = fixture.db.list_merge_queue().unwrap();
         let claim = crate::worktree_lifecycle::try_scoped_destroy_path(&fixture.worktree).unwrap();
         let report = sweep_with_db(&fixture.cfg, &fixture.root, false, &fixture.db);
         assert_eq!(report.kept.len(), 1);
@@ -3111,16 +3105,22 @@ mod retry_tests {
             report.kept[0].class,
             crate::merge_lifecycle::CleanupRefusal::ClaimBusy
         );
-        assert_eq!(fixture.db.list_merge_queue().unwrap(), before);
+        let row = fixture.db.list_merge_queue().unwrap().remove(0);
+        let retry = merge_sweep::CleanupRetry::from_detail(row.error_detail.as_deref())
+            .expect("claim-busy refusal records retry marker");
+        assert_eq!(retry.attempts, 1);
+        assert_eq!(retry.class_id.as_deref(), Some("claim_busy"));
+        let deferred = sweep_with_db(&fixture.cfg, &fixture.root, false, &fixture.db);
+        assert!(deferred.kept.is_empty());
+        assert_eq!(deferred.informational.len(), 1);
         drop(claim);
     }
 
     #[test]
-    fn cleanup_retry_merge_claimed_refusal_writes_no_marker() {
+    fn cleanup_retry_merge_claimed_refusal_records_marker_and_defers_next_sweep() {
         let fixture = refused_fixture("retry-merge-claimed");
         clear_dispatch(&fixture);
         let _claim = claim_landed_fixture(&fixture);
-        let before = fixture.db.list_merge_queue().unwrap();
 
         let report = sweep_with_db(&fixture.cfg, &fixture.root, false, &fixture.db);
 
@@ -3129,7 +3129,14 @@ mod retry_tests {
             report.kept[0].class,
             crate::merge_lifecycle::CleanupRefusal::MergeClaimed
         );
-        assert_eq!(fixture.db.list_merge_queue().unwrap(), before);
+        let row = fixture.db.list_merge_queue().unwrap().remove(0);
+        let retry = merge_sweep::CleanupRetry::from_detail(row.error_detail.as_deref())
+            .expect("merge-claimed refusal records retry marker");
+        assert_eq!(retry.attempts, 1);
+        assert_eq!(retry.class_id.as_deref(), Some("merge_claimed"));
+        let deferred = sweep_with_db(&fixture.cfg, &fixture.root, false, &fixture.db);
+        assert!(deferred.kept.is_empty());
+        assert_eq!(deferred.informational.len(), 1);
         assert!(fixture.worktree.exists());
     }
 
