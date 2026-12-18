@@ -878,8 +878,10 @@ The home-manager module (`programs.thegn.*`) renders only options you set; unset
 options fall through to the binary's defaults. Its option names and value types
 are covered by the schema drift gate, which checks exposed keys, explicit
 omissions, enum destinations and numeric ranges. The Nix evaluation fixture
-validates its generated minimal and maximal configs with `thegn config validate
---strict`. It also exposes `confirmDelete` and the scalar theme options
+validates its generated minimal and maximal configs with the supported
+`thegn config validate` command. The CLI applies its normal layer validation
+policy and does not provide an all-unknown-keys `--strict` flag. The module also
+exposes `confirmDelete` and the scalar theme options
 `themePreset`, `themeFocusBorder`, `themePanePadding`, `themeUndercurl`,
 `themeColor`, `themeGlyphs`, `themeAgentGlyphs`, `themeMascot` and
 `themeMascotMotion`. It also exposes 24 scalar UI options, including
@@ -920,7 +922,8 @@ measures; empty means the filesystem holding the worktrees directory). The
 thresholds accept values from 0 through 255. `statsRefreshSecs` sets the
 polling interval in seconds (fractions allowed, 0 through 2678400), and
 `statsRefreshRates` the rates the refresh keybind cycles through (see below).
-The `stats.alerts` and `stats.net_icons` settings remain omitted.
+`stats.alerts` is exposed through `statsAlerts`; `stats.net_icons` remains
+omitted.
 
 The `[notifications]` booleans are `notificationsDesktop`,
 `notificationsSurfaceSelfLogErrors`, `notificationsGithubMentions`,

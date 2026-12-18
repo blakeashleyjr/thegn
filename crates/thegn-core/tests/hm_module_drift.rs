@@ -426,15 +426,17 @@ fn generate_block_prunes_nulls() {
 fn generate_block_prunes_empty_tables_for_all_null_defaults() {
     let src = module_src();
     assert!(
-        src.contains("pruneEmpty = value:")
-            && src.contains("lib.mapAttrs (_: pruneEmpty) value")
-            && src.contains("lib.filterAttrs (_: v: v != {}) pruned"),
-        "empty attrsets must be recursively pruned after null values"
+        src.contains("pruneEmpty = let")
+            && src.contains("prune = path: value:")
+            && src.contains("lib.mapAttrs (name: prune (path ++ [name])) value")
+            && src.contains("v != {} || path ++ [name] == modesPath"),
+        "empty attrsets must be recursively pruned while retaining named modes"
     );
     assert!(
         src.contains("(pruneEmpty (pruneNulls {")
             && src.contains("theme.accent = cfg.themeAccent;")
-            && src.contains("remote = {"),
+            && src.contains("remote = {")
+            && src.contains("notifications.modes = cfg.notificationsModes;"),
         "the all-null render must pass its nested config tables through pruneEmpty"
     );
 }
@@ -590,7 +592,9 @@ fn enum_lists(src: &str) -> Vec<(String, Vec<String>)> {
         else {
             continue;
         };
-        if let Some(rest) = strip_null_or(expr).strip_prefix("lib.types.enum [") {
+        let type_expr = strip_null_or(expr);
+        if let Some(enum_start) = type_expr.find("lib.types.enum [") {
+            let rest = &type_expr[enum_start + "lib.types.enum [".len()..];
             let vals: Vec<String> = rest
                 .split(']')
                 .next()
@@ -1353,8 +1357,125 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         );
     }
     assert!(rendered.contains("notifications.modes.*.label"));
-    assert!(src.contains("lib.types.attrsOf notificationModeSubmodule"));
-    assert!(src.contains("lib.types.enum [\"inbox\" \"desktop\" \"toast\" \"sound\"]"));
+    assert!(src.contains("boundedAttrsOf (configBudget.maxTables - 2) notificationModeSubmodule"));
+    let enums = enum_lists(&src);
+    let route = enums
+        .iter()
+        .find(|(name, _)| name == "notificationRuleSubmodule.route")
+        .unwrap_or_else(|| panic!("route enum must be attached to its rule field"));
+    assert_eq!(
+        route.1,
+        vec![
+            "inbox".to_string(),
+            "desktop".to_string(),
+            "toast".to_string(),
+            "sound".to_string(),
+        ]
+    );
+    let route_impl = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/notification_route.rs"),
+    )
+    .expect("notification route implementation");
+    for channel in ["inbox", "desktop", "toast", "sound"] {
+        assert!(
+            route_impl.contains(&format!("chan_has(chans, \"{channel}\")")),
+            "Nix route value {channel:?} must match the local channels implemented by Rust"
+        );
+    }
+    let expected_types = [
+        ("name", "string", "boundedString"),
+        ("kind", "string", "boundedString"),
+        (
+            "kinds",
+            "array:string",
+            "boundedList configBudget.maxMembers boundedString",
+        ),
+        ("worktree", "string", "boundedString"),
+        ("source", "string", "boundedString"),
+        ("message", "string", "boundedString"),
+        (
+            "min_priority",
+            "string",
+            "lib.types.enum [\"info\" \"notice\" \"alert\"]",
+        ),
+        (
+            "modes",
+            "array:string",
+            "boundedList configBudget.maxMembers boundedString",
+        ),
+        ("profile", "string", "boundedString"),
+        (
+            "set_priority",
+            "string",
+            "lib.types.enum [\"info\" \"notice\" \"alert\"]",
+        ),
+        (
+            "route",
+            "array:string",
+            "lib.types.enum [\"inbox\" \"desktop\" \"toast\" \"sound\"]",
+        ),
+        ("mute", "boolean", "lib.types.bool"),
+        ("drop", "boolean", "lib.types.bool"),
+        ("stop", "boolean", "lib.types.bool"),
+    ];
+    let rule_body = submodule_body(&src, "notificationRuleSubmodule");
+    for (field, rust_type, nix_type) in expected_types {
+        let schema = schema_field(&format!("notifications.rules.{field}"));
+        assert_schema_type(&schema, rust_type, &format!("notifications.rules.{field}"));
+        assert!(
+            rule_body.contains(&format!("{field} = lib.mkOption {{\n        type = lib.types.nullOr ({nix_type})"))
+                || rule_body.contains(&format!("{field} = lib.mkOption {{\n        type = lib.types.nullOr {nix_type}")),
+            "Nix type for notifications.rules.{field} must match its Rust schema type"
+        );
+    }
+    let modes = schema_field("notifications.modes");
+    let schema = schemars::schema_for!(thegn_core::config::Config);
+    let schema = serde_json::to_value(&schema).expect("config schema");
+    let definitions = schema["$defs"].as_object().expect("schema definitions");
+    let mode = common::resolve(definitions, &modes["additionalProperties"]);
+    for field in ["label"] {
+        let schema = &mode["properties"][field];
+        assert_schema_type(schema, "string", &format!("notifications.modes.*.{field}"));
+        assert!(
+            submodule_body(&src, "notificationModeSubmodule").contains(
+                "label = lib.mkOption {\n        type = lib.types.nullOr boundedString"
+            ),
+            "Nix mode label type must match its Rust schema type"
+        );
+    }
+}
+
+#[test]
+fn hm_notification_admission_limits_match_core_budgets() {
+    let src = module_src();
+    assert!(src.contains("maxMembers = 16384;"));
+    assert!(src.contains("maxTables = 4096;"));
+    assert!(src.contains("maxStringBytes = 65536;"));
+    assert!(src.contains("maxNotificationTables = 4094;"));
+    assert!(src.contains("boundedList configBudget.maxNotificationTables notificationRuleSubmodule"));
+    assert!(src.contains("boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule"));
+    assert!(src.contains("<= configBudget.maxNotificationTables;"));
+    assert_eq!(thegn_core::config_budget::MAX_MEMBERS, 16384);
+    assert_eq!(thegn_core::config_budget::MAX_TABLES, 4096);
+    assert_eq!(thegn_core::config_budget::MAX_STRING_BYTES, 65536);
+    assert_eq!(thegn_core::config_budget::MAX_TABLES - 2, 4094);
+}
+
+fn assert_schema_type(schema: &Value, expected: &str, path: &str) {
+    let schema = if let Some(any) = schema.get("anyOf").and_then(Value::as_array) {
+        any.iter()
+            .find(|option| option.get("type").and_then(Value::as_str) != Some("null"))
+            .unwrap_or(schema)
+    } else {
+        schema
+    };
+    let actual = match schema["type"].as_str() {
+        Some("array") => format!("array:{}", schema["items"]["type"].as_str().unwrap_or("")),
+        Some(ty) => ty.to_string(),
+        None => panic!("Rust schema type missing for {path}: {schema}"),
+    };
+    assert_eq!(actual, expected, "Rust schema type for {path}");
 }
 
 #[test]
@@ -2463,6 +2584,10 @@ fn every_nix_enum_matches_its_destination_enum() {
             "notificationRuleSubmodule.set_priority",
             "notifications.rules.set_priority",
         ),
+        (
+            "notificationRuleSubmodule.route",
+            "notifications.rules.route",
+        ),
         ("weatherProvider", "weather.provider"),
         ("weatherUnits", "weather.units"),
     ];
@@ -2491,6 +2616,20 @@ fn every_nix_enum_matches_its_destination_enum() {
             continue;
         }
         let schema = schema_field(path);
+        if name == "notificationRuleSubmodule.route" {
+            assert_eq!(schema["type"].as_str(), Some("array"), "{path} is a list");
+            assert_eq!(
+                values,
+                vec![
+                    "inbox".to_string(),
+                    "desktop".to_string(),
+                    "toast".to_string(),
+                    "sound".to_string(),
+                ],
+                "{path} accepts exactly the local route channels"
+            );
+            continue;
+        }
         let mut accepted: BTreeSet<String> = schema["enum"]
             .as_array()
             .into_iter()

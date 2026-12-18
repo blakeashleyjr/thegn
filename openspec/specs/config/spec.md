@@ -316,7 +316,7 @@ deserialize the remaining configuration MUST still be reported as an error.
 
 ### Requirement: The home-manager module derives from the schema
 
-`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields.
+`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields. The exposed notification rule and mode containers and their string values SHALL respect the corresponding TOML admission budgets.
 
 #### Scenario: Stale option
 
@@ -326,13 +326,18 @@ deserialize the remaining configuration MUST still be reported as an error.
 #### Scenario: Notification rules and modes retain their configured shape
 
 - **WHEN** a Home Manager configuration declares ordered notification rules and named modes
-- **THEN** generated TOML preserves rule order, empty routes and modes without labels
-- **AND** strict config validation accepts the generated file
+- **THEN** generated TOML preserves the complete configured rule and mode structures, including order, empty values and modes without labels
+- **AND** `thegn config validate` accepts the generated file
 
 #### Scenario: Unsafe notification values are refused
 
 - **WHEN** a Home Manager rule declares a sound override or a push route
 - **THEN** Home Manager evaluation rejects the declaration
+
+#### Scenario: Notification admission limits
+
+- **WHEN** a Home Manager notification rule list, mode map or exposed string exceeds the Rust admission budget
+- **THEN** Home Manager evaluation rejects the declaration before writing the TOML file
 
 ### Requirement: Config command diagnostics carry source context
 

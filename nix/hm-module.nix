@@ -10,6 +10,24 @@ self: {
 }: let
   cfg = config.programs.thegn;
 
+  # Keep the newly exposed notification containers within config_budget.rs.
+  # The Rust scanner permits 16,384 members per array and 4,096 tables and
+  # decoded strings up to 64 KiB. Notification rules and modes each add tables
+  # beneath the notifications table, so leave room for their parent tables.
+  configBudget = {
+    maxMembers = 16384;
+    maxTables = 4096;
+    maxStringBytes = 65536;
+    maxNotificationTables = 4094;
+  };
+  boundedString = lib.types.addCheck lib.types.str (value: builtins.stringLength value <= configBudget.maxStringBytes);
+  boundedList = max: itemType:
+    lib.types.addCheck (lib.types.listOf itemType) (values: builtins.length values <= max);
+  boundedAttrsOf = max: itemType:
+    lib.types.addCheck (lib.types.attrsOf itemType) (values:
+      let names = builtins.attrNames values;
+      in builtins.length names <= max && builtins.all (name: builtins.stringLength name <= configBudget.maxStringBytes) names);
+
   agentSubmodule = lib.types.submodule {
     options = {
       name = lib.mkOption {
@@ -350,32 +368,32 @@ self: {
   notificationRuleSubmodule = lib.types.submodule {
     options = {
       name = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Optional rule label.";
       };
       kind = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Match one notification kind.";
       };
       kinds = lib.mkOption {
-        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        type = lib.types.nullOr (boundedList configBudget.maxMembers boundedString);
         default = null;
         description = "Match any listed notification kind.";
       };
       worktree = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Match a glob over the worktree path.";
       };
       source = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Match a notification source prefix.";
       };
       message = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Match a regular expression against the notification message.";
       };
@@ -385,12 +403,12 @@ self: {
         description = "Minimum notification priority for this rule.";
       };
       modes = lib.mkOption {
-        type = lib.types.nullOr (lib.types.listOf lib.types.str);
+        type = lib.types.nullOr (boundedList configBudget.maxMembers boundedString);
         default = null;
         description = "Limit the rule to these named notification modes.";
       };
       profile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Match a notification profile.";
       };
@@ -400,7 +418,7 @@ self: {
         description = "Set the matching notification priority.";
       };
       route = lib.mkOption {
-        type = lib.types.nullOr (lib.types.listOf (lib.types.enum ["inbox" "desktop" "toast" "sound"]));
+        type = lib.types.nullOr (boundedList configBudget.maxMembers (lib.types.enum ["inbox" "desktop" "toast" "sound"]));
         default = null;
         description = "Replace delivery channels with local channels. An empty list disables delivery.";
       };
@@ -425,7 +443,7 @@ self: {
   notificationModeSubmodule = lib.types.submodule {
     options = {
       label = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr boundedString;
         default = null;
         description = "Display label for this user-named notification mode.";
       };
@@ -1675,13 +1693,13 @@ in {
     };
 
     notificationsRules = lib.mkOption {
-      type = lib.types.nullOr (lib.types.listOf notificationRuleSubmodule);
+      type = lib.types.nullOr (boundedList configBudget.maxNotificationTables notificationRuleSubmodule);
       default = null;
       description = "Ordered notification routing rules. Rule sound overrides are omitted because they may contain shell commands.";
     };
 
     notificationsModes = lib.mkOption {
-      type = lib.types.nullOr (lib.types.attrsOf notificationModeSubmodule);
+      type = lib.types.nullOr (boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule);
       default = null;
       description = "Named notification modes; each optional label is keyed by the mode name.";
     };
@@ -2421,6 +2439,15 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          (if cfg.notificationsRules == null then 0 else builtins.length cfg.notificationsRules)
+          + (if cfg.notificationsModes == null then 0 else builtins.length (builtins.attrNames cfg.notificationsModes))
+          <= configBudget.maxNotificationTables;
+        message = "programs.thegn notification rules and modes exceed the TOML table admission budget";
+      }
+    ];
     home.packages = [cfg.package];
 
     # thegn reads this TOML config. The native host owns its own chrome
