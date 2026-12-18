@@ -177,9 +177,12 @@ git ls-files -z --cached --others --exclude-standard |
 count=$(tr -cd '\0' <"$tmp/files" | wc -c | tr -d ' ')
 # COPYFILE_DISABLE: a macOS host's bsdtar would otherwise add ._ resource forks.
 COPYFILE_DISABLE=1 tar -czf "$tmp/src.tgz" --null -T "$tmp/files"
-head_sha=$(git rev-parse --short HEAD)
+source_commit=$(git rev-parse HEAD)
+source_modified=false
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then source_modified=true; fi
+head_sha=${source_commit:0:7}
 dirty=""
-git diff --quiet HEAD -- 2>/dev/null || dirty="+dirty"
+[ "$source_modified" = false ] || dirty="+dirty"
 echo "test-remote: $count files ($(du -k "$tmp/src.tgz" | cut -f1) KiB) of $head_sha$dirty -> $host:$remote_dir ($remote_os)" >&2
 
 # --- 2-4. ship, run, clean ----------------------------------------------------
@@ -214,6 +217,7 @@ if ! command -v nix >/dev/null 2>&1 && [ -r /nix/var/nix/profiles/default/etc/pr
 fi
 cd '$remote_dir/src'
 export CARGO_TARGET_DIR="\$(cd .. && pwd)/target"
+export THEGN_SOURCE_COMMIT='$source_commit' THEGN_SOURCE_MODIFIED='$source_modified'
 if command -v git >/dev/null 2>&1; then
   git init -q && git add -A &&
     git -c user.name=thegn-remote -c user.email=thegn-remote@localhost -c commit.gpgsign=false \\
