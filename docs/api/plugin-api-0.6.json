@@ -2791,7 +2791,7 @@
       "verb": "io",
       "since": "0.1.0",
       "state": "reserved",
-      "authority": "declared scheme:target capability",
+      "authority": "none",
       "modes": [
         "one_shot",
         "resident"

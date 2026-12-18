@@ -2639,7 +2639,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Io,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Reserved,
-        authority: "declared scheme:target capability",
+        authority: "none",
         modes: BOTH_MODES,
         owner: "THE-162 (no bounded I/O implementation)",
     },
@@ -4840,6 +4840,7 @@ timeout_secs = 5
             .expect("io has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
         assert!(row.owner.contains("THE-162"));
     }
 
