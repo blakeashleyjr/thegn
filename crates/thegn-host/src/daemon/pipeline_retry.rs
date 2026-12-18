@@ -461,7 +461,7 @@ pub(crate) async fn handle_exit(
 async fn handle_exit_rows(
     svc: &DaemonService,
     session: &str,
-    code: i32,
+    code: Option<i32>,
     permits: Option<&tokio::sync::Semaphore>,
 ) -> anyhow::Result<()> {
     // Associate and stamp first. Classification below uses this exact row/run

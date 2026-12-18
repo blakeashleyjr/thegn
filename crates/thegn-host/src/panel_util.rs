@@ -181,6 +181,7 @@ pub(crate) fn persist_plain_panel_visibility(path: &std::path::Path, visible: bo
     let key = path.to_string_lossy().into_owned();
     let value = if visible { "1" } else { "0" };
     crate::db_task::persist(move |db| {
+        use thegn_core::store::WorkspaceStore as _;
         let _ = db.set_ui_state("panel.plain", &key, value); // best-effort: UI preference cache
     });
 }

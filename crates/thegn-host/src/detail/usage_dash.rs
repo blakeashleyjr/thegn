@@ -1161,7 +1161,7 @@ mod usage_actions_regressions {
             &p.accounts,
             &p.history,
             None,
-            p.proxy_spend.as_ref(),
+            None,
             &cfg(),
             false,
             120,

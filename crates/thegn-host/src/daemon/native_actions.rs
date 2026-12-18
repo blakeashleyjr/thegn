@@ -704,6 +704,15 @@ mod tests {
     struct ActionApi;
 
     impl ControlApi for ActionApi {
+        fn detach_attachment<'a>(
+            &'a self,
+            _client_id: &'a str,
+            _session: &'a str,
+            _attachment_id: u64,
+        ) -> BoxFuture<'a, ControlResult<()>> {
+            panic!("unused")
+        }
+
         fn launch_catalog(
             &self,
         ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchCatalogReply>> {

@@ -69,8 +69,15 @@ impl DaemonService {
         let svc = Arc::new(DaemonService {
             daemon_id: in_process_id(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shared_layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_owners: Arc::new(Mutex::new(HashMap::new())),
+            layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: super::service::LaunchPreparationLocks::new(),
             accepting: std::sync::atomic::AtomicBool::new(true),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(
                 thegn_core::graveyard::Graveyard::new(
                     tombstone::MAX_TOMBSTONES,
@@ -78,7 +85,7 @@ impl DaemonService {
                 ),
             )),
             native_ids: Mutex::new(HashMap::new()),
-            spawning_relaunches: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(stage_launch::LaunchRegistry::default()),
             views: views::ViewHub::new(events.clone()),
             events,
@@ -86,11 +93,14 @@ impl DaemonService {
             grace_ms: thegn_core::time_policy::duration_millis(seed.config.daemon.lease_grace_secs),
             idle_tx,
             shutdown: CancellationToken::new(),
+            // No supervisor task in-process: nothing is spawned at construction.
+            seatbelt_log: super::seatbelt_log::SeatbeltLogSupervisor::inactive(),
             config: seed.config,
             profile_root: seed.profile_root,
             // Empty until the private socket is bound (`serve_local`): panes
             // are told nothing rather than an unbound path.
             endpoint: std::sync::RwLock::new(String::new()),
+            workers: Default::default(),
         });
         // The view publisher builds topics through the service it lives in.
         svc.views
@@ -172,6 +182,7 @@ pub(crate) async fn serve_local(svc: &Arc<DaemonService>, socket: &Path) -> Resu
     let state = thegn_svc::control::http::ControlState {
         api: svc.clone(),
         store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: svc.shutdown.clone(),
         local_admin: svc.config.serve.local_admin,
         daemon_euid: thegn_svc::ipc::effective_uid(),
         require_approval: svc.config.serve.require_approval,
@@ -179,6 +190,7 @@ pub(crate) async fn serve_local(svc: &Arc<DaemonService>, socket: &Path) -> Resu
         // A unix-socket listener is local-only; browsers never dial it.
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: Default::default(),
         // This is the host's own local listener, not the Lead's confined one
         // (`daemon::lead_caps::listener` is the only place that sets this).
         lead_listener: false,

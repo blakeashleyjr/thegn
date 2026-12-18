@@ -368,7 +368,7 @@ fn plan(root: &Path, req: &SearchReplaceReq, stop: &dyn Fn() -> bool) -> Control
         files.entry(m.path.clone()).or_default().push(edit);
     }
     Ok(Plan {
-        plan_id: format!("{:x}", hasher.finalize()),
+        plan_id: thegn_core::util::hex_lower(hasher.finalize()),
         canon_root,
         files,
         rows,

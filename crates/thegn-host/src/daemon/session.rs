@@ -4075,6 +4075,7 @@ mod tests {
         let attached = quiet
             .actor
             .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
                 "quiet-interactive".into(),
                 AttachKind::Interactive,
                 24,
@@ -5918,6 +5919,7 @@ mod tests {
         harness
             .msg_tx
             .send(SessionMsg::Attach {
+                principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
                 client_id: "late".into(),
                 kind: AttachKind::Interactive,
                 rows: 24,

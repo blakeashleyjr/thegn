@@ -163,8 +163,13 @@ impl DaemonService {
                 crate::config_source::fresh(&snapshot).map_err(ControlError::FailedPrecondition)?;
             let config = fresh.as_ref().unwrap_or(&snapshot);
             let request = request_for_id(config, &id)?;
-            let resolved =
-                crate::handlers::launch::resolve(config, worktree.clone(), &worktree, request);
+            let resolved = crate::handlers::launch::resolve(
+                config,
+                worktree.clone(),
+                &worktree,
+                request,
+                crate::perf_timing::PaneRequestId::next(),
+            );
             if !resolved.warnings.is_empty() {
                 return Err(ControlError::FailedPrecondition(format!(
                     "launch could not be resolved: {}",
@@ -284,6 +289,9 @@ mod tests {
             route_via_proxy: false,
             drawer_scope: None,
             drawer_cwd: None,
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         }
     }
 

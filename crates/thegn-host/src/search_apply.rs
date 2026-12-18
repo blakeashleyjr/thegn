@@ -19,7 +19,7 @@
 //! `spawn_blocking`, the CLI directly).
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::platform::open_beneath::open_dir_beneath;
 
@@ -263,15 +263,16 @@ fn stage_one(root: &Path, canon_root: &Path, rel: &str, edits: &[Edit]) -> Resul
     let out = apply_edits(&content, edits);
     // Strict: a plan is applied whole or not at all. One drifted line anywhere
     // means the preview the client confirmed is no longer what would happen.
-    if out.skipped_drift > 0 || out.applied != edits.len() {
+    if out.skipped_drift > 0 || out.skipped_invalid > 0 || out.applied != edits.len() {
         return Err("file changed since the plan was made".to_string());
     }
     if out.content.len() > MAX_REWRITTEN_BYTES {
         return Err("rewritten file would exceed the size cap".to_string());
     }
     let parent = abs.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = temp_path(parent, &abs);
+    let tmp = parent.join(temp_name(abs.file_name().unwrap_or_default()));
     let write = || -> std::io::Result<()> {
+        use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -344,6 +345,7 @@ pub fn apply_plan(
             path: s.rel.clone(),
             applied: 0,
             skipped_drift: 0,
+            skipped_invalid: 0,
             error: None,
         };
         if let Some(reason) = &failure {

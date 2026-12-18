@@ -30,6 +30,7 @@ use thegn_svc::control::{
     TombstoneReplayTail, TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest,
     WaitCondition, WaitOutcome, check_pty_size,
 };
+use thegn_svc::control::open_fields::OpenSpecSecurity as _;
 use thegn_svc::git::{CliGit, GitBackend};
 
 use super::session::{IdleTransition, LiveMeta, ProbeReply, SessionMeta, SessionMsg};
@@ -8767,6 +8768,7 @@ pub(crate) mod tests {
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -8828,6 +8830,7 @@ pub(crate) mod tests {
                         agent_launch: false,
                         recipe: None,
                         forked_from: None,
+                        parent_session: None,
                         handoff: None,
                         prompt_file: None,
                         secret_env_file: None,
@@ -8874,6 +8877,7 @@ pub(crate) mod tests {
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -13229,6 +13233,7 @@ esac
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -13304,6 +13309,7 @@ esac
                 agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
                 secret_env_file: None,
@@ -13537,6 +13543,7 @@ esac
                     id: "s1".into(),
                     worktree: None,
                     program: "claude".into(),
+                    agent_launch: false,
                     cwd: None,
                     created_at_ms: 0,
                     pid: None,
@@ -13552,6 +13559,7 @@ esac
                 recipe: None,
                 process: None,
                 lead_opener: Some("lead:g/0".into()),
+                draft: Default::default(),
             },
         );
         svc.paste("s1", "echo hi".into())
@@ -16464,6 +16472,7 @@ esac
         let with_agent = OpenSpec {
             agent: Some(thegn_svc::control::AgentLaunch {
                 agent: "claude".into(),
+                backend: None,
                 prompt: String::new(),
                 headless: None,
                 bind_worktree: false,
@@ -18254,6 +18263,7 @@ esac
                     agent_launch: false,
                     recipe: None,
                     forked_from: None,
+                    parent_session: None,
                     handoff: None,
                     prompt_file: None,
                     secret_env_file: None,
@@ -18368,6 +18378,7 @@ esac
                 agent_launch: false,
                 recipe: None,
                 forked_from: Some("source".into()),
+                parent_session: None,
                 handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),
                 prompt_file: None,
                 secret_env_file: None,

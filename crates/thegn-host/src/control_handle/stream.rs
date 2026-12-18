@@ -89,7 +89,10 @@ impl From<StreamEnd> for StreamEnded {
             StreamEnd::CleanClose | StreamEnd::ConsumerGone => Self::Clean,
             StreamEnd::TransportLost(reason) => Self::TransportLost(reason),
             StreamEnd::LivenessTimeout => Self::TransportLost("liveness timeout".into()),
-            StreamEnd::SequenceGap { expected, got } => Self::SequenceGap { expected, got },
+            // A view revision gap resyncs the same way: reconnect, resnapshot.
+            StreamEnd::SequenceGap { expected, got } | StreamEnd::RevisionGap { expected, got } => {
+                Self::SequenceGap { expected, got }
+            }
             StreamEnd::Protocol(reason) => Self::Protocol(reason),
             StreamEnd::IdentityMismatch { expected, got } => {
                 Self::Protocol(format!("frame for {got:?} on a stream for {expected:?}"))

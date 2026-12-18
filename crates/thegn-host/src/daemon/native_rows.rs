@@ -456,8 +456,8 @@ fn bindings_reply(
     cfg: &thegn_core::config::Config,
     db: &thegn_core::db::Db,
     worktree: &str,
-) -> BindingsReply {
-    let slug = crate::run::bundle_scope_slug(db, worktree);
+) -> anyhow::Result<BindingsReply> {
+    let slug = crate::run::bundle_scope_slug(db, worktree)?;
     let accounts = thegn_core::account::providers()
         .iter()
         .map(|provider| AccountBindings {
@@ -478,7 +478,7 @@ fn bindings_reply(
                 .collect(),
         })
         .collect();
-    BindingsReply {
+    Ok(BindingsReply {
         worktree: worktree.to_owned(),
         accounts,
         bundles: NamedBindings {
@@ -489,7 +489,7 @@ fn bindings_reply(
             active: thegn_core::identity::active_name(db, worktree, slug.as_deref()),
             names: cfg.identities.keys().cloned().collect(),
         },
-    }
+    })
 }
 
 /// Validate and apply one `bindings.set`; the reply is the fresh listing.
@@ -552,7 +552,7 @@ fn apply_binding(
             }
         }
     }
-    Ok(bindings_reply(cfg, db, &req.worktree))
+    bindings_reply(cfg, db, &req.worktree).map_err(ControlError::Internal)
 }
 
 impl DaemonService {
@@ -616,7 +616,7 @@ impl DaemonService {
         require_absolute(&query.worktree, "bindings.list")?;
         self.confine_worktree(&query.worktree).await?;
         let cfg = self.config.clone();
-        self.with_db(move |db| Ok(bindings_reply(&cfg, db, &query.worktree)))
+        self.with_db(move |db| bindings_reply(&cfg, db, &query.worktree))
             .await
     }
 
@@ -1094,7 +1094,7 @@ impl DaemonService {
         &self,
         req: NotifyMarkReadReq,
     ) -> ControlResult<()> {
-        self.with_db(move |db| db.mark_notification_read(req.id))
+        self.with_db(move |db| db.mark_notification_read(req.id).map(|_| ()))
             .await
     }
 
@@ -1358,20 +1358,17 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
         GitDiffAgainst::Head => "Staged",
         GitDiffAgainst::Base => "Base",
     };
-    let diff_id = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{stage_target}\0{}\0{}\0{}\0{}\0{}",
-                query.worktree,
-                target,
-                query.path.as_deref().unwrap_or("*"),
-                tree_state,
-                raw
-            )
-            .as_bytes()
+    let diff_id = thegn_core::util::hex_lower(Sha256::digest(
+        format!(
+            "{stage_target}\0{}\0{}\0{}\0{}\0{}",
+            query.worktree,
+            target,
+            query.path.as_deref().unwrap_or("*"),
+            tree_state,
+            raw
         )
-    );
+        .as_bytes()
+    ));
     let diff = parse_unified_diff(&raw);
     let mut reply = GitDiffReply {
         worktree: query.worktree.clone(),

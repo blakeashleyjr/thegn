@@ -110,12 +110,14 @@ impl InProcessHost {
         thegn_svc::control::http::ControlState {
             api: self.svc.clone(),
             store: self.svc.db.clone() as Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
+            shutdown: self.svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
             server_label: server_label(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         }
