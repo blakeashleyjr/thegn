@@ -252,45 +252,62 @@ behavior. This catalogue entry does not add a runtime provider.
   `scp`, `sftp`, port forwarding and VS Code Remote SSH on any template. The
   tunnel is a WebSocket authenticated by a workspace API key; the SSH server
   separately checks a registered public key. Workspace keys can reach all
-  current and future instances. PTY transport is therefore documented, but
-  resize fidelity and reconnecting to an existing shell still need a live
-  check before proposing interactive panes.
+  current and future instances. The CLI sets `StrictHostKeyChecking no` and
+  disables known-hosts storage because relocation changes host keys; SSH logs
+  in as `root` by default. Revocation propagates within about two minutes and
+  prevents new logins, but established sessions continue until they exit or
+  the instance restarts/stops. The agent-template Files API key can access
+  paths anywhere on the instance filesystem, outside the agent workspace.
+  These access limits matter for both headless jobs and interactive panes.
+  PTY transport is documented, but resize fidelity and reconnecting to an
+  existing shell still need a live check before proposing interactive panes.
 - **Image and runtime choice:** instances can use vendor templates or custom
-  Docker images. Standard sandboxes use shared host resources; full VMs cost
-  2.5 times the standard compute rate and are the documented option when a
-  full VM runtime is needed. Image, template, resource shape, shell/tooling,
-  and worktree setup should be recorded in any qualification.
+  Docker images. The vendor has three compute tiers: default instances at 1×
+  use shared hardware; VM instances at 2.5× provide a full VM for steady CPU
+  work and runtime/kernel needs; Performance instances at 4× use dedicated
+  cores and are recommended for builds, compiles and other sustained heavy
+  CPU work. Only VM instances are available in regions outside the US (EU and
+  India). The intended build workload should therefore be costed at the
+  Performance rate where available, or the VM rate in non-US regions. Record
+  the region, type, image, resource shape, shell/tooling and worktree setup in
+  any qualification.
 
 ### Commercial terms and evidence
 
-The current Cloud pricing page lists approximately $0.0011 per vCPU-hour,
-$0.00096 per GB-hour of RAM and $0.00011 per GB-hour of disk, metered by the
-minute. At 2 vCPU and 4 GB RAM, running compute is about $0.00604 per hour
-before disk. A retained 4 GB disk adds about $0.00044 per hour. Compute stops
-when the instance sleeps or stops; disk is billed until deletion. The current
-pricing page presents the disk unit rounded to five decimal places, while the
-2026-11-18 issue brief quoted $0.00012. Recheck the dashboard's effective rate
-and units before a purchase or cost comparison. These rates do not include
-models, tools, taxes or measured workload costs.
+The billing reference lists $0.80 per vCPU-month, $0.70 per GB-month of RAM
+and $0.08 per GB-month of disk (monthly rates divided by 730 hours). For a
+2-vCPU, 4-GB instance this is about $0.00603/hour default compute, $0.01507/hour
+VM compute, or $0.02411/hour Performance compute, before disk. A retained
+4-GB disk adds about $0.00044/hour; this underlying $0.08/GB-month disk rate
+explains the rounded hourly figure. Compute rates are metered by the minute.
+The 2026-11-18 issue brief's $0.0011/vCPU-hour, $0.00096/GB-hour RAM, and
+$0.00012/GB-hour disk figures do not describe the higher tiers and differ
+slightly from the current monthly-rate conversion. Confirm the workspace's
+effective rates and tier before purchase or cost comparison. These rates do
+not include models, tools, taxes or measured workload costs.
 
 Vendor documentation reviewed on 2026-12-18:
 
 - [Cloud product and pricing](https://www.agent37.com/cloud) — instance API,
-  public unit rates and compute/disk metering.
+  compute tiers, regional availability, unit rates and compute/disk metering.
+- [VM instances](https://www.agent37.com/docs/agents-api/vm-instances.md) —
+  VM capabilities and regional availability.
 - [REST API reference](https://www.agent37.com/docs/agents-api/overview.md),
   [run commands](https://www.agent37.com/docs/agents-api/exec.md) and
   [instance lifecycle](https://www.agent37.com/docs/agents-api/instance-lifecycle.md)
   — shell command, output, timeout, background process and persistence
-  behavior.
+  behavior, including foreground timeout errors without a process ID and
+  background exec process IDs.
 - [SSH](https://www.agent37.com/docs/agents-api/ssh.md) and
   [Files API](https://www.agent37.com/docs/agents-api/files.md) — PTY,
-  transfer mechanisms and credential scope.
+  transfer mechanisms, credential scope and access/revocation limits.
 - [Auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md),
   [billing](https://www.agent37.com/docs/agents-api/billing.md) and
   [privacy policy](https://www.agent37.com/privacy) — sleep billing, deletion
-  billing and retained recovery copies. The privacy policy says a deleted
-  Cloud instance's recovery copy remains for seven days before permanent purge;
-  verify the account's disk charges and deletion outcome separately.
+  billing, wallet refills and retained recovery copies. The privacy policy says
+  a deleted Cloud instance's recovery copy remains for seven days before
+  permanent purge; verify the account's disk charges and deletion outcome
+  separately.
 
 **Live qualification status (2026-12-18): blocked; no trial results.** This
 worktree has no `AGENT37_API_KEY` and no `agent37` CLI, so no instance was
@@ -299,19 +316,34 @@ or disk-retention behavior is claimed as passed. Documentation review is the
 only evidence here. Keep THE-2305 open until an account-backed run records:
 
 1. The workspace plan and effective rates, image/template, instance type,
-   resource shape and configured disk size.
+   region, resource shape and configured disk size. Read and record the wallet's
+   auto-top-up enabled state, threshold and refill amount before funding or
+   creating the instance; disable the default refill unless the trial explicitly
+   intends to exercise it.
 2. A shell workload independent of hosted chat that returns known stdout,
    stderr and exit status.
-3. A command that exceeds the 900-second request wait: confirm it continues,
-   cancel the process group, and verify the command and its children have
-   stopped. Also retry a named request after a dropped response and verify
+3. Establish process identity before testing cancellation. For a cancellable
+   long job, launch it with background exec, capture its returned PID, and
+   redirect output; then signal that PID's process group and verify that the
+   command and its children have stopped. Foreground exec returns a timeout
+   error after 900 seconds without a PID, so if testing that path, have the
+   command record its own PID/process identity before it can time out. A named
+   request only deduplicates submission; it has no cancellation endpoint.
+   Separately exercise background exec if that is the intended production
+   mechanism. Also retry a named request after a dropped response and verify
    whether it reuses the existing command within the documented window.
 4. Upload and download a known file through SSH/SCP or the documented file
    endpoint; compare bytes and relevant metadata.
 5. Sleep and wake a named process and marker file, then distinguish successful
    memory restoration from a cold-boot fallback.
-6. Delete the instance, verify billing stops and determine the actual retained
-   disk/recovery-copy behavior and any post-delete charges.
+6. Record lifecycle states and their metering, including that running and
+   transitional states (`starting`, `restarting`, `updating`, `stopping`) bill
+   compute while `sleeping`, `stopped` and `waking` bill disk alone. Delete the
+   instance, then allow for the final metered minutes to settle (up to two
+   hours) and inspect the ledger/usage for final charges. An immediate wallet
+   balance is not evidence that billing has ended. Confirm auto-top-up remained
+   disabled (or record any refill) and determine actual retained disk/recovery-
+   copy behavior and post-delete charges.
 7. Open an SSH PTY, resize it, disconnect and reconnect, recording whether the
    original shell and process survive.
 
