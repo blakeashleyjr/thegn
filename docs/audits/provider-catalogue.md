@@ -4,6 +4,88 @@ This catalogue records remote execution candidates that have a concrete
 provider fit but need evidence before Thegn adopts a provider integration.
 Evidence labels distinguish vendor documentation from live verification.
 
+## Boat
+
+- **Reviewed:** 2026-12-18, current vendor documentation. This refreshes the
+  2026-11-18 review named in THE-2304. No account-backed or live test was run.
+- **Priority:** Bounded provider evaluation.
+- **Candidate use:** Persistent interactive worktrees accessed through Boat's
+  documented SSH recipe. Boat advertises full Ubuntu VMs, SSH/SCP, a CLI and an
+  HTTP API. The fit is close to an ordinary remote worktree, with little
+  translation from Thegn's SSH workflow.
+- **Decision:** **Pursue a bounded live evaluation; defer integration and any
+  supported-provider claim.** The current docs show a plausible fit and
+  address create-timeout recovery, but they do not establish live ownership
+  behavior, PTY resizing, SSH exit status, or billing cleanup.
+- **Authentication:** The API accepts bearer API keys. The CLI and docs provide
+  a `ci` key preset for sandbox create/use/delete, and scoped keys can be
+  restricted by actions and sandbox IDs. This supports noninteractive API
+  requests after a user creates the credential. Initial account setup uses
+  browser sign-in, and a paid plan requires a card. No service credential was
+  tested.
+- **Ownership and cleanup:** The API lists personal-account sandboxes; in an
+  organization scope, its list includes every sandbox the organization pays
+  for, regardless of creator. It exposes creator and access fields and filters
+  such as creator ID, but that is not a worktree ownership boundary. Deletion
+  requires an exact sandbox ID confirmation and completes asynchronously.
+  The docs distinguish sandbox snapshots from separately saved snapshots;
+  saved snapshots have their own list/delete operations and deletion releases
+  their storage. Therefore Thegn would need to persist its created IDs, avoid
+  deleting unrecorded sandboxes, and separately track and delete saved
+  snapshots. Live same-account and organization ownership checks remain open.
+- **Create recovery:** The API documents `Idempotency-Key` for sandbox create.
+  A retry with the same account, key, and body returns the same sandbox after a
+  lost response; an in-progress retry returns `409 idempotency_in_progress`.
+  Keys are retained for 24 hours. Confirm the recovery path against a real
+  timeout and verify that no duplicate sandbox is billed.
+- **SSH and command results:** The CLI documents `boat ssh <id>` and
+  `boat scp`, and automatically creates/authorizes its SSH key and checks the
+  host key. The SSH guide does not specify PTY allocation or resize semantics.
+  The API command response documents `exitCode`, but the reviewed SSH guide
+  does not promise propagation of a remote nonzero status through the SSH
+  recipe. Test an interactive PTY resize and a known nonzero exit status over
+  SSH; compare the exit result with the API command response.
+- **Commercial terms reviewed 2026-12-18:** The current $20/month plan
+  includes $20 of VM-time usage credit. `small` (2 vCPU / 4 GB) costs $0.018
+  per running hour and `default` (4 vCPU / 8 GB) costs $0.036 per running hour,
+  billed by the second. Extra starts cost $0.03 to $0.07 depending on the
+  included-start bracket. New accounts need the $100/month plan to save
+  snapshots; that plan includes 50, and each saved snapshot above the included
+  count costs $0.0448 per day. Deleting a sandbox stops its VM billing, while
+  separately saved snapshots require their own deletion to stop storage
+  charges. These published prices and plan terms can change; recheck before a
+  trial or implementation.
+- **Evidence and remaining limits:** Vendor documentation only; no Boat
+  account, API key, sandbox, SSH session, PTY resize, exit status, or charge
+  cleanup was exercised. The $0.056/day snapshot figure in the issue brief is
+  stale against the current pricing page. Review sources: [Quickstart](https://docs.boat.dev/quickstart)
+  for API keys and CLI/API create/use; [API overview](https://docs.boat.dev/api/v1)
+  for idempotent creation, command exit codes, listing and deletion;
+  [SSH](https://docs.boat.dev/ssh-access) for SSH/SCP setup and host-key
+  handling; [List sandboxes](https://docs.boat.dev/api/reference/sandboxes/list-sandboxes)
+  for personal and organization inventory scope;
+  [Delete sandbox](https://docs.boat.dev/api/reference/sandboxes/permanently-delete-sandbox-data)
+  and [Delete a saved snapshot](https://docs.boat.dev/api/reference/snapshots/delete-saved-snapshot)
+  for cleanup; and [Pricing](https://docs.boat.dev/pricing) and
+  [Limits and errors](https://docs.boat.dev/limits) for rates, included usage,
+  starts, and saved snapshot limits.
+- **Qualification plan:** With a short-lived scoped credential and a unique
+  worktree label, (1) create and list the sandbox noninteractively; (2) verify
+  the account and organization lists, creator/access fields, and safe
+  ID-specific deletion in the presence of unrelated resources; (3) force a
+  lost create response and retry with the same idempotency key, checking that
+  exactly one sandbox exists and is billed; (4) connect over SSH, resize the
+  PTY, and run commands with known zero and nonzero statuses; (5) save a
+  snapshot, delete the sandbox, and verify its compute charge ends while the
+  saved snapshot remains listed and chargeable; then delete the saved snapshot
+  separately and verify its charge ends. Record the date, plan, key scopes,
+  sandbox and snapshot IDs, observed results, and billing evidence.
+- **Revisit integration when:** The live checks establish reliable SSH
+  interaction and resize, exit-status behavior, idempotent recovery, safe
+  resource ownership/deletion, and independent sandbox/snapshot billing
+  cleanup. Until then, Boat remains an evaluation candidate for the
+  interactive-worktree use case.
+
 ## Jcode Cloud
 
 - **Reviewed:** 2026-12-12; refreshes the evidence date in THE-2314's brief.
