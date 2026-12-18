@@ -1,6 +1,5 @@
 //! Private startup workers and inert executables. No production controller reset.
 use super::*;
-use std::path::Path;
 #[cfg(unix)]
 use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
@@ -122,48 +121,6 @@ impl DevcontainerProvider for ReadyCli {
     ) -> anyhow::Result<PreparedStartup> {
         self.0.prepare_start(input)
     }
-    fn verify_start(
-        &self,
-        handle: &mut super::super::DevcontainerHandle,
-        stdout: &[u8],
-        oversized: bool,
-        failed_up: bool,
-    ) -> super::super::StartupVerification {
-        self.0.verify_start(handle, stdout, oversized, failed_up)
-    }
-    fn exec_argv(
-        &self,
-        handle: &super::super::DevcontainerHandle,
-        command: &str,
-    ) -> anyhow::Result<Vec<String>> {
-        self.0.exec_argv(handle, command)
-    }
-}
-
-#[cfg(unix)]
-struct RejectedAfterCleanup(super::super::CliProvider);
-#[cfg(unix)]
-impl DevcontainerProvider for RejectedAfterCleanup {
-    fn probe(&self) -> super::super::ProbeReport {
-        self.0.probe()
-    }
-    fn prepare_start(
-        &self,
-        input: crate::devcontainer_provider::ProviderStartInput<'_>,
-    ) -> anyhow::Result<PreparedStartup> {
-        self.0.prepare_start(input)
-    }
-    fn verify_start(
-        &self,
-        _handle: &mut super::super::DevcontainerHandle,
-        _stdout: &[u8],
-        _oversized: bool,
-        _failed_up: bool,
-    ) -> super::super::StartupVerification {
-        super::super::StartupVerification::Rejected(
-            "fixture mismatch was removed successfully".into(),
-        )
-    }
     fn exec_argv(
         &self,
         handle: &super::super::DevcontainerHandle,
@@ -237,7 +194,7 @@ impl OwnedFixture {
             content: content.to_vec(),
             env: env.to_vec(),
             endpoint: crate::devcontainer_provider::OciEndpoint {
-                executable: workspace.join("fake-engine"),
+                executable: "fake-engine".into(),
                 context: crate::devcontainer_provider::OciEndpointContext::Local,
             },
             releases: Vec::new(),
@@ -646,49 +603,12 @@ mod unix {
         std::fs::write(
             &script,
             format!(
-                "#!{}\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then [ \"$2\" = --include-merged-configuration ] && [ \"$3\" = --docker-path ] && [ \"$4\" = \"{}\" ] && [ \"$5\" = --workspace-folder ] && [ \"$7\" = --config ] || exit 90; printf 'preflight %s %s\\n' \"$HOME\" \"$XDG_RUNTIME_DIR\" >> \"$6/env-values\"; if [ -f \"$6/unsupported\" ]; then printf 'unknown option\\n' >&2; exit 2; fi; if [ -f \"$6/oversized\" ]; then head -c 1048577 /dev/zero; exit 0; fi; cat \"$6/merged.json\"; exit 0; fi\n[ \"$#\" = 9 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = \"{}\" ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] && [ \"$8\" = --id-label ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\nprintf 'up %s %s\\n' \"$HOME\" \"$XDG_RUNTIME_DIR\" >> \"$5/env-values\"\n( {body} ); result=$?; if [ \"$result\" = 0 ]; then printf '{{\"containerId\":\"{}\"}}'; fi; exit \"$result\"\n",
-                tool("sh").display(),
-                workspace.join("fake-engine").display(),
-                workspace.join("fake-engine").display(),
-                "0123456789abcdef".repeat(4)
+                "#!{}\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then [ \"$2\" = --include-merged-configuration ] && [ \"$3\" = --docker-path ] && [ \"$4\" = fake-engine ] && [ \"$5\" = --workspace-folder ] && [ \"$7\" = --config ] || exit 90; if [ -f \"$6/unsupported\" ]; then printf 'unknown option\\n' >&2; exit 2; fi; if [ -f \"$6/oversized\" ]; then head -c 1048577 /dev/zero; exit 0; fi; cat \"$6/merged.json\"; exit 0; fi\n[ \"$#\" = 7 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = fake-engine ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\n{body}\n",
+                tool("sh").display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let engine = workspace.join("fake-engine");
-        let id = "0123456789abcdef".repeat(4);
-        let engine_script = format!(
-            r#"#!{}
-if [ "$1" = info ]; then exit 0; fi
-if [ "$1" = ps ]; then printf 'ps %s\n' "$*" >> "{}/engine.log"; printf 'inspect-owner %s %s\n' "$HOME" "$XDG_RUNTIME_DIR" >> "{}/env-values"; echo {}; exit 0; fi
-if [ "$1" = container ]; then
-  printf 'container %s\n' "$*" >> "{}/engine.log"
-  printf 'inspect %s %s\n' "$HOME" "$XDG_RUNTIME_DIR" >> "{}/env-values"
-  if [ -f "{}/mismatch" ]; then
-    printf '%s' '[{{"Id":"{}","HostConfig":{{"Privileged":true,"CapAdd":[],"SecurityOpt":[],"Devices":[],"DeviceRequests":[],"DeviceCgroupRules":[],"Init":null,"PidMode":"","IpcMode":"private","NetworkMode":"bridge","UsernsMode":"","UTSMode":""}},"Mounts":[]}}]'
-  else
-    printf '%s' '[{{"Id":"{}","HostConfig":{{"Privileged":false,"CapAdd":[],"SecurityOpt":[],"Devices":[],"DeviceRequests":[],"DeviceCgroupRules":[],"Init":null,"PidMode":"","IpcMode":"private","NetworkMode":"bridge","UsernsMode":"","UTSMode":""}},"Mounts":[]}}]'
-  fi
-  exit 0
-fi
-if [ "$1" = rm ]; then printf '%s\n' "$*" >> "{}/engine.log"; printf 'remove %s %s\n' "$HOME" "$XDG_RUNTIME_DIR" >> "{}/env-values"; if [ -f "{}/rm-fails" ]; then exit 37; fi; exit 0; fi
-exit 1
-"#,
-            tool("sh").display(),
-            workspace.display(),
-            workspace.display(),
-            id,
-            workspace.display(),
-            workspace.display(),
-            workspace.display(),
-            id,
-            id,
-            workspace.display(),
-            workspace.display(),
-            workspace.display()
-        );
-        std::fs::write(&engine, engine_script).unwrap();
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Pay the first exec of the freshly written script (slow on macOS) before any
         // caller deadline starts.
         #[expect(
@@ -738,14 +658,6 @@ exit 1
         *fixture.controller.hooks.directory.lock().unwrap() = Some(directory.clone());
         Harness { fixture, directory }
     }
-    fn assert_exact_inspect_then_remove(directory: &Path, id: &str) {
-        let log = std::fs::read_to_string(directory.join("engine.log")).unwrap();
-        let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), 3, "{log}");
-        assert!(lines[0].starts_with("ps -aq --filter label=thegn.owner="));
-        assert_eq!(lines[1], format!("container inspect {id}"));
-        assert_eq!(lines[2], format!("rm -f {id}"));
-    }
     struct CountedCli {
         inner: super::super::super::CliProvider,
         dropped: Arc<Mutex<Vec<std::thread::ThreadId>>>,
@@ -769,16 +681,6 @@ exit 1
             input: crate::devcontainer_provider::ProviderStartInput<'_>,
         ) -> anyhow::Result<PreparedStartup> {
             self.inner.prepare_start(input)
-        }
-        fn verify_start(
-            &self,
-            handle: &mut super::super::super::DevcontainerHandle,
-            stdout: &[u8],
-            oversized: bool,
-            failed_up: bool,
-        ) -> super::super::super::StartupVerification {
-            self.inner
-                .verify_start(handle, stdout, oversized, failed_up)
         }
         fn exec_argv(
             &self,
@@ -845,10 +747,10 @@ exit 1
     }
 
     #[test]
-    fn real_startup_captures_valid_stdout_and_exact_stderr_bound() {
+    fn real_startup_stdout_null_success_and_exact_stderr_bound() {
         for stderr in [0, STDERR_LIMIT] {
             let h = harness(&format!(
-                "i=0; while [ $i -lt {} ]; do printf '%0512d' 0 >&2; i=$((i+1)); done",
+                "i=0; while [ $i -lt 4096 ]; do printf '%0512d' 0; i=$((i+1)); done\ni=0; while [ $i -lt {} ]; do printf '%0512d' 0 >&2; i=$((i+1)); done",
                 stderr / 512
             ));
             let session = h.fixture.start().unwrap();
@@ -856,7 +758,7 @@ exit 1
             assert!(argv.contains(&"exec".to_string()));
             assert_eq!(
                 session.handle.endpoint.executable,
-                h.directory.path().join("fake-engine")
+                PathBuf::from("fake-engine")
             );
             assert_eq!(
                 session.handle.endpoint.context,
@@ -1359,158 +1261,6 @@ exit 1
             "unavailable optional CLI previously fell through silently"
         );
         assert!(!h.directory.path().join("starts").exists());
-    }
-
-    #[test]
-    fn removed_post_up_mismatch_uses_native_fallback() {
-        let mut h = harness("exit 0");
-        let executable = h.directory.path().join("devcontainer");
-        Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
-            Arc::new(RejectedAfterCleanup(
-                super::super::super::CliProvider::with_executable(&executable),
-            ))
-        });
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
-                .unwrap()
-        );
-        assert_eq!(fallback.load(Ordering::Acquire), 1);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("Verification"));
-    }
-
-    #[test]
-    fn verification_disposition_keeps_cleanup_reason_with_delayed_stderr() {
-        let sleep = tool("sleep").display().to_string();
-        let body =
-            format!("({sleep} 0.2; printf 'late stderr failure\\n' >&2) >/dev/null & exit 0");
-        let mut h = harness(&body);
-        let executable = h.directory.path().join("devcontainer");
-        Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
-            Arc::new(RejectedAfterCleanup(
-                super::super::super::CliProvider::with_executable(&executable),
-            ))
-        });
-        assert!(matches!(
-            h.fixture.pending(Duration::from_secs(3)),
-            Err(StartFailure::NotStarted(StartReason::Verification))
-        ));
-        let operation = h.fixture.operation();
-        let diagnostic = operation.diagnostic.lock().unwrap();
-        let text = String::from_utf8_lossy(&diagnostic.bytes[..diagnostic.len]);
-        assert!(text.contains("fixture mismatch"), "{text}");
-        assert!(text.contains("late stderr failure"), "{text}");
-    }
-
-    #[test]
-    fn nonzero_up_with_attributable_id_is_removed_before_native_fallback() {
-        let id = "0123456789abcdef".repeat(4);
-        let body = format!("printf '{{\"containerId\":\"{id}\"}}'; exit 23");
-        let h = harness(&body);
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
-                .unwrap()
-        );
-        assert_eq!(fallback.load(Ordering::Acquire), 1);
-        assert_exact_inspect_then_remove(h.directory.path(), &id);
-    }
-
-    #[test]
-    fn malformed_up_report_is_attributed_and_removed_before_fallback() {
-        let h = harness("printf '%s' '{broken'; exit 0");
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
-                .unwrap()
-        );
-        assert_eq!(fallback.load(Ordering::Acquire), 1);
-        assert_exact_inspect_then_remove(h.directory.path(), &"0123456789abcdef".repeat(4));
-    }
-
-    #[test]
-    fn inspected_privilege_mismatch_is_removed_before_native_fallback() {
-        let h = harness("exit 0");
-        std::fs::write(h.directory.path().join("mismatch"), "").unwrap();
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
-                .unwrap()
-        );
-        assert_eq!(fallback.load(Ordering::Acquire), 1);
-        assert_exact_inspect_then_remove(h.directory.path(), &"0123456789abcdef".repeat(4));
-    }
-
-    #[test]
-    fn endpoint_environment_is_preserved_through_preflight_up_inspect_and_cleanup() {
-        let mut h = harness("exit 0");
-        let home = h.directory.path().join("fixture-home");
-        let runtime = h.directory.path().join("fixture-runtime");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::create_dir(&runtime).unwrap();
-        std::fs::write(h.directory.path().join("mismatch"), "").unwrap();
-        h.fixture.env.extend([
-            ("HOME".into(), home.display().to_string()),
-            ("XDG_RUNTIME_DIR".into(), runtime.display().to_string()),
-        ]);
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(3), &fallback, &mut warnings)
-                .unwrap()
-        );
-        let expected = format!(
-            "preflight {} {}\nup {} {}\ninspect-owner {} {}\ninspect {} {}\nremove {} {}\n",
-            home.display(),
-            runtime.display(),
-            home.display(),
-            runtime.display(),
-            home.display(),
-            runtime.display(),
-            home.display(),
-            runtime.display(),
-            home.display(),
-            runtime.display()
-        );
-        assert_eq!(
-            std::fs::read_to_string(h.directory.path().join("env-values")).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn real_stdout_overflow_is_attributed_and_removed_before_fallback() {
-        let h = harness("head -c 1048577 /dev/zero; exit 0");
-        let fallback = AtomicUsize::new(0);
-        let mut warnings = Vec::new();
-        assert!(
-            !h.fixture
-                .agent_decision(Duration::from_secs(5), &fallback, &mut warnings)
-                .unwrap()
-        );
-        assert_eq!(fallback.load(Ordering::Acquire), 1);
-        assert_exact_inspect_then_remove(h.directory.path(), &"0123456789abcdef".repeat(4));
-    }
-
-    #[test]
-    fn failed_cleanup_after_malformed_report_keeps_startup_held() {
-        let h = harness("printf '%s' '{broken'; exit 0");
-        std::fs::write(h.directory.path().join("rm-fails"), "").unwrap();
-        assert_held(
-            h.fixture.pending(Duration::from_secs(3)),
-            StartReason::Verification,
-        );
-        assert_exact_inspect_then_remove(h.directory.path(), &"0123456789abcdef".repeat(4));
     }
 
     #[test]

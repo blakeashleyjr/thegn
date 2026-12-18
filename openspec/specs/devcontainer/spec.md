@@ -109,7 +109,7 @@ Devcontainer startup SHALL reserve one controller-owned operation before constru
 
 ### Requirement: Uncertain startup effects cannot trigger automatic fallback
 
-The actual launch decision SHALL distinguish positively not-started outcomes from possible resource effects. Positively pre-spawn failures MAY preserve existing OCI fallback. Post-spawn failures MAY fall back only after same-endpoint ownership evidence uniquely identifies the container and cleanup or absence is confirmed; unresolved effects, unconfirmed cleanup and abandoned success SHALL halt automatic fallback/retry within the owning controller lifetime.
+The actual launch decision SHALL distinguish positively not-started outcomes from possible resource effects. Only positively pre-spawn failures MAY preserve existing OCI fallback; nonzero exit, post-spawn timeout/failure and abandoned success SHALL halt automatic fallback/retry within the owning controller lifetime.
 
 #### Scenario: Nonzero exit with a descendant-held diagnostic pipe
 
