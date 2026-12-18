@@ -95,6 +95,37 @@ pub enum ControlAddr {
     },
 }
 
+/// The network path an Iroh control connection had selected when its reply arrived.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "addr", rename_all = "lowercase")]
+pub enum ControlPath {
+    /// A direct IP connection.
+    Direct(std::net::SocketAddr),
+    /// A connection through the named relay URL.
+    Relay(String),
+}
+
+#[cfg(feature = "iroh")]
+impl std::fmt::Display for ControlPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(addr) => write!(f, "direct {addr}"),
+            Self::Relay(url) => write!(f, "relay {url}"),
+        }
+    }
+}
+
+/// A `/v1/me` reply together with the selected Iroh path, when available.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone)]
+pub struct MeWithPath {
+    /// The identity and scopes returned by `/v1/me`.
+    pub me: Value,
+    /// The selected connection path; absent when no path was open at reply time.
+    pub path: Option<ControlPath>,
+}
+
 impl std::fmt::Debug for ControlAddr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -326,6 +357,23 @@ fn request_error(status: u16, value: &Value) -> ControlRequestError {
         .and_then(Value::as_str)
         .map(str::to_owned);
     ControlRequestError::with_code_and_request_id(status, message, code, request_id)
+}
+
+fn check_status(status: u16, value: Value) -> Result<Value> {
+    if (200..300).contains(&status) {
+        Ok(value)
+    } else if (300..400).contains(&status) {
+        // Redirects are never part of the control endpoint contract. Keep the
+        // response body and Location header out of the error: both can be
+        // attacker-controlled and state-changing requests must not be replayed
+        // at a new destination.
+        Err(anyhow::Error::new(ControlRequestError::new(
+            status,
+            "control endpoint redirect refused",
+        )))
+    } else {
+        Err(anyhow::Error::new(request_error(status, &value)))
+    }
 }
 
 fn required_field<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
@@ -851,20 +899,7 @@ impl ControlClient {
             Some(total) => bounded(total, ControlBoundError::RequestTimeout, exchange).await?,
             None => exchange.await?,
         };
-        if (200..300).contains(&status) {
-            Ok(value)
-        } else if (300..400).contains(&status) {
-            // Redirects are never part of the control endpoint contract. Keep
-            // the response body and Location header out of the error: both
-            // can be attacker-controlled and state-changing requests must not
-            // be replayed at a new destination.
-            Err(anyhow::Error::new(ControlRequestError::new(
-                status,
-                "control endpoint redirect refused",
-            )))
-        } else {
-            Err(anyhow::Error::new(request_error(status, &value)))
-        }
+        check_status(status, value)
     }
 
     fn body_cap(&self, large: bool) -> usize {
@@ -920,7 +955,7 @@ impl ControlClient {
             } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
-                let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
+                let (stream, _path) = bounded(connect, ControlBoundError::ConnectTimeout, async {
                     iroh_control_stream(endpoint, relay).await
                 })
                 .await?;
@@ -972,6 +1007,53 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn me(&self) -> Result<Value> {
         self.request("GET", "/v1/me", None).await
+    }
+
+    /// `GET /v1/me` over Iroh, including the selected network path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client is not using Iroh or when the request fails due to
+    /// transport failure, a connect or request deadline, an over-cap response, or a non-2xx
+    /// status; redirects are refused.
+    #[cfg(feature = "iroh")]
+    pub async fn me_with_path(&self) -> Result<MeWithPath> {
+        let ControlAddr::Iroh {
+            endpoint, relay, ..
+        } = &self.addr
+        else {
+            anyhow::bail!("connection path is only reported for Iroh control addresses");
+        };
+        let connect = self.limits.connect_timeout;
+        let (status, value, path) = bounded(
+            self.limits.request_timeout,
+            ControlBoundError::RequestTimeout,
+            async {
+                let (stream, path_rx) = bounded(
+                    connect,
+                    ControlBoundError::ConnectTimeout,
+                    iroh_control_stream(endpoint, relay),
+                )
+                .await?;
+                let (status, value) = send_request(
+                    stream,
+                    "GET",
+                    "/v1/me",
+                    self.token(),
+                    None,
+                    connect,
+                    self.body_cap(false),
+                )
+                .await?;
+                let path = path_rx.await.ok().flatten();
+                Ok((status, value, path))
+            },
+        )
+        .await?;
+        Ok(MeWithPath {
+            me: check_status(status, value)?,
+            path,
+        })
     }
 
     /// `GET /v1/sessions` — the session roster.
@@ -1959,7 +2041,7 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, _path) = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2140,7 +2222,7 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, _path) = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2776,7 +2858,10 @@ async fn send_origin_request(
 async fn iroh_control_stream(
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
-) -> Result<tokio::io::DuplexStream> {
+) -> Result<(
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Receiver<Option<ControlPath>>,
+)> {
     use iroh::TransportAddr;
     use iroh::endpoint::presets::Minimal;
 
@@ -2859,16 +2944,28 @@ async fn iroh_control_stream(
         .await
         .context("open Iroh control stream")?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    let (path_tx, path_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
         tokio::select! {
             _ = tokio::io::copy(&mut client_read, &mut send) => {}
             _ = tokio::io::copy(&mut recv, &mut client_write) => {}
         }
+        let paths = connection.paths();
+        let selected = paths
+            .iter()
+            .find(|path| path.is_selected())
+            .or_else(|| paths.iter().next());
+        let path = selected.and_then(|path| match path.remote_addr() {
+            TransportAddr::Ip(addr) => Some(ControlPath::Direct(*addr)),
+            TransportAddr::Relay(url) => Some(ControlPath::Relay(url.to_string())),
+            _ => None,
+        });
+        let _ = path_tx.send(path);
         connection.close(0u32.into(), b"request complete");
         endpoint.close().await;
     });
-    Ok(client_io)
+    Ok((client_io, path_rx))
 }
 
 #[cfg(feature = "iroh")]

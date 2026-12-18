@@ -4477,6 +4477,117 @@ async fn iroh_client_rejects_credentials_on_a_listed_relay_url() {
 
 #[cfg(feature = "iroh")]
 #[tokio::test]
+async fn iroh_client_reports_direct_path_on_loopback() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient, ControlPath};
+        use super::iroh::{bind_direct, direct_address, serve};
+        use thegn_core::store::ControlStore;
+
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = bind_direct([9; 32]).await.unwrap();
+        let address = direct_address(&endpoint).unwrap();
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let anonymous = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address.clone(),
+            relay: super::iroh::RelayPolicy::Disabled,
+            token: String::new(),
+        });
+        let pairing = anonymous.pair(&code.token, "direct path test").await.unwrap();
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address.clone(),
+            relay: super::iroh::RelayPolicy::Disabled,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        let reply = reconnect.me_with_path().await.unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Direct(addr))
+                if addr.ip().is_loopback() || address.ip_addrs().any(|candidate| *candidate == *addr)
+        ));
+        assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
+        server.abort();
+    })
+    .await
+    .expect("direct Iroh path request should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_reports_relay_path_when_no_direct_address() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient, ControlPath};
+        use super::iroh::{RelayPolicy, relay_mode, relay_tls, serve};
+        use thegn_core::store::ControlStore;
+        use iroh::endpoint::presets::Minimal;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = relay_tls(
+            iroh::Endpoint::builder(Minimal)
+                .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+                .secret_key(iroh::SecretKey::from_bytes(&[5; 32]))
+                .relay_mode(relay_mode(&policy).unwrap())
+                .clear_ip_transports(),
+            &policy,
+        )
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+        let relay_only = iroh::EndpointAddr::from_parts(
+            endpoint.id(),
+            [iroh::TransportAddr::Relay(relay_url.clone())],
+        );
+        assert_eq!(relay_only.ip_addrs().count(), 0);
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let anonymous = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only.clone(),
+            relay: policy.clone(),
+            token: String::new(),
+        });
+        let pairing = anonymous.pair(&code.token, "relay path test").await.unwrap();
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only,
+            relay: policy,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        let reply = reconnect.me_with_path().await.unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Relay(url)) if url == &relay_url.to_string()
+        ));
+        assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "relay");
+        server.abort();
+    })
+    .await
+    .expect("relay-only Iroh path request should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
 async fn iroh_relay_only_pairing_round_trip() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use super::client::{ControlAddr, ControlClient};

@@ -421,6 +421,8 @@ the printed direct address. Transfer the file securely. On the receiving peer,
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
+The `me` command reports its selected direct or relay path, and `--json` adds
+that path as a `kind` and `addr` object.
 
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses

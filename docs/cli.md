@@ -724,6 +724,10 @@ thegn pair direct redeem home --invitation-file invite.json
 thegn pair direct me home
 ```
 
+The `me` command prints `path: direct <ip:port>` or `path: relay <url>` for the
+path selected when its reply arrived; `--json` adds a `path` object with `kind`
+and `addr` fields.
+
 The bearer is stored through Thegn's OS keyring, with its protected secret-file
 fallback; it is not printed or accepted in argv. Profile metadata is kept in a
 private state directory. The client pins the invited peer ID and uses only the
