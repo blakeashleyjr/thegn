@@ -12415,7 +12415,11 @@ async fn revoking_a_token_ends_its_grpc_streams() {
         .await
         .unwrap_or_else(|_| panic!("{name} stream did not end after revocation"));
         assert!(
-            ended.is_none() || ended == Some(tonic::Code::Unauthenticated),
+            // Main ends a revoked event stream with PermissionDenied.
+            matches!(
+                ended,
+                None | Some(tonic::Code::Unauthenticated | tonic::Code::PermissionDenied)
+            ),
             "{name}: {ended:?}"
         );
     }

@@ -102,11 +102,11 @@ WorkersApprove	yes	none:main verb carried unchanged by the native-client rebase;
 WorkersCancel	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkersCollect	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkersInterrupt	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
-WorkersList	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersList	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkersSend	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkersSpawn	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
-WorkersStatus	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
-WorkersTranscript	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersStatus	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersTranscript	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 WorkspacesAdd	yes	sidebar;worktrees	none:path; adding twice upserts	naturally	no	no
 WorkspacesRemove	yes	sidebar;worktrees	none:workspace path; a retry answers not_found	naturally	no	no
 WorktreeCreate	yes	worktrees;sidebar	none:a retry after a lost response creates foo-2 (R8 P1: needs a key)	by-key	no	yes

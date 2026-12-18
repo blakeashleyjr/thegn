@@ -21,7 +21,6 @@ MergeAdd	compositor-local: the compositor does this itself today (api-bypass rat
 MergeClear	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
 CalendarEvents	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
 CalendarClocks	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
-CalendarIngest	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
 LeaseStatus	compositor-local: the compositor does this itself today (api-bypass ratchet pins it); route through ControlHandle when the verb is needed there
 Me	gui-http: the native client reaches it over its own HTTP transport (thegn-client); not a compositor call
 Hello	gui-http: the native client reaches it over its own HTTP transport (thegn-client); not a compositor call
