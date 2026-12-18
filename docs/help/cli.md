@@ -191,6 +191,9 @@ enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
 (`title`, plus optional `body`, `urgency` and `source`; needs `--scopes
 write`). Clearing the merge queue stays off MCP.
+If a sandbox cannot reach the daemon notification endpoint, MCP returns a
+JSON-RPC unavailable error that names the sandbox restriction and directs the
+caller to retry through the allowed host path or start `thegn daemon`.
 Three reversible write tools need `--scopes write`, the same scope HTTP and
 plugin `host.call` require, with no extra flag: `sessions_resize` resizes a
 live session's PTY (`session`, `rows`, `cols`; sizes over 1000x1000 are refused, as on every other surface), and `worktrees_open` focuses a

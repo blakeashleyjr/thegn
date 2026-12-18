@@ -86,6 +86,7 @@ impl OwnedChild {
         }
         status
     }
+    #[allow(dead_code)] // Included by targets that do not own an interactive child.
     pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.as_mut().and_then(|child| child.stdin.take())
     }

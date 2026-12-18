@@ -1073,9 +1073,9 @@ async fn fetch_state(
         // `notify.push` arguments are exactly the validated `PushedNote`
         // caller fields (automation ancestry is never MCP-supplied).
         "merge.add" | "notify.push" => {
-            let c = client.map_err(|_| {
+            let c = client.map_err(|error| {
                 if cap == "notify.push" {
-                    format!("\0jsonrpc:-32003:{NO_DAEMON}")
+                    notification_control_error_message(error)
                 } else {
                     NO_DAEMON.to_string()
                 }
@@ -1194,9 +1194,10 @@ async fn fetch_state(
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            let mut result = c.call_raw(method, &path, body)
+            let mut result = c
+                .call_raw(method, &path, body)
                 .await
-            .map_err(state_control_error_message)?;
+                .map_err(state_control_error_message)?;
             if cap == "workers.list"
                 && let Some(workers) = result["workers"].as_array_mut()
             {
@@ -1584,7 +1585,57 @@ fn state_control_error_message(error: anyhow::Error) -> String {
     format!("\0jsonrpc:{code}:{error}")
 }
 
+fn notification_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
+            _ => None,
+        });
+    let endpoint_failure = error
+        .to_string()
+        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        || error
+            .to_string()
+            .starts_with("no thegn pane daemon is running")
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::TimedOut
+                )
+            })
+        });
+    if endpoint_failure {
+        let message = if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`"
+        } else {
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`"
+        };
+        return format!("\0jsonrpc:-32003:{message}");
+    }
+    let code = request_code.unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
 fn state_error_message(error: anyhow::Error) -> String {
+    let error = crate::classify_read_only_state_error(error);
     if let Some(message) = crate::sandbox_state_error_message(&error) {
         message
     } else {
@@ -1878,7 +1929,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)? else {
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?
+    else {
         return Ok(Vec::new());
     };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
@@ -2041,10 +2093,10 @@ mod tests {
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
-    use super::state_control_error_message;
     use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
+    use super::{notification_control_error_message, state_control_error_message};
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 
@@ -2300,21 +2352,31 @@ mod tests {
 
     #[test]
     fn notification_transport_failure_uses_safe_jsonrpc_unavailable_mapping() {
-        let message = state_control_error_message(anyhow::Error::new(
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let message = notification_control_error_message(anyhow::Error::new(
             thegn_svc::control::client::ControlTransportError,
         ));
         let (code, rendered) = state_fetch_jsonrpc_error(message);
         assert_eq!(code, -32003);
-        assert!(rendered.contains("daemon endpoint unavailable"));
+        assert!(rendered.contains("sandbox cannot reach the daemon notification endpoint"));
         assert!(rendered.contains("allowed host"));
         assert!(rendered.contains("thegn daemon"));
+
+        let disappeared =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("connect failed for /private/control/endpoint.sock");
+        let message = notification_control_error_message(disappeared);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach"));
+        assert!(!rendered.contains("/private/control"));
 
         let authorization = thegn_svc::control::client::ControlRequestError::with_code(
             403,
             "write scope required",
             Some(thegn_svc::control::ControlErrorCode::NoScope),
         );
-        let message = state_control_error_message(anyhow::Error::new(authorization));
+        let message = notification_control_error_message(anyhow::Error::new(authorization));
         assert!(message.contains("write scope required"));
         assert!(!message.contains("daemon endpoint unavailable"));
     }

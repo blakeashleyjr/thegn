@@ -605,9 +605,19 @@ all merge queue rows unchanged.
 
 - **WHEN** a notification write cannot reach the daemon control endpoint from
   a sandbox
-- **THEN** MCP returns a valid JSON-RPC unavailable error with guidance to
-  retry through the allowed host or start the daemon
+- **THEN** MCP returns a valid JSON-RPC unavailable error that identifies the
+  sandbox restriction and directs the caller to retry through the allowed
+  host path or start the daemon
+- **AND** the error does not expose the private endpoint address
 - **AND** authorization and storage failures retain their own error messages
+
+#### Scenario: CLI notification transport fails in a sandbox
+
+- **WHEN** `thegn notify push` cannot reach its daemon notification endpoint
+  from a sandbox
+- **THEN** the CLI identifies the sandbox restriction and directs the caller
+  to retry through the allowed host path or start the daemon
+- **AND** authorization and storage failures retain their own diagnostics
 
 ### Requirement: The catalog is callable generically
 

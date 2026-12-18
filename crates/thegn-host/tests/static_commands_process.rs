@@ -258,6 +258,36 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
         .expect("initialize handoff worktree");
     assert!(init.success(), "git init failed: {init}");
 
+    let state_home = fixture.path("handoff-state");
+    let mut provision = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    provision.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    provision.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let provisioned = fixture.run_command(provision);
+    assert!(
+        provisioned.status.success(),
+        "handoff provision failed: {}",
+        provisioned.stderr
+    );
+
+    let Some(bwrap) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|path| path.is_file())
+    }) else {
+        return;
+    };
+    let probe = std::process::Command::new(&bwrap)
+        .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+        .status()
+        .expect("probe private read-only bwrap fixture");
+    if !thegn_core::testenv::require_or_skip("working user-namespace bwrap", probe.success()) {
+        return;
+    }
     let mut command = fixture.command(
         &fixture.binary(),
         &["issue", "handoff", "THE-3117"],
@@ -266,9 +296,49 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
     );
     command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
     command.env("THEGN_SANDBOX", "1");
-    command.env("THEGN_HANDOFF_STATE_HOME", "/proc");
-    let handoff = fixture.run_command(command);
-    assert!(!handoff.status.success(), "read-only handoff mount succeeded");
+    command.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let args = command
+        .get_args()
+        .map(std::ffi::OsStr::to_owned)
+        .collect::<Vec<_>>();
+    let envs = command
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect::<Vec<_>>();
+    let cwd = command
+        .get_current_dir()
+        .expect("fixture command cwd")
+        .to_owned();
+    let mut sandbox = std::process::Command::new(bwrap);
+    sandbox
+        .env_clear()
+        .args([
+            "--unshare-user",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--chdir",
+        ])
+        .arg(cwd)
+        .arg("--bind")
+        .arg(fixture.path("state"))
+        .arg(fixture.path("state"))
+        .arg("--")
+        .arg(fixture.binary())
+        .args(args);
+    for (key, value) in envs {
+        if let Some(value) = value {
+            sandbox.env(key, value);
+        } else {
+            sandbox.env_remove(key);
+        }
+    }
+    let handoff = fixture.run_command(sandbox);
+    assert!(
+        !handoff.status.success(),
+        "read-only handoff mount succeeded"
+    );
     assert!(
         handoff.stderr.contains("issue handoff path is unavailable")
             && handoff.stderr.contains("writable handoff mount"),
@@ -276,22 +346,33 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
         handoff.stderr
     );
 
-    let db_path = fixture.path("state").join("thegn/thegn.db");
+    let private_state = fixture.path("private-path-sentinel");
+    let db_path = private_state.join("thegn/thegn.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     fs::write(&db_path, b"not a SQLite database").unwrap();
-    let mut storage_command = fixture.command(
-        &fixture.binary(),
-        &["env", "show"],
-        None,
-        false,
-    );
+    let mut storage_command = fixture.command(&fixture.binary(), &["env", "show"], None, false);
     storage_command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    storage_command.env("XDG_STATE_HOME", &private_state);
     let storage = fixture.run_command(storage_command);
-    assert!(!storage.status.success(), "corrupt state database succeeded");
+    assert!(
+        !storage.status.success(),
+        "corrupt state database succeeded"
+    );
     assert!(
         !storage.stderr.contains("sandbox restriction")
-            && !storage.stderr.contains("writable handoff mount"),
+            && !storage.stderr.contains("writable handoff mount")
+            && storage
+                .stderr
+                .contains("Check the command options and current daemon state"),
         "unrelated storage failure was mislabeled: {}",
+        storage.stderr
+    );
+    assert!(
+        !storage.stderr.contains("private-path-sentinel")
+            && !storage
+                .stderr
+                .contains(&private_state.to_string_lossy().to_string()),
+        "startup warning exposed private storage details: {}",
         storage.stderr
     );
 }
@@ -307,14 +388,20 @@ fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
         Some(&config),
         false,
     );
-    command.env("THEGN_CONTROL_SOCKET", fixture.path("missing-control.sock"));
+    let private_endpoint = "127.0.0.1:1";
+    command.env("THEGN_CONTROL_ADDR", private_endpoint);
+    command.env("THEGN_CONTROL_TOKEN", "fixture-private-token");
     command.env("THEGN_SANDBOX", "1");
     let input = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notify_push\",\"arguments\":{\"title\":\"fixture\"}}}\n"
     );
     let output = fixture.run_command_with_stdin(command, input.as_bytes());
-    assert!(output.status.success(), "MCP process failed: {}", output.stderr);
+    assert!(
+        output.status.success(),
+        "MCP process failed: {}",
+        output.stderr
+    );
     let responses = output
         .stdout
         .lines()
@@ -327,9 +414,11 @@ fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
         response["error"]["message"]
             .as_str()
             .is_some_and(|message| {
-                message.contains("daemon endpoint unavailable")
+                message.contains("sandbox cannot reach the daemon notification endpoint")
                     && message.contains("allowed host")
                     && message.contains("thegn daemon")
+                    && !message.contains(private_endpoint)
+                    && !message.contains("fixture-private-token")
             }),
         "missing MCP recovery guidance: {response}"
     );

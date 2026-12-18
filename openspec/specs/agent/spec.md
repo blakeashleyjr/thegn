@@ -1466,3 +1466,12 @@ host and SHALL reject symlink redirections in or beneath that issue directory.
 - THEN the note is visible at the same host path printed by
   `just agent-context`
 - AND another worktree's handoff state remains unwritable
+
+#### Scenario: The provisioned handoff mount is missing or read-only
+
+- WHEN `thegn issue handoff THE-123` resolves an existing host-provisioned
+  issue directory that is unavailable for writing inside the sandbox
+- THEN the command exits nonzero and identifies the unavailable handoff path
+- AND it directs the caller to retry through the allowed host path or restore
+  the writable handoff mount
+- AND it does not print the directory as a successful handoff result
