@@ -14,12 +14,10 @@ TOML fragments. The trusted files are TOML; `--config` changes the main file's
 path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `.thegn.yml`, or `.thegn.json` is a separate untrusted overlay for
 `[sandbox]` (trust-clamped), `[keybinds]`, `[notifications]`, `[issues]`, the
-`env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
-and JSON; discovery selects the first readable regular file and warns about
-lower-priority readable candidates. Repo overlays are limited to 4 MiB; an
-oversized candidate is reported unreadable and skipped during tolerant config
-loading. Queue-agent admission refuses to proceed when that rejection hides a
-higher-priority overlay, because it may contain sandbox policy.
+`env` selector, and metrics detection/refusal data. TOML, YAML, YML, and JSON
+are accepted individually. If multiple candidates exist, thegn refuses to load
+any of them and names the conflicting paths. Repo overlays are limited to
+4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves

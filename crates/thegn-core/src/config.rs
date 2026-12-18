@@ -8685,13 +8685,10 @@ pub use crate::config_repo::{
 };
 pub use crate::config_validate::validate_str;
 
-/// Return the first repo overlay that contains a top-level `automations` key.
-/// Parsing into a generic value is detection-only; the content is never
-/// deserialized as [`AutomationsConfig`] or merged into [`Config`].
-///
-/// Uses the same discovery as every other repo-overlay reader, so the
-/// untrusted repo cannot point a `.thegn.*` symlink outside the checkout or
-/// make it a FIFO/device that blocks the caller in `read_to_string`.
+/// Return the unambiguous repo overlay if it contains a top-level
+/// `automations` key. Parsing into a generic value is detection-only; the
+/// content is never deserialized as [`AutomationsConfig`] or merged into
+/// [`Config`].
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
     let discovery = discover_repo_overlay(repo_root);
     let candidate = discovery.selected()?;
@@ -8702,9 +8699,9 @@ fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf>
         .then(|| candidate.path.clone())
 }
 
-/// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,
-/// YAML, then JSON (first existing file wins); parse errors warn and are ignored
-/// so a malformed repo file never blocks opening a worktree.
+/// Load and parse the sole repo-root `.thegn.*` overlay, if present. Ambiguous
+/// candidates are refused; parse errors warn and are ignored so a malformed
+/// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
     crate::config_repo::load_repo_overlay(repo_root)
 }
@@ -8732,6 +8729,11 @@ pub use crate::config_repo::RepoOverlayParseError;
 /// changes placement is never silent.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     crate::config_repo::repo_overlay_parse_error(repo_root)
+}
+
+/// Return the conflict diagnostic when multiple repo overlay formats exist.
+pub fn repo_overlay_conflict(repo_root: &Path) -> Option<String> {
+    crate::config_repo::discover_repo_overlay(repo_root).conflict_message()
 }
 
 // Compatibility shim for the config unit tests and existing private callers;

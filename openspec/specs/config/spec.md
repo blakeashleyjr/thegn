@@ -406,29 +406,23 @@ the in-app writer; `thegn config` has no `unset` action.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` in that precedence order. The first existing
-readable regular file wins; absent paths, symlinks, special files, and other
-unreadable candidates are skipped and reported as unreadable. A selected
-regular file wins even when its syntax is invalid; it MUST NOT fall through to
-a lower-precedence file. When more than one readable candidate exists, the
-load MUST warn once, naming the file used and the readable file(s) ignored, by
-path only (never echoing file contents). A candidate over the source size
-limit is unreadable, and existing unreadable candidates MUST remain visible to
-config validation and health reporting. Queue agent admission MUST refuse to
-proceed when a higher-priority candidate was rejected for exceeding this
-limit, since the omitted file may contain sandbox policy.
+`.thegn.yml`, or `.thegn.json`. Exactly one readable regular candidate may be
+loaded; symlinks, special files, and other unreadable candidates are reported
+as unreadable. When more than one `.thegn.*` candidate exists in a repo root,
+the load MUST refuse all of them and report the candidate paths without
+echoing file contents, and queue agent admission MUST refuse to proceed. A
+candidate over the source size limit is unreadable, and existing unreadable
+candidates MUST remain visible to config validation and health reporting.
 
-#### Scenario: A shadowed overlay is named
+#### Scenario: Multiple repo overlay formats are refused
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
-- **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
-  ignored
+- **THEN** neither file is applied and the diagnostic names both paths
 
 #### Scenario: An oversized overlay is skipped and reported
 
-- **WHEN** a repo root contains an oversized `.thegn.toml` and a readable
-  `.thegn.yaml`
-- **THEN** the `.thegn.yaml` is applied
+- **WHEN** a repo root contains only an oversized `.thegn.toml`
+- **THEN** no repo overlay is applied
 - **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers
