@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use thegn_core::config::Config;
 use thegn_core::plugin_api::{
-    API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT, HostContract,
-    NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
+    API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT,
+    HOST_VERB_SUPPORT, HostContract, NegotiatedManifest, PluginSpec, SupportState,
+    WorktreeFieldCaps,
 };
 
 pub use thegn_core::plugin_api::MAX_PLUGIN_TIMEOUT_SECS;
@@ -1815,6 +1816,70 @@ cadence = { kind = "interval", millis = 250 }
         assert!(developer_guide.contains("x-thegn-extension-support"));
         assert!(developer_guide.contains("x-thegn-host-verb-support"));
         assert!(developer_guide.contains("x-thegn-host-call-capabilities"));
+        assert!(help.contains("may subscribe to `thegn.worktree_scanned`"));
+        assert!(help.contains("accepted `WorktreeField` contribution and valid caps"));
+        assert!(help.contains("`emit` is reserved"));
+        assert!(help.contains("`io` and `host.value` are also reserved"));
+        assert!(!help.contains("64 event kinds"));
+        assert!(!help.contains("retained events"));
+
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../docs/api/plugin-api-0.6.json"
+        ))
+        .expect("API schema JSON");
+        let schema_verbs = schema["x-thegn-host-verb-support"]
+            .as_array()
+            .expect("host verb support rows");
+        for verb in ["subscribe", "io", "emit", "host.value"] {
+            let row = HOST_VERB_SUPPORT
+                .iter()
+                .find(|row| row.verb.method_name() == verb)
+                .unwrap_or_else(|| panic!("canonical support omits {verb}"));
+            let state = match row.state {
+                SupportState::Wired => "wired",
+                SupportState::SeparateAdapter => "separate adapter",
+                SupportState::Reserved => "reserved",
+            };
+            let modes = if row.modes.is_empty() {
+                "—".to_owned()
+            } else {
+                row.mode_names()
+                    .into_iter()
+                    .map(|mode| mode.replace('_', "-"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let documented = developer_guide.lines().find_map(|line| {
+                let cells = line
+                    .strip_prefix('|')?
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                (cells.len() >= 4 && cells[0].trim_matches('`') == verb).then_some(cells)
+            });
+            let documented = documented.unwrap_or_else(|| panic!("host verb docs omit {verb}"));
+            assert_eq!(documented[1], state, "wrong documented state for {verb}");
+            assert_eq!(
+                documented[2], row.authority,
+                "wrong documented authority for {verb}"
+            );
+            assert_eq!(documented[3], modes, "wrong documented modes for {verb}");
+
+            let schema_row = schema_verbs
+                .iter()
+                .find(|candidate| candidate["verb"].as_str() == Some(verb))
+                .unwrap_or_else(|| panic!("schema support omits {verb}"));
+            assert_eq!(schema_row["state"], state, "wrong schema state for {verb}");
+            assert_eq!(
+                schema_row["authority"], row.authority,
+                "wrong schema authority for {verb}"
+            );
+            assert_eq!(
+                schema_row["modes"],
+                serde_json::json!(row.mode_names()),
+                "wrong schema modes for {verb}"
+            );
+        }
 
         for (name, capability) in [
             ("Automation", "surface:automation"),

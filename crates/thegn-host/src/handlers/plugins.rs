@@ -2918,6 +2918,25 @@ mod tests {
 
     #[test]
     fn resident_fixture_child() {
+        if std::env::var_os("THEGN_PLUGIN_TEST_ECHO").is_some() {
+            use std::io::{BufRead, Write};
+
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if stdout.write_all(line.as_bytes()).is_err()
+                    || stdout.write_all(b"\n").is_err()
+                    || stdout.flush().is_err()
+                {
+                    break;
+                }
+            }
+            return;
+        }
         if std::env::var_os("THEGN_PLUGIN_TEST_HOLD").is_some() {
             loop {
                 std::thread::park_timeout(std::time::Duration::from_secs(60));
@@ -4006,6 +4025,10 @@ mod tests {
                 r#"{"id":51,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
             ),
             (
+                "row",
+                r#"{"id":53,"method":"subscribe","params":{"events":["Timer"]}}"#,
+            ),
+            (
                 "plain",
                 r#"{"id":52,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
             ),
@@ -4026,18 +4049,95 @@ mod tests {
             responses.push(response)
         });
 
-        assert_eq!(responses.len(), 2);
+        assert_eq!(responses.len(), 3);
         assert_eq!(responses[0].id, 51);
         assert!(responses[0].error.is_none());
         assert!(state.plugins["row"].runtime.subscriptions().contains(&(
             PluginId::new("row"),
             EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
         )));
-        assert_eq!(responses[1].id, 52);
-        let error = responses[1].error.as_ref().expect("typed denial");
+        assert_eq!(responses[1].id, 53);
+        let error = responses[1].error.as_ref().expect("typed unsupported event");
+        assert_eq!(error.code, RpcErrorCode::Unsupported);
+        assert!(error.message.contains(WORKTREE_SCANNED_EVENT));
+        assert_eq!(responses[2].id, 52);
+        let error = responses[2].error.as_ref().expect("typed denial");
         assert_eq!(error.code, RpcErrorCode::Denied);
         assert!(error.message.contains("WorktreeField"));
+        assert_eq!(state.plugins["row"].runtime.subscriptions().len(), 1);
         assert!(state.plugins["plain"].runtime.subscriptions().is_empty());
+    }
+
+    #[test]
+    fn public_subscribe_drives_production_scan_to_writer_on_event() {
+        let mut state = state_with(vec![row_spec("row", "branch")]);
+        let (runtime, supervisor, session, mut events) =
+            super::app_tests::test_session_observing_events();
+        state.plugins.get_mut("row").unwrap().writer = Some(session.writer());
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "row",
+                1,
+                SessionEvent::Message(
+                    serde_json::from_str(
+                        r#"{"id":54,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+                    )
+                    .expect("public subscribe wire request"),
+                ),
+            ),
+        );
+        assert!(state.plugins["row"].runtime.subscriptions().contains(&(
+            PluginId::new("row"),
+            EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
+        )));
+
+        let old = FrameModel::default();
+        let mut new = FrameModel::default();
+        new.sidebar_status.git.insert(
+            "/wt/changed".into(),
+            crate::sidebar::GitGlyphs {
+                dirty: true,
+                ..Default::default()
+            },
+        );
+        new.sidebar_status
+            .observed_branches
+            .insert("/wt/changed".into(), "feature".into());
+        emit_changed_scans(&mut state, &old, &new);
+
+        let received = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Ok(event) = events.try_recv() {
+                        if matches!(
+                            &event,
+                            SessionEvent::Message(frame) if frame.method == "on_event"
+                        ) {
+                            break event;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("production scan sender delivers a writer frame")
+        });
+        let SessionEvent::Message(frame) = received else {
+            panic!("expected echoed on_event message, got {received:?}");
+        };
+        assert_eq!(frame.method, "on_event");
+        assert_eq!(frame.id, None);
+        assert_eq!(
+            frame.params,
+            serde_json::json!({
+                "kind": "thegn.worktree_scanned",
+                "payload": { "path": "/wt/changed", "branch": "feature" },
+            })
+        );
+        stop_test_session(&runtime, &supervisor, session);
     }
 
     /// Models the svc writer's keyed replacement (owned and tested by
@@ -6183,7 +6283,8 @@ mod tests {
         let (tx, mut rx) = crate::plugins::plugin_channel();
         for line in [
             r#"{"id":31,"method":"io","params":{"scheme":"network","target":"https://example.com","payload":null}}"#,
-            r#"{"id":32,"method":"host.value","params":{"key":"worktree.path"}}"#,
+            r#"{"id":32,"method":"io","params":{"scheme":"run","target":"example-command","payload":{"args":[]}}}"#,
+            r#"{"id":33,"method":"host.value","params":{"key":"worktree.path"}}"#,
         ] {
             tx.send(PluginMsg::Event {
                 session: 1,
@@ -6201,8 +6302,11 @@ mod tests {
             responses.push(response)
         });
 
-        assert_eq!(responses.len(), 2);
-        for (response, (id, verb)) in responses.iter().zip([(31, "io"), (32, "host.value")]) {
+        assert_eq!(responses.len(), 3);
+        for (response, (id, verb)) in responses
+            .iter()
+            .zip([(31, "io"), (32, "io"), (33, "host.value")])
+        {
             assert_eq!(response.id, id);
             let error = response.error.as_ref().expect("typed unsupported error");
             assert_eq!(error.code, RpcErrorCode::Unsupported);
@@ -7414,6 +7518,42 @@ pub(crate) mod app_tests {
         )
         .expect("resident fixture starts");
         (runtime, supervisor, session)
+    }
+
+    pub(super) fn test_session_observing_events() -> (
+        tokio::runtime::Runtime,
+        thegn_svc::plugin::ResidentSupervisor,
+        thegn_svc::plugin::ResidentSession,
+        std::sync::mpsc::Receiver<SessionEvent>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let supervisor = thegn_svc::plugin::ResidentSupervisor::new(runtime.handle().clone());
+        let executable = std::env::current_exe().expect("test executable");
+        let mut env = BTreeMap::new();
+        env.insert("THEGN_PLUGIN_TEST_ECHO".to_owned(), "1".to_owned());
+        let args = vec![
+            "--exact".to_owned(),
+            "handlers::plugins::tests::resident_fixture_child".to_owned(),
+        ];
+        let argv = std::iter::once(executable.to_string_lossy().into_owned())
+            .chain(args)
+            .collect::<Vec<_>>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let session = thegn_svc::plugin::ResidentSession::spawn(
+            &supervisor,
+            "scan-writer-fixture",
+            &argv,
+            &env,
+            None,
+            move |event| {
+                event_tx.send(event).expect("test event receiver remains alive");
+            },
+        )
+        .expect("resident fixture starts");
+        (runtime, supervisor, session, event_rx)
     }
 
     pub(crate) fn stop_test_session(
