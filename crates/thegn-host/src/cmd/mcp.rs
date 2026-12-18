@@ -1737,6 +1737,8 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
     Ok(json!({
         "worktree": root.to_string_lossy(),
         "has_indexable_files": load.has_ts_files,
+        "available": load.unavailable.is_none(),
+        "message": load.unavailable.as_ref().map(ToString::to_string),
         "partial": load.map.partial(),
         "total": load.map.total(),
         "shown": rows.len(),

@@ -1679,10 +1679,16 @@ fn worktree_head_oid(s: &str) -> bool {
 ///
 /// Every field ends with NUL and every record ends with an empty field, so a complete listing ends with two NULs.
 /// A record opens with `worktree <path>`; `HEAD <oid>`, `branch <ref>`, `detached`, `bare`, `locked[ <reason>]` and
-/// `prunable[ <reason>]` follow. Unknown field labels are accepted and ignored for forward compatibility with newer git.
+/// `prunable[ <reason>]` follow. Unknown labels are rejected so a changed
+/// grammar cannot be mistaken for a complete record.
 /// The head maps as the line parser did: `branch` -> Branch (refs/heads/ stripped), `detached` -> Detached, otherwise
 /// Unborn (including a bare entry).
 pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 10_000;
+    const MAX_RECORD_BYTES: usize = 64 * 1024;
+    const MAX_PATH_BYTES: usize = 32 * 1024;
+    anyhow::ensure!(out.len() <= MAX_OUTPUT_BYTES, "worktree list exceeds byte limit");
     if out.is_empty() {
         return Ok(Vec::new());
     }
@@ -1693,16 +1699,32 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     let mut has_head = false;
     let mut has_branch = false;
     let mut has_detached = false;
+    let mut has_bare = false;
+    let mut has_locked = false;
+    let mut has_prunable = false;
+    let mut record_bytes = 0usize;
+    let mut paths = std::collections::HashSet::new();
     for field in out[..out.len() - 1].split(|byte| *byte == 0) {
+        record_bytes = record_bytes.saturating_add(field.len() + 1);
+        anyhow::ensure!(record_bytes <= MAX_RECORD_BYTES, "worktree record exceeds byte limit");
         let field = std::str::from_utf8(field).context("worktree list contains non-UTF-8 field")?;
         if field.is_empty() {
             let worktree = current
                 .take()
                 .context("malformed worktree list: empty record")?;
+            anyhow::ensure!(
+                (has_head && !has_bare) || (!has_head && has_bare),
+                "worktree record has neither HEAD nor bare, or has inconsistent attributes"
+            );
+            anyhow::ensure!(worktrees.len() < MAX_RECORDS, "worktree list has too many records");
             worktrees.push(worktree);
             has_head = false;
             has_branch = false;
             has_detached = false;
+            has_bare = false;
+            has_locked = false;
+            has_prunable = false;
+            record_bytes = 0;
             continue;
         }
         if let Some(path) = field.strip_prefix("worktree ") {
@@ -1711,6 +1733,8 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
                 "malformed worktree list: nested worktree record"
             );
             anyhow::ensure!(!path.is_empty(), "malformed worktree list: empty path");
+            anyhow::ensure!(path.len() <= MAX_PATH_BYTES, "worktree path exceeds byte limit");
+            anyhow::ensure!(paths.insert(path.to_owned()), "duplicate worktree path");
             current = Some(WorktreeInfo {
                 path: path.to_string(),
                 head: WorktreeHead::Unborn,
@@ -1730,6 +1754,7 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::ensure!(worktree_head_oid(oid), "malformed worktree HEAD object id");
             has_head = true;
         } else if let Some(branch) = field.strip_prefix("branch ") {
+            anyhow::ensure!(has_head && !has_bare, "worktree branch before HEAD");
             anyhow::ensure!(
                 !has_branch && !has_detached,
                 "duplicate worktree head field"
@@ -1742,12 +1767,26 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
         } else if field == "branch" {
             anyhow::bail!("malformed worktree branch field");
         } else if field == "detached" {
+            anyhow::ensure!(has_head && !has_bare, "worktree detached marker before HEAD");
             anyhow::ensure!(
                 !has_detached && !has_branch,
                 "duplicate worktree head field"
             );
             worktree.head = WorktreeHead::Detached;
             has_detached = true;
+        } else if field == "bare" {
+            anyhow::ensure!(!has_bare && !has_head, "inconsistent worktree bare field");
+            has_bare = true;
+        } else if field == "locked" || field.starts_with("locked ") {
+            anyhow::ensure!(has_head || has_bare, "worktree locked field before HEAD or bare");
+            anyhow::ensure!(!has_locked, "duplicate worktree locked field");
+            has_locked = true;
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            anyhow::ensure!(has_head || has_bare, "worktree prunable field before HEAD or bare");
+            anyhow::ensure!(!has_prunable, "duplicate worktree prunable field");
+            has_prunable = true;
+        } else {
+            anyhow::bail!("unknown worktree field");
         }
     }
     anyhow::ensure!(current.is_none(), "truncated worktree record");
@@ -1756,6 +1795,7 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
 }
 
 /// Strictly parse the legacy line-framed worktree format for compatibility tests.
+#[cfg(test)]
 pub(crate) fn parse_worktrees_lines(out: &str) -> Result<Vec<WorktreeInfo>> {
     if out.trim().is_empty() {
         return Ok(Vec::new());
@@ -3328,7 +3368,7 @@ impl GitBackend for CliGit {
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
-        let loc = GitLoc::for_worktree(root);
+        let loc = GitLoc::for_worktree_checked(root).map_err(anyhow::Error::msg)?;
         if let Some(bridge) = crate::bridge::for_loc(&loc) {
             let argv = bridge_git_argv(&loc, &["worktree", "list", "--porcelain", "-z"]);
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -3368,11 +3408,16 @@ impl GitBackend for CliGit {
 
     fn add_worktree(&self, root: &Path, branch: &str, base: &str, path: &Path) -> Result<()> {
         let (branch, base) = (op::branch_name(branch)?, op::revision(base)?);
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "add", "-b", branch, &p, base])
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
+        run_root(root, &["worktree", "add", "-b", branch, p, base])
     }
 
     fn remove_worktree(&self, root: &Path, path: &Path, delete_branch: bool) -> Result<()> {
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
         // Resolve the branch name *before* removal — `git branch -D` needs the
         // branch, not the worktree filesystem path (passing the path just fails,
         // silently no-op'ing the delete). Match the worktree entry by canonical
@@ -3397,8 +3442,7 @@ impl GitBackend for CliGit {
         // Compute before removal: after the directory disappears, local
         // identity resolution can no longer follow its `.git` pointer.
         let removed_identity = repo_execution_identity(&GitLoc::Local(path.to_path_buf()));
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "remove", "--force", &p])?;
+        run_root(root, &["worktree", "remove", "--force", p])?;
         invalidate_glyph_base_identity(removed_identity);
         if let Some(branch) = branch {
             // Best-effort: the branch may still be checked out elsewhere.
@@ -5864,6 +5908,32 @@ mod tests {
         non_utf8_path.extend_from_slice(oid.as_bytes());
         non_utf8_path.extend_from_slice(b"\0detached\0\0");
         assert!(parse_worktrees_z(&non_utf8_path).is_err());
+    }
+
+    #[test]
+    fn worktree_list_z_requires_complete_unique_bounded_records() {
+        let oid = "a".repeat(40);
+        for malformed in [
+            "worktree /incomplete\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0bare\0\0"),
+            format!("worktree /r\0bare\0bare\0\0"),
+            format!("worktree /r\0HEAD {oid}\0unknown value\0\0"),
+            format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0prunable\0prunable again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
+            format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
+        ] {
+            assert!(parse_worktrees_z(malformed.as_bytes()).is_err(), "{malformed:?}");
+        }
+
+        let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));
+        assert!(parse_worktrees_z(long_path.as_bytes()).is_err());
+        let too_many: String = (0..10_001)
+            .map(|index| format!("worktree /w{index}\0bare\0\0"))
+            .collect();
+        assert!(parse_worktrees_z(too_many.as_bytes()).is_err());
+        let oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
+        assert!(parse_worktrees_z(&oversized).is_err());
     }
 
     #[test]

@@ -325,6 +325,18 @@ compositor owns the worktree, the verb MUST build a capped index inline;
 when the worktree has no tree-sitter-served files it MUST say so clearly
 rather than printing an empty map.
 
+The map reader SHALL distinguish an unavailable or unsupported tracked-file
+listing from a valid empty listing. CLI JSON and MCP consumers MUST receive an
+explicit diagnostic, and a failed listing MUST NOT prune previously indexed
+rows.
+
+#### Scenario: A native filename cannot be represented by the index
+
+- **WHEN** the tracked-file listing contains a path the UTF-8 semantic index
+  cannot represent or the listing is malformed
+- **THEN** map consumers receive an unavailable result with the reason and
+  previously cached rows remain available without being pruned
+
 #### Scenario: A ranked map for the current worktree
 
 - **WHEN** `thegn map` runs inside an indexed worktree

@@ -1598,11 +1598,17 @@ pub struct WorktreeEntry {
 
 /// Parse `git worktree list --porcelain -z` into detailed records.
 ///
-/// The NUL framing is strict: a missing final record separator or a field
-/// outside a record is malformed input; unknown fields inside a record are
-/// ignored. `locked` and `prunable` are retained so callers that resurrect
-/// sidebar rows can refuse those records without guessing from their paths.
+/// The NUL framing and field grammar are strict: incomplete, duplicate,
+/// unknown, or out-of-record fields are malformed input. `locked` and
+/// `prunable` are retained so callers can classify those records explicitly.
 pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 10_000;
+    const MAX_RECORD_BYTES: usize = 64 * 1024;
+    const MAX_PATH_BYTES: usize = 32 * 1024;
+    if porcelain.len() > MAX_OUTPUT_BYTES {
+        return None;
+    }
     if porcelain.is_empty() {
         return Some(Vec::new());
     }
@@ -1613,14 +1619,32 @@ pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
     let mut out = Vec::new();
     let mut record: Option<WorktreeEntry> = None;
     let mut has_head = false;
-    for field in porcelain.split('\0') {
-        if field.is_empty() {
-            if let Some(entry) = record.take() {
-                out.push(entry);
-                has_head = false;
+    let mut record_bytes = 0usize;
+    let mut seen_paths = std::collections::HashSet::new();
+    for field in porcelain[..porcelain.len() - 1].split('\0') {
+        if !field.is_empty() {
+            record_bytes = record_bytes.checked_add(field.len() + 1)?;
+            if record_bytes > MAX_RECORD_BYTES {
+                return None;
             }
+        }
+        if field.is_empty() {
+            let entry = record.take()?;
+            if (has_head && entry.bare) || (!has_head && !entry.bare) {
+                return None;
+            }
+            if out.len() >= MAX_RECORDS {
+                return None;
+            }
+            out.push(entry);
+            has_head = false;
+            record_bytes = 0;
         } else if let Some(path) = field.strip_prefix("worktree ") {
-            if record.is_some() || path.is_empty() {
+            if record.is_some()
+                || path.is_empty()
+                || path.len() > MAX_PATH_BYTES
+                || !seen_paths.insert(path.to_owned())
+            {
                 return None;
             }
             record = Some(WorktreeEntry {
@@ -1632,46 +1656,54 @@ pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
                 detached: false,
             });
         } else if let Some(head) = field.strip_prefix("HEAD ") {
-            if record.is_none() || head.is_empty() || has_head {
+            if record.is_none()
+                || !matches!(head.len(), 40 | 64)
+                || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || has_head
+            {
                 return None;
             }
             has_head = true;
         } else if let Some(branch) = field.strip_prefix("branch ") {
             let entry = record.as_mut()?;
-            if !has_head || entry.branch.is_some() || entry.detached || branch.is_empty() {
+            if !has_head
+                || entry.bare
+                || entry.branch.is_some()
+                || entry.detached
+                || branch.is_empty()
+            {
                 return None;
             }
-            entry.branch = Some(
-                branch
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(branch)
-                    .to_string(),
-            );
+            let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+            if branch.is_empty() {
+                return None;
+            }
+            entry.branch = Some(branch.to_string());
         } else if field == "detached" {
             let entry = record.as_mut()?;
-            if !has_head || entry.detached || entry.branch.is_some() {
+            if !has_head || entry.bare || entry.detached || entry.branch.is_some() {
                 return None;
             }
             entry.detached = true;
         } else if field == "bare" {
             let entry = record.as_mut()?;
-            if entry.bare {
+            if entry.bare || has_head {
                 return None;
             }
             entry.bare = true;
         } else if field == "locked" || field.starts_with("locked ") {
             let entry = record.as_mut()?;
-            if entry.locked {
+            if entry.locked || (!has_head && !entry.bare) {
                 return None;
             }
             entry.locked = true;
         } else if field == "prunable" || field.starts_with("prunable ") {
             let entry = record.as_mut()?;
-            if entry.prunable {
+            if entry.prunable || (!has_head && !entry.bare) {
                 return None;
             }
             entry.prunable = true;
-        } else if record.is_none() {
+        } else {
             return None;
         }
     }
@@ -4863,12 +4895,40 @@ mod tests {
 
     #[test]
     fn parse_worktree_entries_retains_discovery_exclusions() {
-        let porcelain = "worktree /wt/locked\0HEAD aaaa\0branch refs/heads/locked\0locked reason\0\0worktree /wt/prunable\0HEAD bbbb\0branch refs/heads/prunable\0prunable missing\0\0worktree /wt/detached\0HEAD cccc\0detached\0\0worktree /repo/bare\0bare\0\0";
-        let entries = parse_worktree_entries(porcelain).unwrap();
+        let oid = "a".repeat(40);
+        let porcelain = format!(
+            "worktree /wt/locked\0HEAD {oid}\0branch refs/heads/locked\0locked reason\0\0\
+             worktree /wt/prunable\0HEAD {oid}\0branch refs/heads/prunable\0prunable missing\0\0\
+             worktree /wt/detached\0HEAD {oid}\0detached\0\0worktree /repo/bare\0bare\0\0"
+        );
+        let entries = parse_worktree_entries(&porcelain).unwrap();
         assert!(entries[0].locked);
         assert!(entries[1].prunable);
         assert!(entries[2].detached && entries[2].branch.is_none());
         assert!(entries[3].bare);
+    }
+
+    #[test]
+    fn parse_worktree_entries_rejects_incomplete_duplicate_and_oversized_records() {
+        let oid = "a".repeat(40);
+        for malformed in [
+            "worktree /incomplete\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0bare\0\0"),
+            format!("worktree /r\0bare\0bare\0\0"),
+            format!("worktree /r\0bare\0unknown field\0\0"),
+            format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
+            format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
+        ] {
+            assert!(parse_worktree_entries(&malformed).is_none(), "{malformed:?}");
+        }
+
+        let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));
+        assert!(parse_worktree_entries(&long_path).is_none());
+        let too_many: String = (0..10_001)
+            .map(|index| format!("worktree /w{index}\0bare\0\0"))
+            .collect();
+        assert!(parse_worktree_entries(&too_many).is_none());
     }
 
     #[test]

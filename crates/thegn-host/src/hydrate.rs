@@ -1497,7 +1497,7 @@ pub(crate) fn row_is_remote_effective(
 /// [`prune_stale_worktree_groups`] runs before the first frame, where a blocking
 /// subprocess is forbidden — the reap-branch-only property is load-bearing.
 ///
-/// `cache` memoises one `git worktree list --porcelain` per repo root for the
+/// `cache` memoises one `git worktree list --porcelain -z` per repo root for the
 /// pass, so N missing rows in one repo cost one subprocess, not N.
 ///
 /// Deliberately keys on git membership alone: there is no `worktrees_dir` and no

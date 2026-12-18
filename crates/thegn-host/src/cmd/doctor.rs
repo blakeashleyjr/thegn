@@ -3232,12 +3232,9 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
 }
 
 fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
-    let listing = thegn_core::util::git_out_strict(root, &["worktree", "list", "--porcelain"])
-        .map_err(|error| anyhow::anyhow!("git worktree list failed: {error}"))?;
-    Ok(listing
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
-        .collect())
+    thegn_core::util::worktree_entries(root)
+        .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+        .ok_or_else(|| anyhow::anyhow!("git worktree list --porcelain -z failed or was malformed"))
 }
 
 fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
@@ -3354,6 +3351,43 @@ mod worktree_cleanup_tests {
 
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs bounded git commands outside the event loop"
+    )]
+    #[test]
+    fn cleanup_keeps_a_registered_newline_path_from_the_nul_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(run(&["init", "-q", "-b", "main"]).success());
+        assert!(run(&["config", "user.name", "Semantic Test"]).success());
+        assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
+        assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
+
+        let linked = dir.path().join("registered\nworktree");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
+        std::fs::remove_dir_all(&linked).unwrap();
+
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree("repo/feature", &repo_path, &linked_arg, "feature", None, None)
+            .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert!(stale.is_empty(), "the exact newline-bearing path is registered");
     }
 }
 
