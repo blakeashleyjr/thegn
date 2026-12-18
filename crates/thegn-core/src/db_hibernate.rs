@@ -237,6 +237,21 @@ mod tests {
     }
 
     #[test]
+    fn hibernation_for_surfaces_an_unreadable_record() {
+        let db = Db::open_memory().unwrap();
+        db.put_hibernation(&row("/wt")).unwrap();
+        // A row whose timestamps cannot decode is a read failure, not a miss.
+        db.conn()
+            .execute(
+                "UPDATE worktree_hibernations SET created_at='not-a-time' WHERE worktree_path='/wt'",
+                [],
+            )
+            .unwrap();
+        assert!(db.hibernation_for("/wt").is_err());
+        assert!(db.hibernation_for("/absent").unwrap().is_none());
+    }
+
+    #[test]
     fn put_replaces_and_list_orders_by_recency() {
         let db = Db::open_memory().unwrap();
         db.put_hibernation(&row("/a")).unwrap();

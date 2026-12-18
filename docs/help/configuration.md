@@ -811,6 +811,11 @@ warning; thegn does not use the agent's default account instead. A split
 preset adds its tab only after at least one pane starts; failed panes appear on
 the status line, in a toast and in the notification inbox, as above.
 
+Adopted coding-agent accounts with an empty or whitespace-only `dir` are hidden
+from the account picker and refused if selected through an identity or bundle.
+Other directory values are preserved exactly, including leading and trailing
+spaces.
+
 Configured bundle dotfiles are prepared before a pane starts. If their staging,
 publication, or materialization-signature write fails, the configured launch is
 refused so no pane can use a HOME whose prepared state was not recorded.

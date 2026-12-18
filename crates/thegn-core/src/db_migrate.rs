@@ -3030,6 +3030,57 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v141: persist the immutable client intent for a stage launch on its roster row.
+pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("stage_launch_id", "TEXT"),
+        ("stage_launch_run_gen", "INTEGER"),
+        ("stage_launch_config_digest", "TEXT"),
+        ("stage_launch_issuer", "TEXT"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_dispatch_stage_launch_id \
+         ON agent_dispatches(stage_launch_id) WHERE stage_launch_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v141_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "stage_launch_id",
+        "stage_launch_run_gen",
+        "stage_launch_config_digest",
+        "stage_launch_issuer",
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v141 migration did not add agent_dispatches.{column}");
+        }
+    }
+    let index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' \
+             AND name='idx_agent_dispatch_stage_launch_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let normalized_index = index_sql.unwrap_or_default().to_ascii_lowercase();
+    if !normalized_index.contains("create unique index")
+        || !normalized_index.contains("on agent_dispatches(stage_launch_id)")
+        || !normalized_index.contains("where stage_launch_id is not null")
+    {
+        bail!("schema v141 migration did not add the unique stage launch id index");
+    }
+    Ok(())
+}
+
 /// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
 /// printable non-whitespace ASCII and 128-byte contract, then enforce it in
 /// SQLite as well. Quarantine stores the original identity bytes so malformed
@@ -3909,6 +3960,71 @@ pub(crate) fn verify_v138_schema(conn: &Connection) -> Result<()> {
         })?;
     if epoch < 0 {
         bail!("schema v138 sandbox backend recheck epoch is negative");
+    }
+    Ok(())
+}
+
+/// v140: preserve separate CI log rows for each provider run attempt.
+pub(crate) fn migrate_v140(conn: &Connection) -> Result<()> {
+    if has_column(conn, "ci_log_cache", "attempt_key") {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE ci_log_cache_v140 (
+           worktree TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           job_id TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           head_sha TEXT NOT NULL DEFAULT '',
+           text TEXT NOT NULL,
+           truncated INTEGER NOT NULL DEFAULT 0,
+           redacted INTEGER NOT NULL DEFAULT 1,
+           fetched_at INTEGER NOT NULL,
+           context TEXT NOT NULL DEFAULT '',
+           attempt INTEGER,
+           redaction_changed INTEGER,
+           attempt_key INTEGER NOT NULL DEFAULT -1,
+           PRIMARY KEY (worktree, run_id, job_id, attempt_key)
+         );
+         INSERT INTO ci_log_cache_v140
+           (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+            fetched_at, context, attempt, redaction_changed, attempt_key)
+         SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, COALESCE(attempt, -1)
+         FROM ci_log_cache;
+         DROP TABLE ci_log_cache;
+         ALTER TABLE ci_log_cache_v140 RENAME TO ci_log_cache;
+         CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
+           ON ci_log_cache(worktree, fetched_at);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v140_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, attempt_key
+         FROM ci_log_cache LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v140 ci_log_cache is unusable ({error})"))?;
+    let mut statement = conn.prepare("PRAGMA table_info('ci_log_cache')")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+    })?;
+    let primary_key = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, position)| *position > 0)
+        .collect::<Vec<_>>();
+    if primary_key
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        != ["worktree", "run_id", "job_id", "attempt_key"]
+    {
+        anyhow::bail!("schema v140 ci_log_cache is missing its attempt-qualified primary key");
     }
     Ok(())
 }
@@ -5818,10 +5934,18 @@ mod tests {
         current.attempt = Some(2);
         current.redaction_changed = Some(false);
         upgraded.put_ci_log(&current).unwrap();
-        let stored = upgraded.get_ci_log("/wt/v102", "7", "9").unwrap().unwrap();
+        let stored = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", Some(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.attempt, Some(2));
         assert_eq!(stored.redaction_changed, Some(false));
-        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 1);
+        let legacy = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.attempt, None);
+        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 2);
         super::verify_v103_schema(upgraded.conn()).unwrap();
     }
 
@@ -9249,5 +9373,138 @@ mod tests {
         super::migrate_v132(&conn).unwrap();
         super::migrate_v132(&conn).unwrap();
         super::verify_v132_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn v140_preserves_ci_log_attempt_and_rekeys_cache_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ci_log_cache (
+               worktree TEXT NOT NULL, run_id TEXT NOT NULL, job_id TEXT NOT NULL,
+               job_name TEXT NOT NULL, head_sha TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+               truncated INTEGER NOT NULL DEFAULT 0, redacted INTEGER NOT NULL DEFAULT 1,
+               fetched_at INTEGER NOT NULL, context TEXT NOT NULL DEFAULT '', attempt INTEGER,
+               redaction_changed INTEGER, PRIMARY KEY (worktree, run_id, job_id)
+             );
+             CREATE INDEX idx_ci_log_cache_worktree ON ci_log_cache(worktree, fetched_at);
+             INSERT INTO ci_log_cache
+               (worktree, run_id, job_id, job_name, text, fetched_at, attempt)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt three', 1, 3);",
+        )
+        .unwrap();
+
+        super::migrate_v140(&conn).unwrap();
+        super::migrate_v140(&conn).unwrap();
+        super::verify_v140_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ci_log_cache
+             (worktree, run_id, job_id, job_name, text, fetched_at, attempt, attempt_key)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt four', 2, 4, 4)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_log_cache WHERE worktree='/wt/ci' AND run_id='run' AND job_id='job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let legacy_attempt_key: i64 = conn
+            .query_row(
+                "SELECT attempt_key FROM ci_log_cache WHERE attempt=3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_attempt_key, 3);
+    }
+
+    #[test]
+    fn v141_adds_immutable_stage_launch_identity_columns_and_unique_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(super::verify_v141_schema(&conn).is_err());
+        super::migrate_v141(&conn).unwrap();
+        super::migrate_v141(&conn).unwrap();
+        super::verify_v141_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (1, 'launch-1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (2, 'launch-1')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn open_at_upgrades_populated_v124_database_and_enforces_unique_launch_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let row_id = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-272",
+                "/wt/legacy",
+                "claude",
+            ))
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_agent_dispatch_stage_launch_id;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_issuer;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_config_digest;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_run_gen;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_id;
+                 PRAGMA user_version=124;",
+            )
+            .unwrap();
+        drop(db);
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let legacy: (String, String, String) = upgraded
+            .conn()
+            .query_row(
+                "SELECT issue_id, worktree_path, agent_name FROM agent_dispatches WHERE id=?1",
+                [row_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "linear:THE-272".into(),
+                "/wt/legacy".into(),
+                "claude".into()
+            )
+        );
+        upgraded
+            .conn()
+            .execute(
+                "UPDATE agent_dispatches SET stage_launch_id='launch-1' WHERE id=?1",
+                [row_id],
+            )
+            .unwrap();
+        assert!(upgraded
+            .conn()
+            .execute(
+                "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
+                 dispatched_at_ms, status, stage_launch_id) \
+                 VALUES ('linear:THE-273', '/wt/other', 'codex', 1, 'queued', 'launch-1')",
+                [],
+            )
+            .is_err());
     }
 }

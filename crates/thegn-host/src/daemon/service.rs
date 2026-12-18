@@ -184,6 +184,9 @@ pub(crate) const SHUTDOWN_TOTAL_DEADLINE: std::time::Duration = std::time::Durat
 /// One live session in the daemon's table.
 pub(crate) struct SessionEntry {
     pub msg_tx: mpsc::Sender<SessionMsg>,
+    /// The actor's terminal code, retained by waiters independently of the
+    /// bounded tombstone graveyard while they hold this live entry's slot.
+    pub exit_result: Arc<std::sync::Mutex<Option<Option<i32>>>>,
     pub meta: SessionMeta,
     pub live: Arc<Mutex<LiveMeta>>,
     /// The resolved source recipe used to create this live session. It is
@@ -1162,6 +1165,7 @@ pub(crate) fn session_identity_env(
             k != "THEGN_SESSION_ID"
                 && k != "THEGN_CONTROL_SOCKET"
                 && k != super::stage_launch::STAGE_LAUNCH_ENV
+                && k != super::stage_launch::STAGE_RUN_GEN_ENV
                 && k != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         })
         .cloned()
@@ -1301,7 +1305,7 @@ fn satisfied(p: &ProbeReply, want: PaneAgentState) -> bool {
     }
 }
 
-/// [`satisfied`] against a state word off the event feed. A *transition* into
+/// `satisfied` against a state word off the event feed. A *transition* into
 /// `done`/`idle` can only be reached from `active`, so the "has been busy"
 /// requirement is already implied here.
 fn event_satisfies(observed: &str, want: PaneAgentState) -> bool {
@@ -1320,10 +1324,12 @@ async fn probe(tx: &mpsc::Sender<SessionMsg>) -> Option<ProbeReply> {
 
 /// Block on the event feed until `session` reaches `want` (or ends).
 async fn await_state(
+    svc: &DaemonService,
     rx: &mut broadcast::Receiver<Arc<EventFrame>>,
     session: &str,
     want: PaneAgentState,
     label: &'static str,
+    exit_result: Option<Arc<std::sync::Mutex<Option<Option<i32>>>>>,
 ) -> WaitOutcome {
     let exited = |code: Option<i32>| WaitOutcome {
         matched: true,
@@ -1352,9 +1358,28 @@ async fn await_state(
                 }
                 _ => {}
             },
-            // A lagging receiver skipped frames; the state is level-checked
-            // again by the next transition, and the feed is bounded generously.
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            // A lagging receiver skipped frames, possibly including this
+            // session's last transition or its exit. A corpse produces no
+            // further frame, so re-run the level checks now rather than wait
+            // for one (THE-3646).
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(out) = exit_result.as_deref().and_then(DaemonService::retained_exit) {
+                    return out;
+                }
+                if let Some(out) = svc.exit_level_check(session).await {
+                    return out;
+                }
+                if let Lookup::Live(tx) = svc.lookup(session).await
+                    && let Some(p) = probe(&tx).await
+                    && satisfied(&p, want)
+                {
+                    return WaitOutcome {
+                        matched: true,
+                        condition: label.into(),
+                        exit_code: None,
+                    };
+                }
+            }
             Err(broadcast::error::RecvError::Closed) => return exited(None),
         }
     }
@@ -1892,6 +1917,61 @@ impl DaemonService {
                     return self.exited_after_live(session).await;
                 }
             }
+        }
+    }
+
+    /// Level check for "has `session` exited?", for a waiter whose event feed
+    /// lagged and may have dropped the `SessionExit` edge (THE-3646).
+    ///
+    /// `Some` when the session is known to be over. The actor closes its
+    /// mailbox, buries its tombstone, sends `SessionExit` and only then leaves
+    /// the live table, so a dropped exit frame always has a tombstone behind
+    /// it even while the entry still looks live: a closed mailbox plus a
+    /// tombstone is a corpse. `None` means it is still running, or is tearing
+    /// down but has not sent its exit frame yet, which the feed will deliver.
+    async fn exit_level_check(&self, session: &str) -> Option<WaitOutcome> {
+        match self.lookup(session).await {
+            Lookup::Dead(t) => Some(Self::exited_outcome(&t)),
+            Lookup::Live(tx) if tx.is_closed() => self
+                .tombstone(session)
+                .await
+                .map(|t| Self::exited_outcome(&t)),
+            Lookup::Live(_) => None,
+            // Live when the wait began, now in neither map: the corpse already
+            // outlived its TTL. Still over; the code is simply lost.
+            Lookup::Unknown => Some(WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
+            }),
+        }
+    }
+
+    /// Retain the live entry's terminal result across feed lag and table
+    /// removal. The actor fills this slot before publishing its exit frame.
+    async fn exit_result_slot(
+        &self,
+        session: &str,
+    ) -> Option<Arc<std::sync::Mutex<Option<Option<i32>>>>> {
+        self.sessions
+            .lock()
+            .await
+            .get(session)
+            .map(|entry| Arc::clone(&entry.exit_result))
+    }
+
+    fn retained_exit(slot: &std::sync::Mutex<Option<Option<i32>>>) -> Option<WaitOutcome> {
+        let code = *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code.map(Self::exited_outcome_from_code)
+    }
+
+    fn exited_outcome_from_code(code: Option<i32>) -> WaitOutcome {
+        WaitOutcome {
+            matched: true,
+            condition: "exited".into(),
+            exit_code: code,
         }
     }
 
@@ -4316,6 +4396,7 @@ impl ControlApi for DaemonService {
             // afterwards, so a transition that lands during the check is still
             // waiting on the feed rather than lost in the gap.
             let mut rx = self.events.subscribe();
+            let exit_result = self.exit_result_slot(session).await;
 
             // ONE lookup, and every branch below works off its answer. A second
             // lookup would race the actor's teardown: a session that buries its
@@ -4384,6 +4465,7 @@ impl ControlApi for DaemonService {
                 // the feed predates it, so its exit frame is still ahead of us.
                 WaitCondition::Exited => {
                     drop(tx);
+                    let retained = exit_result.clone();
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -4398,10 +4480,21 @@ impl ControlApi for DaemonService {
                                         };
                                     }
                                 }
-                                // A lagging receiver skipped events; keep waiting
-                                // (an exit we missed would 404 on the next check,
-                                // but the feed is bounded generously).
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                // A lagging receiver skipped events, maybe this
+                                // session's exit. A corpse sends nothing more, so
+                                // level-check before going back to `recv`
+                                // (THE-3646).
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Some(out) = retained
+                                        .as_deref()
+                                        .and_then(Self::retained_exit)
+                                    {
+                                        return out;
+                                    }
+                                    if let Some(out) = self.exit_level_check(session).await {
+                                        return out;
+                                    }
+                                }
                                 Err(broadcast::error::RecvError::Closed) => {
                                     return WaitOutcome {
                                         matched: true,
@@ -4450,7 +4543,7 @@ impl ControlApi for DaemonService {
                     }
 
                     drop(tx);
-                    let feed = await_state(&mut rx, session, want, label);
+                    let feed = await_state(self, &mut rx, session, want, label, exit_result);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
                 // Output matching lives in the actor: it owns the ANSI-stripped
@@ -4975,14 +5068,56 @@ impl ControlApi for DaemonService {
                         "another ci.logs request for run {run_id_owned} job {job_id_owned} is still fetching; retry shortly"
                     ))
                 })?;
-            let cached = if self.config.ci.log_cache_runs > 0 {
+            let _permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
+                .await
+                .map_err(|CiLogFetchBusy| {
+                    ControlError::Unavailable(format!(
+                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
+                    ))
+                })?;
+            let cfg = self.config.ci.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_on_drop = CancelOnDrop(cancel.clone());
+            let identity_path = path.clone();
+            let identity_run = run_id_owned.clone();
+            let identity_job = job_id_owned.clone();
+            let detail_cancel = cancel.clone();
+            let (client, current_context, identity) = tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
+                let loc = thegn_core::remote::GitLoc::for_worktree(&identity_path);
+                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
+                    &loc,
+                    &cfg,
+                    detail_cancel,
+                    Some(deadline),
+                ) else {
+                    return None;
+                };
+                let detail = client
+                    .run_detail(&loc, &identity_run)
+                    .map_err(|error| error.to_string());
+                let identity = crate::ci_refresh::log_fill_identity(
+                    &detail,
+                    &identity_run,
+                    &identity_job,
+                );
+                Some((client, context, identity))
+            })
+            .await
+            .map_err(|e| {
+                ControlError::Internal(anyhow::anyhow!("CI logs identity task join: {e}"))
+            })?
+            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            let identity_resolved = identity.resolved;
+            let cached = if self.config.ci.log_cache_runs > 0 && identity_resolved {
                 self.with_db({
                     let key = key.clone();
                     let run_id = run_id_owned.clone();
                     let job_id = job_id_owned.clone();
+                    let attempt = identity.attempt;
                     move |db| {
                         use thegn_core::store::CacheStore;
-                        db.get_ci_log(&key, &run_id, &job_id)
+                        db.get_ci_log_for_attempt(&key, &run_id, &job_id, attempt)
                     }
                 })
                 .await
@@ -4991,29 +5126,12 @@ impl ControlApi for DaemonService {
             } else {
                 None
             };
-            let context = if cached.is_some() {
-                let context_path = path.clone();
-                let context_config = self.config.ci.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        let loc = thegn_core::remote::GitLoc::for_worktree(&context_path);
-                        thegn_svc::ci::cache_context(&loc, &context_config)
-                    })
-                    .await
-                    .map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}"))
-                    })?,
-                )
-            } else {
-                None
-            }
-            .flatten();
             let cached = cached.filter(|entry| {
                 crate::ci_refresh::served_log_cache_hit(
                     entry,
                     &run_id_owned,
                     &job_id_owned,
-                    context.as_deref(),
+                    current_context.as_deref(),
                 )
             });
             if let Some(mut entry) = cached {
@@ -5044,41 +5162,15 @@ impl ControlApi for DaemonService {
                 });
             }
 
-            let permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
-                .await
-                .map_err(|CiLogFetchBusy| {
-                    ControlError::Unavailable(format!(
-                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
-                    ))
-                })?;
-            let cfg = self.config.ci.clone();
             let provider_path = path.clone();
             let run_for_provider = run_id_owned.clone();
             let job_for_provider = job_id_owned.clone();
             let flight_for_provider = flight;
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let _cancel_on_drop = CancelOnDrop(cancel.clone());
-            let (mut entry, warnings, _flight, _permit) = tokio::task::spawn_blocking(move || {
+            let log_tail_lines = self.config.ci.log_tail_lines;
+            let log_max_bytes = self.config.ci.log_max_bytes;
+            let (mut entry, warnings, _flight) = tokio::task::spawn_blocking(move || {
                 let flight = flight_for_provider;
-                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
-                let permit = permit;
                 let loc = thegn_core::remote::GitLoc::for_worktree(&provider_path);
-                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
-                    &loc,
-                    &cfg,
-                    cancel,
-                    Some(deadline),
-                ) else {
-                    return Ok(None);
-                };
-                let detail = client
-                    .run_detail(&loc, &run_for_provider)
-                    .map_err(|error| error.to_string());
-                let identity = crate::ci_refresh::log_fill_identity(
-                    &detail,
-                    &run_for_provider,
-                    &job_for_provider,
-                );
                 let raw = client
                     .logs(&loc, &run_for_provider, &job_for_provider)
                     .map_err(|error| anyhow::anyhow!("CI provider: {error}"))?;
@@ -5089,28 +5181,28 @@ impl ControlApi for DaemonService {
                     job_for_provider,
                     identity.job_name,
                     &raw.text,
-                    cfg.log_tail_lines
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
-                    cfg.log_max_bytes
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
+                    log_tail_lines.min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
+                    log_max_bytes.min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
                     thegn_core::util::now(),
                 );
                 entry.truncated |= raw_truncated;
                 entry.head_sha = identity.head_sha;
+                entry.attempt = identity.attempt;
                 entry.context = context.unwrap_or_default();
                 let warnings = identity
                     .warnings
                     .iter()
                     .map(|warning| thegn_svc::lsp::sanitize_for_terminal(warning))
                     .collect();
-                Ok::<_, anyhow::Error>(Some((entry, warnings, flight, permit)))
+                Ok::<_, anyhow::Error>((entry, warnings, flight))
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}")))?
-            .map_err(ControlError::Internal)?
-            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            .map_err(ControlError::Internal)?;
 
-            if self.config.ci.log_cache_runs > 0 && thegn_core::ci_log::cacheable_log_entry(&entry)
+            if self.config.ci.log_cache_runs > 0
+                && identity_resolved
+                && thegn_core::ci_log::cacheable_log_entry(&entry)
             {
                 let entry_for_write = entry.clone();
                 let _ = self
@@ -7714,6 +7806,7 @@ mod tests {
     fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
         SessionEntry {
             msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
             meta: SessionMeta {
                 id: "s1".into(),
                 worktree: None,
@@ -10361,6 +10454,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -10466,6 +10560,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -10521,6 +10616,129 @@ mod tests {
             served.lines().count() <= 3,
             "a cache hit must honor log_tail_lines even when tail_lines requests more"
         );
+    }
+
+    #[tokio::test]
+    async fn ci_logs_miss_writes_and_reads_each_observed_attempt() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let attempt_file = gh_bin.path().join("attempt");
+        std::fs::write(&attempt_file, "1").unwrap();
+        write_attempt_ci_log_fixture(gh_bin.path(), &attempt_file);
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let key = thegn_core::remote::GitLoc::worktree_cache_key(worktree.path());
+        for (attempt, expected) in [(1_u64, "attempt-1-log\n"), (2, "attempt-2-log\n")] {
+            std::fs::write(&attempt_file, attempt.to_string()).unwrap();
+            let reply = service
+                .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+                .await
+                .unwrap();
+            assert_eq!(reply.source, "provider");
+            let cached = service
+                .with_db({
+                    let key = key.clone();
+                    move |db| {
+                        use thegn_core::store::CacheStore;
+                        db.get_ci_log_for_attempt(&key, "1", "2", Some(attempt))
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.attempt, Some(attempt));
+            assert_eq!(cached.text, expected);
+        }
+
+        let entries = service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.list_ci_logs(&key)
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ci_logs_detail_failure_does_not_read_unknown_attempt_row() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let marker = gh_bin.path().join("logs-called");
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" api user \"*) printf '41\\n' ;;\n  *\"run view --json\"*) printf '[]\\n' ;;\n  *\"run view --job\"*) touch '{}'; printf 'fresh provider log\\n' ;;\n  *) printf '[]\\n' ;;\nesac\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut unknown = thegn_core::ci_log::CiLogEntry::new(
+            thegn_core::remote::GitLoc::worktree_cache_key(worktree.path()),
+            "1",
+            "2",
+            "job",
+            "old unknown log\n",
+            8,
+            4096,
+            1,
+        );
+        unknown.head_sha = "known-head".into();
+        unknown.context = TEST_CI_CONTEXT.into();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.put_ci_log(&unknown)
+            })
+            .await
+            .unwrap();
+
+        let reply = service
+            .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+            .await
+            .unwrap();
+        assert_eq!(reply.source, "provider");
+        assert!(marker.exists(), "a failed identity lookup must miss the cache");
     }
 
     #[tokio::test]
@@ -10699,6 +10917,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -10990,6 +11209,39 @@ mod tests {
         );
     }
 
+    fn write_ci_log_detail_fixture(bin_dir: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) printf '%s\n' '{"databaseId":1,"name":"build","status":"completed","conclusion":"failure","headSha":"known-head","jobs":[{"databaseId":2,"name":"job","status":"completed","conclusion":"failure","steps":[]},{"databaseId":3,"name":"job","status":"completed","conclusion":"failure","steps":[]}]}' ;;
+  *"run view --job"*) printf 'provider log\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+        )
+        .unwrap();
+    }
+
+    fn write_attempt_ci_log_fixture(bin_dir: &std::path::Path, attempt_file: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
+  *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            attempt_file.display(),
+            attempt_file.display(),
+        );
+        std::fs::write(gh, script).unwrap();
+    }
+
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
     /// resolve a provider context for it.
     #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
@@ -11108,8 +11360,18 @@ mod tests {
         grace_ms: i64,
         config: thegn_core::config::Config,
     ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
+        service_with_feed_capacity(grace_ms, config, 64)
+    }
+
+    /// [`service_with_config`] with a chosen event-feed capacity, so a test can
+    /// make a waiter's receiver lag with a handful of frames.
+    fn service_with_feed_capacity(
+        grace_ms: i64,
+        config: thegn_core::config::Config,
+        capacity: usize,
+    ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
         static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let (events, rx) = broadcast::channel(64);
+        let (events, rx) = broadcast::channel(capacity);
         let (idle_tx, _idle_rx) = mpsc::unbounded_channel();
         let svc = DaemonService {
             daemon_id: "d0".into(),
@@ -12633,6 +12895,7 @@ mod tests {
             "s1".into(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta: SessionMeta {
                     id: "s1".into(),
                     worktree: None,
@@ -12683,6 +12946,218 @@ mod tests {
             .expect("wait resolves");
         assert_eq!(out.condition, "exited", "it ended rather than matching");
         assert_eq!(out.exit_code, Some(9), "and the outcome survives");
+    }
+
+    /// A fake live entry for `id` whose mailbox the test drives by hand.
+    fn fake_live_entry(msg_tx: mpsc::Sender<SessionMsg>, id: &str) -> SessionEntry {
+        SessionEntry {
+            msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
+            meta: SessionMeta {
+                id: id.into(),
+                worktree: None,
+                program: "claude".into(),
+                cwd: None,
+                created_at_ms: 0,
+                pid: None,
+                forked_from: None,
+            },
+            live: Arc::new(Mutex::new(LiveMeta {
+                rows: 24,
+                cols: 80,
+                attached: 0,
+                ..Default::default()
+            })),
+            recipe: None,
+            process: None,
+            lead_opener: None,
+            draft: Default::default(),
+        }
+    }
+
+    /// Stand in for the actor's teardown in its real order (close mailbox,
+    /// bury, send `SessionExit`, leave the table), then flood the feed past
+    /// its capacity so a parked waiter's receiver lags over the exit frame.
+    async fn die_under_a_flood(
+        svc: &DaemonService,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        id: &str,
+        code: Option<i32>,
+        flood: usize,
+    ) {
+        msg_rx.close();
+        let exit_result = svc
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| Arc::clone(&entry.exit_result));
+        if let Some(exit_result) = exit_result {
+            *exit_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+        }
+        svc.tombs.lock().await.insert(
+            id.into(),
+            super::super::tombstone::tests::tomb(id, code),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: id.into(),
+            code,
+        });
+        for _ in 0..flood {
+            svc.emit(EventFrame::Sessions);
+        }
+        for index in 0..=super::super::tombstone::MAX_TOMBSTONES {
+            let filler = format!("filler-{index}");
+            svc.tombs.lock().await.insert(
+                filler.clone(),
+                super::super::tombstone::tests::tomb(&filler, Some(0)),
+                now_ms(),
+            );
+        }
+    }
+
+    /// Park a wait on the feed: spawn it, then let it subscribe and pass its
+    /// level checks before the test mutates anything.
+    async fn park_wait(
+        svc: &Arc<DaemonService>,
+        id: &'static str,
+        cond: WaitCondition,
+    ) -> tokio::task::JoinHandle<ControlResult<WaitOutcome>> {
+        let waiter = {
+            let svc = Arc::clone(svc);
+            tokio::spawn(async move { svc.wait(id, cond, Some(2_000)).await })
+        };
+        while svc.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiter
+    }
+
+    /// THE-3646: a `wait --until exited` whose receiver lags past the session's
+    /// `SessionExit` frame must still resolve, from the tombstone, instead of
+    /// blocking until its timeout (forever without one).
+    #[tokio::test]
+    async fn an_exited_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+
+        let waiter = park_wait(&svc, "s1", WaitCondition::Exited).await;
+        assert!(!waiter.is_finished(), "the session is still live");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(7), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(7), "the retained terminal code is reported");
+        assert!(svc.tombstone("s1").await.is_none(), "the graveyard evicted the target");
+        assert!(svc.sessions.lock().await.contains_key("s1"), "the live entry remains");
+    }
+
+    /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
+    /// `exited` too when the dropped frames include the session's exit.
+    #[tokio::test]
+    async fn a_state_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // Answer the wait's up-front probe: busy, not idle yet.
+        let actor = tokio::spawn(async move {
+            let Some(SessionMsg::Probe { reply }) = msg_rx.recv().await else {
+                panic!("the wait must probe first");
+            };
+            let _ = reply.send(ProbeReply {
+                state: PaneAgentState::Working,
+                ever_busy: true,
+            });
+            msg_rx
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        let mut msg_rx = actor.await.expect("probe answered");
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(3), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(3));
+    }
+
+    /// THE-3646: a lag that dropped the session's transition into the wanted
+    /// state is caught by re-probing the still-live actor.
+    #[tokio::test]
+    async fn a_state_wait_reprobes_a_live_session_after_a_lag() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // First probe: still working. Every later probe: finished its turn.
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some(msg) = msg_rx.recv().await {
+                if let SessionMsg::Probe { reply } = msg {
+                    let state = if first {
+                        PaneAgentState::Working
+                    } else {
+                        PaneAgentState::Idle
+                    };
+                    first = false;
+                    let _ = reply.send(ProbeReply {
+                        state,
+                        ever_busy: true,
+                    });
+                }
+            }
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        // The fake actor transitions to idle and publishes that matching
+        // activity frame before the rest of the burst overwrites it.
+        svc.emit(EventFrame::Activity {
+            json: serde_json::json!({
+                "session": "s1",
+                "worktree": null,
+                "state": "idle",
+                "activity": "active",
+                "since_ms": 1,
+                "seq": 1,
+                "message": null,
+                "error_active": false
+            })
+            .to_string(),
+        });
+        for _ in 0..capacity * 4 {
+            svc.emit(EventFrame::Sessions);
+        }
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "idle");
+        assert_eq!(out.exit_code, None);
     }
 
     /// An expired corpse is gone from the roster too — the graveyard's TTL is
@@ -15152,6 +15627,7 @@ mod tests {
             id.to_string(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta,
                 live,
                 recipe: None,
@@ -17059,6 +17535,18 @@ mod identity_env_tests {
         assert!(out.iter().all(|(key, _)| {
             key != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         }));
+    }
+
+    #[test]
+    fn session_identity_env_strips_the_stage_run_generation() {
+        let env = vec![(
+            super::super::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            "17".into(),
+        )];
+        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
+        assert!(out
+            .iter()
+            .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV));
     }
 }
 

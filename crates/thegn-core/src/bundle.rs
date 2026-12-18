@@ -3845,6 +3845,82 @@ mod tests {
     }
 
     #[test]
+    fn bundle_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some(String::new()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut selected = Bundle {
+            accounts: [("codex".into(), "work".into())].into(),
+            ..Default::default()
+        };
+        selected.env.insert("CODEX_HOME".into(), "/fallback".into());
+        cfg.bundle.insert("selected".into(), selected);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("account \"work\"")));
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/fallback"));
+    }
+
+    #[test]
+    fn identity_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some("  ".into()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut identity = crate::config::IdentityConfig::default();
+        identity.accounts.insert("codex".into(), "work".into());
+        cfg.identities.insert("selected".into(), identity);
+        let mut fallback = crate::config::IdentityConfig::default();
+        fallback.accounts.insert("codex".into(), "fallback".into());
+        cfg.identities.insert("fallback".into(), fallback);
+        cfg.profiles.insert(
+            crate::profile::name(),
+            crate::config::ProfileConfig {
+                identity: "fallback".into(),
+                ..Default::default()
+            },
+        );
+        crate::identity::set_active(&db, crate::identity::Bind::Worktree, "/wt", None, "selected")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("identity \"selected\"")));
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/creds/fallback"));
+    }
+
+    #[test]
     fn identity_dir_that_exists_is_mounted_path_preserving() {
         let db = Db::open_memory().unwrap();
         let dir = std::env::temp_dir().join(format!("tg-id-gh-{}", util::now()));

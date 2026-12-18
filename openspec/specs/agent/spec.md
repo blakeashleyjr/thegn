@@ -298,6 +298,15 @@ current immediately before use.
 - **THEN** launch resolution reports the refusal and does not omit the account
   assignment to use the inherited default credential home
 
+#### Scenario: Empty adopted homes are omitted and refused visibly
+
+- **WHEN** an adopted coding-agent account has `dir = ""` or a whitespace-only
+  `dir`, or a selected account home is refused during bundle or identity
+  composition
+- **THEN** the account is omitted from the picker and launch composition records
+  a visible failure, while a nonblank adopted path keeps its exact spelling,
+  including leading or trailing spaces
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree

@@ -907,7 +907,10 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
             return None;
         }
         let db = db.as_ref()?;
-        let entry = db.get_ci_log(&key, &detail_id, &job.id).ok().flatten()?;
+        let entry = db
+            .get_ci_log_for_attempt(&key, &detail_id, &job.id, detail_attempt)
+            .ok()
+            .flatten()?;
         (thegn_core::ci_log::cached_log_is_evidence_for(
             &entry,
             &detail_sha,

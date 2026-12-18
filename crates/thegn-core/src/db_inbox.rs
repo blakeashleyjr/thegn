@@ -41,15 +41,23 @@ const COLS: &str = "account, kind, config_digest, cursor, seen_json, baselined, 
 
 fn map_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxAccountState> {
     let seen_json: String = row.get(4)?;
+    let seen = serde_json::from_str(&seen_json);
+    let seen_is_corrupt = seen.is_err();
     Ok(InboxAccountState {
         account: row.get(0)?,
         kind: row.get(1)?,
         config_digest: row.get(2)?,
-        cursor: row.get(3)?,
-        // A corrupt seen-set reads as empty: the next poll re-baselines
-        // (surfaces at most FIRST_POLL_SURFACE rows, fires no rule events).
-        seen: serde_json::from_str(&seen_json).unwrap_or_default(),
-        baselined: row.get::<_, i64>(5)? != 0,
+        // A corrupt seen-set resets the cursor and baseline: the next poll
+        // surfaces at most FIRST_POLL_SURFACE rows and fires no rule events.
+        seen: seen.unwrap_or_default(),
+        // A corrupt set invalidates the cursor too: the next successful poll
+        // must establish a quiet baseline instead of treating old ids as new.
+        cursor: if seen_is_corrupt {
+            String::new()
+        } else {
+            row.get(3)?
+        },
+        baselined: !seen_is_corrupt && row.get::<_, i64>(5)? != 0,
         last_poll_ms: row.get(6)?,
         last_ok_ms: row.get(7)?,
         last_error: row.get(8)?,
@@ -207,13 +215,16 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_seen_set_reads_as_empty() {
+    fn a_corrupt_seen_set_resets_an_existing_baseline_and_cursor() {
         let db = Db::open_memory().unwrap();
         db.put_inbox_state(&state("work")).unwrap();
         db.conn()
             .execute("UPDATE inbox_account_state SET seen_json = 'nope'", [])
             .unwrap();
-        assert!(db.inbox_state("work").unwrap().unwrap().seen.is_empty());
+        let loaded = db.inbox_state("work").unwrap().unwrap();
+        assert!(loaded.seen.is_empty());
+        assert!(!loaded.baselined);
+        assert!(loaded.cursor.is_empty());
     }
 
     #[test]
