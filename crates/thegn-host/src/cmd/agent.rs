@@ -408,7 +408,7 @@ pub(crate) fn choose_backend_excluding(
     pinned: Option<&str>,
     excluded: &[String],
 ) -> Result<Option<String>> {
-    choose_backend_with_policy(cfg, agent, pinned, excluded, true)
+    choose_backend_with_policy(cfg, agent, pinned, excluded, true, false)
 }
 
 pub(crate) fn choose_backend_for_retry_excluding(
@@ -416,7 +416,7 @@ pub(crate) fn choose_backend_for_retry_excluding(
     agent: &str,
     excluded: &[String],
 ) -> Result<Option<String>> {
-    choose_backend_with_policy(cfg, agent, None, excluded, false)
+    choose_backend_with_policy(cfg, agent, None, excluded, false, true)
 }
 
 fn choose_backend_with_policy(
@@ -425,6 +425,7 @@ fn choose_backend_with_policy(
     pinned: Option<&str>,
     excluded: &[String],
     allow_unknown: bool,
+    no_candidate_is_none: bool,
 ) -> Result<Option<String>> {
     let Some(role) = cfg.agents.iter().find(|entry| entry.name == agent) else {
         anyhow::ensure!(
@@ -486,11 +487,11 @@ fn choose_backend_with_policy(
     } else {
         "no distinct untried backend has known headroom: unknown, exhausted, cooling, and attempted backends are skipped"
     };
-    selected
-        .map(|backend| Some(backend.name.clone()))
-        .ok_or_else(|| {
-            anyhow::anyhow!("agent role {agent:?} {refusal}; pin one with --backend to override")
-        })
+    match selected {
+        Some(backend) => Ok(Some(backend.name.clone())),
+        None if no_candidate_is_none => Ok(None),
+        None => anyhow::bail!("agent role {agent:?} {refusal}; pin one with --backend to override"),
+    }
 }
 
 fn automatic_backend_for_accounts<'a>(

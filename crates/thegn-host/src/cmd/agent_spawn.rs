@@ -243,6 +243,16 @@ async fn credential_refusal(
         .map_err(|e| anyhow::anyhow!("agent run credential check task failed: {e}"))?
 }
 
+/// The absolute `--wait` deadline when the clock can represent it.
+/// Overflowing timeouts use elapsed-duration checks at progress wakeups.
+fn wait_deadline(now: tokio::time::Instant, timeout: Duration) -> Option<tokio::time::Instant> {
+    now.checked_add(timeout)
+}
+
+fn wait_timed_out(elapsed: Duration, timeout: Duration) -> bool {
+    elapsed >= timeout
+}
+
 /// How a `--wait` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStatus {
@@ -2119,7 +2129,7 @@ async fn observe_until_exit(
 ) -> Result<(WaitStatus, Vec<u8>)> {
     use thegn_core::control_wire::EventFrame;
     let observed = tokio::time::Instant::now();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = wait_deadline(observed, timeout);
     let mut next_note = observed + PROGRESS_EVERY;
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
@@ -2133,10 +2143,14 @@ async fn observe_until_exit(
         }
     };
     loop {
-        let wait_until = deadline.min(next_note);
+        let wait_until = deadline.map_or(next_note, |deadline| deadline.min(next_note));
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
             Err(_) => {
-                if next_note <= deadline {
+                if deadline.map_or(true, |deadline| next_note <= deadline) {
+                    if deadline.is_none() && wait_timed_out(observed.elapsed(), timeout) {
+                        detach(&stream.control).await;
+                        return Ok((WaitStatus::Timeout, ring.bytes()));
+                    }
                     if progress {
                         msg::info(&progress_line(session, observed.elapsed(), &ring.bytes()));
                     }
@@ -2219,7 +2233,7 @@ mod tests {
         project_wait_result_warning, provider_sandbox_summary, pull_result, quota_retry_gate,
         refusal_evidence, remembered_consent, run_harness, sandbox_launch_warning,
         should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_failure_json,
+        tracked_exit_status, wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2826,6 +2840,90 @@ mod tests {
     fn output_tail_strips_then_caps() {
         let raw = b"\x1b[1mstart\x1b[0m\r\n\r\n\x1b]0;t\x07end\r\n";
         assert_eq!(output_tail(raw), "start\nend");
+    }
+
+    #[test]
+    fn agent_run_credentials_refusal_covers_roles_backed_by_claude_or_codex() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "reviewer"
+                command = "claude --model sonnet"
+
+                [[agents]]
+                name = "fixer"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "alt"
+                harness = "codex"
+            "#,
+        )
+        .expect("config parses");
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        let reviewer =
+            model_credentials_required("remote", &run_harness(&cfg, "reviewer", None), &provider, None)
+                .expect("a role whose command is claude is a Claude run");
+        assert!(reviewer.to_string().contains("login_homes.claude"));
+        assert!(
+            model_credentials_required(
+                "remote",
+                &run_harness(&cfg, "fixer", Some("alt")),
+                &provider,
+                None
+            )
+            .is_some(),
+            "the selected backend's harness decides"
+        );
+        assert!(
+            model_credentials_required("remote", &run_harness(&cfg, "fixer", None), &provider, None)
+                .is_none()
+        );
+        assert_eq!(run_harness(&cfg, "claude", None), "claude");
+    }
+
+    #[test]
+    fn quota_retry_with_no_remaining_backend_is_a_normal_empty_selection() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "worker"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "only"
+                harness = "pi"
+            "#,
+        )
+        .expect("config parses");
+        let attempted = ["only".to_string()];
+        let retry = super::super::agent::choose_backend_for_retry_excluding(
+            &cfg,
+            "worker",
+            &attempted,
+        )
+        .expect("no candidate is not a selection failure");
+        assert_eq!(retry, None);
+    }
+
+    #[test]
+    fn wait_deadline_is_optional_when_the_clock_cannot_represent_it() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            wait_deadline(now, Duration::from_secs(5)),
+            Some(now + Duration::from_secs(5))
+        );
+        assert_eq!(wait_deadline(now, Duration::from_secs(u64::MAX)), None);
+    }
+
+    #[test]
+    fn overflowed_wait_deadline_uses_elapsed_duration_for_timeout_decision() {
+        let timeout = Duration::from_secs(u64::MAX);
+        assert!(!super::wait_timed_out(timeout - Duration::from_secs(1), timeout));
+        assert!(super::wait_timed_out(timeout, timeout));
     }
 
     #[test]
