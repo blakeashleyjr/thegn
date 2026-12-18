@@ -76,4 +76,19 @@ if bash -c '. "$1"; sc_init WS05-P0-01 "$2"' bash "$root/test/macos/lib.sh" "$tm
 fi
 [ "$(cat "$tmp/WS05-P0-01.evidence.jsonl")" = "preserve me" ] || fail "existing evidence changed"
 
+# Exercise the shared case runner with one failing command and one absent
+# executable. Neither result should abort the remaining evidence capture.
+mkdir -m 700 "$tmp/SELFTEST"
+bash -c '
+  . "$1"
+  sc_init SELFTEST "$2"
+  sc_case failing-command any sh -c "printf failure; exit 7"
+  SC_NEEDS=thegn-selftest-command-that-is-not-installed sc_case missing-command any true
+' bash "$root/test/macos/lib.sh" "$tmp" || fail "case runner stopped on a recorded failure"
+grep -q '"id":"failing-command".*"rc":7.*"verdict":"recorded"' \
+  "$tmp/SELFTEST.evidence.jsonl" || fail "failing command was not recorded"
+grep -q '"id":"missing-command".*"verdict":"skipped-not-installed"' \
+  "$tmp/SELFTEST.evidence.jsonl" || fail "missing tool was not recorded as skipped"
+[ "$(cat "$tmp/SELFTEST/failing-command.out")" = failure ] || fail "raw stdout was not saved"
+
 echo "macos-ondevice-selftest: ok (classification, redaction, collision safety)"

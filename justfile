@@ -1209,6 +1209,12 @@ macos-ondevice-selftest:
 macos-ondevice outdir:
     bash test/macos/on-device.sh "{{outdir}}"
 
+# Ship this worktree to an owner-provided Mac and run the native OCI capture
+# into a new, timestamped private directory under that user's home.
+[positional-arguments]
+macos-ondevice-remote host:
+    THEGN_REMOTE_CMD='nix develop --command just macos-ondevice "$HOME/spike-evidence/WS05-P0-01-$(date +%F-%H%M%S)"' scripts/test-remote.sh "{{host}}"
+
 # Opt-in local Windows 11 VM (KVM + quickemu from the flake's nixpkgs, state
 # under $XDG_DATA_HOME/thegn-dev/windows-vm, never in the repo). `setup`
 # downloads Microsoft's ISO and prepares an unattended install that comes up
