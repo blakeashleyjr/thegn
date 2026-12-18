@@ -1226,18 +1226,69 @@ impl Polled {
     }
 }
 
-impl SelectedRunner for SshSelectedRunner {
-    fn exact_commit_identity(&self) -> Option<&str> {
-        self.exact_source.as_ref().map(ExactCommitSource::commit)
+impl SshSelectedRunner {
+    /// Submit the operator-owned lane verifier command against this runner's
+    /// exact commit. This entry point is separate from `SelectedRunner::submit`
+    /// so ordinary selected jobs remain restricted to the stock recipes.
+    pub fn submit_verifier(
+        &self,
+        source: &ExactCommitSource,
+        slice: crate::lane_verification::VerifierSlice,
+        command: &str,
+        tests: crate::lane_verification::TestScope,
+        deadline: Duration,
+        cancel: &SelectedCancel,
+    ) -> Result<SelectedJobResult, RunnerRefusal> {
+        if self.exact_source.as_ref().map(ExactCommitSource::commit) != Some(source.commit()) {
+            return Err(RunnerRefusal::WrongSource);
+        }
+        let scope = match tests {
+            crate::lane_verification::TestScope::None => "none",
+            crate::lane_verification::TestScope::Affected => "affected",
+            crate::lane_verification::TestScope::All => "all",
+        };
+        let slice = match slice {
+            crate::lane_verification::VerifierSlice::Lanes => "lanes",
+        };
+        let argv = vec![
+            "env".to_owned(),
+            format!("THEGN_JOB_SLICE={slice}"),
+            format!("THEGN_TEST_SCOPE={scope}"),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            command.to_owned(),
+        ];
+        let digest = source
+            .capture()
+            .and_then(|content| content.digest())
+            .map_err(|error| not_started(format!("cannot capture verifier commit: {error:#}")))?;
+        self.submit_with_argv(
+            &self.alias,
+            Recipe::CargoTest,
+            &digest,
+            deadline,
+            cancel,
+            &argv,
+        )
+        .map_err(|refusal| match refusal {
+            RunnerRefusal::NotStarted(reason)
+                if reason.starts_with("cannot run ssh:")
+                    || reason.starts_with("the builder is not ready:") =>
+            {
+                RunnerRefusal::RunnerUnavailable(reason)
+            }
+            other => other,
+        })
     }
 
-    fn submit(
+    fn submit_with_argv(
         &self,
         runner_alias: &str,
         recipe: Recipe,
         source: &Digest,
         deadline: Duration,
         cancel: &SelectedCancel,
+        command_argv: &[String],
     ) -> Result<SelectedJobResult, RunnerRefusal> {
         if runner_alias != self.alias {
             return Err(RunnerRefusal::WrongRunner);
@@ -1336,7 +1387,7 @@ impl SelectedRunner for SshSelectedRunner {
             commit,
             self.target_key.clone(),
         ];
-        args.extend(recipe.argv().iter().map(|word| (*word).to_owned()));
+        args.extend_from_slice(command_argv);
         let attempt = SshAttempt {
             attempt_id: job.clone(),
             runner: self.alias.clone(),
@@ -1439,6 +1490,28 @@ impl SelectedRunner for SshSelectedRunner {
             self.clean(&job);
         }
         Ok(result)
+    }
+}
+
+impl SelectedRunner for SshSelectedRunner {
+    fn exact_commit_identity(&self) -> Option<&str> {
+        self.exact_source.as_ref().map(ExactCommitSource::commit)
+    }
+
+    fn submit(
+        &self,
+        runner_alias: &str,
+        recipe: Recipe,
+        source: &Digest,
+        deadline: Duration,
+        cancel: &SelectedCancel,
+    ) -> Result<SelectedJobResult, RunnerRefusal> {
+        let argv = recipe
+            .argv()
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        self.submit_with_argv(runner_alias, recipe, source, deadline, cancel, &argv)
     }
 }
 
