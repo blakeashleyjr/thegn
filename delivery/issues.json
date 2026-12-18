@@ -1330,6 +1330,13 @@
       ]
     },
     {
+      "issue": "THE-2722",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2722-ci-fix-until-green"
+      ]
+    },
+    {
       "issue": "THE-2725",
       "project": "Agent & Workflow Platform",
       "changes": [
