@@ -156,3 +156,62 @@ fn hung_up_pty_drop_during_unwind_does_not_abort() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
+
+/// THE-2753c: a trackpad wheel burst from Ghostty queues more than one 64-byte
+/// read of SGR reports in the tty. A full read is parsed with `maybe_more`
+/// set, and a report cut at that boundary must still wait for its tail
+/// instead of surfacing as Alt+`[` followed by `<65;40;12M` as typed text.
+#[test]
+fn wheel_burst_split_at_the_read_boundary_stays_mouse_input() {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    // SAFETY: both descriptors belong solely to this test.
+    let result = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `dup` returns a fresh descriptor owned by `input`; the originals
+    // are owned by the drained master and the slave file.
+    let (mut input, _master, slave) = unsafe {
+        let input = std::fs::File::from_raw_fd(libc::dup(master_fd));
+        (
+            input,
+            drained(std::fs::File::from_raw_fd(master_fd)),
+            std::fs::File::from_raw_fd(slave_fd),
+        )
+    };
+    let mut terminal = terminal(&slave);
+
+    // 20 wheel-down reports, 12 bytes each: 64 = 5 * 12 + 4, so the first
+    // full read ends inside the sixth report (`ESC [ < 6`).
+    let report = b"\x1b[<65;40;12M";
+    let burst: Vec<u8> = report.iter().copied().cycle().take(report.len() * 20).collect();
+    std::io::Write::write_all(&mut input, &burst).unwrap();
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while events.len() < 20 && std::time::Instant::now() < deadline {
+        if let Some(event) = terminal.poll_input(Some(Duration::from_millis(200))).unwrap() {
+            events.push(event);
+        }
+    }
+    let keys: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, InputEvent::Key(_)))
+        .collect();
+    assert!(keys.is_empty(), "torn report leaked as keys: {:?}", keys);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, InputEvent::Mouse(_)))
+            .count(),
+        20,
+        "{:?}",
+        events
+    );
+}

@@ -33,6 +33,13 @@ parser behaviour is unchanged; a lone ESC still resolves immediately. An expired
 polls the tty without blocking before flushing, so a late `poll_input` under load
 completes the report instead of emitting Alt+`[`.
 
+THE-2753c: the hold also applies when `maybe_more` is true. `unix.rs` reads 64 bytes
+at a time and passes `maybe_more = n == 64`, so during a trackpad wheel burst every
+full read ended mid-report and the keymap (which has no `ESC [ <` node) resolved the
+cut as Alt+`[` plus the body as typed text. Tests:
+`held_partial_csi_waits_across_a_full_read`,
+`wheel_burst_split_at_the_read_boundary_stays_mouse_input`.
+
 Upstream source, examples, benches, README, changelog and license are otherwise
 unchanged, and the manifest differs only by that table. Cargo registry
 bookkeeping, the package's independent lockfile, original unnormalized manifest
