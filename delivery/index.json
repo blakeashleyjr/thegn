@@ -1989,6 +1989,18 @@
       "summary": "Make interactive rebase planning, prepared todo consumption, live todo edits, and outcome classification fail closed against exact repository generations."
     },
     {
+      "change": "fence-media-playlist-writes",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-497",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bind playlist activation to the current capability and generation through the mpv provider write boundary; broader media actor and outcome correlation work remains."
+    },
+    {
       "change": "fence-merge-queue-transitions",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

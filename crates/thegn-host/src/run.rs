@@ -16734,17 +16734,19 @@ async fn event_loop<T: Terminal>(
         // Media picker results: open a secondary palette of playlists / players.
         if let Some(pick) = media_pick_slot.take() {
             loop_perf.tick(crate::perf::WakeSource::Refresh);
-            let note = crate::media_ctl::pick_note(&pick);
-            match crate::media_ctl::pick_palette(pick) {
-                Ok(items) => {
-                    palette = Some(crate::search_everywhere::PaletteSession::new(items));
-                    if let Some(note) = note {
-                        model.status = note;
+            if crate::media_ctl::media_pick_is_current(&pick, media_generation.current()) {
+                let note = crate::media_ctl::pick_note(&pick);
+                match crate::media_ctl::pick_palette(pick) {
+                    Ok(items) => {
+                        palette = Some(crate::search_everywhere::PaletteSession::new(items));
+                        if let Some(note) = note {
+                            model.status = note;
+                        }
                     }
+                    Err(text) => model.status = text,
                 }
-                Err(text) => model.status = text,
+                dirty = true;
             }
-            dirty = true;
         }
         // Docked Media section feeds: up-next queue + decoded cover art.
         if let Some(delivery) = media_queue_slot.take() {

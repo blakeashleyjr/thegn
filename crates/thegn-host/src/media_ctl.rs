@@ -84,6 +84,7 @@ pub(crate) enum MediaOpOutcome {
     Stale,
     Refused(&'static str),
     Unsupported,
+    Cancelled,
     Failed,
     TimedOut,
     Busy,
@@ -100,6 +101,7 @@ impl MediaOpOutcome {
             Self::Refused("state") => "Media operation needs the player's current state",
             Self::Refused(_) => "Media operation was refused",
             Self::Unsupported => "This player does not support that control",
+            Self::Cancelled => "Media operation was cancelled",
             Self::Failed => "Media operation failed",
             Self::TimedOut => "Media operation timed out",
             Self::Busy => "Media controls are busy",
@@ -412,6 +414,12 @@ async fn run_transport_op(
             tracing::warn!(target: "thegn::media", budget_secs = MEDIA_OP_BUDGET.as_secs(), "media operation exceeded its effect time budget");
             record_outcome(outcome, MediaOpOutcome::TimedOut);
         }
+        Ok(Some(Err(thegn_media::MediaError::Stale(_)))) => {
+            record_outcome(outcome, MediaOpOutcome::Stale);
+        }
+        Ok(Some(Err(thegn_media::MediaError::Unsupported(_)))) => {
+            record_outcome(outcome, MediaOpOutcome::Unsupported);
+        }
         Ok(Some(Err(error))) => {
             tracing::warn!(target: "thegn::media", error = %error, "media op {op:?} failed");
             record_outcome(outcome, media_error_outcome(&error));
@@ -489,7 +497,9 @@ impl MediaGeneration {
     }
 
     fn advance(&self) -> u64 {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+        thegn_media::mpv::synchronize_mutation_invalidation(|| {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+        })
     }
 }
 
@@ -614,6 +624,19 @@ fn playlist_lease_check(
     }
 }
 
+fn playlist_activation_check(
+    lease: &PlaylistLease,
+    generation: u64,
+    current: Option<&thegn_core::media::MediaSnapshot>,
+) -> Result<(), MediaOpOutcome> {
+    playlist_lease_check(lease, generation, current)?;
+    if current.is_some_and(|snapshot| snapshot.caps.playlists) {
+        Ok(())
+    } else {
+        Err(MediaOpOutcome::Unsupported)
+    }
+}
+
 /// An async result that opens a secondary media picker palette.
 pub(crate) enum MediaPick {
     Playlists {
@@ -621,7 +644,36 @@ pub(crate) enum MediaPick {
         generation: u64,
         page: Result<thegn_core::media::PlaylistPage, String>,
     },
-    Players(Result<Vec<String>, String>),
+    Players {
+        generation: u64,
+        result: Result<Vec<String>, String>,
+    },
+}
+
+pub(crate) fn media_pick_is_current(pick: &MediaPick, generation: u64) -> bool {
+    match pick {
+        MediaPick::Playlists {
+            generation: captured,
+            ..
+        }
+        | MediaPick::Players {
+            generation: captured,
+            ..
+        } => *captured == generation,
+    }
+}
+
+fn publish_pick_if_current(
+    generation: &MediaGeneration,
+    pick: MediaPick,
+    slot: &Latest<MediaPick>,
+) -> bool {
+    if media_pick_is_current(&pick, generation.current()) {
+        slot.put(pick);
+        true
+    } else {
+        false
+    }
 }
 
 pub(crate) fn pick_palette(pick: MediaPick) -> Result<Vec<crate::palette::PaletteItem>, String> {
@@ -629,9 +681,10 @@ pub(crate) fn pick_palette(pick: MediaPick) -> Result<Vec<crate::palette::Palett
         MediaPick::Playlists { page: Ok(page), .. } if page.items.is_empty() => {
             Err("Media: nothing to pick".into())
         }
-        MediaPick::Players(Ok(players)) if players.is_empty() => {
-            Err("Media: nothing to pick".into())
-        }
+        MediaPick::Players {
+            result: Ok(players),
+            ..
+        } if players.is_empty() => Err("Media: nothing to pick".into()),
         MediaPick::Playlists {
             listed_for,
             generation,
@@ -646,7 +699,10 @@ pub(crate) fn pick_palette(pick: MediaPick) -> Result<Vec<crate::palette::Palett
                 )
             })
             .collect()),
-        MediaPick::Players(Ok(players)) => Ok(players
+        MediaPick::Players {
+            result: Ok(players),
+            ..
+        } => Ok(players
             .into_iter()
             .take(thegn_core::media::MAX_PLAYERS)
             .map(|player| {
@@ -659,7 +715,9 @@ pub(crate) fn pick_palette(pick: MediaPick) -> Result<Vec<crate::palette::Palett
         MediaPick::Playlists {
             page: Err(error), ..
         } => Err(format!("Media: could not list playlists: {error}")),
-        MediaPick::Players(Err(error)) => Err(format!("Media: could not list players: {error}")),
+        MediaPick::Players {
+            result: Err(error), ..
+        } => Err(format!("Media: could not list players: {error}")),
     }
 }
 
@@ -672,12 +730,13 @@ pub(crate) fn pick_note(pick: &MediaPick) -> Option<String> {
             let noun = if hidden == 1 { "playlist" } else { "playlists" };
             Some(format!("Media: {hidden} more {noun} not shown"))
         }
-        MediaPick::Players(Ok(players)) if players.len() > thegn_core::media::MAX_PLAYERS => {
-            Some(format!(
-                "Media: more than {max} players; the first {max} are shown",
-                max = thegn_core::media::MAX_PLAYERS
-            ))
-        }
+        MediaPick::Players {
+            result: Ok(players),
+            ..
+        } if players.len() > thegn_core::media::MAX_PLAYERS => Some(format!(
+            "Media: more than {max} players; the first {max} are shown",
+            max = thegn_core::media::MAX_PLAYERS
+        )),
         _ => None,
     }
 }
@@ -860,13 +919,17 @@ pub(crate) fn spawn_media_op(
                     return;
                 }
             };
-            let read = run_transport_op(
-                &client,
-                &cfg,
-                &op,
-                captured_generation,
-                &|| generation_guard.current() == captured_generation,
-                &MEDIA_OP_OUTCOME,
+            let fence_generation = generation_guard.clone();
+            let read = thegn_media::mpv::with_mutation_fence(
+                move || fence_generation.current() == captured_generation,
+                run_transport_op(
+                    &client,
+                    &cfg,
+                    &op,
+                    captured_generation,
+                    &|| generation_guard.current() == captured_generation,
+                    &MEDIA_OP_OUTCOME,
+                ),
             )
             .await;
             pulse(&outcome_waker);
@@ -948,17 +1011,14 @@ pub(crate) fn spawn_media_playlist(
                     }
                     match bounded_read(&client, "playlist preflight").await {
                         Ok(current) => {
-                            if !current
-                                .as_ref()
-                                .is_some_and(|snapshot| snapshot.caps.playlists)
-                            {
-                                tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
-                                publish_outcome(MediaOpOutcome::Unsupported, &outcome_waker);
-                                return;
-                            }
-                            if let Err(outcome) =
-                                playlist_lease_check(&lease, captured_generation, current.as_ref())
-                            {
+                            if let Err(outcome) = playlist_activation_check(
+                                &lease,
+                                captured_generation,
+                                current.as_ref(),
+                            ) {
+                                if outcome == MediaOpOutcome::Unsupported {
+                                    tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
+                                }
                                 publish_outcome(outcome, &outcome_waker);
                                 return;
                             }
@@ -980,9 +1040,20 @@ pub(crate) fn spawn_media_playlist(
                         pulse(&outcome_waker);
                         return;
                     }
-                    if let Err(e) = client.activate_playlist(&lease.id).await {
-                        tracing::warn!(target: "thegn::media", error = %e, "playlist {} activation failed", lease.id);
-                        publish_outcome(media_error_outcome(&e), &outcome_waker);
+                    let mutation_generation = generation_guard.clone();
+                    if let Err(error) = thegn_media::mpv::with_mutation_fence(
+                        move || mutation_generation.current() == captured_generation,
+                        client.activate_playlist(&lease.id),
+                    )
+                    .await
+                    {
+                        let outcome = media_error_outcome(&error);
+                        if matches!(outcome, MediaOpOutcome::Stale | MediaOpOutcome::Unsupported) {
+                            publish_outcome(outcome, &outcome_waker);
+                            return;
+                        }
+                        tracing::warn!(target: "thegn::media", error = %error, "playlist {} activation failed", lease.id);
+                        publish_outcome(outcome, &outcome_waker);
                     }
                     if let Some(delivery) = delivery_from_read(
                         captured_generation,
@@ -1015,12 +1086,14 @@ pub(crate) fn spawn_media_pick(
     waker: TerminalWaker,
 ) {
     let captured_generation = generation.current();
+    let generation_guard = generation.clone();
     let handle = tokio::spawn(async move {
         let result = within_media_budget(async {
             match crate::media_secret::client_for(&cfg).await {
-                Ok(client) if players => MediaPick::Players(
-                    client.players().await.map_err(|error| error.to_string()),
-                ),
+                Ok(client) if players => MediaPick::Players {
+                    generation: captured_generation,
+                    result: client.players().await.map_err(|error| error.to_string()),
+                },
                 Ok(client) => match bounded_read(&client, "playlist list").await {
                     Ok(snapshot) => {
                         let listed_for = match snapshot {
@@ -1049,7 +1122,10 @@ pub(crate) fn spawn_media_pick(
                         page: Err("could not read the current player".into()),
                     },
                 },
-                Err(error) if players => MediaPick::Players(Err(error.to_string())),
+                Err(error) if players => MediaPick::Players {
+                    generation: captured_generation,
+                    result: Err(error.to_string()),
+                },
                 Err(error) => MediaPick::Playlists {
                     listed_for: String::new(),
                     generation: captured_generation,
@@ -1060,14 +1136,17 @@ pub(crate) fn spawn_media_pick(
         .await;
         let pick = match result {
             Some(pick) => pick,
-            None if players => MediaPick::Players(Err("timed out".into())),
+            None if players => MediaPick::Players {
+                generation: captured_generation,
+                result: Err("timed out".into()),
+            },
             None => MediaPick::Playlists {
                 listed_for: String::new(),
                 generation: captured_generation,
                 page: Err("timed out".into()),
             },
         };
-        slot.put(pick);
+        publish_pick_if_current(&generation_guard, pick, &slot);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
     replace_in_flight(&MEDIA_PICK_IN_FLIGHT, handle);
@@ -1139,9 +1218,10 @@ mod tests {
         MediaOp, MediaOpChain, MediaOpOutcome, MediaOpTail, MediaPick, MediaPreflightError,
         MediaShutdown, PlaylistLease, ReadFailure, cancel_op_chain, chain_op, chain_op_inner,
         chain_op_with_outcome, delivery_from_read, generation_is_current, loop_target,
-        op_supported, parse_playlist_key, pick_note, pick_palette, playlist_key,
-        playlist_lease_check, queue_lease_check, record_refusal, replace_in_flight,
-        run_transport_op, shuffle_target, shutdown_media_parts, take_outcome, within_media_budget,
+        media_pick_is_current, op_supported, parse_playlist_key, pick_note, pick_palette,
+        playlist_activation_check, playlist_key, playlist_lease_check, queue_lease_check,
+        record_refusal, replace_in_flight, run_transport_op, shuffle_target, shutdown_media_parts,
+        take_outcome, within_media_budget,
     };
     use crate::panel::media::QueueItemLease;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1388,11 +1468,11 @@ mod tests {
             Err(text) if text == "Media: nothing to pick"
         ));
         assert!(matches!(
-            pick_palette(MediaPick::Players(Err("boom".into()))),
+            pick_palette(MediaPick::Players { generation: 0, result: Err("boom".into()) }),
             Err(text) if text.contains("could not list players") && text.contains("boom")
         ));
         assert!(matches!(
-            pick_palette(MediaPick::Players(Ok(Vec::new()))),
+            pick_palette(MediaPick::Players { generation: 0, result: Ok(Vec::new()) }),
             Err(text) if text == "Media: nothing to pick"
         ));
 
@@ -1410,7 +1490,11 @@ mod tests {
         assert_eq!(playlists.len(), 1);
         assert_eq!(playlists[0].key, playlist_key(7, "spotify", "playlist-id"));
 
-        let items = pick_palette(MediaPick::Players(Ok(vec!["mpv".into()]))).unwrap();
+        let items = pick_palette(MediaPick::Players {
+            generation: 0,
+            result: Ok(vec!["mpv".into()]),
+        })
+        .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].key, "media-player:mpv");
     }
@@ -1483,7 +1567,13 @@ mod tests {
             }),
             None
         );
-        assert_eq!(pick_note(&MediaPick::Players(Ok(Vec::new()))), None);
+        assert_eq!(
+            pick_note(&MediaPick::Players {
+                generation: 0,
+                result: Ok(Vec::new())
+            }),
+            None
+        );
         assert_eq!(
             pick_note(&MediaPick::Playlists {
                 listed_for: "spotify".into(),
@@ -1517,11 +1607,15 @@ mod tests {
             .map(|index| format!("player-{index}"))
             .collect::<Vec<_>>();
         assert!(matches!(
-            pick_note(&MediaPick::Players(Ok(names.clone()))),
+            pick_note(&MediaPick::Players { generation: 0, result: Ok(names.clone()) }),
             Some(text) if text.contains("more than 64 players")
         ));
 
-        let items = pick_palette(MediaPick::Players(Ok(names))).unwrap();
+        let items = pick_palette(MediaPick::Players {
+            generation: 0,
+            result: Ok(names),
+        })
+        .unwrap();
         assert_eq!(items.len(), thegn_core::media::MAX_PLAYERS);
         let expected_last_key =
             format!("media-player:player-{}", thegn_core::media::MAX_PLAYERS - 1);
@@ -1533,7 +1627,13 @@ mod tests {
         let exactly_max = (0..thegn_core::media::MAX_PLAYERS)
             .map(|index| format!("player-{index}"))
             .collect();
-        assert_eq!(pick_note(&MediaPick::Players(Ok(exactly_max))), None);
+        assert_eq!(
+            pick_note(&MediaPick::Players {
+                generation: 0,
+                result: Ok(exactly_max)
+            }),
+            None
+        );
     }
 
     #[test]
@@ -1618,6 +1718,16 @@ mod tests {
                 ..MediaState::default()
             })
         ));
+    }
+
+    #[test]
+    fn stale_picker_results_are_not_current_after_generation_change() {
+        let pick = MediaPick::Players {
+            generation: 3,
+            result: Ok(vec!["old-player".into()]),
+        };
+        assert!(media_pick_is_current(&pick, 3));
+        assert!(!media_pick_is_current(&pick, 4));
     }
 
     #[test]
@@ -1897,6 +2007,33 @@ mod tests {
         assert_eq!(
             playlist_lease_check(&no_player_lease, 0, None),
             Err(MediaOpOutcome::Stale)
+        );
+    }
+
+    #[test]
+    fn playlist_activation_requires_live_snapshot_capability() {
+        let lease = PlaylistLease {
+            id: "p1".into(),
+            player: "spotify".into(),
+            generation: 7,
+        };
+        let snapshot = |playlists| MediaSnapshot {
+            state: MediaState {
+                player: "spotify".into(),
+                ..MediaState::default()
+            },
+            caps: MediaCaps {
+                playlists,
+                ..MediaCaps::default()
+            },
+        };
+        assert_eq!(
+            playlist_activation_check(&lease, 7, Some(&snapshot(true))),
+            Ok(())
+        );
+        assert_eq!(
+            playlist_activation_check(&lease, 7, Some(&snapshot(false))),
+            Err(MediaOpOutcome::Unsupported),
         );
     }
 
