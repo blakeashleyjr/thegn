@@ -297,6 +297,46 @@ accounting.
   latter as disjoint, keeps separate 5-minute and 1-hour writes when supplied,
   and leaves an aggregate cache-write count unknown when its window is absent
 
+### Requirement: Model proxy charges use an idempotent request and attempt ledger
+
+The durable accounting store SHALL separate metadata-only requests, provider
+attempts, immutable cost receipts, budget holds, scope allocations and rebuilt
+scope balances. A request idempotency key SHALL be unique; replay with the same
+canonical body digest SHALL return the existing request, while reuse with a
+different digest SHALL conflict. Each dispatched provider attempt SHALL have
+one canonical receipt, including unsuccessful attempts, and replaying its
+settlement SHALL not create a second receipt. Scope allocations SHALL refer to
+that receipt rather than copy the charge. Legacy request cost values SHALL be
+retained with their original source and uncertainty; a legacy zero SHALL not be
+treated as known actual spend unless the source establishes that fact. Known
+zero local billing and unknown actual cost SHALL remain distinguishable. Jobs
+compute correlation SHALL remain separate from this model proxy ledger.
+
+#### Scenario: Duplicate submission and settlement survive restart
+
+- **WHEN** a request is inserted, the process restarts, and the same
+  idempotency key, body digest and attempt receipt are replayed
+- **THEN** the original request and receipt are retained and no second
+  settlement is created
+
+#### Scenario: Idempotency key is reused with a changed body
+
+- **WHEN** an existing request key is submitted with a different body digest
+- **THEN** the submission conflicts and does not replace the original request
+
+#### Scenario: Multiple scopes project one canonical charge
+
+- **WHEN** a receipt is allocated to tenant and worktree scopes and balances
+  are rebuilt more than once
+- **THEN** each scope points to the one receipt and each rebuild returns the
+  same totals, retaining known zero separately from unknown cost
+
+#### Scenario: Legacy cost values migrate with uncertainty intact
+
+- **WHEN** a database with legacy request cost rows is upgraded
+- **THEN** each value and source is preserved, while missing provider actual
+  and local billed values remain unknown rather than being inferred as zero
+
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
 Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty

@@ -66,9 +66,90 @@ pub struct ModelProxyBudgetStateRow {
     pub killed: bool,
 }
 
+/// Idempotent, metadata-only identity for one client submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProxyLedgerRequest {
+    pub idempotency_key: String,
+    /// SHA-256 digest of the canonical request body; raw body content is never stored.
+    pub body_sha256: String,
+    pub created_at_ms: i64,
+    pub tenant_scope: String,
+    pub worktree: Option<String>,
+    pub protocol: String,
+    pub route: String,
+    pub client_model: String,
+}
+
+/// Result of submitting a request under an idempotency key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelProxySubmission {
+    Inserted(i64),
+    Replayed(i64),
+}
+
+/// One provider attempt and its immutable accounting receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProxyAttemptReceipt {
+    pub request_id: i64,
+    pub attempt_no: i64,
+    pub backend: String,
+    pub backend_model: String,
+    pub outcome: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    /// Canonical serialization of normalized provider counters only; never the request body.
+    pub usage_counters_json: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub tariff_revision: String,
+    pub tariff_effective_at_ms: i64,
+    pub tariff_source: String,
+    pub cost_source: String,
+    pub list_micro_usd: Option<String>,
+    /// Integer micro-USD, decimal encoded to preserve the full u128 range.
+    pub provider_actual_micro_usd: Option<String>,
+    pub estimate_micro_usd: Option<String>,
+    /// `Some("0")` is known free local billing; `None` means unknown.
+    pub local_billed_micro_usd: Option<String>,
+}
+
+/// One scope's projection of a canonical attempt receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProxyScopeAllocation {
+    pub request_id: i64,
+    pub attempt_no: i64,
+    pub scope_kind: String,
+    pub scope_key: String,
+    pub billed_micro_usd: Option<String>,
+}
+
+/// Rebuilt projection; unknown allocations are counted separately from known zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProxyScopeBalance {
+    pub scope_kind: String,
+    pub scope_key: String,
+    pub known_billed_micro_usd: String,
+    pub unknown_receipts: i64,
+}
+
 /// Accounting persistence for the model proxy. Object-safe and synchronous
 /// (thegn-core carries no tokio; the DB is hit off-loop by the caller).
 pub trait ModelProxyStore {
+    /// Inserts a request once. Reusing the key with a different body digest is a conflict.
+    fn submit_model_proxy_request(&self, request: &ModelProxyLedgerRequest)
+        -> Result<ModelProxySubmission>;
+
+    /// Atomically records an attempt and its one canonical receipt.
+    fn settle_model_proxy_attempt(&self, receipt: &ModelProxyAttemptReceipt) -> Result<bool>;
+
+    /// Adds or replaces one scope projection of a canonical receipt.
+    fn allocate_model_proxy_receipt(&self, allocation: &ModelProxyScopeAllocation) -> Result<()>;
+
+    /// Rebuilds scope balances from canonical allocations and returns the stable projection.
+    fn rebuild_model_proxy_scope_balances(&self) -> Result<Vec<ModelProxyScopeBalance>>;
+
     /// Appends one audit row.
     fn put_model_proxy_request(&self, row: &ModelProxyRequestRow) -> Result<()>;
 

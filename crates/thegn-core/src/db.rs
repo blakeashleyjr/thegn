@@ -271,7 +271,8 @@ mod db_open_memo;
 /// v136: nullable device metadata on pairing rows (THE-3142-S1).
 /// v137: worker budgets, slot leases and daily spend (THE-2879); rebuilds
 /// `cloud_workers` so its state CHECK admits `paused_budget`.
-pub const SCHEMA_VERSION: i64 = 137;
+/// v138: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
+pub const SCHEMA_VERSION: i64 = 138;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -3158,6 +3159,7 @@ impl Db {
         crate::db_migrate::migrate_v135(&conn)?;
         crate::db_control::migrate_v136(&conn)?;
         crate::db_migrate::migrate_v137(&conn)?;
+        crate::db_model_proxy::migrate_v138(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3286,6 +3288,7 @@ impl Db {
             crate::db_migrate::verify_v135_schema(&conn)?;
             crate::db_control::verify_v136_schema(&conn)?;
             crate::db_migrate::verify_v137_schema(&conn)?;
+            crate::db_model_proxy::verify_v138_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
