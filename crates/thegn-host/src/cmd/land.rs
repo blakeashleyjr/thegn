@@ -954,6 +954,7 @@ error: test run failed
         assert!(gate_failure_digest("").is_empty());
         assert!(gate_failure_digest("     Summary [ 1s] 10 tests run: 10 passed\n").is_empty());
     }
+
 }
 
 #[cfg(test)]
@@ -1514,6 +1515,12 @@ mod landed_row_tests {
         let fake = FakeRelease::default();
         assert_eq!(release_after_land(&fake, wt, false, false), Release::Kept);
         assert_eq!((fake.destroys.get(), fake.clears.get()), (0, 0));
+        assert!(
+            fake.said().contains("sandbox tg-lane-abc kept"),
+            "{}",
+            fake.said()
+        );
+        assert!(!fake.said().contains("released"), "{}", fake.said());
         assert_eq!(release_after_land(&fake, wt, false, true), Release::Gone);
         assert_eq!((fake.destroys.get(), fake.clears.get()), (0, 0));
 
@@ -1524,6 +1531,11 @@ mod landed_row_tests {
             Release::Released
         );
         assert_eq!((fake.destroys.get(), fake.clears.get()), (1, 1));
+        assert!(
+            fake.said().contains("released sandbox tg-lane-abc"),
+            "{}",
+            fake.said()
+        );
 
         // A gone sandbox is not destroyed again; its location is cleared.
         let fake = FakeRelease::default();
@@ -1599,6 +1611,45 @@ mod landed_row_tests {
                 .contains("returned sandbox tg-spare-1 to the warm pool"),
             "{}",
             fake.said()
+        );
+    }
+
+    #[test]
+    fn release_location_clear_uses_the_worktree_registry_identity() {
+        use super::{LiveRelease, SandboxRelease};
+        use thegn_core::config::Config;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree(
+            "tab",
+            ROOT,
+            WORKTREE,
+            "feature",
+            Some("provider-a"),
+            None,
+        )
+            .unwrap();
+        db.put_worktree(
+            "tab",
+            ROOT,
+            "/repo/other",
+            "other",
+            Some("provider-b"),
+            None,
+        )
+            .unwrap();
+        let cfg = Config::default();
+        let ops = LiveRelease {
+            cfg: &cfg,
+            db: &db,
+        };
+
+        ops.clear_location(WORKTREE).unwrap();
+
+        assert_eq!(db.location_for(WORKTREE).unwrap(), None);
+        assert_eq!(
+            db.location_for("/repo/other").unwrap().as_deref(),
+            Some("provider-b")
         );
     }
 }

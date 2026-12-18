@@ -50,6 +50,11 @@ warning after "landed", not an error.
 - **WHEN** the pull is diverged or dirty
 - **THEN** land refuses and names the kept ref
 
+#### Scenario: Successful land preserves or releases the bound allocation
+
+- **WHEN** a provider worktree lands after its sandbox commits are pulled home
+- **THEN** the default path reports the named sandbox as kept and retains its provider location; `--release-sandbox` reports the named sandbox released and clears only that worktree's registry location after destruction is confirmed
+
 ### Requirement: Pull single-flight
 
 Pulls of one worktree SHALL be serialised across processes by an exclusive file
