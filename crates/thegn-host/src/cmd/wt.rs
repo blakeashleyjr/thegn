@@ -2059,7 +2059,7 @@ pub(super) fn rm_with(
             .and_then(Option::as_deref)
             .map(|name| {
                 format!(
-                    "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+                    "; discard sandbox {name} and lose any unpulled commits, synced files, or uncommitted changes"
                 )
             })
             .unwrap_or_default();
@@ -2106,7 +2106,7 @@ pub(super) fn rm_with(
     // `--yes` controls only confirmation. Legacy `--force` retains its former
     // hook policy while sandbox loss requires the explicit discard choice.
     let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
-    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_loss(
+    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_file_sync_discard(
         cfg,
         &root,
         std::path::Path::new(&path),
@@ -2176,12 +2176,16 @@ fn rm_success_line(path: &str, teardown_message: &str) -> String {
 }
 
 fn rm_refusal_needs_discard(message: &str) -> bool {
-    message.contains("sandbox")
-        && (message.contains("pull")
-            || message.contains("uncommitted")
-            || message.contains("dirty-state")
-            || message.contains("cleanliness")
-            || message.contains("cannot tell whether"))
+    if message.contains("identity or presence is uncertain") {
+        return false;
+    }
+    message.contains("provider sync")
+        || (message.contains("sandbox")
+            && (message.contains("pull")
+                || message.contains("uncommitted")
+                || message.contains("dirty-state")
+                || message.contains("cleanliness")
+                || message.contains("cannot tell whether")))
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
@@ -2251,6 +2255,54 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+    use thegn_core::store::WorkspaceStore;
+
+    fn rm_fixture() -> (
+        crate::testenv::IsolatedState,
+        tempfile::TempDir,
+        Db,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        let state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            assert!(thegn_core::util::git_ok(&root, args));
+        }
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        assert!(thegn_core::util::git_ok(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s]
+        ));
+        let db = Db::open().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.slug_for_repo(&root_s, "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &root_s,
+            &worktree_s,
+            "feature",
+            Some("local"),
+            None,
+        )
+        .unwrap();
+        db.set_worktree_env(&worktree_s, "box").unwrap();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\ndefault_env = 'box'\n[env.box]\nplacement = 'provider'\n[env.box.provider]\nprovider = 'sprites'\nid = 'tg-a'\nexec_command = ['true']\n",
+        )
+        .expect("provider config parses");
+        (state, base, db, cfg, worktree, worktree_s)
+    }
 
     #[test]
     fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
@@ -2265,6 +2317,13 @@ mod rm_tests {
         );
         assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
         assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+        let file_sync = "provider sync box: provider sync journal baseline is unreadable";
+        assert_eq!(
+            rm_recovery_suffix(file_sync, true, false),
+            "; to accept sandbox loss, retry with --discard-sandbox"
+        );
+        let uncertain = "could not prove whether worktree's sandbox is present after the pull failed; nothing was destroyed because sandbox identity or presence is uncertain";
+        assert!(rm_recovery_suffix(uncertain, true, false).is_empty());
     }
 
     #[test]
@@ -2324,6 +2383,94 @@ mod rm_tests {
             "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
         );
         assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
+    }
+
+    #[test]
+    fn rm_yes_preserves_checkout_and_row_after_file_sync_failure() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync journal baseline is unreadable".into()),
+                Ok((Vec::new(), false)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false)
+            .expect_err("--yes alone must refuse the failed provider file pull")
+            .to_string();
+
+        assert!(error.contains("provider sync box"), "{error}");
+        assert!(error.contains("--discard-sandbox"), "{error}");
+        assert_eq!(teardown.destroy_calls(), 0);
+        assert!(worktree.exists());
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+    }
+
+    #[test]
+    fn rm_yes_discard_removes_checkout_and_row_after_file_sync_failure() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync journal baseline is unreadable".into()),
+                Ok((Vec::new(), false)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        rm_with(&cfg, &worktree_s, false, true, true, false, false)
+            .expect("explicit discard authorizes the completed file pull failure");
+
+        assert_eq!(teardown.destroy_calls(), 1);
+        assert!(!worktree.exists());
+        assert!(
+            !db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+    }
+
+    #[test]
+    fn rm_yes_removes_confirmed_absence_without_destroying_sandbox() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync pull failed".into()),
+                Ok((vec!["sandbox tg-a is already gone".into()], true)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        rm_with(&cfg, &worktree_s, false, true, false, false, false)
+            .expect("confirmed provider absence permits cleanup under --yes");
+
+        assert_eq!(teardown.destroy_calls(), 0);
+        assert!(!worktree.exists());
+        assert!(
+            !db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+        assert_eq!(
+            rm_success_line(
+                &worktree_s,
+                "removed; sandbox tg-a is already gone; nothing was lost"
+            ),
+            format!("removed {worktree_s}; sandbox tg-a is already gone; nothing was lost")
+        );
     }
 
     #[test]

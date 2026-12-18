@@ -25,13 +25,15 @@ output, and MUST roll back the git worktree if registration fails. `wt rm`
 MUST refuse to remove a main worktree, MUST prompt unless `--yes`, and MUST
 clean the worktree's DB rows including its tab-group rows so a removed
 worktree is never resurrected at next launch. `--yes` MUST skip only the
-confirmation prompt. A provider sandbox whose pull fails or has uncommitted
-changes MUST remain with its row unless `--discard-sandbox` is supplied;
+confirmation prompt. A provider sandbox whose Git pull or provider file-sync
+pull fails, or that has uncommitted changes, MUST remain with its row unless
+`--discard-sandbox` is supplied;
 without `--yes`, that flag MUST require an interactive confirmation naming the
 sandbox and possible loss. Deprecated `--force` MUST warn and behave as
 `--yes --discard-sandbox`. The combined flags MUST retain forced removal's
 hook-veto override and offline remote branch resolution for this compatibility
-period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
+period. `--discard-sandbox` MUST NOT override uncertain sandbox identity,
+ownership, or provider presence. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
 MUST be reported as already gone. A `wt rm` short-name target that matches a
 local worktree's `{branch_prefix}{target}` branch MUST resolve without live
 reads of remote rows; in ordinary mode that local match takes precedence over
@@ -56,12 +58,13 @@ least one non-empty member name; an empty filter is a public usage refusal.
 
 #### Scenario: Yes refuses a failed sandbox pull
 
-- **WHEN** `thegn wt rm <path> --yes` cannot pull commits from its provider sandbox
+- **WHEN** `thegn wt rm <path> --yes` cannot pull commits or synced files from its provider sandbox
 - **THEN** the sandbox and worktree row remain, and the error names `--discard-sandbox`
 
 #### Scenario: Explicitly discard a sandbox
 
-- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or finds uncommitted changes
+- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or synced files
+  from a proven-present sandbox, or finds uncommitted changes
 - **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
 
 #### Scenario: Already missing sandbox

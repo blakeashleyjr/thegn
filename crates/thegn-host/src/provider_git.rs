@@ -1847,6 +1847,10 @@ pub(crate) enum BeforeDestroy {
     NotBound,
     /// A complete listing proves the sandbox gone.
     Gone,
+    /// The provider could not prove the binding or sandbox presence. An
+    /// explicit loss choice does not authorize destroying an unidentified
+    /// sandbox.
+    Uncertain(String),
     /// The pull ran (`report: None` = the read-only policy: no pull is due).
     Pulled {
         report: Option<PullReport>,
@@ -1862,10 +1866,15 @@ pub(crate) fn pull_before_destroy_with(
     ops: &dyn PreLandOps,
     worktree: &str,
 ) -> anyhow::Result<BeforeDestroy> {
-    if !ops
-        .is_provider(worktree)
-        .map_err(|e| anyhow::anyhow!("cannot tell whether {worktree} still has a provider sandbox: the provider listing is incomplete or unreachable ({e:#})"))?
-    {
+    let is_provider = match ops.is_provider(worktree) {
+        Ok(is_provider) => is_provider,
+        Err(error) => {
+            return Ok(BeforeDestroy::Uncertain(format!(
+                "cannot tell whether {worktree} still has a provider sandbox: the provider listing is incomplete or unreachable ({error:#})"
+            )));
+        }
+    };
+    if !is_provider {
         return if ops.sandbox_listed(worktree) == Some(false) {
             Ok(BeforeDestroy::Gone)
         } else {
@@ -1873,18 +1882,27 @@ pub(crate) fn pull_before_destroy_with(
         };
     }
     match ops.pull_counted(worktree) {
-        Ok(None) => Ok(BeforeDestroy::Pulled {
-            report: None,
-            sandbox_dirty: None,
-        }),
+        Ok(None) => match ops.sandbox_listed(worktree) {
+            Some(false) => Ok(BeforeDestroy::Gone),
+            Some(true) => Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: None,
+            }),
+            None => Ok(BeforeDestroy::Uncertain(format!(
+                "could not prove whether {worktree}'s sandbox is present under the read-only git policy"
+            ))),
+        },
         Ok(Some((report, sandbox_dirty))) => Ok(BeforeDestroy::Pulled {
             report: Some(report),
             sandbox_dirty,
         }),
         Err(error) => match ops.sandbox_listed(worktree) {
             Some(false) => Ok(BeforeDestroy::Gone),
-            Some(true) | None => Err(error.context(format!(
+            Some(true) => Err(error.context(format!(
                 "pull {worktree} from its sandbox before destroying it"
+            ))),
+            None => Ok(BeforeDestroy::Uncertain(format!(
+                "could not prove whether {worktree}'s sandbox is present after the pull failed ({error:#})"
             ))),
         },
     }
@@ -1928,6 +1946,13 @@ pub(crate) fn destroy_guard(
         BeforeDestroy::Gone => Ok(vec![GuardNote {
             warn: false,
             text: format!("sandbox {sandbox} is already gone; nothing was lost"),
+        }]),
+        BeforeDestroy::Uncertain(reason) if !accept_loss => Err(format!(
+            "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
+        )),
+        BeforeDestroy::Uncertain(reason) => Ok(vec![GuardNote {
+            warn: true,
+            text: format!("{reason}; proceeding under the explicit sandbox-loss option"),
         }]),
         BeforeDestroy::Pulled {
             report: None,
@@ -3944,6 +3969,7 @@ mod tests {
 
     struct FakePreLand {
         provider: bool,
+        binding_error: bool,
         pull: std::cell::RefCell<Option<anyhow::Result<Option<PullReport>>>>,
         dirty: Option<u64>,
         listed: Option<bool>,
@@ -3958,6 +3984,7 @@ mod tests {
         ) -> Self {
             FakePreLand {
                 provider,
+                binding_error: false,
                 pull: std::cell::RefCell::new(Some(pull)),
                 dirty: Some(0),
                 listed,
@@ -3968,6 +3995,9 @@ mod tests {
 
     impl super::PreLandOps for FakePreLand {
         fn is_provider(&self, _worktree: &str) -> anyhow::Result<bool> {
+            if self.binding_error {
+                anyhow::bail!("binding lookup failed")
+            }
             Ok(self.provider)
         }
         fn pull(&self, _worktree: &str) -> anyhow::Result<Option<PullReport>> {
@@ -4112,11 +4142,22 @@ mod tests {
             pull_before_destroy_with(&fake, wt).unwrap(),
             BeforeDestroy::Gone
         );
-        for listed in [Some(true), None] {
-            let fake = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), listed);
-            let error = pull_before_destroy_with(&fake, wt).unwrap_err();
-            assert!(format!("{error:#}").contains("before destroying it"));
-        }
+        let listed = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), Some(true));
+        let error = pull_before_destroy_with(&listed, wt).unwrap_err();
+        assert!(format!("{error:#}").contains("before destroying it"));
+
+        let ambiguous = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), None);
+        assert!(matches!(
+            pull_before_destroy_with(&ambiguous, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("could not prove")
+        ));
+
+        let mut unknown_binding = FakePreLand::new(true, Ok(None), None);
+        unknown_binding.binding_error = true;
+        assert!(matches!(
+            pull_before_destroy_with(&unknown_binding, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("binding lookup failed")
+        ));
     }
 
     #[test]
@@ -4244,6 +4285,41 @@ mod tests {
         let notes =
             destroy_guard(Err(anyhow::anyhow!("provider unavailable")), "tg-box", true).unwrap();
         assert!(notes[0].warn && notes[0].text.contains("lost"));
+
+        let uncertain = destroy_guard(
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
+            "tg-box",
+            false,
+        )
+        .unwrap_err();
+        assert!(uncertain.contains("identity or presence is uncertain"));
+        let forced_uncertain = destroy_guard(
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
+            "tg-box",
+            true,
+        )
+        .unwrap();
+        assert!(forced_uncertain[0].warn);
+    }
+
+    #[test]
+    fn read_only_bound_sandbox_uses_inventory_to_prove_absence() {
+        let worktree = "/wt/read-only";
+        let absent = FakePreLand::new(true, Ok(None), Some(false));
+        assert_eq!(
+            pull_before_destroy_with(&absent, worktree).unwrap(),
+            BeforeDestroy::Gone
+        );
+
+        let unknown = FakePreLand::new(true, Ok(None), None);
+        assert!(matches!(
+            pull_before_destroy_with(&unknown, worktree),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("read-only git policy")
+        ));
     }
 
     #[test]
