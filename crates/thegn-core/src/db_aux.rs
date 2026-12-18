@@ -2161,7 +2161,7 @@ impl WorktreeAuxStore for Db {
             return Ok(false);
         }
         let changed = self.conn().execute(
-            "UPDATE merge_queue SET error_detail=?12 WHERE worktree=?1 AND branch=?2 AND target_branch=?3 AND status=?4 AND queued_at=?5 AND updated_at=?6 AND result_oid IS ?7 AND conflict_paths IS ?8 AND error_detail IS ?9 AND COALESCE(location,'')=?10 AND COALESCE(agent_attempts,0)=?11",
+            "UPDATE merge_queue SET error_detail=?12 WHERE worktree=?1 AND branch=?2 AND target_branch=?3 AND status=?4 AND queued_at=?5 AND updated_at=?6 AND result_oid IS ?7 AND conflict_paths IS ?8 AND (error_detail IS ?9 OR error_detail GLOB 'thegn-cleanup-retry:v[123]:*') AND COALESCE(location,'')=?10 AND COALESCE(agent_attempts,0)=?11",
             params![row.worktree, row.branch, row.target_branch, row.status, row.queued_at, row.updated_at,
                 row.result_oid, row.conflict_paths, row.error_detail, row.location, row.agent_attempts,
                 CleanupHold::BranchRetained.marker()],

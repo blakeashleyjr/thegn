@@ -75,6 +75,42 @@ fn live_merge_claim(view: Option<&thegn_core::store::MergeClaimView>, now_ms: i6
     })
 }
 
+/// Claim losers may advance only the reserved cleanup retry detail while an
+/// owner is running. That metadata is not cleanup identity; every landed,
+/// result, routing, and enqueue field remains fenced exactly as before.
+fn same_cleanup_identity(
+    expected: &thegn_core::db::MergeQueueRow,
+    current: &thegn_core::db::MergeQueueRow,
+) -> bool {
+    if expected.worktree != current.worktree
+        || expected.branch != current.branch
+        || expected.target_branch != current.target_branch
+        || expected.status != current.status
+        || expected.queued_at != current.queued_at
+        || expected.updated_at != current.updated_at
+        || expected.result_oid != current.result_oid
+        || expected.conflict_paths != current.conflict_paths
+        || expected.location != current.location
+        || expected.agent_attempts != current.agent_attempts
+        || expected.isolated != current.isolated
+    {
+        return false;
+    }
+    if expected.error_detail == current.error_detail {
+        return true;
+    }
+    let Some(current_retry) =
+        thegn_core::merge_sweep::CleanupRetry::from_detail(current.error_detail.as_deref())
+    else {
+        return false;
+    };
+    let expected_retry =
+        thegn_core::merge_sweep::CleanupRetry::from_detail(expected.error_detail.as_deref());
+    (expected.error_detail.is_none() || expected_retry.is_some())
+        && expected_retry.and_then(|retry| retry.action_id)
+            == Some(current_retry).and_then(|retry| retry.action_id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CleanupOutcome {
     Removed {
@@ -554,6 +590,21 @@ fn apply_inner(
                 return notes;
             };
             let target = crate::integrate::resolve_target(cfg, repo_root);
+            let selected = match db.list_merge_queue() {
+                Ok(rows) => rows.into_iter().find(|row| {
+                    row.worktree == worktree
+                        && row.branch == branch
+                        && row.target_branch == target
+                        && row.status == "landed"
+                        && row.result_oid.as_deref() == Some(commit)
+                }),
+                Err(error) => {
+                    notes.push(LifecycleNote::Warn(format!(
+                        "merge cleanup retry identity unavailable: {error}"
+                    )));
+                    None
+                }
+            };
             let outcome = remove_landed(
                 db,
                 repo_root,
@@ -563,6 +614,28 @@ fn apply_inner(
                 Some(commit),
                 delete_branch,
             );
+            if let (Some(selected), CleanupOutcome::Refused { class, .. }) =
+                (selected.as_ref(), &outcome)
+            {
+                let mut retry = thegn_core::merge_sweep::CleanupRetry::after_refusal(
+                    thegn_core::merge_sweep::CleanupRetry::from_detail(
+                        selected.error_detail.as_deref(),
+                    ),
+                    thegn_core::util::now(),
+                );
+                retry.class_id = Some(class.id().to_owned());
+                retry.action_id = Some(if delete_branch { "remove" } else { "detach" }.into());
+                match db.defer_merge_cleanup(selected, retry) {
+                    Ok(true) => {}
+                    Ok(false) => notes.push(LifecycleNote::Warn(
+                        "merge cleanup retry was not persisted because landed identity changed"
+                            .into(),
+                    )),
+                    Err(error) => notes.push(LifecycleNote::Warn(format!(
+                        "merge cleanup retry could not be persisted: {error}"
+                    ))),
+                }
+            }
             match outcome {
                 CleanupOutcome::Removed {
                     discarded_build_state,
@@ -918,18 +991,17 @@ pub(crate) fn remove_landed_with_config(
     outcome
 }
 
-/// The checkout is already gone: retire the proven landed queue row, keep the
-/// branch, and report it as a removal that deleted nothing but the row. The
-/// row is retired only while it still equals the caller's observation. This
-/// projection has no durable row-generation identity, so an identical row
-/// re-enqueued within the timestamp resolution can still compare equal.
+/// The checkout is already gone: reconcile its registry/layout state and keep
+/// the branch under the existing landed hold when cleanup requested deletion.
+/// The row is changed only while it still equals the caller's observation.
 fn retire_row_of_gone_checkout(
     db: &Db,
     worktree: &str,
     landed: Option<&str>,
     expected_queue: &thegn_core::db::MergeQueueRow,
+    delete_branch: bool,
 ) -> CleanupOutcome {
-    let mut bookkeeping_errors = Vec::new();
+    let bookkeeping_errors = Vec::new();
     let retired = db.transaction_immediate(|db| {
         let current = db
             .list_merge_queue()?
@@ -938,11 +1010,21 @@ fn retire_row_of_gone_checkout(
         if current.as_ref() != Some(expected_queue) {
             return Ok(false);
         }
-        db.remove_merge_entry_as(worktree, "landed cleanup: checkout already gone")?;
+        if delete_branch {
+            if !db.hold_merge_cleanup(expected_queue)? {
+                anyhow::bail!(
+                    "cleanup hold observation changed; retained for manual reconciliation"
+                );
+            }
+        } else {
+            db.remove_merge_entry_as(worktree, "landed cleanup: checkout already gone")?;
+        }
+        db.del_worktree(worktree)?;
+        db.delete_tab_groups_for_worktree_all_sessions(worktree)?;
         Ok(true)
     });
     let queue_removed = match retired {
-        Ok(true) => true,
+        Ok(true) => !delete_branch,
         Ok(false) => {
             return CleanupOutcome::Refused {
                 class: CleanupRefusal::Identity,
@@ -950,8 +1032,10 @@ fn retire_row_of_gone_checkout(
             };
         }
         Err(error) => {
-            bookkeeping_errors.push(format!("queue row retained for retry: {error}"));
-            false
+            return CleanupOutcome::Refused {
+                class: CleanupRefusal::Database,
+                reason: format!("gone-checkout bookkeeping retained for retry: {error}"),
+            };
         }
     };
     tracing::info!(
@@ -967,7 +1051,7 @@ fn retire_row_of_gone_checkout(
         queue_removed,
         discarded_build_state: false,
         discarded_tool_state: false,
-        branch_held: false,
+        branch_held: delete_branch,
         bookkeeping_errors,
     }
 }
@@ -1057,7 +1141,7 @@ fn remove_landed_with_config_unaudited(
             Ok(false)
         )
     {
-        return retire_row_of_gone_checkout(db, worktree, landed, expected_queue);
+        return retire_row_of_gone_checkout(db, worktree, landed, expected_queue, delete_branch);
     }
     // `worktree::remove` escalates to `git worktree remove --force`, which
     // discards uncommitted work. That is fine for an explicit `wt rm`, but this
@@ -1185,7 +1269,11 @@ fn remove_landed_with_config_unaudited(
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|r| r.worktree == worktree);
-        if current != queue_before {
+        if !queue_before
+            .as_ref()
+            .zip(current.as_ref())
+            .is_some_and(|(before, current)| same_cleanup_identity(before, current))
+        {
             return Err("merge queue entry changed during cleanup".into());
         }
         let claim = db
@@ -3263,6 +3351,7 @@ mod tests {
                     attempts: 1,
                     next_at: 1,
                     class_id: None,
+                    action_id: None,
                 },
             )
             .unwrap(),
@@ -3318,6 +3407,7 @@ mod tests {
                     attempts: 1,
                     next_at: 1,
                     class_id: None,
+                    action_id: None,
                 },
             )
             .unwrap()
