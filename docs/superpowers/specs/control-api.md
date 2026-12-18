@@ -393,7 +393,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/notify/read` | `notify.mark_read` | `write` | `stable` | `http cli` | `NotifyMarkReadReq` | `{ok}` | Mark one stored notification read |
 | `POST /v1/notify/read-all` | `notify.mark_all_read` | `write` | `stable` | `http cli` | `NotifyMarkAllReadReq` | `{ok}` | Mark stored notifications read (one worktree's repo, or every one) and lower raised hands |
 | `POST /v1/overview` | `overview.get` | `read` | `stable` | `http cli mcp` | `{workspace, limit}` | `{OverviewReply}` | One-call cross-workspace overview: worktrees, agents, queues, attention |
-| `POST /v1/pair` | `—` | `—` | — | — | — | — | redeem a pairing code (unauthenticated; possession of the single-use code is the credential) |
+| `POST /v1/pair` | `—` | `—` | — | — | `PairBody` | `PairReply` | redeem a pairing code (unauthenticated; device replies also include kind and policy summary) |
 | `GET /v1/pairings` | `pairings.list` | `admin` | `stable` | `http cli` | — | `{pairings}` | List pairings |
 | `POST /v1/pairings` | `pairings.issue` | `admin` | `stable` | `http cli` | `IssueBody` | `{pairing_id, code, scopes, expires_at}` | Mint a single-use pairing code |
 | `DELETE /v1/pairings/{id}` | `pairings.revoke` | `admin` | `stable` | `http cli` | — | `{revoked}` | Revoke a pairing |

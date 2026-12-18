@@ -23,13 +23,12 @@ window "thegn"
     group "Terminal & panes"
       text "Terminal & panes"
       text "The center is a real terminal multiplexer: each worktree tab holds a tree of PTY panes."
+      text "Below 20 columns or 5 rows, the workspace pauses its normal frame and shows a Terminal too small message until the terminal is resized."
       text "Tabs"
+      text "When a tab still has its default number, its chip shows the focused pane's terminal title when available. Leading spinner glyphs and titles that are only folder paths are ignored. A custom tab name takes precedence. Set [ui] tab_title_from_terminal = false to keep numeric tab labels. When the center strip is crowded, longer tab titles use a middle ellipsis and the strip keeps the active tab visible with counts for tabs hidden on either side. Chip widths follow terminal cells, including for CJK titles and emoji. Click an overflow count to reveal the adjacent hidden tab, or use the mouse wheel over the tab chips to move through tabs. Hover an abbreviated chip to show its full title in the status line."
       text "Alt-t — new tab on the same worktree; Alt-T — a standalone terminal tab (no worktree)."
+      text "Alt+1..9 selects a top-level app tab; Alt+Shift+] / Alt+Shift+[ cycle them forward / backward."
       text "Alt-←/→ — move to the pane on the left / right (see Splits); at the pane edge, with no pane left in that direction, it switches to the previous / next tab. It never focuses the sidebar / panel — that is Ctrl-←/→."
-      text "Falling off the pane edge is the usual way to change tabs, so next-tab and prev-tab carry no chord of their own. Bind them in [keybinds] if you want a direct key."
-      text "Rearranging tabs and panes"
-      text "Shift-Alt-←/→ (move-tab-left / move-tab-right) — move the active tab one slot left / right in the strip. It stops at either end (no wrap). You can also drag a tab chip along the strip and release over another chip. Tab order is saved with the layout, so it survives detach and restart."
-      ... 58 more text lines
+      ... 62 more text lines
     link "sidebar" (actionable)
-    link "panel" (actionable)
     link "panel" (actionable)
