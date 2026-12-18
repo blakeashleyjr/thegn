@@ -469,14 +469,14 @@
     {
       "change": "add-multi-repo-projects",
       "lifecycle": "active",
-      "disposition": "strategic-unstarted",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-132",
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Program storage exists; multi-repository navigation and feature-set workflows remain."
+      "summary": "Program storage and feature creation are delivered; exact feature hydration, grouped navigation, scoped aggregation, and batch merge enqueue remain open under THE-132."
     },
     {
       "change": "add-native-client",
