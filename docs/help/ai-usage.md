@@ -28,11 +28,11 @@ gauge is amber in the overlay and the panel too:
   and press Enter, to open the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
   the overlay: accounts grouped in `[usage] providers` order, with each
-  provider's accounts sorted by highest usage first. Every reported window has
-  a 24-cell bar, percent, reset countdown, and identity facts. Stale rows are
-  dimmed and marked with their last successful fetch age. When every Claude
-  account is consent-off, the group collapses to one banner explaining how to
-  enable live fetch.
+  provider's accounts sorted by highest usage first. The compact view shows
+  each account's peak window with a 24-cell bar, percent, and reset countdown.
+  Stale rows are dimmed and marked with their last successful fetch age. When
+  every Claude account is consent-off, the group collapses to one banner
+  explaining how to enable live fetch.
 - **System ▸ Usage** in the panel is the docked version. It widens: at the
   resting width one row per account showing its worst limit, at half width
   every limit, and at full width the account's identity as a single facts line

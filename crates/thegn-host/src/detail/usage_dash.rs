@@ -344,22 +344,6 @@ fn token_sections(v: &TokenRollupView) -> Vec<Section> {
             ),
         ],
     });
-    let top = r.top_models(4);
-    if !top.is_empty() {
-        secs.push(Section::Table(TableSection {
-            header: Vec::new(),
-            rows: top
-                .iter()
-                .map(|(model, t)| {
-                    vec![
-                        Cell::Text(model.clone(), Tok::Slot(S::Dim)),
-                        Cell::Text(fmt_tokens(t.total()), Tok::Slot(S::Text)),
-                    ]
-                })
-                .collect(),
-            sel: None,
-        }));
-    }
     secs
 }
 
@@ -419,8 +403,10 @@ fn usage_sections(
             now,
             warn_percent: cfg.warn_percent,
             crit_percent: cfg.crit_percent,
-            // The overlay is the deep surface: every window, not the peak only.
-            peak_only: false,
+            // The resting overlay answers the scan question first. Account
+            // detail is kept out of the compact row until a selected account
+            // is expanded.
+            peak_only: true,
         },
     );
     // Hidden accounts are excluded from the overlay: they must not feed the
@@ -567,15 +553,8 @@ fn usage_sections(
                     }
                 }
             }
-            // The identity facts close the block, below the numbers: what tells
-            // two same-plan accounts apart, not what the reader opened the overlay
-            // for. One dim row, gone entirely when nothing is known.
-            if !a.facts.is_empty() {
-                secs.push(Section::Heading {
-                    label: a.facts.clone(),
-                    note: None,
-                });
-            }
+            // Identity facts and non-peak windows are intentionally omitted
+            // from the compact overview.
         }
     }
     if let Some(v) = tokens {
@@ -1190,7 +1169,7 @@ mod usage_actions_regressions {
         else {
             panic!("expected a window table");
         };
-        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows.len(), 1);
         assert!(matches!(t.rows[0][1], Cell::Bar(..)));
         assert!(
             d.sections
@@ -1448,7 +1427,7 @@ mod usage_actions_regressions {
             "A",
             Some("max".into()),
             vec![
-                UsageWindow::with_len("5h", 30.0, Some(now + 86_400), Some(300)),
+                UsageWindow::with_len("5h", 70.0, Some(now + 86_400), Some(300)),
                 UsageWindow::with_len("weekly", 50.0, Some(now + 86_400), Some(10_080)),
             ],
         ));
@@ -1479,7 +1458,7 @@ mod usage_actions_regressions {
     }
 
     #[test]
-    fn facts_follow_the_table_and_vanish_when_nothing_is_known() {
+    fn compact_overlay_hides_account_facts_and_keeps_only_the_peak_window() {
         let rich = AccountUsage::ok(
             "a",
             "A",
@@ -1497,16 +1476,18 @@ mod usage_actions_regressions {
             ..Default::default()
         };
         let secs = sections(&p, None, &cfg());
-        let table_idx = secs
+        let table = secs
             .iter()
-            .position(|s| matches!(s, Section::Table(_)))
-            .expect("a table");
-        let Some(Section::Heading { label, note: None }) = secs.get(table_idx + 1) else {
-            panic!("expected the one-row facts line right after the table");
-        };
-        // The home survives as the discriminator between same-plan accounts.
-        assert!(label.contains("org Acme"), "{label}");
-        assert!(label.contains("work/.claude"), "{label}");
+            .find_map(|section| match section {
+                Section::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("the peak window table");
+        assert_eq!(table.rows.len(), 1);
+        assert!(matches!(&table.rows[0][0], Cell::Text(name, _) if name.trim() == "5-hour"));
+        assert!(!secs.iter().any(|section| {
+            matches!(section, Section::Heading { label, .. } if label.contains("org Acme") || label.contains("work/.claude"))
+        }));
         assert!(secs.iter().any(
             |section| matches!(section, Section::HeadingToned { label, .. } if label == "› B")
         ));
@@ -1732,6 +1713,7 @@ mod usage_actions_regressions {
         // transcripts and cannot be attributed to any one of them.
         assert!(label.contains("host-wide"), "{label}");
         assert_eq!(note, "3 responses");
+        assert!(!secs.iter().any(|section| matches!(section, Section::Table(_))));
 
         // A truncated scan must say so rather than present a floor as a total.
         let secs = token_sections(&TokenRollupView {
