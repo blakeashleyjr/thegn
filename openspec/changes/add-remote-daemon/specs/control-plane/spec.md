@@ -5,14 +5,21 @@
 ### Requirement: Implicit local Admin requires the same authenticated local principal
 
 When `local_admin = true`, implicit Admin SHALL be granted only when a verified
-local peer identity matches the daemon process identity under the existing
-Unix or Windows rules. A peer reached through a connector or tunnel SHALL use
+peer effective UID equals the daemon effective UID on Unix, or a verified
+named-pipe client SID equals the daemon process user SID on Windows. Windows
+named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
+and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
+require an otherwise valid scoped token or be rejected; they MUST NOT be
+silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
+token policy regardless of local identity. Credential selection SHALL precede
+local peer evaluation: HTTP SHALL select a presented bearer or `x-api-key`
+credential, and gRPC SHALL select presented bearer metadata, before considering
+implicit Admin. These precedence rules apply to ordinary credentials as well
+as device credentials. A peer reached through a connector or tunnel SHALL use
 ordinary scoped token authorization even when the remote daemon observes the
 same numeric UID; tunnel reachability MUST NOT create implicit same-UID Admin.
-Credential selection SHALL precede local peer evaluation. Existing local
-socket and named-pipe behavior remains as specified by the base requirement.
-The private local pairing revoke route SHALL continue to reject any presented
-credential, even when the peer matches the daemon identity.
+The private local pairing revoke route SHALL reject any presented credential,
+even when the peer matches the daemon identity.
 
 #### Scenario: A tunnelled peer presents a scoped token
 
@@ -118,3 +125,25 @@ stop when the pane is closed or detached.
 - **WHEN** the pane owner closes its control channel during attach or backoff
 - **THEN** recovery stops promptly and close-versus-detach ownership is
   respected
+
+### Requirement: OpenSpec shell requests require honoured confirmation
+
+An `OpenSpec.shell` request SHALL be considered accepted only when the open
+reply echoes `honoured`. Whenever `shell` is set, `argv` MUST be empty. A
+missing or negative `honoured` echo MUST fail the open and MUST NOT report the
+requested shell as active.
+
+#### Scenario: Shell request is honoured
+
+- **WHEN** the open reply echoes `honoured` for the requested shell
+- **THEN** the control plane reports the requested shell as active
+
+#### Scenario: Shell request is unhonoured
+
+- **WHEN** the open reply omits or rejects the `honoured` echo
+- **THEN** the control plane fails the open and does not claim the shell is active
+
+#### Scenario: Shell and nonempty argv are supplied
+
+- **WHEN** an OpenSpec sets `shell` and supplies nonempty `argv`
+- **THEN** the request is rejected before remote execution

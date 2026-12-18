@@ -6,7 +6,7 @@ Define the trusted connector transport contract used to reach worktree
 placements, including lifecycle, credentials, reuse, remote operations, and
 the transport's security limits.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Connector definitions are trusted transport configuration
 
@@ -67,8 +67,10 @@ unless an independent placement or sandbox contract establishes that boundary.
 
 ### Requirement: Connector secrets and host identity fail closed
 
-Connector secrets MUST NOT appear in argv, logs, persisted URLs, or diagnostics
-unless a named credential mode explicitly allows argv delivery. SSH connectors
+Connector secrets MUST NOT appear in logs, persisted URLs, or diagnostics in
+any credential mode. Secrets MUST NOT appear in argv unless a named credential
+mode explicitly authorizes argv delivery; that exception applies only to argv.
+SSH connectors
 SHALL apply the configured host-key mapping and reject changed or unknown host
 identity unless a trusted configuration explicitly enables a supported
 enrollment policy. Credential state SHALL be represented as UI state without
@@ -90,10 +92,18 @@ revealing secret values.
 
 ### Requirement: Connector placement composes through trusted clamps
 
-Connector placement SHALL participate in the stable placement clamp. A
-repository overlay MUST NOT select or widen placement to a connector. The
-trusted `remote_env` SHALL compose after local defaults, while repository
-overlays cannot inject connector secrets or widen the trusted environment.
+The core placement model SHALL represent connectors as
+`Placement::Connector` with a stable connector identity. While Connector is
+experimental, the stable-channel placement clamp SHALL refuse or neutralize
+connector placement even when trusted configuration selects it; the dev
+channel SHALL permit it subject to normal trusted placement validation. This
+rule extends the stable clamp for `Connector` without changing the gated set in
+`release-channels`. A repository overlay MUST NOT select or widen placement to
+a connector. The trusted `remote_env` SHALL compose after local defaults,
+while repository overlays cannot inject connector secrets or widen the trusted
+environment. Existing SSH and Kubernetes environments SHALL retain their
+legacy execution path; lowering those placements to connector-shaped output is
+printer-only and MUST NOT route execution through `Placement::Connector`.
 
 #### Scenario: An untrusted overlay requests a connector
 
@@ -106,6 +116,24 @@ overlays cannot inject connector secrets or widen the trusted environment.
 - **WHEN** a trusted connector placement resolves its execution environment
 - **THEN** the trusted `remote_env` is applied after local defaults and
   untrusted overlay values cannot override protected connector values
+
+#### Scenario: Trusted connector is clamped on stable
+
+- **WHEN** trusted configuration selects Connector placement on the stable
+  channel while the feature remains experimental
+- **THEN** the placement is refused or neutralized by the stable clamp
+
+#### Scenario: Trusted connector is admitted on dev
+
+- **WHEN** trusted configuration selects a valid Connector placement on the
+  dev channel
+- **THEN** the connector placement is admitted subject to ordinary validation
+
+#### Scenario: Legacy SSH and Kubernetes placement executes unchanged
+
+- **WHEN** an existing SSH or Kubernetes environment is executed
+- **THEN** it follows its legacy execution path, and any connector-shaped
+  lowering is used only by the printer
 
 ### Requirement: Connector locations persist without credentials
 

@@ -5,7 +5,7 @@
 Define compatibility, lifecycle, state, installation, and remote worktree
 behavior for a thegn daemon reached through a connector.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Remote daemon state is isolated and expires when idle
 
