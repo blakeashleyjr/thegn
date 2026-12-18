@@ -183,11 +183,10 @@ pub fn default_pipeline_workflow() -> Workflow {
         .map(|(index, (name, kind))| Step {
             name: (*name).to_string(),
             kind,
-            tasks: if kind == WorkflowStepKind::Gate {
-                vec!["nextest".to_string()]
-            } else {
-                Vec::new()
-            },
+            // The shipped gate is task-free by default; repositories can add
+            // configured task names without making the global default depend
+            // on a repository-specific task registry.
+            tasks: Vec::new(),
             next: names
                 .get(index + 1)
                 .map(|next| Next::Step((*next).to_string())),
@@ -250,7 +249,7 @@ pub(crate) fn install_pipeline_workflow(config: &mut crate::config::Config) {
     }
 }
 
-/// Restore the synthesized chart after config-key overrides round-trip through
+/// Rebuild the synthesized chart after config-key overrides round-trip through
 /// JSON, unless the override explicitly targets the reserved name.
 pub(crate) fn preserve_internal_pipeline(
     current: &crate::config::Config,
@@ -263,11 +262,15 @@ pub(crate) fn preserve_internal_pipeline(
         overridden_key == "workflows" && next.workflows.contains_key("pipeline");
     if !overrides_reserved_chart
         && !whole_map_contains_reserved
-        && let Some(workflow) = current.workflows.get("pipeline")
-        && workflow.reserved
+        && current
+            .workflows
+            .get("pipeline")
+            .is_some_and(|workflow| workflow.reserved)
     {
-        next.workflows
-            .insert("pipeline".to_string(), workflow.clone());
+        next.workflows.insert(
+            "pipeline".to_string(),
+            desugar_legacy_pipeline(&next.pipeline),
+        );
     }
 }
 
@@ -1487,24 +1490,28 @@ goto = "review"
 
     #[test]
     fn shipped_help_legacy_charts_desugar() {
-        for relative_path in [
-            "../../docs/help/workflows-engine.md",
-            "../../docs/help/configuration.md",
-        ] {
+        let fixtures = [
+            ("../../docs/help/workflows-engine.md", vec![vec!["implement", "review"]]),
+            ("../../docs/help/configuration.md", vec![vec!["code", "review"]]),
+            (
+                "../../extensions/skills/pipeline/SKILL.md",
+                vec![vec!["architect", "code", "review"]],
+            ),
+        ];
+        for (relative_path, expected_charts) in fixtures {
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
             let markdown = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
             let mut in_toml = false;
             let mut block = String::new();
-            let mut chart = None;
+            let mut charts = Vec::new();
             for line in markdown.lines() {
                 if !in_toml && line.trim() == "```toml" {
                     in_toml = true;
                     block.clear();
                 } else if in_toml && line.trim() == "```" {
                     if block.contains("[[pipeline.stages]]") {
-                        chart = Some(block.clone());
-                        break;
+                        charts.push(block.clone());
                     }
                     in_toml = false;
                 } else if in_toml {
@@ -1512,18 +1519,38 @@ goto = "review"
                     block.push('\n');
                 }
             }
-            let chart = chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
-            let mut config: crate::config::Config =
-                toml::from_str(&chart).unwrap_or_else(|error| {
-                    panic!("invalid legacy chart in {}: {error}", path.display())
-                });
-            install_pipeline_workflow(&mut config);
-            assert!(config.workflows["pipeline"].reserved, "{}", path.display());
-            assert!(
-                !config.workflows["pipeline"].steps.is_empty(),
-                "{}",
-                path.display()
-            );
+            assert_eq!(charts.len(), expected_charts.len(), "{}", path.display());
+            for (chart, expected_names) in charts.iter().zip(expected_charts) {
+                let mut config: crate::config::Config =
+                    toml::from_str(chart).unwrap_or_else(|error| {
+                        panic!("invalid legacy chart in {}: {error}", path.display())
+                    });
+                let legacy_stages = config.pipeline.stages.clone();
+                install_pipeline_workflow(&mut config);
+                let workflow = &config.workflows["pipeline"];
+                assert!(workflow.reserved, "{}", path.display());
+                assert_eq!(
+                    workflow.steps.iter().map(|step| step.name.as_str()).collect::<Vec<_>>(),
+                    expected_names,
+                    "{}",
+                    path.display()
+                );
+                for (index, step) in workflow.steps.iter().enumerate() {
+                    let legacy = &legacy_stages[index];
+                    let expected_next = expected_names.get(index + 1).copied();
+                    assert_eq!(
+                        step.next,
+                        expected_next.map(|next| Next::Step(next.to_string())),
+                        "{}: {} next edge",
+                        path.display(),
+                        step.name
+                    );
+                    assert_eq!(step.agent.as_deref(), Some(legacy.agent.as_str()));
+                    assert_eq!(step.prompt.as_deref(), Some(legacy.prompt.as_str()));
+                    assert_eq!(step.requires, legacy.requires);
+                    assert_eq!(step.tasks, legacy.validate);
+                }
+            }
         }
     }
 
@@ -1545,6 +1572,18 @@ goto = "review"
         assert_eq!(workflow.steps[1].next, Some(Next::Step("gate".to_string())));
         assert_eq!(workflow.steps[2].next, Some(Next::Step("land".to_string())));
         assert_eq!(workflow.steps[3].next, None);
-        assert_eq!(workflow.steps[2].tasks, vec!["nextest"]);
+        assert!(workflow.steps[2].tasks.is_empty());
+    }
+
+    #[test]
+    fn default_config_pipeline_gate_does_not_require_a_repository_task_name() {
+        let config = crate::config::Config::default();
+        let gate = config.workflows["pipeline"]
+            .steps
+            .iter()
+            .find(|step| step.kind == WorkflowStepKind::Gate)
+            .expect("default pipeline has its gate step");
+        assert!(gate.tasks.is_empty());
+        assert!(validate_workflows(&config).is_empty());
     }
 }

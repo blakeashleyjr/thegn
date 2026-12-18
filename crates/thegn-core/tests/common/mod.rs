@@ -78,15 +78,34 @@ pub fn walk(
     path: &[String],
     out: &mut Required,
 ) {
+    walk_inner(defs, schema, path, out, &mut BTreeSet::new());
+}
+
+fn walk_inner(
+    defs: &serde_json::Map<String, Value>,
+    schema: &Value,
+    path: &[String],
+    out: &mut Required,
+    active: &mut BTreeSet<usize>,
+) {
     let s = resolve(defs, schema);
+    let identity = s as *const Value as usize;
+    if !active.insert(identity) {
+        return;
+    }
     if let Some(props) = s.get("properties").and_then(Value::as_object) {
         let mut has_scalar_key = false;
         for (k, v) in props {
             let r = resolve(defs, v);
             if is_table_like(defs, r) {
+                if references_active(defs, r, active, &mut BTreeSet::new()) {
+                    out.keys.insert((path.join("."), k.clone()));
+                    has_scalar_key = true;
+                    continue;
+                }
                 let mut sub = path.to_vec();
                 sub.push(k.clone());
-                walk(defs, r, &sub, out);
+                walk_inner(defs, r, &sub, out, active);
             } else {
                 out.keys.insert((path.join("."), k.clone()));
                 has_scalar_key = true;
@@ -109,7 +128,7 @@ pub fn walk(
         if is_table_like(defs, r) {
             let mut sub = path.to_vec();
             sub.push("*".into());
-            walk(defs, r, &sub, out);
+            walk_inner(defs, r, &sub, out, active);
         }
     }
     // Arrays of tables (`Vec<T>` where T is a struct): `[[path]]` keeps the
@@ -119,9 +138,38 @@ pub fn walk(
     {
         let r = resolve(defs, items);
         if r.get("properties").is_some() {
-            walk(defs, r, path, out);
+            walk_inner(defs, r, path, out, active);
         }
     }
+    active.remove(&identity);
+}
+
+fn references_active(
+    defs: &serde_json::Map<String, Value>,
+    schema: &Value,
+    active: &BTreeSet<usize>,
+    seen: &mut BTreeSet<usize>,
+) -> bool {
+    let schema = resolve(defs, schema);
+    let identity = schema as *const Value as usize;
+    if active.contains(&identity) {
+        return true;
+    }
+    if !seen.insert(identity) {
+        return false;
+    }
+    ["items", "additionalProperties"]
+        .iter()
+        .filter_map(|key| schema.get(*key))
+        .any(|child| references_active(defs, child, active, seen))
+        || schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| {
+                properties
+                    .values()
+                    .any(|child| references_active(defs, child, active, seen))
+            })
 }
 
 /// The schema walk of `Config`: every section pattern and `(section, key)`.
@@ -148,4 +196,27 @@ pub fn section_matches(pattern: &str, concrete: &str) -> bool {
     let p: Vec<&str> = pattern.split('.').collect();
     let c: Vec<&str> = concrete.split('.').collect();
     p.len() == c.len() && p.iter().zip(&c).all(|(a, b)| *a == "*" || a == b)
+}
+
+#[test]
+fn config_schema_walk_stops_condition_recursion_after_covering_its_keys() {
+    let schema = schemars::schema_for!(thegn_core::config::Config);
+    let root = serde_json::to_value(&schema).expect("schema to json");
+    let defs = root
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut required = Required::default();
+    walk(&defs, &root, &[], &mut required);
+
+    assert!(required.sections.contains("workflows.*.steps.when"));
+    for key in ["all", "any", "not", "label", "path", "verdict"] {
+        assert!(
+            required
+                .keys
+                .contains(&("workflows.*.steps.when".to_string(), key.to_string())),
+            "condition key {key:?} was not visited"
+        );
+    }
 }
