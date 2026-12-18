@@ -25,6 +25,8 @@ pub enum AuditOutcome {
     /// A Lead-confined caller asked for something the Lead may not do
     /// (`thegn_core::lead_confine`).
     LeadConfined,
+    /// A device credential's stored policy refused the request.
+    DevicePolicy,
 }
 
 impl AuditOutcome {
@@ -35,6 +37,7 @@ impl AuditOutcome {
             AuditOutcome::Unauthorized => "unauthorized",
             AuditOutcome::Error => "error",
             AuditOutcome::LeadConfined => "lead_confined",
+            AuditOutcome::DevicePolicy => "device_policy",
         }
     }
 }
@@ -129,5 +132,10 @@ mod tests {
         assert_eq!(AuditOutcome::Unauthorized.as_str(), "unauthorized");
         assert_eq!(AuditOutcome::Error.as_str(), "error");
         assert_eq!(AuditOutcome::LeadConfined.as_str(), "lead_confined");
+    }
+
+    #[test]
+    fn device_policy_outcome_has_a_stable_string() {
+        assert_eq!(AuditOutcome::DevicePolicy.as_str(), "device_policy");
     }
 }
