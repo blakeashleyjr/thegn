@@ -248,6 +248,8 @@ pub fn create_managed_home_with_identity(
         Err(error) => {
             return Err(created_home_error(
                 &path,
+                &parent,
+                &home_component(name),
                 None,
                 AccountHomeError::UnsafePath {
                     path: path.clone(),
@@ -261,6 +263,8 @@ pub fn create_managed_home_with_identity(
             Ok(identity) => Ok((path, identity)),
             Err(error) => Err(created_home_error(
                 &path,
+                &parent,
+                &home_component(name),
                 Some(&private),
                 AccountHomeError::UnsafePath {
                     path: path.clone(),
@@ -268,7 +272,13 @@ pub fn create_managed_home_with_identity(
                 },
             )),
         },
-        Err(error) => Err(created_home_error(&path, Some(&private), error)),
+        Err(error) => Err(created_home_error(
+            &path,
+            &parent,
+            &home_component(name),
+            Some(&private),
+            error,
+        )),
     }
 }
 
@@ -685,12 +695,21 @@ fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
 /// removed, and no recursive deletion is permitted here.
 fn created_home_error(
     path: &Path,
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
     private: Option<&crate::fsperm::PrivateDir>,
     original: AccountHomeError,
 ) -> AccountHomeError {
     let rollback = match private {
-        Some(private) => rollback_created_home(private),
-        None => std::fs::remove_dir(path),
+        Some(private) => rollback_created_home(parent, component, private),
+        None => match parent.remove_empty_child_dir(component) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(std::io::Error::new(
+                std::io::ErrorKind::DirectoryNotEmpty,
+                "created home is absent or contains entries; refusing rollback",
+            )),
+            Err(error) => Err(error),
+        },
     };
     let error = match rollback {
         Ok(()) => format!("{original}; managed account home rolled back"),
@@ -704,7 +723,11 @@ fn created_home_error(
     }
 }
 
-fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result<()> {
+fn rollback_created_home(
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
+    private: &crate::fsperm::PrivateDir,
+) -> std::io::Result<()> {
     for entry in private.file_names()? {
         let name = entry.to_str().ok_or_else(|| {
             std::io::Error::new(
@@ -722,7 +745,26 @@ fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result
             "created home contains entries; refusing rollback",
         ));
     }
-    std::fs::remove_dir(private.path())
+    let expected_identity = private.identity_handle()?;
+    let Some(current) = parent.open_child_nofollow(component)? else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity changed before rollback",
+        ));
+    };
+    if current.identity_handle()? != expected_identity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity changed before rollback",
+        ));
+    }
+    match parent.remove_empty_child_dir(component)? {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "created home changed before rollback",
+        )),
+    }
 }
 
 /// A `[[accounts]]` entry — one credential home for a coding-agent provider
@@ -3475,15 +3517,22 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let private = crate::fsperm::ensure_private_dir_beneath(
+        let parent = crate::fsperm::ensure_private_dir_beneath(
             &anchor,
-            Path::new("accounts/codex/rollback-failure"),
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let private = crate::fsperm::ensure_private_dir_beneath(
+            parent.path(),
+            Path::new("rollback-failure"),
         )
         .unwrap();
         std::fs::write(private.path().join("user-entry"), b"keep").unwrap();
 
         let AccountHomeError::UnsafePath { error, .. } = created_home_error(
             private.path(),
+            &parent,
+            "rollback-failure",
             Some(&private),
             AccountHomeError::UnsafePath {
                 path: private.path().to_path_buf(),
@@ -3498,12 +3547,21 @@ mod tests {
 
     #[test]
     fn created_home_error_without_a_private_handle_removes_the_empty_home() {
-        let _state = crate::testenv::IsolatedState::new();
-        let home = managed_dir("codex", "no-private-handle");
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let home = parent.path().join("no-private-handle");
         std::fs::create_dir_all(&home).unwrap();
 
         let result = created_home_error(
             &home,
+            &parent,
+            "no-private-handle",
             None,
             AccountHomeError::UnsafePath {
                 path: home.clone(),
