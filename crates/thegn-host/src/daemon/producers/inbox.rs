@@ -534,6 +534,37 @@ mod tests {
     }
 
     #[test]
+    fn todoist_item_stays_one_durable_row_across_repeated_refreshes() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let mut todoist = (*cfg(&["tasks"])).clone();
+        todoist.inbox.accounts[0].kind = InboxKind::Todoist;
+        todoist.inbox.accounts[0].token = "keyring:todoist-work".into();
+        let todoist = Arc::new(todoist);
+
+        run(&todoist, 0, Ok(page([0])));
+        let (first_refresh, submitted) = run(&todoist, 300_000, Ok(page([0, 1])));
+        assert_eq!(first_refresh, TickOutcome::Done { work: 1 });
+        assert_eq!(submitted.len(), 1);
+        let (second_refresh, submitted) = run(&todoist, 600_000, Ok(page([0, 1])));
+        assert_eq!(second_refresh, TickOutcome::Done { work: 0 });
+        assert!(submitted.is_empty());
+
+        let db = Db::open().unwrap();
+        let durable = rows(&db);
+        assert_eq!(durable.len(), 2);
+        assert_eq!(
+            durable
+                .iter()
+                .filter(|row| row.source_ref == "inbox:tasks:m1")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn an_error_records_last_error_and_keeps_seen() {
         let _serial = SERIAL
             .lock()

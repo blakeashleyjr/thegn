@@ -97,6 +97,19 @@ async fn two_pages_are_joined_and_mapped() {
 }
 
 #[tokio::test]
+async fn repeated_ids_across_pages_are_returned_once_without_false_truncation() {
+    let p1 = r#"{"results":[{"id":"same","content":"One"}],"next_cursor":"c2"}"#;
+    let p2 = r#"{"results":[{"id":"same","content":"One again"}],"next_cursor":null}"#;
+    let (base, _) = fake(vec![http("200 OK", "", p1), http("200 OK", "", p2)]).await;
+
+    let page = backend(&base).fetch("", 1).await.unwrap();
+
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "same");
+    assert!(!page.truncated, "a duplicate did not exceed the unique item limit");
+}
+
+#[tokio::test]
 async fn unauthorized_is_auth_and_hides_the_token() {
     let (base, _) = fake(vec![http("401 Unauthorized", "", "{}")]).await;
     let err = backend(&base).fetch("", 10).await.unwrap_err();
@@ -115,6 +128,44 @@ async fn rate_limited_carries_retry_after() {
     .await;
     let err = backend(&base).fetch("", 10).await.unwrap_err();
     assert_eq!(err, InboxError::RateLimited(Some(17)));
+}
+
+#[tokio::test]
+async fn a_rate_limited_fetch_can_succeed_on_the_next_refresh() {
+    let body = r#"{"results":[{"id":"after-limit","content":"Recovered"}],"next_cursor":null}"#;
+    let (base, _) = fake(vec![
+        http("429 Too Many Requests", "retry-after: 0\r\n", "{}"),
+        http("200 OK", "", body),
+    ])
+    .await;
+    let backend = backend(&base);
+
+    let first = backend.fetch("", 10).await.unwrap_err();
+    assert_eq!(first, InboxError::RateLimited(Some(0)));
+    assert_eq!(first.class(), super::super::InboxErrorClass::Transient);
+    let second = backend.fetch("", 10).await.unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].id, "after-limit");
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed_with_the_account_token() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nlocation: http://{target_addr}/capture\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    let (base, _) = fake(vec![redirect]).await;
+
+    let err = backend(&base).fetch("", 10).await.unwrap_err();
+
+    assert_eq!(err, InboxError::Api("HTTP 302".into()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err(),
+        "the account token must not be sent to a redirect target"
+    );
 }
 
 #[tokio::test]
