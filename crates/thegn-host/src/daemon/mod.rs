@@ -2118,32 +2118,7 @@ async fn run(
         // configured `[jobs] runner`. One pass on the blocking pool; inert (no
         // thread, no I/O) with no runner configured.
         crate::selected_runner::spawn_startup_reconcile(cfg);
-        let live_sessions: crate::automation_runtime::LiveSessions = {
-            let sessions = Arc::clone(&svc.sessions);
-            let tombs = Arc::clone(&svc.tombs);
-            Arc::new(move || {
-                let sessions = Arc::clone(&sessions);
-                let tombs = Arc::clone(&tombs);
-                Box::pin(async move {
-                    let live = sessions.lock().await.keys().cloned().collect();
-                    let exited = tombs
-                        .lock()
-                        .await
-                        .iter(thegn_core::util::now_ms())
-                        .map(|(id, tomb)| {
-                            (
-                                id.to_string(),
-                                crate::automation_runtime::SessionExitFacts {
-                                    code: tomb.exit_code,
-                                    worktree: tomb.meta.worktree.clone(),
-                                },
-                            )
-                        })
-                        .collect();
-                    crate::automation_runtime::SessionLifecycle { live, exited }
-                })
-            })
-        };
+        let live_sessions = automation_live_sessions(&svc);
         crate::automation_runtime::subscribe_daemon_events(
             svc.events.subscribe(),
             cfg,
@@ -2883,6 +2858,37 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
 /// an armed headless producer.
 fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
     sessions > 0 || schedule_or_producer_armed
+}
+
+/// The session lifecycle the automation runtime reads: live session ids and the
+/// exits still held as tombstones. Shared by the daemon and in-process hosts.
+pub(crate) fn automation_live_sessions(
+    svc: &DaemonService,
+) -> crate::automation_runtime::LiveSessions {
+    let sessions = Arc::clone(&svc.sessions);
+    let tombs = Arc::clone(&svc.tombs);
+    Arc::new(move || {
+        let sessions = Arc::clone(&sessions);
+        let tombs = Arc::clone(&tombs);
+        Box::pin(async move {
+            let live = sessions.lock().await.keys().cloned().collect();
+            let exited = tombs
+                .lock()
+                .await
+                .iter(thegn_core::util::now_ms())
+                .map(|(id, tomb)| {
+                    (
+                        id.to_string(),
+                        crate::automation_runtime::SessionExitFacts {
+                            code: tomb.exit_code,
+                            worktree: tomb.meta.worktree.clone(),
+                        },
+                    )
+                })
+                .collect();
+            crate::automation_runtime::SessionLifecycle { live, exited }
+        })
+    })
 }
 
 #[cfg(test)]

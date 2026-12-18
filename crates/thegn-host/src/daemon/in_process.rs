@@ -390,7 +390,11 @@ pub(crate) fn spawn_producer(svc: &Arc<DaemonService>, which: Producer) {
         }
         Producer::PipelineReaper => super::pipeline_reaper::spawn(svc.clone()),
         Producer::AutomationEvents => {
-            crate::automation_runtime::subscribe_daemon_events(svc.events.subscribe(), &svc.config);
+            crate::automation_runtime::subscribe_daemon_events(
+                svc.events.subscribe(),
+                &svc.config,
+                super::automation_live_sessions(svc),
+            );
         }
     }
 }
