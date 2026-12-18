@@ -84,6 +84,8 @@ compact: each shows its header and `home` worktree, plus a `+N` count for the
 hidden worktrees. The header keeps the most urgent hidden activity marker.
 Enter or click the header to expand it for the current active workspace; it
 folds again when you switch away. The default, `"all"`, shows every row.
+This option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.
 
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a

@@ -1883,22 +1883,14 @@ impl SidebarState {
             &model.sidebar_db_folders,
             &model.sidebar_db_terminals,
         );
-        if let Some(anchor) = self
-            .view
+        let active = session
+            .active_group()
+            .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+            .and_then(|group| crate::sidebar::split_tab(&group.name).map(|(slug, _)| slug))
+            .unwrap_or_default();
+        self.view
             .inactive_workspace_open
-            .as_ref()
-            .map(|(anchor, _)| anchor.clone())
-        {
-            let active = model
-                .sidebar_rows
-                .iter()
-                .find(|row| row.kind.is_worktree() && row.active)
-                .map(|row| row.workspace_slug.as_str())
-                .unwrap_or_default();
-            if anchor.as_str() != active {
-                self.view.inactive_workspace_open = None;
-            }
-        }
+            .retain(|(anchor, _)| anchor == &active);
         drop(rows_span);
         crate::handlers::worktree_delete::hide_pending_deletes(
             &mut model.sidebar_rows,

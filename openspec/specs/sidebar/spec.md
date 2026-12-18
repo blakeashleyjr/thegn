@@ -1320,3 +1320,5 @@ folded header MUST expand it for the session while that workspace remains
 inactive; switching workspaces MUST fold the workspace being left and fully
 show the newly active workspace in the same rebuild. This fold composes with
 batch groups, external-worktree groups, folders, filters, and row limits.
+The option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.

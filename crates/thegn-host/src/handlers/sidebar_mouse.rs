@@ -90,10 +90,12 @@ pub(crate) enum Spot {
     /// File the worktree into this folder (same workspace only).
     FileInto {
         folder_name: String,
+        folder_pin_key: String,
         viz_index: usize,
     },
     /// Move the worktree out of its folder (drop on its own workspace header).
     Unfile {
+        workspace_pin_key: String,
         viz_index: usize,
     },
     Invalid,
@@ -103,7 +105,7 @@ impl Spot {
     fn viz(&self) -> DragSpotViz {
         match self {
             Spot::Reorder { viz, .. } => viz.clone(),
-            Spot::FileInto { viz_index, .. } | Spot::Unfile { viz_index } => {
+            Spot::FileInto { viz_index, .. } | Spot::Unfile { viz_index, .. } => {
                 DragSpotViz::Target(*viz_index)
             }
             Spot::Invalid => DragSpotViz::Invalid,
@@ -729,9 +731,13 @@ pub(crate) fn spot_for_hover(
             match row.kind {
                 RowKind::Folder => Spot::FileInto {
                     folder_name: row.label.clone(),
+                    folder_pin_key: row.pin_key.clone(),
                     viz_index: hovered,
                 },
-                RowKind::Workspace => Spot::Unfile { viz_index: hovered },
+                RowKind::Workspace => Spot::Unfile {
+                    workspace_pin_key: row.pin_key.clone(),
+                    viz_index: hovered,
+                },
                 RowKind::Worktree => {
                     let Some(anchor) = row.worktree_path.as_deref() else {
                         return Spot::Invalid;
@@ -879,6 +885,13 @@ pub(crate) enum Resolved {
 /// What `spot` would do to the order, or `None` when the drop is a no-op or
 /// its anchor vanished mid-drag. Pure: reads the model, changes nothing.
 pub(crate) fn resolve_reorder(model: &FrameModel, src: &DragSrc, spot: &Spot) -> Option<Resolved> {
+    if !model
+        .sidebar_rows
+        .iter()
+        .any(|row| row.visible && row.pin_key == src.pin_key())
+    {
+        return None;
+    }
     let Spot::Reorder {
         slot_pin_key,
         folder,
@@ -946,12 +959,56 @@ pub(crate) fn apply_reorder_drop(
     }
 }
 
+/// Validate cached drag identities against the model that will receive the
+/// drop. A fold can invalidate both the source and a header target before the
+/// next frame has had a chance to restamp the pointer.
+fn drop_targets_visible(model: &FrameModel, src: &DragSrc, spot: &Spot) -> bool {
+    let source_visible = model
+        .sidebar_rows
+        .iter()
+        .any(|row| row.visible && row.pin_key == src.pin_key());
+    if !source_visible {
+        return false;
+    }
+    match spot {
+        Spot::FileInto {
+            folder_name,
+            folder_pin_key,
+            viz_index,
+        } => model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .nth(*viz_index)
+            .is_some_and(|row| {
+                row.kind == RowKind::Folder
+                    && row.label == *folder_name
+                    && row.pin_key == *folder_pin_key
+                    && matches!(src, DragSrc::Worktree { slug, .. } if row.workspace_slug == *slug)
+            }),
+        Spot::Unfile {
+            workspace_pin_key,
+            viz_index,
+        } => model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .nth(*viz_index)
+            .is_some_and(|row| {
+                row.kind == RowKind::Workspace
+                    && row.pin_key == *workspace_pin_key
+                    && matches!(src, DragSrc::Worktree { slug, .. } if row.workspace_slug == *slug)
+            }),
+        _ => true,
+    }
+}
+
 /// The workspace slug behind a workspace header row's `pin_key`.
 fn slug_of_pin_key(model: &FrameModel, key: &str) -> Option<String> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind == RowKind::Workspace && r.pin_key == key)
+        .find(|r| r.visible && r.kind == RowKind::Workspace && r.pin_key == key)
         .map(|r| r.workspace_slug.clone())
 }
 
@@ -966,6 +1023,9 @@ pub(crate) fn perform_drop(
     src: &DragSrc,
     spot: &Spot,
 ) {
+    if !drop_targets_visible(model, src, spot) {
+        return;
+    }
     match (src, spot) {
         (_, Spot::Invalid) => {}
         (DragSrc::Worktree { path, slug, .. }, Spot::FileInto { folder_name, .. }) => {
@@ -1052,7 +1112,7 @@ fn path_of_pin_key(model: &FrameModel, key: &str) -> Option<String> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind.is_worktree() && r.pin_key == key)
+        .find(|r| r.visible && r.kind.is_worktree() && r.pin_key == key)
         .and_then(|r| r.worktree_path.clone())
 }
 
@@ -1061,7 +1121,7 @@ fn folder_id_of_pin_key(model: &FrameModel, key: &str) -> Option<i64> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind == RowKind::Folder && r.pin_key == key)
+        .find(|r| r.visible && r.kind == RowKind::Folder && r.pin_key == key)
         .and_then(|r| r.folder_id)
 }
 
@@ -1459,7 +1519,10 @@ mod tests {
         // Idle release is not a sidebar gesture.
         assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::NotOurs);
         // A drag hands back the drop for the caller to execute.
-        let spot = Spot::Unfile { viz_index: 1 };
+        let spot = Spot::Unfile {
+            workspace_pin_key: "app".into(),
+            viz_index: 1,
+        };
         ui.drag = DragPhase::Dragging {
             src: src_feat(),
             spot: spot.clone(),
@@ -1593,7 +1656,10 @@ mod tests {
         let mut ui = MouseUi {
             drag: DragPhase::Dragging {
                 src,
-                spot: Spot::Unfile { viz_index: 0 },
+                spot: Spot::Unfile {
+                    workspace_pin_key: "app".into(),
+                    viz_index: 0,
+                },
             },
             ..Default::default()
         };
@@ -3013,5 +3079,209 @@ mod tests {
         let sb = SidebarState::default();
         let session = crate::session::Session::default();
         assert!(drag_src_for(&sb, &model, &session, hit).is_none());
+    }
+}
+
+#[cfg(test)]
+mod inactive_workspace_click_tests {
+    use super::*;
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[test]
+    fn a_single_click_on_the_folded_header_expands_its_hidden_count() {
+        let _state = crate::testenv::IsolatedState::new();
+        let session = Session {
+            id: "/repos/alpha".into(),
+            worktrees: vec![
+                WorktreeGroup::new("alpha/home", GroupKind::Home, "/repos/alpha"),
+                WorktreeGroup::new("alpha/topic", GroupKind::Branch, "/wt/alpha-topic"),
+                WorktreeGroup::new("beta/home", GroupKind::Home, "/repos/beta"),
+                WorktreeGroup::new("beta/topic", GroupKind::Branch, "/wt/beta-topic"),
+            ],
+            active: 0,
+        };
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        model.sidebar_workspaces = ["alpha", "beta"]
+            .into_iter()
+            .map(|slug| {
+                (
+                    slug.into(),
+                    slug.into(),
+                    "repo".into(),
+                    format!("/repos/{slug}"),
+                )
+            })
+            .collect();
+        let mut sb = SidebarState::default();
+        sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
+        sb.rebuild(&mut model, &session);
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 48,
+            rows: 12,
+        };
+        let hit = hit_rows(&model, rect)
+            .into_iter()
+            .find(|hit| {
+                hit.kind == RowKind::Workspace
+                    && model
+                        .sidebar_rows
+                        .iter()
+                        .filter(|row| row.visible)
+                        .nth(hit.visible_index)
+                        .is_some_and(|row| row.workspace_slug == "beta")
+            })
+            .expect("folded workspace header is hit-testable");
+        let x = hit
+            .caret_x
+            .expect("workspace headers expose their caret cell");
+        let mut ui = MouseUi::default();
+        let outcome = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            x,
+            hit.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(outcome, PressOut::Consumed));
+        assert!(
+            model
+                .sidebar_rows
+                .iter()
+                .any(|row| { row.visible && row.workspace_slug == "beta" && row.label == "topic" })
+        );
+        assert!(
+            sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "beta".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod inactive_workspace_drop_tests {
+    use super::*;
+    use crate::sidebar::SidebarRow;
+
+    #[test]
+    fn cached_reorder_spots_cannot_resolve_hidden_worktree_or_folder_anchors() {
+        let source = SidebarRow {
+            folder_gone: false,
+            worktree_path: Some("/wt/source".into()),
+            pin_key: "inactive/source".into(),
+            ..SidebarRow::base(RowKind::Worktree, 1, "source", "inactive")
+        };
+        let hidden = SidebarRow {
+            folder_gone: false,
+            visible: false,
+            worktree_path: Some("/wt/hidden".into()),
+            pin_key: "inactive/hidden".into(),
+            ..SidebarRow::base(RowKind::Worktree, 1, "hidden", "inactive")
+        };
+        let model = FrameModel {
+            sidebar_rows: vec![
+                SidebarRow::base(RowKind::Workspace, 0, "inactive", "inactive"),
+                source.clone(),
+                hidden.clone(),
+            ],
+            ..FrameModel::default()
+        };
+        let src = DragSrc::Worktree {
+            pin_key: source.pin_key.clone(),
+            slug: "inactive".into(),
+            path: "/wt/source".into(),
+        };
+        let stale_worktree_spot = Spot::Reorder {
+            slot_pin_key: hidden.pin_key.clone(),
+            folder: None,
+            viz: DragSpotViz::InsertBefore(2),
+        };
+        assert_eq!(resolve_reorder(&model, &src, &stale_worktree_spot), None);
+        assert_eq!(
+            crate::sidebar_order::place_at(
+                &model.sidebar_rows,
+                "inactive",
+                "/wt/source",
+                None,
+                crate::sidebar_order::Landing::Slot("/wt/hidden"),
+            ),
+            None,
+            "the ordering layer independently rejects a hidden anchor"
+        );
+        assert!(!drop_targets_visible(
+            &model,
+            &src,
+            &Spot::FileInto {
+                folder_name: "hidden-folder".into(),
+                folder_pin_key: "inactive/folder:2".into(),
+                viz_index: 2,
+            }
+        ));
+        assert!(!drop_targets_visible(
+            &model,
+            &src,
+            &Spot::Unfile {
+                workspace_pin_key: "inactive".into(),
+                viz_index: 1,
+            }
+        ));
+
+        let source_folder = SidebarRow {
+            folder_id: Some(1),
+            pin_key: "inactive/folder:1".into(),
+            ..SidebarRow::base(RowKind::Folder, 1, "source-folder", "inactive")
+        };
+        let hidden_folder = SidebarRow {
+            visible: false,
+            folder_id: Some(2),
+            pin_key: "inactive/folder:2".into(),
+            ..SidebarRow::base(RowKind::Folder, 1, "hidden-folder", "inactive")
+        };
+        let folders = FrameModel {
+            sidebar_rows: vec![source_folder.clone(), hidden_folder.clone()],
+            ..FrameModel::default()
+        };
+        let folder_src = DragSrc::Folder {
+            pin_key: source_folder.pin_key.clone(),
+            slug: "inactive".into(),
+            folder_id: 1,
+        };
+        let stale_folder_spot = Spot::Reorder {
+            slot_pin_key: hidden_folder.pin_key.clone(),
+            folder: None,
+            viz: DragSpotViz::InsertBefore(1),
+        };
+        assert_eq!(
+            resolve_reorder(&folders, &folder_src, &stale_folder_spot),
+            None
+        );
+        assert_eq!(
+            crate::sidebar_order::displace_folder(&folders.sidebar_rows, "inactive", 1, 2),
+            None,
+            "the folder ordering layer independently rejects a hidden anchor"
+        );
+    }
+
+    #[test]
+    fn hover_resolution_uses_only_the_compact_visible_block() {
+        let rows = vec![
+            SidebarRow::base(RowKind::Workspace, 0, "inactive", "inactive"),
+            SidebarRow::base(RowKind::Worktree, 1, "home", "inactive"),
+            SidebarRow {
+                visible: false,
+                ..SidebarRow::base(RowKind::Worktree, 1, "hidden", "inactive")
+            },
+        ];
+        let src = DragSrc::Worktree {
+            pin_key: "active/topic".into(),
+            slug: "active".into(),
+            path: "/wt/topic".into(),
+        };
+        assert_eq!(spot_for_hover(&rows, 2, &src), Spot::Invalid);
     }
 }

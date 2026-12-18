@@ -2350,20 +2350,25 @@ fn compose_row_lines(
                 // generic emphasis diamond (`◆`, ASCII `*`).
                 l.push(seg(Tok::Slot(S::Accent), format!("{} ", gl.diamond_filled)));
             }
-            l.push(seg(Tok::Slot(S::Accent), display_cell(&row.label)).bold());
+            let mut summary_width = 0;
             if row.kind == RowKind::Workspace && row.child_count > 0 {
-                if let Some(stats) = row.group_stats {
-                    if stats.marker != ActivityState::None {
-                        l.push(sp(1));
-                        l.push(seg(
-                            activity_dot_tok(stats.marker, stats.marker_blocked),
-                            activity_dot_glyph(stats.marker),
-                        ));
-                    }
+                if let Some(stats) = row.group_stats
+                    && stats.marker != ActivityState::None
+                {
+                    l.push(seg(
+                        activity_dot_tok(stats.marker, stats.marker_blocked),
+                        activity_dot_glyph(stats.marker),
+                    ));
+                    l.push(sp(1));
+                    summary_width += 2;
                 }
-                l.push(seg(Tok::Slot(S::Ghost), format!(" +{}", row.child_count)));
+                let count = format!("+{}", row.child_count);
+                summary_width += count.len() + 1;
+                l.push(seg(Tok::Slot(S::Ghost), format!("{count} ")));
             }
-            let (right, mq_width) = workspace_right_cluster(row, pool, content_cols);
+            l.push(seg(Tok::Slot(S::Accent), display_cell(&row.label)).bold());
+            let (right, mq_width) =
+                workspace_right_cluster(row, pool, content_cols.saturating_sub(summary_width));
             *mq_geometry = mq_width.map(|width| (width, crate::seg::seg_width(&right)));
             // Zone chip: only when label + chip + right cluster all fit.
             let chip = zone_chip(row);
@@ -2845,16 +2850,29 @@ fn compose_rail_line(row: &crate::sidebar::SidebarRow) -> crate::seg::Line {
                 seg(fg, initial(&display_cell(&row.label))),
             ])
         }
-        // A workspace keeps its identity at rail width: a bold initial in the
-        // letter column (no dot cell — headers have no activity).
-        RowKind::Workspace => Line::Segs(vec![
-            sp(3),
-            seg(
-                crate::sidebar_mq::rail_tone(row.mq_rollup),
-                initial(&display_cell(&row.label)),
-            )
-            .bold(),
-        ]),
+        // Workspace summaries use the same dot column as worktree activity so
+        // urgency survives when the full header is compacted to the rail.
+        RowKind::Workspace => {
+            let marker = row
+                .group_stats
+                .map(|stats| (stats.marker, stats.marker_blocked));
+            let dot = match marker {
+                Some((state, blocked)) if state != ActivityState::None => {
+                    seg(activity_dot_tok(state, blocked), activity_dot_glyph(state))
+                }
+                _ => seg(Tok::Slot(S::Ghost2), gl.middot),
+            };
+            Line::Segs(vec![
+                sp(1),
+                dot,
+                sp(1),
+                seg(
+                    crate::sidebar_mq::rail_tone(row.mq_rollup),
+                    initial(&display_cell(&row.label)),
+                )
+                .bold(),
+            ])
+        }
         // Hints carry no identity worth a rail row; render an empty line.
         RowKind::EmptyHint => Line::Blank,
         // A batch row: its rollup marker (a ghost middot when quiet) and a
@@ -3752,6 +3770,80 @@ mod tests {
         assert_eq!(hits[0].mq_span, Some(painted));
         assert!(painted.0 < painted.1);
         assert!(painted.1 <= rect.x + rect.cols);
+    }
+
+    #[test]
+    fn narrow_folded_workspace_header_keeps_summary_and_mq_token() {
+        use crate::seg::{Line, Tok, cut, seg_width};
+        use crate::sidebar::fold::GroupStats;
+        use thegn_core::merge_queue_view::{MqRollup, MqTier};
+
+        let mut row = crate::sidebar::SidebarRow::base(
+            RowKind::Workspace,
+            0,
+            "a-very-long-workspace-name",
+            "workspace",
+        );
+        row.child_count = 7;
+        row.group_stats = Some(GroupStats {
+            lanes: 7,
+            marker: crate::sidebar::ActivityState::Waiting,
+            marker_blocked: true,
+            ..GroupStats::default()
+        });
+        row.mq_rollup = Some(MqRollup {
+            tier: MqTier::Blocked,
+            count: 1,
+        });
+        let width = 24;
+        let lines = compose_row_lines(
+            &row,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            width,
+            &mut None,
+            &SidebarDisplay::default(),
+            0,
+        );
+        let Line::Split { l, r } = &lines[0] else {
+            panic!("the MQ token retains its right-aligned hit geometry")
+        };
+        let right = cut(r, width);
+        let left_width = width.saturating_sub(seg_width(&right) + usize::from(!right.is_empty()));
+        let left = cut(l, left_width);
+        let left_text = left
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        let right_text = right
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert!(
+            left_text.contains("+7"),
+            "hidden count survives clipping: {left_text:?}"
+        );
+        assert!(
+            left.iter()
+                .any(|segment| segment.fg == Tok::Hue(theme::Hue::Red)),
+            "blocked urgency marker survives clipping"
+        );
+        assert!(right_text.contains(&crate::caps::active_glyphs().flag));
+        assert!(!left_text.contains("a-very-long-workspace-name"));
+
+        let Line::Segs(rail) = compose_rail_line(&row) else {
+            panic!("workspace rail row stays in its four-cell dot and initial layout")
+        };
+        assert_eq!(
+            rail[1].text,
+            activity_dot_glyph(crate::sidebar::ActivityState::Waiting)
+        );
+        assert_eq!(rail[3].text, "a");
     }
 
     #[test]

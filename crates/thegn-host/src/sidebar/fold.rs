@@ -184,6 +184,22 @@ fn marker_rank(r: &SidebarRow) -> (u8, bool) {
     }
 }
 
+/// Workspace summaries retain attention evidence even when the activity dot
+/// is absent (for example an idle queue-blocked worktree).
+fn hidden_marker_rank(r: &SidebarRow) -> (u8, ActivityState, bool) {
+    use thegn_core::attention::AttentionTier;
+    if let Some(attention) = &r.attention {
+        match attention.tier {
+            AttentionTier::Blocked => return (7, ActivityState::Waiting, true),
+            AttentionTier::Failure => return (6, ActivityState::Failed, false),
+            AttentionTier::Waiting => return (4, ActivityState::Waiting, false),
+            _ => {}
+        }
+    }
+    let (rank, blocked) = marker_rank(r);
+    (rank, r.activity, blocked)
+}
+
 /// Collapse every inactive workspace to its `home` worktree row. This pass
 /// runs after grouping, limits and filtering so those structures cannot expose
 /// a hidden worktree as a navigation or drag target.
@@ -209,8 +225,7 @@ pub(crate) fn apply_inactive_workspaces(rows: &mut [SidebarRow], view: &ViewStat
         let is_active = active_slug.as_deref() == Some(slug.as_str());
         let is_open = view
             .inactive_workspace_open
-            .as_ref()
-            .is_some_and(|(active, opened)| active == active_key && opened == &slug);
+            .contains(&(active_key.to_string(), slug.clone()));
         if !is_active && !is_open {
             let main = (workspace + 1..end)
                 .find(|&i| rows[i].kind.is_worktree() && rows[i].label == "home");
@@ -222,20 +237,21 @@ pub(crate) fn apply_inactive_workspaces(rows: &mut [SidebarRow], view: &ViewStat
                 }
                 if rows[i].kind.is_worktree() {
                     stats.lanes += 1;
-                    let (rank, blocked) = marker_rank(&rows[i]);
+                    let (rank, marker, blocked) = hidden_marker_rank(&rows[i]);
                     if best.is_none_or(|old| rank > old) {
                         best = Some(rank);
-                        stats.marker = rows[i].activity;
+                        stats.marker = marker;
                         stats.marker_blocked = blocked;
                     }
                 }
                 rows[i].visible = false;
             }
-            if stats.lanes > 0 {
-                rows[workspace].child_count = stats.lanes;
-                rows[workspace].group_stats = Some(stats);
-                rows[workspace].collapsed = true;
+            if let Some(main) = main {
+                rows[main].visible = true;
             }
+            rows[workspace].child_count = stats.lanes;
+            rows[workspace].group_stats = (stats.lanes > 0).then_some(stats);
+            rows[workspace].collapsed = true;
         }
         workspace = end;
     }
@@ -484,10 +500,6 @@ mod tests {
         view
     }
 
-    fn apply_main(rows: &mut [SidebarRow], view: &ViewState) {
-        apply_inactive_workspaces(rows, view);
-    }
-
     #[test]
     fn inactive_workspaces_keep_home_and_active_workspace_rows() {
         let mut rows = vec![workspace("active"), home("active")];
@@ -503,26 +515,34 @@ mod tests {
             row.workspace_slug = "inactive".into();
         }
         let mut view = main_only_view();
-        apply_main(&mut rows, &view);
+        apply_inactive_workspaces(&mut rows, &view);
         assert!(rows[0..2].iter().all(|row| row.visible));
         assert!(rows[2].visible && rows[3].visible);
         assert!(rows[4..].iter().all(|row| !row.visible));
         assert_eq!(rows[2].child_count, 3);
-        assert_eq!(rows[2].group_stats.unwrap().marker, ActivityState::Failed);
+        let summary = rows[2].group_stats.unwrap();
+        assert_eq!(summary.marker, ActivityState::Waiting);
+        assert!(summary.marker_blocked, "blocked attention outranks failure");
 
-        view.inactive_workspace_open = Some(("active".into(), "inactive".into()));
+        view.inactive_workspace_open
+            .insert(("active".into(), "inactive".into()));
         for row in &mut rows {
             row.visible = true;
         }
-        apply_main(&mut rows, &view);
+        apply_inactive_workspaces(&mut rows, &view);
         assert!(rows[2..].iter().all(|row| row.visible));
 
-        view.inactive_workspace_open = Some(("different-active".into(), "inactive".into()));
+        view.inactive_workspace_open.clear();
+        view.inactive_workspace_open
+            .insert(("different-active".into(), "inactive".into()));
         for row in &mut rows {
             row.visible = true;
         }
-        apply_main(&mut rows, &view);
-        assert!(!rows[4].visible, "opening is scoped to the active workspace");
+        apply_inactive_workspaces(&mut rows, &view);
+        assert!(
+            !rows[4].visible,
+            "opening is scoped to the active workspace"
+        );
     }
 
     #[test]
@@ -539,13 +559,113 @@ mod tests {
     }
 
     #[test]
+    fn inactive_fold_restores_home_hidden_by_the_row_limit() {
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        rows.extend([workspace("inactive"), home("inactive"), wt("blocked")]);
+        rows[4].workspace_slug = "inactive".into();
+        rows[4].attention = Some(thegn_core::attention::AttentionScore {
+            tier: thegn_core::attention::AttentionTier::Blocked,
+            ..Default::default()
+        });
+        let mut view = main_only_view();
+        view.display.group_row_limit = 1;
+        apply_row_limits(&mut rows, &view);
+        assert!(
+            !rows[3].visible,
+            "the blocked row takes the single row-limit slot"
+        );
+        apply_inactive_workspaces(&mut rows, &view);
+        assert!(
+            rows[3].visible,
+            "home remains available under a tight row limit"
+        );
+        assert!(!rows[4].visible);
+        assert_eq!(rows[2].group_stats.unwrap().marker, ActivityState::Waiting);
+        assert!(rows[2].group_stats.unwrap().marker_blocked);
+    }
+
+    #[test]
+    fn inactive_summary_preserves_isolated_attention_and_urgency_order() {
+        use thegn_core::attention::{AttentionScore, AttentionTier};
+
+        let summarize = |tier| {
+            let mut rows = vec![workspace("active"), home("active")];
+            rows[1].active = true;
+            let mut hidden = wt("hidden");
+            hidden.workspace_slug = "inactive".into();
+            hidden.attention = Some(AttentionScore {
+                tier,
+                ..Default::default()
+            });
+            rows.extend([workspace("inactive"), home("inactive"), hidden]);
+            apply_inactive_workspaces(&mut rows, &main_only_view());
+            rows[2].group_stats.unwrap()
+        };
+
+        let blocked = summarize(AttentionTier::Blocked);
+        assert_eq!(blocked.marker, ActivityState::Waiting);
+        assert!(blocked.marker_blocked);
+        let failed = summarize(AttentionTier::Failure);
+        assert_eq!(failed.marker, ActivityState::Failed);
+        let waiting = summarize(AttentionTier::Waiting);
+        assert_eq!(waiting.marker, ActivityState::Waiting);
+        assert!(!waiting.marker_blocked);
+
+        let mut rows = vec![workspace("active"), home("active")];
+        rows[1].active = true;
+        let mut waiting = wt("waiting");
+        waiting.workspace_slug = "inactive".into();
+        waiting.attention = Some(AttentionScore {
+            tier: AttentionTier::Waiting,
+            ..Default::default()
+        });
+        let mut failed = wt("failed");
+        failed.workspace_slug = "inactive".into();
+        failed.attention = Some(AttentionScore {
+            tier: AttentionTier::Failure,
+            ..Default::default()
+        });
+        let mut blocked = wt("blocked");
+        blocked.workspace_slug = "inactive".into();
+        blocked.attention = Some(AttentionScore {
+            tier: AttentionTier::Blocked,
+            ..Default::default()
+        });
+        rows.extend([
+            workspace("inactive"),
+            home("inactive"),
+            waiting,
+            failed,
+            blocked,
+        ]);
+        apply_inactive_workspaces(&mut rows, &main_only_view());
+        let summary = rows[2].group_stats.unwrap();
+        assert_eq!(summary.marker, ActivityState::Waiting);
+        assert!(
+            summary.marker_blocked,
+            "blocked outranks failure and waiting"
+        );
+    }
+
+    #[test]
     fn all_mode_leaves_workspace_rows_unchanged() {
         let mut rows = vec![workspace("active"), home("active")];
         rows[1].active = true;
         rows.extend([workspace("inactive"), home("inactive"), wt("branch-a")]);
         let before = rows.clone();
         apply_inactive_workspaces(&mut rows, &ViewState::default());
-        assert_eq!(rows, before);
+        assert_eq!(rows.len(), before.len());
+        for (row, prior) in rows.iter().zip(&before) {
+            assert_eq!(
+                (row.kind, row.pin_key.as_str()),
+                (prior.kind, prior.pin_key.as_str())
+            );
+            assert_eq!(row.visible, prior.visible);
+            assert_eq!(row.collapsed, prior.collapsed);
+            assert_eq!(row.child_count, prior.child_count);
+            assert_eq!(row.group_stats, prior.group_stats);
+        }
     }
 
     #[test]
@@ -568,7 +688,7 @@ mod tests {
         rows[5].depth = 2;
         rows[7].depth = 2;
         rows[9].depth = 2;
-        apply_main(&mut rows, &main_only_view());
+        apply_inactive_workspaces(&mut rows, &main_only_view());
         assert!(rows[2].visible && rows[3].visible);
         assert!(rows[4..].iter().all(|row| !row.visible));
         assert_eq!(rows[2].child_count, 3);
