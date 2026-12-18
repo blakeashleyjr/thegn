@@ -2952,7 +2952,13 @@ pub(crate) fn reap_plan_rows(
             .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
         {
             pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some() || r.exited_at_ms.is_some() {
+        } else if r.exit_code.is_some()
+            || r.exited_at_ms.is_some()
+            || (r.status == AgentDispatchStatus::WaitingHuman
+                && r.stage.is_none()
+                && r.session_id.as_deref().is_some_and(|session| !session.is_empty())
+                && live_ids.is_some())
+        {
             pipeline_reap::WorkerLiveness::Exited
         } else {
             pipeline_reap::WorkerLiveness::Unknown
@@ -3184,7 +3190,14 @@ async fn live_session_ids(cfg: &Config) -> Option<Vec<String>> {
     const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     query_live_sessions(
         QUERY_TIMEOUT,
-        || crate::cmd::session::connect(cfg),
+        || async {
+            let client = crate::cmd::session::connect(cfg).await?;
+            crate::daemon::client::verify_local_daemon_for_roster(
+                client,
+                &crate::daemon::scope_aliases(),
+            )
+            .await
+        },
         |client| async move {
             let sessions = client.sessions().await?;
             Ok(sessions

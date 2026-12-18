@@ -226,8 +226,8 @@ impl MediaPanelState {
                     self.queue_error = None;
                 }
                 Err(error) => {
-                    self.queue.clear();
-                    self.queue_truncated = 0;
+                    // Keep the last known rows visible for this identity, but
+                    // mark the read as unavailable and refuse to dispatch them.
                     self.queue_error = Some(error);
                 }
             }
@@ -350,6 +350,9 @@ impl MediaPanelState {
     }
 
     pub(crate) fn queue_lease_at(&self, index: usize) -> Option<QueueItemLease> {
+        if self.queue_error.is_some() {
+            return None;
+        }
         let item = self.queue_at(index)?;
         let (player, _) = self.queue_identity.as_ref()?;
         Some(QueueItemLease {
@@ -686,6 +689,44 @@ mod tests {
 
         assert_eq!(panel.queue.len(), 3);
         assert_eq!(panel.queue_truncated, 897);
+    }
+
+    #[test]
+    fn failed_queue_refresh_keeps_last_good_rows_but_disables_them() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.begin_request(Some(&current));
+        let first = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue(
+            first,
+            Some(&current),
+            Ok(vec![QueueItem {
+                id: "q1".into(),
+                ..Default::default()
+            }]),
+        );
+
+        panel.begin_request(Some(&current));
+        let refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(refresh, Some(&current), Err("provider unavailable".into()));
+
+        assert_eq!(panel.queue.len(), 1);
+        assert_eq!(panel.queue[0].id, "q1");
+        assert_eq!(panel.queue_error.as_deref(), Some("provider unavailable"));
+        assert_eq!(panel.queue_lease_at(0), None);
+
+        panel.begin_request(Some(&current));
+        let empty_refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(
+            empty_refresh,
+            Some(&current),
+            Ok(QueuePage {
+                items: Vec::new(),
+                total: 0,
+            }),
+        );
+        assert!(panel.queue.is_empty());
+        assert_eq!(panel.queue_error, None);
     }
 
     #[test]

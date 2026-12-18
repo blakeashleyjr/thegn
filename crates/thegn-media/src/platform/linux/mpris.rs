@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -216,11 +217,11 @@ impl MprisZbus {
         let proxy = self.props_proxy(bus).await?;
         let iface = InterfaceName::try_from(PLAYLISTS_IFACE)
             .map_err(|e| MediaError::Backend(e.to_string()))?;
-        proxy
-            .get(iface, "PlaylistCount")
-            .await
-            .map(|count| u32::try_from(count).is_ok())
-            .map_err(|e| MediaError::Backend(e.to_string()))
+        match proxy.get(iface, "PlaylistCount").await {
+            Ok(count) => Ok(u32::try_from(count).is_ok()),
+            Err(error) if is_missing_tracklist_error(&error) => Ok(false),
+            Err(error) => Err(MediaError::Backend(error.to_string())),
+        }
     }
 
     async fn has_tracklist(&self, bus: &str) -> Result<bool, MediaError> {
@@ -541,9 +542,9 @@ impl MediaBackend for MprisZbus {
                 Ok(available) => available,
                 Err(error) => {
                     if first_playlist_failure(&self.playlist_warned, &bus) {
-                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability unavailable");
+                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability probe failed");
                     }
-                    false
+                    return Err(error);
                 }
             };
             let introspection = match introspection {
@@ -654,17 +655,21 @@ impl MediaBackend for MprisZbus {
             }
             let path =
                 OwnedObjectPath::try_from(path).map_err(|e| MediaError::Backend(e.to_string()))?;
-            self.conn
-                .call_method(
-                    Some(owner.as_str()),
-                    MPRIS_PATH,
-                    Some(PLAYLISTS_IFACE),
-                    "ActivatePlaylist",
-                    &(path,),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+            let mut call = std::pin::pin!(self.conn.call_method(
+                Some(owner.as_str()),
+                MPRIS_PATH,
+                Some(PLAYLISTS_IFACE),
+                "ActivatePlaylist",
+                &(path,),
+            ));
+            std::future::poll_fn(|cx| {
+                match crate::mpv::dispatch_mutation(|| call.as_mut().poll(cx)) {
+                    Ok(poll) => poll.map_err(map_mutation_method_error),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await
+            .map(|_| ())
         })
     }
 
