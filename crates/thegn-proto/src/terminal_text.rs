@@ -123,6 +123,6 @@ mod tests {
     }
 
     fn thegn_core_width(text: &str) -> usize {
-        crate::ui_text::text_cells(text)
+        unicode_width::UnicodeWidthStr::width(text)
     }
 }

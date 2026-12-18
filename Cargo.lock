@@ -92,18 +92,9 @@ version = "0.26.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
- "home",
- "libc",
  "log",
- "miow",
  "parking_lot 0.12.5",
- "piper",
- "polling",
  "regex-automata",
- "rustix",
- "rustix-openpty",
- "serde",
- "signal-hook 0.4.6",
  "unicode-width 0.2.3",
  "vte",
 ]
@@ -672,9 +663,6 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "blake3"
@@ -1332,7 +1320,7 @@ dependencies = [
  "mio",
  "parking_lot 0.12.5",
  "rustix",
- "signal-hook 0.3.18",
+ "signal-hook",
  "signal-hook-mio",
  "winapi",
 ]
@@ -4686,15 +4674,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miow"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6773,15 +6752,39 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "schemars"
+version = "0.8.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
+dependencies = [
+ "dyn-clone",
+ "schemars_derive 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
- "schemars_derive",
+ "schemars_derive 1.2.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "0.8.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals 0.29.1",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -6792,7 +6795,7 @@ checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals",
+ "serde_derive_internals 0.30.0",
  "syn 3.0.10",
 ]
 
@@ -6929,6 +6932,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.29.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7125,16 +7139,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "signal-hook"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
-dependencies = [
- "libc",
- "signal-hook-registry",
-]
-
-[[package]]
 name = "signal-hook-mio"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7142,7 +7146,7 @@ checksum = "b75a19a7a740b25bc7944bdee6172368f988763b744e3d4dfe753f6b4ece40cc"
 dependencies = [
  "libc",
  "mio",
- "signal-hook 0.3.18",
+ "signal-hook",
 ]
 
 [[package]]
@@ -7639,7 +7643,7 @@ dependencies = [
  "pest_derive",
  "phf",
  "sha2 0.10.9",
- "signal-hook 0.3.18",
+ "signal-hook",
  "siphasher",
  "terminfo",
  "termios",
@@ -7663,8 +7667,8 @@ dependencies = [
  "ratatui",
  "serde",
  "thegn-core",
-  "thegn-proto",
-  "toml 1.2.3+spec-1.1.0",
+ "thegn-proto",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -7675,7 +7679,7 @@ dependencies = [
  "hex",
  "libc",
  "prost",
- "schemars",
+ "schemars 1.2.3",
  "serde",
  "sha2 0.11.3",
  "tempfile",
@@ -7683,12 +7687,12 @@ dependencies = [
 
 [[package]]
 name = "thegn-client"
-version = "0.1.0-alpha.138"
+version = "0.1.0-alpha.180"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "futures",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "libc",
  "send_wrapper",
@@ -7727,7 +7731,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "same-file",
- "schemars",
+ "schemars 1.2.3",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -7802,10 +7806,11 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "same-file",
- "schemars",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "sysinfo",
  "tempfile",
  "termwiz",
@@ -7842,7 +7847,7 @@ name = "thegn-job-spec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "schemars",
+ "schemars 1.2.3",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -7938,12 +7943,12 @@ dependencies = [
 
 [[package]]
 name = "thegn-proto"
-version = "0.1.0-alpha.138"
+version = "0.1.0-alpha.180"
 dependencies = [
- "schemars",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
- "unicode-width 0.2.2",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -8001,7 +8006,7 @@ dependencies = [
  "rustls",
  "rusty-s3",
  "same-file",
- "schemars",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8031,7 +8036,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-term"
-version = "0.1.0-alpha.138"
+version = "0.1.0-alpha.180"
 dependencies = [
  "alacritty_terminal",
  "thegn-core",
@@ -8040,7 +8045,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-ui-core"
-version = "0.1.0-alpha.138"
+version = "0.1.0-alpha.180"
 dependencies = [
  "serde",
  "serde_json",

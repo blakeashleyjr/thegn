@@ -1080,24 +1080,6 @@ pub fn required_attach_scope(observer: bool) -> Scope {
     }
 }
 
-/// The scope a `sessions.attach` needs, by attach mode — the one verb whose
-/// requirement depends on a request parameter.
-///
-/// An observer attach only receives the snapshot and deltas: it never resizes
-/// the PTY, never holds the relay lease, and every transport refuses its input
-/// and resize messages, so it needs no more than [`Scope::Read`] (the same
-/// scope as `sessions.snapshot` plus `events.subscribe`). An interactive
-/// attach needs the verb's table row, [`required_scope`]`(Verb::Attach)`,
-/// which the capability catalog advertises as the verb's ceiling. Every
-/// transport that carries attach MUST route its check through this function.
-pub fn required_attach_scope(observer: bool) -> Scope {
-    if observer {
-        Scope::Read
-    } else {
-        required_scope(Verb::Attach)
-    }
-}
-
 // --- token formats ----------------------------------------------------------
 
 /// Which credential family a presented string belongs to.

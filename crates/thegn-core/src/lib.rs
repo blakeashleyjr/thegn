@@ -475,7 +475,7 @@ pub mod syncstate;
 pub mod tailnet;
 pub use thegn_proto::term_snapshot;
 pub use thegn_proto::termcaps;
-pub mod terminal_text;
+pub use thegn_proto::terminal_text;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
 pub mod ui_text;
