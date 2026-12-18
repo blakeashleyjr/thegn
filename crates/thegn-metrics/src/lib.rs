@@ -24,7 +24,6 @@ mod base_temp;
 mod battery;
 pub mod collect;
 mod coverage;
-mod cpu_freq;
 mod disk_aggregate;
 mod gpu;
 mod gpu_exec;
@@ -81,7 +80,9 @@ pub struct StatsSnapshot {
     /// Per-core utilization 0–100, in core order. Empty until the first delta
     /// is available.
     pub cpu_cores: Vec<u8>,
-    /// Mean CPU frequency in MHz across cores.
+    /// Mean CPU frequency in MHz across cores. The lightweight `StatsSampler`
+    /// leaves this absent; monitor frequency is available through shared
+    /// collectors where supported.
     pub cpu_freq_mhz: Option<u64>,
     /// CPU/package temperature in °C (the hottest CPU-ish sensor).
     pub cpu_temp_c: Option<f32>,

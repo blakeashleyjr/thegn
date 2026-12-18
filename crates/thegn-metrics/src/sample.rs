@@ -1,6 +1,6 @@
 //! The sampler: one reused `sysinfo` instance set, refreshed selectively and in
 //! tiers on the host's ticker thread. Cheap metrics (CPU/mem/net) refresh every
-//! tick; slow-moving ones (frequency, temperatures, disk enumeration + IO)
+//! tick; slow-moving ones (temperatures, disk enumeration + IO)
 //! refresh every `SLOW_EVERY`-th tick and are cached in between. Processes are
 //! never enumerated — that is sysinfo's expensive path and we don't need it.
 
@@ -20,7 +20,7 @@ use crate::gpu_monitor::GpuMonitor;
 use crate::thermal::ThermalProbe;
 use crate::{ChildGroup, DiskInfo, NetMedium, StatsSnapshot, disk_space};
 
-/// Refresh the slow tier (frequency / temperatures / disks) once every N
+/// Refresh the slow tier (temperatures / disks) once every N
 /// samples. At the host's default ~1s cadence that is roughly every 5s — these
 /// move slowly and the enumeration is the most expensive part of a sample.
 const SLOW_EVERY: u64 = 5;
@@ -33,7 +33,7 @@ fn refresh_kind_for_platform(is_linux: bool) -> RefreshKind {
         RefreshKind::nothing()
     } else {
         RefreshKind::nothing()
-            .with_cpu(crate::cpu_freq::cpu_refresh_kind())
+            .with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
             .with_memory(MemoryRefreshKind::everything())
     }
 }
@@ -103,8 +103,6 @@ pub struct StatsSampler {
     tick: u64,
     /// CPU usage needs a delta; the first sample only primes it.
     cpu_primed: bool,
-    cpu_freq: crate::cpu_freq::CpuFreqProbe,
-    last_cpu_freq: Option<u64>,
     #[cfg(target_os = "linux")]
     base_cpu: crate::base_cpu::BaseCpu,
     /// This process's PID, refreshed only while targeted process metrics are enabled.
@@ -264,10 +262,6 @@ impl StatsSampler {
             disk_path,
             tick: 0,
             cpu_primed: false,
-            cpu_freq: crate::cpu_freq::CpuFreqProbe::discover(std::path::Path::new(
-                "/sys/devices/system/cpu",
-            )),
-            last_cpu_freq: None,
             #[cfg(target_os = "linux")]
             base_cpu: crate::base_cpu::BaseCpu::new(),
             self_pid: Pid::from_u32(std::process::id()),
@@ -425,9 +419,6 @@ impl StatsSampler {
         let slow = self.take_slow_tier();
 
         // --- CPU (every tick; needs a delta, so the first sample primes it) ---
-        if slow {
-            self.last_cpu_freq = self.cpu_freq.read_mhz(&mut self.sys);
-        }
         #[cfg(target_os = "linux")]
         {
             let (cpu_pct, cpu_cores) = self.base_cpu.fill(&mut self.cpu_primed);
@@ -444,7 +435,8 @@ impl StatsSampler {
                 self.cpu_primed = true;
             }
         }
-        snap.cpu_freq_mhz = self.last_cpu_freq;
+        // The lightweight masthead sampler has no independent frequency
+        // source, so leave this absent instead of duplicating the shared reader.
 
         // --- Memory + swap (every tick) ---
         let gib = |b: u64| b as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -559,7 +551,7 @@ impl StatsSampler {
             snap.disk_bytes = Some((total, avail));
         }
 
-        // --- Slow tier (every SLOW_EVERY-th tick): frequency, temps, disks ---
+        // --- Slow tier (every SLOW_EVERY-th tick): temps, disks ---
         if slow {
             // Linux uses held hwmon reads; other platforms retain sysinfo's
             // components, with Apple silicon's HID reader where available.

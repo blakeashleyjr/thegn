@@ -937,6 +937,28 @@ fn frequency_rows_show_core_class_and_unknown_is_unchanged() {
 }
 
 #[test]
+fn unsupported_frequency_renders_as_absent_without_a_fabricated_value() {
+    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart::default();
+    let mut grid = crate::monitor::kit::grid::CellGrid::new(80, 14);
+    super::paint::paint_freq(
+        &mut grid,
+        Rect::full(80, 14),
+        &part,
+        Health::Absent(Absent::NotOnThisOs),
+    );
+    let rendered = (0..14)
+        .map(|row| {
+            (0..80)
+                .map(|col| grid.get(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains('—'));
+    assert!(!rendered.contains("0MHz"));
+}
+
+#[test]
 fn frequency_row_tag_overflow_is_clipped_without_panic() {
     let lines = freq_lines(&[CoreClass::Efficiency], 6, 4);
     assert_eq!(lines.len(), 4);
