@@ -554,8 +554,8 @@ fn kill_exec_tree(child: &mut std::process::Child, owns_process_group: bool) {
 }
 
 /// Run `argv` to completion with a hard deadline, capturing stdout + stderr
-/// and the exit code. `Err` only when the exec never completed (spawn failure,
-/// deadline kill, wait error) — a nonzero exit is an `Ok(ExecOut)` answer.
+/// and the exit code. `Err` on spawn/wait/deadline failures or incomplete pipe
+/// capture — a nonzero exit is an `Ok(ExecOut)` answer.
 fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
     exec_argv_with(argv, timeout, std::process::Child::try_wait)
 }
@@ -666,9 +666,10 @@ fn exec_argv_with_progress_interval(
 }
 
 /// The `image_present` check: exit 0 iff the managed `tag` exists, or `target`
-/// exists AND the managed tag could be (re)applied to it — a failed repair
-/// counts as absent, so delivery runs instead of a later spawn by managed tag
-/// failing.
+/// exists AND the managed tag could be (re)applied to it. A failed repair
+/// counts as absent (exit 1), so delivery runs instead of a later spawn by
+/// managed tag failing. Any other lookup status (a runtime error, ssh's 255)
+/// is passed through so it is classified rather than read as absence.
 fn image_present_script(
     bin: &str,
     tag_exists: &str,
@@ -677,10 +678,28 @@ fn image_present_script(
     tag: &str,
 ) -> String {
     format!(
-        "if {tag_exists}; then exit 0; fi; \
-         if {target_exists}; then {bin} tag {target} {tag} && exit 0; fi; \
+        "{tag_exists}; tag_status=$?; \
+         if [ $tag_status -eq 0 ]; then exit 0; fi; \
+         if [ $tag_status -ne 1 ]; then exit $tag_status; fi; \
+         {target_exists}; target_status=$?; \
+         if [ $target_status -eq 0 ]; then {bin} tag {target} {tag} && exit 0; exit 1; fi; \
+         if [ $target_status -ne 1 ]; then exit $target_status; fi; \
          exit 1"
     )
+}
+
+/// Join a pipe-reader thread if it finishes by `until`; otherwise abandon it
+/// (it ends on its own once the last holder of the pipe exits) and report that
+/// the output was incomplete.
+fn join_reader_until(reader: std::thread::JoinHandle<String>, until: Instant) -> Option<String> {
+    while !reader.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        reader.join().ok()
+    } else {
+        None
+    }
 }
 
 /// Why a local → host pipe failed. Every variant is reported only after both
@@ -801,15 +820,7 @@ fn stop_group(child: &mut std::process::Child, side: &'static str) {
 /// The host command's captured stderr, waiting at most 2 s for the reader
 /// (a leftover descendant may hold the pipe open).
 fn join_stderr(err_reader: std::thread::JoinHandle<String>) -> String {
-    let until = Instant::now() + Duration::from_secs(2);
-    while !err_reader.is_finished() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if err_reader.is_finished() {
-        err_reader.join().unwrap_or_default()
-    } else {
-        String::new()
-    }
+    join_reader_until(err_reader, Instant::now() + READER_GRACE).unwrap_or_default()
 }
 
 /// Describe a producer that exited unsuccessfully, from the last 4 KiB of its
@@ -1425,11 +1436,21 @@ impl OciRunner {
 
     /// A shell test that succeeds iff the named `image`/`volume` exists,
     /// spelled for the host's runtime. podman has the `… exists` sugar (exit
-    /// 0/1); docker has no such subcommand, so use `… inspect >/dev/null`.
+    /// 0/1); docker listing commands distinguish empty results from daemon
+    /// errors and are converted to the same 0/1 answer.
     fn exists_test(&self, kind: &str, name: &str) -> Result<String, String> {
         let bin = self.runtime_bin()?;
         Ok(match self.runtime()?.kind {
             RuntimeKind::Podman => format!("{bin} {kind} exists {name}"),
+            RuntimeKind::Docker if kind == "volume" => format!(
+                "{bin} volume ls --filter {} --format '{{{{.Name}}}}'",
+                thegn_core::util::sh_quote(&format!("name={name}"))
+            ),
+            RuntimeKind::Docker if kind == "image" => format!(
+                "images=$({bin} image ls --quiet --filter {}); status=$?; \
+                 [ $status -eq 0 ] || exit $status; [ -n \"$images\" ]",
+                thegn_core::util::sh_quote(&format!("reference={name}"))
+            ),
             RuntimeKind::Docker => format!("{bin} {kind} inspect {name} >/dev/null 2>&1"),
             RuntimeKind::CloudManaged => {
                 return Err("cloud-managed runtime has no host binary".into());
@@ -1504,6 +1525,90 @@ impl OciRunner {
             }
         }
         Err(format!("manifest inspect {target}: {last_err}"))
+    }
+}
+
+fn image_present_with(
+    bin: &str,
+    target: &str,
+    tag: &str,
+    tag_exists: &str,
+    target_exists: &str,
+    mut run: impl FnMut(&str, Duration) -> Result<ExecOut, ExecFail>,
+) -> Result<bool, ClassifiedErr> {
+    let script = image_present_script(bin, tag_exists, target_exists, target, tag);
+    match run(&script, Duration::from_secs(30)) {
+        Ok(out) => exists_answer(&out, "image check"),
+        Err(fail) => Err(fail.cerr("image check")),
+    }
+}
+
+fn seed_volume_with(
+    bin: &str,
+    kind: RuntimeKind,
+    spec: &VolumeSpec,
+    image: &ImageRef,
+    digest: &Digest,
+    check_cmd: &str,
+    mut run: impl FnMut(&str, Duration) -> Result<ExecOut, ExecFail>,
+) -> Result<(), ClassifiedErr> {
+    let check = run(check_cmd, Duration::from_secs(30)).map_err(|f| f.cerr("volume check"))?;
+    let present = if kind == RuntimeKind::Docker {
+        if !check.ok {
+            return Err(check.cerr("volume check"));
+        }
+        check.stdout.lines().any(|line| line.trim() == spec.name)
+    } else {
+        exists_answer(&check, "volume check")?
+    };
+    if present {
+        return Ok(());
+    }
+    match &spec.seed {
+        VolumeSeed::ImageCopyUp => {
+            let _ = image;
+            let target = thegn_core::image::managed_tag(digest);
+            let attempt = seed_attempt_id();
+            let name = thegn_core::util::sh_quote(&spec.name);
+            let role = thegn_core::util::sh_quote(&spec.name);
+            let dest = thegn_core::util::sh_quote(&spec.dest);
+            let tag = thegn_core::util::sh_quote(&target);
+            let attempt_label = thegn_core::util::sh_quote(&attempt);
+            let cmd = format!(
+                "{bin} volume create --label thegn.managed=true \
+                   --label thegn.volume.role={role} --label thegn.seed-attempt={attempt_label} \
+                   {name} >/dev/null && \
+                 {bin} run --rm --label thegn.managed=true \
+                   -v {name}:{dest} {tag} true"
+            );
+            let label = format!("volume seed {}", spec.name);
+            let out = run(&cmd, Duration::from_secs(1800)).map_err(|f| f.cerr(&label))?;
+            if !out.ok {
+                let rollback = format!(
+                    r#"if [ "$({bin} volume inspect --format '{{{{ index .Labels "thegn.seed-attempt" }}}}' {name} 2>/dev/null)" = {attempt_label} ]; then {bin} volume rm -f {name}; fi"#
+                );
+                if let Err(error) = run(&rollback, Duration::from_secs(60)) {
+                    tracing::warn!("volume seed rollback failed for {}: {:?}", spec.name, error);
+                }
+                return Err(out.cerr(&label));
+            }
+            Ok(())
+        }
+        VolumeSeed::Tarball { .. } => Err("tarball volume seeding not implemented yet".into()),
+    }
+}
+
+/// Read an existence test's exit status: 0 = present, 1 = absent (what
+/// `podman … exists`, `docker … inspect` and the `image_present` script all
+/// answer). Any other status — ssh's 255 transport drop, 127 for a missing
+/// runtime, podman's 125 — is a failed check, not an answer: reporting it as
+/// "absent" skipped the retry ladder and sent a flapping link straight into a
+/// full re-delivery (or a volume re-seed whose rollback removes the volume).
+fn exists_answer(out: &ExecOut, label: &str) -> Result<bool, ClassifiedErr> {
+    match out.code {
+        _ if out.ok => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(out.cerr(label)),
     }
 }
 
@@ -1704,13 +1809,14 @@ impl HostRunner for OciRunner {
         let tag = thegn_core::image::managed_tag(digest);
         let tag_exists = self.exists_test("image", &tag)?;
         let target_exists = self.exists_test("image", &target)?;
-        match self.exec(
-            &image_present_script(bin, &tag_exists, &target_exists, &target, &tag),
-            Duration::from_secs(30),
-        ) {
-            Ok(o) => Ok(o.ok),
-            Err(f) => Err(f.cerr("image check")),
-        }
+        image_present_with(
+            &bin,
+            &target,
+            &tag,
+            &tag_exists,
+            &target_exists,
+            |cmd, timeout| self.exec(cmd, timeout),
+        )
     }
 
     fn deliver(
@@ -1781,49 +1887,11 @@ impl HostRunner for OciRunner {
         digest: &Digest,
     ) -> Result<(), ClassifiedErr> {
         let bin = self.runtime_bin()?;
-        // Idempotent: an existing volume is a seeded volume (copy-up happened
-        // on its first mount).
-        if self
-            .exec(
-                &self.exists_test("volume", &spec.name)?,
-                Duration::from_secs(30),
-            )
-            .map(|o| o.ok)
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        match &spec.seed {
-            VolumeSeed::ImageCopyUp => {
-                let _ = image; // best-effort: non-Result discard — image unused for this seed
-                let target = thegn_core::image::managed_tag(digest);
-                let cmd = format!(
-                    "{bin} volume create --label thegn.managed=true \
-                       --label thegn.volume.role={} {} >/dev/null && \
-                     {bin} run --rm --label thegn.managed=true \
-                       -v {}:{} {target} true",
-                    spec.name, spec.name, spec.name, spec.dest
-                );
-                let label = format!("volume seed {}", spec.name);
-                let out = self
-                    .exec(&cmd, Duration::from_secs(1800))
-                    .map_err(|f| f.cerr(&label))?;
-                if !out.ok {
-                    // Never leave a half-seeded volume: a later run would see
-                    // `volume exists` and trust it. Rollback is best-effort —
-                    // the primary error is returned below either way.
-                    if let Err(e) = self.exec(
-                        &format!("{bin} volume rm -f {}", spec.name),
-                        Duration::from_secs(60),
-                    ) {
-                        tracing::warn!("volume seed rollback failed for {}: {:?}", spec.name, e);
-                    }
-                    return Err(out.cerr(&label));
-                }
-                Ok(())
-            }
-            VolumeSeed::Tarball { .. } => Err("tarball volume seeding not implemented yet".into()),
-        }
+        let kind = self.runtime()?.kind;
+        let check = self.exists_test("volume", &spec.name)?;
+        seed_volume_with(bin, kind, spec, image, digest, &check, |cmd, timeout| {
+            self.exec(cmd, timeout)
+        })
     }
 
     fn oci_url(&self) -> Option<String> {
@@ -1838,6 +1906,14 @@ impl HostRunner for OciRunner {
         };
         Some(format!("ssh://{}:{}{}", p.host, p.port, socket))
     }
+}
+
+fn seed_attempt_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{now}", std::process::id())
 }
 
 #[cfg(test)]
@@ -2141,6 +2217,176 @@ mod tests {
         let error = lower_fake(&bin, Duration::from_secs(1));
 
         assert!(error.contains("within 1s"), "{error}");
+    }
+
+    #[test]
+    fn exec_argv_deadline_holds_when_a_grandchild_keeps_the_pipes() {
+        // Regression: the timeout path killed only the direct child, then
+        // joined the pipe readers unbounded — a grandchild (`sleep` forked by
+        // `sh`) still held stdout, so the "30 s" deadline never returned.
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 30; true".to_string(),
+        ];
+        let started = Instant::now();
+        let r = exec_argv(&argv, Duration::from_secs(1));
+        assert!(matches!(r, Err(ExecFail::Timeout { secs: 1 })), "{r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "deadline must bound the exec: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn exists_answer_only_reads_exit_one_as_absent() {
+        // Regression: `image_present`/`seed_volume` mapped every non-zero exit
+        // to "absent", so an ssh transport drop (255) skipped the retry ladder
+        // and triggered a full re-delivery / re-seed.
+        let out = |ok: bool, code: i32| ExecOut {
+            ok,
+            code: Some(code),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(exists_answer(&out(true, 0), "image check").unwrap());
+        assert!(!exists_answer(&out(false, 1), "image check").unwrap());
+        let drop = exists_answer(&out(false, 255), "image check").unwrap_err();
+        assert_eq!(drop.class, ErrorClass::Transient, "{}", drop.msg);
+        assert!(drop.msg.contains("image check"), "{}", drop.msg);
+        assert!(exists_answer(&out(false, 127), "volume check").is_err());
+        let killed = ExecOut {
+            ok: false,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(exists_answer(&killed, "volume check").is_err());
+    }
+
+    #[test]
+    fn image_present_preserves_lookup_repair_and_transport_failures() {
+        let run_with = |code| {
+            let mut seen = String::new();
+            let result = image_present_with(
+                "podman",
+                "example/image@sha256:abc",
+                "thegn:managed",
+                "podman image exists thegn:managed",
+                "podman image exists example/image@sha256:abc",
+                |script, _| {
+                    seen = script.to_string();
+                    Ok(ExecOut {
+                        ok: false,
+                        code: Some(code),
+                        stdout: String::new(),
+                        stderr: String::from("runtime failure"),
+                    })
+                },
+            );
+            (result, seen)
+        };
+
+        let (lookup, script) = run_with(125);
+        assert_eq!(lookup.unwrap_err().class, ErrorClass::Permanent);
+        assert!(script.contains("tag_status -ne 1"));
+        assert!(script.contains("target_status -ne 1"));
+
+        let (repair, script) = run_with(17);
+        assert_eq!(repair.unwrap_err().class, ErrorClass::Permanent);
+        assert!(script.contains("podman tag example/image@sha256:abc thegn:managed && exit 0; exit 1"));
+
+        let (transport, _) = run_with(255);
+        assert_eq!(transport.unwrap_err().class, ErrorClass::Transient);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_present_script_preserves_fake_runtime_statuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temporary fake runtime directory");
+        let runtime = dir.path().join("fake-podman");
+        std::fs::write(
+            &runtime,
+            r#"#!/bin/sh
+case "$*" in
+  "image exists thegn:managed")
+    case "$FAKE_MODE" in lookup-error) exit 125;; ssh-drop) exit 255;; esac
+    exit 1;;
+  "image exists example/image@sha256:abc")
+    [ "$FAKE_MODE" = tag-failure ] && exit 0
+    exit 1;;
+  "tag example/image@sha256:abc thegn:managed") exit 17;;
+esac
+exit 9
+"#,
+        )
+        .expect("write fake runtime");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake runtime executable");
+
+        for (mode, code, class) in [
+            ("lookup-error", 125, ErrorClass::Permanent),
+            ("ssh-drop", 255, ErrorClass::Transient),
+        ] {
+            let bin = runtime.to_string_lossy().into_owned();
+            let result = image_present_with(
+                &bin,
+                "example/image@sha256:abc",
+                "thegn:managed",
+                &format!("{bin} image exists thegn:managed"),
+                &format!("{bin} image exists example/image@sha256:abc"),
+                |script, _| {
+                    let output = std::process::Command::new("sh")
+                        .args(["-c", script])
+                        .env("FAKE_MODE", mode)
+                        .output()
+                        .map_err(|error| ExecFail::Spawn(error.to_string()))?;
+                    Ok(ExecOut {
+                        ok: output.status.success(),
+                        code: output.status.code(),
+                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    })
+                },
+            );
+            let error = result.expect_err("runtime failure must not be treated as image absence");
+            assert_eq!(error.class, class, "fake runtime exit {code}");
+        }
+    }
+
+    #[test]
+    fn failed_docker_volume_probe_never_creates_or_removes_volume() {
+        let spec = VolumeSpec {
+            name: "thegn-cargo".into(),
+            dest: "/home/build/.cargo".into(),
+            seed: VolumeSeed::ImageCopyUp,
+        };
+        let image = ImageRef::parse("example/image:latest").expect("valid image reference");
+        let digest = Digest::from_hex(&"a".repeat(64)).expect("valid digest");
+        let mut commands = Vec::new();
+        let result = seed_volume_with(
+            "docker",
+            RuntimeKind::Docker,
+            &spec,
+            &image,
+            &digest,
+            "docker volume ls --filter name=^thegn-cargo$",
+            |cmd, _| {
+                commands.push(cmd.to_string());
+                Ok(ExecOut {
+                    ok: false,
+                    code: Some(125),
+                    stdout: String::new(),
+                    stderr: "daemon unavailable".into(),
+                })
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(commands.len(), 1, "a failed probe must stop the seed flow");
+        assert!(!commands[0].contains("volume create"));
+        assert!(!commands[0].contains("volume rm"));
     }
 
     #[test]
