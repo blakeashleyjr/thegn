@@ -12,12 +12,13 @@
 - [x] 1.4 Dispatch through a bounded queue and concurrency limit with action
       timeouts, overflow auditing, and failure notifications.
 - [x] 1.5 Wire shipped notification, agent, PR/review, merge, worktree-idle,
-      disk-pressure, session-exit, and scheduled-due producers through the
-      ordinary event path.
+      disk-pressure, session-exit, scheduled-due, `issue_matched`, and
+      `inbox_item` producers through the ordinary event path.
 - [x] 1.6 Provide catalog-backed rule listing and pure fixture evaluation.
 - [x] 1.7 Provide audited history through the existing control and CLI
-      surfaces, plus persistent runtime enable/disable capability and control
-      API support.
+      surfaces, plus persistent runtime enable/disable capability for stored
+      Lead rules through the control API. Config rules remain read-only and
+      global pause is a separate control.
 
 ## 2. Remaining producers and operator surfaces
 
@@ -29,6 +30,10 @@
 - [ ] 2.3 Expose per-rule enable/disable overrides through the CLI.
 - [ ] 2.4 Add doctor output distinguishing active rules, daemon-dependent
       inert rules, trusted sources, and channel/action restrictions.
+- [ ] 2.5 Resolve and implement the scope of persistent per-rule overrides for
+      trusted config rules. The shipped `automations.enable` operation is
+      Lead-only; this criterion remains open for config rules, and global pause
+      does not satisfy it.
 
 ## 3. Remaining verification and reconciliation
 
