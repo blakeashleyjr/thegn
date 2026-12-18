@@ -106,7 +106,9 @@ mod tests {
     fn display_text_neutralizes_controls_and_bidi_without_changing_width() {
         let clean = display_text("a\u{202e}\n\u{1b}[31mb");
         assert_eq!(clean, "a\u{FFFD}\u{FFFD}\u{FFFD}[31mb");
-        assert_eq!(thegn_core_width(&clean), 9);
+        // Every replacement is one narrow cell, so the char count is the width
+        // (`thegn-core`'s `ui_text::text_cells` is not reachable from this crate).
+        assert_eq!(clean.chars().count(), 9);
     }
 
     #[test]
@@ -122,7 +124,4 @@ mod tests {
         assert_eq!(log_text("a\u{2028}b\u{2029}c"), "a\u{FFFD}b\u{FFFD}c");
     }
 
-    fn thegn_core_width(text: &str) -> usize {
-        crate::ui_text::text_cells(text)
-    }
 }

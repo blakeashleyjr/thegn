@@ -27,6 +27,7 @@ ignored = ["thegn-sandbox-proto"]
 # depend on this serde-only leaf (`crate_boundaries::core_is_substrate_free`
 # pins the edge).
 thegn-sandbox-proto.workspace = true
+thegn-proto.workspace = true
 # The media model lives in the C-dep-free `thegn-media` leaf (so its per-OS
 # control backends cross-check); core re-exports it via `media.rs` and lowers
 # `MediaConfig` into the leaf's `ResolveOpts`. Pure-Rust dep — does not affect

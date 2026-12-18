@@ -1,6 +1,6 @@
 //! Platform-cfg ratchet for `thegn-core` (see `test_support::ratchet`).
-//! `termcaps.rs` and the `sandbox*` family are platform *tables* by design and
-//! are excluded; everything else pins in `test/platform-cfg-core-ratchet.txt`.
+//! The `sandbox*` family is a platform table by design and is excluded;
+//! everything else pins in `test/platform-cfg-core-ratchet.txt`.
 
 use crate::test_support::ratchet::{
     file_ratchet, has_platform_cfg, sets_state_env_directly, state_env_test_body,
@@ -11,10 +11,10 @@ fn platform_cfgs_are_pinned() {
     file_ratchet(
         env!("CARGO_MANIFEST_DIR"),
         "platform-cfg-core-ratchet.txt",
-        &["termcaps.rs", "sandbox"],
+        &["sandbox"],
         |_, body| has_platform_cfg(body),
         "thegn-core is substrate-agnostic; per-OS behaviour belongs in a platform \
-         table (termcaps, sandbox) or in thegn-host/src/platform/. Prefer a pure \
+         table (sandbox) or in thegn-host/src/platform/. Prefer a pure \
          function that takes the OS as data.",
     );
 }
@@ -72,13 +72,14 @@ fn thread_builders_go_through_spawn_named_ratchet() {
     file_ratchet(
         env!("CARGO_MANIFEST_DIR"),
         "thread-builder-core-ratchet.txt",
-        &["thread_name.rs"],
+        &[],
         |key, body| {
             !crate::test_support::thread_spawn::is_test_module_file(key)
                 && crate::test_support::thread_spawn::builds_thread_directly(body)
         },
-        "Spawn production threads with `thegn_core::thread_name::spawn_named` / \
-         `try_spawn_named` (named, `thegn-` prefix, <= 15 bytes, QoS declared first); \
+        "Spawn production threads through `thegn_proto::thread_name` (re-exported \
+         as `thegn_core::thread_name`): `spawn_named` / `try_spawn_named` (named, \
+         `thegn-` prefix, <= 15 bytes, QoS declared first); \
          the allowlist is seeded debt (THE-931) and shrink-only.",
     );
 }
