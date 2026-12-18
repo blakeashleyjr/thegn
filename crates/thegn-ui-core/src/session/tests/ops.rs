@@ -857,7 +857,8 @@ fn swap_inside_one_stack_never_reorders_it() {
     // (one positional unit), so the tree is untouched whatever the reducer says.
     let mut m = SessionModel::new();
     let (_, tab) = add_tree_group(&mut m, "g", row(vec![leaf(0), stack(&[1, 2, 3], 1)]), 0);
-    let _ = m.apply(&SessionOp::SwapPanes { a: 1, b: 2 });
+    // Ok (a no-op) or a refusal are both fine; only the tree is pinned.
+    let _outcome = m.apply(&SessionOp::SwapPanes { a: 1, b: 2 });
     assert_eq!(m.validate(), Ok(()));
     assert_eq!(
         m.tab(tab).unwrap().1.tree,

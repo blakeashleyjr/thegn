@@ -452,10 +452,11 @@ fn an_unwound_transcript_scan_releases_its_reservation() {
             ..TokenScan::default()
         },
     );
-    let _ = std::panic::catch_unwind(|| {
+    let unwound = std::panic::catch_unwind(|| {
         let _reservation = ScanReservation { daemon_id: id };
         panic!("simulate a token rollup panic");
     });
+    assert!(unwound.is_err(), "the simulated rollup panicked");
     let scans = SCANS.lock().unwrap();
     assert!(scan_due(&scans[id], Instant::now()), "the next build may scan again");
 }
