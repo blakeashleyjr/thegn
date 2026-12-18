@@ -12,8 +12,16 @@ ordered lifecycle and user-steering events and available transcript,
 command/test observations, diff, usage/cost and links, with source provenance
 and explicit complete, truncated, unavailable or unsupported state. It MUST
 NOT represent agent prose as proof that a command or test ran or invent
-provider usage/cost data. Event and artifact sizes SHALL be bounded, with
-truncation visible to readers and export.
+provider usage/cost data. Each event SHALL be limited to 16 KiB, and each run
+SHALL retain no more than 4,096 event rows or 8 MiB of serialized event
+payload, whichever is reached first; one row and 16 KiB within those limits
+SHALL be reserved for an overflow marker. Transcript and diff capture SHALL
+have separate bounds. Truncation SHALL be visible to readers and export. On
+aggregate overflow during an active run, the system SHALL stop retaining
+ordinary events and record that overflow marker while preserving launch and
+final lifecycle state/exit in the run summary. Completed runs SHALL be
+retained for at most 30 days and at most the 100 most recent completed runs;
+active runs SHALL not be evicted.
 
 #### Scenario: Interactive run survives pane closure and restart
 
@@ -31,6 +39,14 @@ truncation visible to readers and export.
 
 - **WHEN** captured transcript text exceeds the configured record bound
 - **THEN** the stored and exported transcript is bounded and marked truncated
+
+#### Scenario: Many valid events exceed the per-run aggregate bound
+
+- **WHEN** an active run emits more individually valid events than the
+  per-run row or payload limit
+- **THEN** ordinary event retention stops at the aggregate bound, one visible
+  overflow marker is recorded, and launch plus final lifecycle state/exit
+  remain available in the run summary
 
 ### Requirement: A run record can be explicitly exported as a redacted bundle
 
@@ -57,17 +73,27 @@ link.
 
 ### Requirement: A live run can be stopped, steered or forked safely
 
-The user SHALL be able to request stop, steer, or fork for a live run from a
-palette action and a linked notification. Stop SHALL use the host-owned
-process lifecycle and SHALL report stopped only after exit is observed.
-Steering SHALL use an explicit supported harness input capability; unsupported
-harnesses SHALL explain why they cannot accept a live message. Fork SHALL
-create a new worktree from the run worktree's current HEAD plus its tracked
-working-tree diff and non-ignored untracked files captured at request time,
-without mutating or stopping the source run. It MUST exclude ignored files,
-credentials and runtime state and MUST refuse conflicting application without
-changing either worktree. Delayed results SHALL be fenced by run and worktree
-generation.
+The user SHALL be able to request stop and steer for a run that still owns its
+live session, and fork for a run whose source worktree still exists at its
+captured generation and can be captured. These eligible actions SHALL be
+available from the palette and linked notifications. A completed run MAY
+remain eligible for fork under those conditions, but SHALL NOT be eligible for
+stop or steer. Stop SHALL use the host-owned process lifecycle and SHALL
+report stopped only after exit is observed. Steering SHALL use an explicit
+supported harness input capability; unsupported harnesses SHALL explain why
+they cannot accept a live message. Before side effects, the worker SHALL
+revalidate run/session ownership, worktree identity and generation, including
+after steer text entry. Fork SHALL create a new worktree from the run
+worktree's current HEAD plus its tracked working-tree diff and non-ignored
+untracked files captured at request time, without mutating or stopping the
+source run. It MUST exclude ignored files, credentials and runtime state and
+MUST refuse conflicting application without changing either worktree. If a
+credential path is already tracked in source HEAD, the fork SHALL be refused
+before worktree creation because checkout would materialize the credential.
+Snapshot capture SHALL fingerprint HEAD, index, tracked contents and eligible
+untracked contents before and after reading; it SHALL retry once on change
+and then refuse without publishing a fork if the source is still changing.
+Delayed results SHALL be fenced by run and worktree generation.
 
 #### Scenario: Stop reports only observed termination
 
@@ -94,3 +120,17 @@ generation.
 - **WHEN** applying the captured run state would overwrite or conflict with
   existing content
 - **THEN** the fork fails and neither worktree is changed
+
+#### Scenario: Source changes during fork snapshot capture
+
+- **WHEN** HEAD, index, tracked contents or eligible untracked contents change
+  during snapshot capture
+- **THEN** capture retries once and refuses without publishing a fork if the
+  second consistency check also detects a change
+
+#### Scenario: Credential path is tracked in source HEAD
+
+- **WHEN** a credential path would be materialized by checking out the source
+  HEAD in the fork
+- **THEN** the fork is refused before worktree creation and no credential
+  content is materialized in the destination
