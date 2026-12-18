@@ -2655,6 +2655,7 @@ class PublicationReconcileTests(unittest.TestCase):
         second = json.loads(second_process.stdout)
 
         self.assertEqual(first, second)
+        self.assertEqual("complete", first["state"])
         ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
         self.assertEqual(1, len(ledger["targets"]["homebrew"]["observations"]))
         self.assertEqual(1, len(ledger["targets"]["aur"]["observations"]))
@@ -2679,6 +2680,7 @@ class PublicationReconcileTests(unittest.TestCase):
 
         self.assertEqual("pending", result["targets"]["homebrew"]["state"])
         self.assertEqual("verified", result["targets"]["aur"]["state"])
+        self.assertEqual("partial", result["state"])
 
     def test_aur_srcinfo_digest_disagreement_is_not_recovered(self) -> None:
         self.approve_aur({

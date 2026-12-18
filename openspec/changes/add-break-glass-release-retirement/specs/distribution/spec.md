@@ -33,7 +33,13 @@ intent SHALL bind the exact target repository and full branch ref and retain a
 recoverable candidate Git bundle. Ledger writes SHALL compare-and-swap the ref,
 preserve approved intents, and reject a conflicting manifest identity for the
 same tag. Each broker SHALL append observed target outcomes to the same ref so
-a later workflow run can recover state without Actions artifacts.
+a later workflow run can recover state without Actions artifacts. A publisher
+SHALL resume only the durably approved candidate and only while the observed
+target tip matches its stored old tip; it SHALL leave any divergent tip
+untouched. An explicit reconciliation invocation SHALL re-read both registry
+tips, verify candidate metadata, and durably record receipts only for verified
+tips. Whole-release success SHALL require both target candidates to be verified
+and durably recorded.
 
 #### Scenario: Concurrent brokers approve their target intents
 
@@ -53,3 +59,15 @@ a later workflow run can recover state without Actions artifacts.
 - **WHEN** a workflow presents a conflicting manifest identity for a tag with
   an existing ledger
 - **THEN** the broker refuses to replace the approved generation
+
+#### Scenario: Resume a pending approved target
+
+- **WHEN** a publisher is invoked again and its registry still has the
+  candidate's approved old tip
+- **THEN** it publishes the stored candidate with that old tip as its lease
+
+#### Scenario: Reconcile partial publication
+
+- **WHEN** reconciliation reads both registries after a lost push response
+- **THEN** it records only verified candidates, leaves divergent refs untouched,
+  and reports complete only when both candidates have durable receipts

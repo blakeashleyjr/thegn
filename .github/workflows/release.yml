@@ -1471,15 +1471,35 @@ jobs:
           prior_ledger="$(python3 packaging/release.py publication-ledger-read \
             --remote "$ledger_remote" --tag "$TAG" 2>/dev/null || true)"
           prior_candidate="$(jq -r '.targets.homebrew.candidate_oid // empty' <<< "$prior_ledger")"
+          prior_old="$(jq -r '.targets.homebrew.old_oid // empty' <<< "$prior_ledger")"
           prior_destination="$(jq -r '.targets.homebrew.target_repository // empty' <<< "$prior_ledger")"
           prior_ref="$(jq -r '.targets.homebrew.target_ref // empty' <<< "$prior_ledger")"
           prior_generation="$(jq -r '.generation // empty' <<< "$prior_ledger")"
           approved_old="$old"
           candidate_oid="$old"
-          if [ "$prior_candidate" = "$old" ] && [ "$prior_destination" = "$TAP_REPOSITORY" ] \
+          resuming=false
+          prior_matches=false
+          if [ -n "$prior_candidate" ] && [ "$prior_destination" = "$TAP_REPOSITORY" ] \
             && [ "$prior_ref" = "refs/heads/$branch" ] && [ "$prior_generation" = "$manifest_sha256" ]; then
-            approved_old="$(jq -r '.targets.homebrew.old_oid // empty' <<< "$prior_ledger")"
+            prior_matches=true
+          fi
+          if [ "$prior_matches" = true ] && [ "$old" = "$prior_candidate" ]; then
+            approved_old="$prior_old"
             candidate_oid="$prior_candidate"
+          elif [ "$prior_matches" = true ] && [ "$old" = "$prior_old" ]; then
+            approved_old="$prior_old"
+            candidate_oid="$prior_candidate"
+            bundle="$RUNNER_TEMP/homebrew-approved-candidate.bundle"
+            jq -er '.targets.homebrew.candidate_bundle' <<< "$prior_ledger" | base64 --decode > "$bundle"
+            git -C "$PUBLISH_ROOT/tap" fetch --quiet "$bundle" "$candidate_oid"
+            git -C "$PUBLISH_ROOT/tap" reset --hard "$candidate_oid"
+            resuming=true
+          elif [ "$prior_matches" = true ]; then
+            printf 'old=%s\n' "$prior_old" >> "$GITHUB_OUTPUT"
+            printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+            printf 'observed=%s\n' "$old" >> "$GITHUB_OUTPUT"
+            echo "::error::Homebrew registry tip diverged from the approved old tip and candidate; leaving it untouched."
+            exit 1
           fi
           ledger_armed=false
           ledger_recorded=false
@@ -1510,13 +1530,24 @@ jobs:
           }
           trap persist_ledger_outcome EXIT
           {
-            printf 'old=%s\n' "$old"
+            printf 'old=%s\n' "$approved_old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
+          if [ "$prior_matches" = true ]; then
+            approved_formula="$(jq -r '.targets.homebrew.approved_blobs["Formula/thegn.rb"] // empty' <<< "$prior_ledger")"
+            candidate_formula="$(git -C "$PUBLISH_ROOT/tap" cat-file blob \
+              "$candidate_oid:Formula/thegn.rb" | sha256sum | awk '{print $1}')"
+            if [ -z "$approved_formula" ] || [ "$candidate_formula" != "$approved_formula" ]; then
+              echo "::error::The approved Homebrew candidate does not match its stored metadata digest."
+              exit 1
+            fi
+          fi
           mkdir -p "$PUBLISH_ROOT/tap/Formula"
-          if [ "$prior_candidate" != "$old" ] || [ "$prior_destination" != "$TAP_REPOSITORY" ] \
-            || [ "$prior_ref" != "refs/heads/$branch" ] || [ "$prior_generation" != "$manifest_sha256" ]; then
+          if [ "$resuming" != true ] && { [ "$prior_candidate" != "$old" ] \
+            || [ "$prior_destination" != "$TAP_REPOSITORY" ] \
+            || [ "$prior_ref" != "refs/heads/$branch" ] \
+            || [ "$prior_generation" != "$manifest_sha256" ]; }; then
             cp "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
               "$PUBLISH_ROOT/tap/Formula/thegn.rb"
           fi
@@ -1528,13 +1559,15 @@ jobs:
               echo "::error::The Homebrew commit does not carry the approved formula bytes."
               exit 1
             fi
-            python3 packaging/release.py publication-ledger-intent \
+            if [ "$prior_matches" != true ]; then
+              python3 packaging/release.py publication-ledger-intent \
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$old" \
               --target-repository "$TAP_REPOSITORY" --target-ref "refs/heads/$branch" \
               --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle" \
               --approved-blob "Formula/thegn.rb=$(sha256sum "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
                 | awk '{print $1}')"
+            fi
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
@@ -1547,7 +1580,8 @@ jobs:
             }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged Homebrew remote branch."
               exit 1
@@ -1561,6 +1595,39 @@ jobs:
             observed="$remote"
             printf 'new=%s\n' "$candidate_oid" >> "$GITHUB_OUTPUT"
             if [ "$candidate_oid" = "$approved_old" ]; then outcome=unchanged; else outcome=committed; fi
+            if [ "$resuming" = true ]; then
+              if ! GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
+                push --force-with-lease="refs/heads/$branch:$approved_old" origin \
+                "$candidate_oid:refs/heads/$branch"; then
+                if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
+                  ls-remote origin "refs/heads/$branch" \
+                  | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                  outcome_oid="$remote"
+                  printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+                else
+                  outcome_oid=unknown
+                  printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                fi
+                echo "::error::Resumed Homebrew push failed; approved candidate remains available for reconciliation."
+                exit 1
+              fi
+              if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                outcome_oid=unknown
+                printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                echo "::error::Could not verify the resumed Homebrew registry branch."
+                exit 1
+              fi
+              outcome_oid="$remote"
+              printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+              [ "$remote" = "$candidate_oid" ] || {
+                echo "::error::Resumed Homebrew candidate was not verified at the registry tip."
+                exit 1
+              }
+              outcome=committed
+              observed="$remote"
+            fi
           else
             GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/tap" \
               -c user.name='thegn release automation' \
@@ -1598,7 +1665,8 @@ jobs:
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
                 outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
@@ -1608,7 +1676,8 @@ jobs:
               exit 1
             fi
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the Homebrew remote branch after push."
               exit 1
@@ -1943,15 +2012,35 @@ jobs:
           prior_ledger="$(python3 packaging/release.py publication-ledger-read \
             --remote "$ledger_remote" --tag "$TAG" 2>/dev/null || true)"
           prior_candidate="$(jq -r '.targets.aur.candidate_oid // empty' <<< "$prior_ledger")"
+          prior_old="$(jq -r '.targets.aur.old_oid // empty' <<< "$prior_ledger")"
           prior_destination="$(jq -r '.targets.aur.target_repository // empty' <<< "$prior_ledger")"
           prior_ref="$(jq -r '.targets.aur.target_ref // empty' <<< "$prior_ledger")"
           prior_generation="$(jq -r '.generation // empty' <<< "$prior_ledger")"
           approved_old="$old"
           candidate_oid="$old"
-          if [ "$prior_candidate" = "$old" ] && [ "$prior_destination" = archlinux/thegn-bin ] \
+          resuming=false
+          prior_matches=false
+          if [ -n "$prior_candidate" ] && [ "$prior_destination" = archlinux/thegn-bin ] \
             && [ "$prior_ref" = "refs/heads/$branch" ] && [ "$prior_generation" = "$manifest_sha256" ]; then
-            approved_old="$(jq -r '.targets.aur.old_oid // empty' <<< "$prior_ledger")"
+            prior_matches=true
+          fi
+          if [ "$prior_matches" = true ] && [ "$old" = "$prior_candidate" ]; then
+            approved_old="$prior_old"
             candidate_oid="$prior_candidate"
+          elif [ "$prior_matches" = true ] && [ "$old" = "$prior_old" ]; then
+            approved_old="$prior_old"
+            candidate_oid="$prior_candidate"
+            bundle="$RUNNER_TEMP/aur-approved-candidate.bundle"
+            jq -er '.targets.aur.candidate_bundle' <<< "$prior_ledger" | base64 --decode > "$bundle"
+            git -C "$PUBLISH_ROOT/aur" fetch --quiet "$bundle" "$candidate_oid"
+            git -C "$PUBLISH_ROOT/aur" reset --hard "$candidate_oid"
+            resuming=true
+          elif [ "$prior_matches" = true ]; then
+            printf 'old=%s\n' "$prior_old" >> "$GITHUB_OUTPUT"
+            printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+            printf 'observed=%s\n' "$old" >> "$GITHUB_OUTPUT"
+            echo "::error::AUR registry tip diverged from the approved old tip and candidate; leaving it untouched."
+            exit 1
           fi
           ledger_armed=false
           ledger_recorded=false
@@ -1982,12 +2071,28 @@ jobs:
           }
           trap persist_ledger_outcome EXIT
           {
-            printf 'old=%s\n' "$old"
+            printf 'old=%s\n' "$approved_old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
-          if [ "$prior_candidate" != "$old" ] || [ "$prior_destination" != archlinux/thegn-bin ] \
-            || [ "$prior_ref" != "refs/heads/$branch" ] || [ "$prior_generation" != "$manifest_sha256" ]; then
+          if [ "$prior_matches" = true ]; then
+            approved_pkgbuild="$(jq -r '.targets.aur.approved_blobs.PKGBUILD // empty' <<< "$prior_ledger")"
+            approved_srcinfo="$(jq -r '.targets.aur.approved_blobs[".SRCINFO"] // empty' <<< "$prior_ledger")"
+            candidate_pkgbuild="$(git -C "$PUBLISH_ROOT/aur" cat-file blob \
+              "$candidate_oid:PKGBUILD" | sha256sum | awk '{print $1}')"
+            candidate_srcinfo="$(git -C "$PUBLISH_ROOT/aur" cat-file blob \
+              "$candidate_oid:.SRCINFO" | sha256sum | awk '{print $1}')"
+            if [ -z "$approved_pkgbuild" ] || [ -z "$approved_srcinfo" ] \
+              || [ "$candidate_pkgbuild" != "$approved_pkgbuild" ] \
+              || [ "$candidate_srcinfo" != "$approved_srcinfo" ]; then
+              echo "::error::The approved AUR candidate does not match its stored metadata digests."
+              exit 1
+            fi
+          fi
+          if [ "$resuming" != true ] && { [ "$prior_candidate" != "$old" ] \
+            || [ "$prior_destination" != archlinux/thegn-bin ] \
+            || [ "$prior_ref" != "refs/heads/$branch" ] \
+            || [ "$prior_generation" != "$manifest_sha256" ]; }; then
             cp "$RUNNER_TEMP/aur-metadata/PKGBUILD" "$PUBLISH_ROOT/aur/PKGBUILD"
             cp "$RUNNER_TEMP/aur-metadata/.SRCINFO" "$PUBLISH_ROOT/aur/.SRCINFO"
           fi
@@ -2004,7 +2109,8 @@ jobs:
               echo "::error::The AUR commit does not carry the approved .SRCINFO bytes."
               exit 1
             fi
-            python3 packaging/release.py publication-ledger-intent \
+            if [ "$prior_matches" != true ]; then
+              python3 packaging/release.py publication-ledger-intent \
               --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
               "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$old" \
               --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
@@ -2012,6 +2118,7 @@ jobs:
               --approved-blob "PKGBUILD=$(jq -er '.files.PKGBUILD' "$RUNNER_TEMP/aur-metadata/metadata-digests.json")" \
               --approved-blob ".SRCINFO=$(jq -er '.files[".SRCINFO"]' \
                 "$RUNNER_TEMP/aur-metadata/metadata-digests.json")"
+            fi
             for attempt in $(seq 1 120); do
               ready="$(python3 packaging/release.py publication-ledger-ready \
                 --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
@@ -2024,7 +2131,8 @@ jobs:
             }
             ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged AUR remote branch."
               exit 1
@@ -2038,6 +2146,39 @@ jobs:
             observed="$remote"
             printf 'new=%s\n' "$candidate_oid" >> "$GITHUB_OUTPUT"
             if [ "$candidate_oid" = "$approved_old" ]; then outcome=unchanged; else outcome=committed; fi
+            if [ "$resuming" = true ]; then
+              if ! GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+                push --force-with-lease="refs/heads/$branch:$approved_old" origin \
+                "$candidate_oid:refs/heads/$branch"; then
+                if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+                  ls-remote origin "refs/heads/$branch" \
+                  | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                  outcome_oid="$remote"
+                  printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+                else
+                  outcome_oid=unknown
+                  printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                fi
+                echo "::error::Resumed AUR push failed; approved candidate remains available for reconciliation."
+                exit 1
+              fi
+              if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
+                outcome_oid=unknown
+                printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+                echo "::error::Could not verify the resumed AUR registry branch."
+                exit 1
+              fi
+              outcome_oid="$remote"
+              printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+              [ "$remote" = "$candidate_oid" ] || {
+                echo "::error::Resumed AUR candidate was not verified at the registry tip."
+                exit 1
+              }
+              outcome=committed
+              observed="$remote"
+            fi
           else
             GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/aur" \
               -c user.name='thegn release automation' \
@@ -2081,7 +2222,8 @@ jobs:
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-                ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                ls-remote origin "refs/heads/$branch" \
+                | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
                 outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
@@ -2091,7 +2233,8 @@ jobs:
               exit 1
             fi
             if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              ls-remote origin "refs/heads/$branch" \
+              | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the AUR remote branch after push."
               exit 1
@@ -2234,6 +2377,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/publication-saga/homebrew" "$RUNNER_TEMP/publication-saga/aur"
+      - name: Reconcile both registry tips and durable receipts
+        id: reconcile
+        env:
+          TAG: ${{ inputs.tag }}
+          LEDGER_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          HOMEBREW_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          ledger_remote="https://x-access-token:${LEDGER_TOKEN}@${SERVER_URL#https://}/${REPOSITORY}.git"
+          if python3 packaging/release.py publication-reconcile \
+            --remote "$ledger_remote" --tag "$TAG" \
+            --homebrew-remote "https://github.com/$HOMEBREW_REPOSITORY.git" \
+            --aur-remote "https://aur.archlinux.org/thegn-bin.git" \
+            > "$RUNNER_TEMP/publication-saga/reconciliation.json"; then
+            :
+          else
+            status=$?
+            [ "$status" -eq 1 ] || exit "$status"
+          fi
       - name: Download Homebrew receipt by immutable artifact ID
         if: needs.publish-homebrew.outputs.receipt_artifact_id != ''
         continue-on-error: true
@@ -2253,6 +2417,7 @@ jobs:
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/publication-saga/aur
       - name: Write read-only cross-target saga ledger
+        if: always()
         env:
           TAG: ${{ inputs.tag }}
           REPOSITORY: ${{ github.repository }}
@@ -2302,7 +2467,12 @@ jobs:
         run: |
           set -euo pipefail
           state="$(jq -r '.state' "$LEDGER")"
-          [ "$state" = complete ] || {
+          reconciliation="$RUNNER_TEMP/publication-saga/reconciliation.json"
+          reconciled=partial
+          if [ -f "$reconciliation" ]; then
+            reconciled="$(jq -r '.state // "partial"' "$reconciliation")"
+          fi
+          [ "$state" = complete ] && [ "$reconciled" = complete ] || {
             echo "::error::External publication state is $state; inspect the saga ledger and reconcile both targets."
             exit 1
           }
