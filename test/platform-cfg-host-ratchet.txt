@@ -293,3 +293,8 @@ pane.rs
 # secret.rs (HUNT-host-171): TEST-ONLY `#[cfg(unix)]` test building a
 # non-UTF-8 directory name with OsStrExt; production is platform-free.
 secret.rs
+# daemon/producers/inbox.rs (THE-2214): TEST-ONLY Linux acceptance fixture
+# inspects /proc to distinguish a terminated zombie descendant from a live
+# process and to verify the command leader was reaped; producer logic is
+# platform-free.
+daemon/producers/inbox.rs

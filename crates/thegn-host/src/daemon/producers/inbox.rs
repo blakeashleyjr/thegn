@@ -589,6 +589,180 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_backend_acceptance_runs_through_polling_persistence_and_restart() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        *CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode_file = dir.path().join("mode");
+        let secret_file = dir.path().join("token");
+        let pid_file = dir.path().join("child.pid");
+        let leader_file = dir.path().join("leader.pid");
+        std::fs::write(&mode_file, "baseline").unwrap();
+        std::fs::write(&secret_file, "inbox-acceptance-secret").unwrap();
+        thegn_core::fsperm::restrict_to_owner(&secret_file).unwrap();
+
+        let command = r#"
+test "$TOKEN" = inbox-acceptance-secret || exit 91
+case "$(cat "$MODE_FILE")" in
+  baseline) printf '%s\n' '{"method":"items","params":{"items":[{"id":"same","title":"Baseline"},{"id":"same","title":"Duplicate"}],"cursor":"base"}}' ;;
+  update) printf '%s\n' '{"method":"items","params":{"items":[{"id":"same","title":"Baseline"},{"id":"new","title":"A\u202e title"},{"id":"new","title":"Duplicate"}],"cursor":"next"}}' ;;
+  malformed) printf '%s\n' '{"method":"items","params":{"items":[{"id":"partial"}],"cursor":"partial"}}' '{"method":"items","params":{"items":"malformed","cursor":"broken"}}' ;;
+  oversized) printf '%s\n' '{"method":"items","params":{"items":[{"id":"partial"}]}}'; printf '%1048577s' x ;;
+  slow) sleep 120 & echo $! > "$PID_FILE"; echo $$ > "$LEADER_FILE"; wait ;;
+esac
+"#;
+        let account = InboxAccount {
+            name: "work".into(),
+            kind: InboxKind::Command,
+            command: vec!["sh".into(), "-c".into(), command.into()],
+            env: [
+                (
+                    "TOKEN".into(),
+                    format!("file:{}", secret_file.display()),
+                ),
+                ("MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
+                ("PID_FILE".into(), pid_file.to_string_lossy().into_owned()),
+                (
+                    "LEADER_FILE".into(),
+                    leader_file.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.inbox.enabled = true;
+        config.inbox.accounts = vec![account];
+        let config = Arc::new(config);
+
+        let probe = thegn_svc::inbox::probes(&config);
+        assert_eq!(probe.len(), 1);
+        assert!(probe[0].availability.is_ready(), "{probe:?}");
+
+        let submitted = RefCell::new(Vec::new());
+        let tick = |now_ms| {
+            tick_with(
+                &TickCtx {
+                    cfg: config.clone(),
+                    now_ms,
+                },
+                &thegn_svc::inbox::backend_for,
+                &|kind, key, _wt, msg, facts| {
+                    assert_eq!(kind, AutomationEventKind::InboxItem);
+                    submitted.borrow_mut().push((key, msg, facts));
+                },
+            )
+        };
+
+        assert_eq!(tick(1_000_000), TickOutcome::Done { work: 0 });
+        let db = Db::open().unwrap();
+        let state = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(state.cursor, "base");
+        assert_eq!(state.seen, ["same"]);
+        assert_eq!(rows(&db).len(), 1, "duplicate provider ids make one row");
+        assert!(submitted.borrow().is_empty(), "baseline creates no facts");
+
+        std::fs::write(&mode_file, "update").unwrap();
+        assert_eq!(tick(1_300_000), TickOutcome::Done { work: 1 });
+        let after_update = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(after_update.cursor, "next");
+        assert!(after_update.seen.contains(&"new".to_owned()));
+        let inbox_rows = rows(&db);
+        assert_eq!(inbox_rows.len(), 2);
+        assert!(inbox_rows.iter().all(|row| row.source_ref.starts_with("inbox:work:")));
+        assert!(!inbox_rows.iter().any(|row| row.message.contains('\u{202e}')));
+        let facts = submitted.borrow();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].0, "inbox:work:new");
+        let inbox_fact = facts[0].2.inbox.as_ref().unwrap();
+        assert_eq!((inbox_fact.account.as_str(), inbox_fact.item_id.as_str()), ("work", "new"));
+        drop(facts);
+
+        // Reopen the store and replay the persisted provider result as after a
+        // daemon restart: the account seen-set suppresses a second row or fact.
+        drop(db);
+        assert_eq!(tick(1_600_000), TickOutcome::Done { work: 0 });
+        let db = Db::open().unwrap();
+        assert_eq!(rows(&db).len(), 2);
+        assert_eq!(submitted.borrow().len(), 1);
+
+        let persisted = db.inbox_state("work").unwrap().unwrap();
+        for (mode, now_ms) in [("malformed", 1_900_000), ("oversized", 2_200_000)] {
+            std::fs::write(&mode_file, mode).unwrap();
+            assert_eq!(tick(now_ms), TickOutcome::Done { work: 0 });
+            let failed = db.inbox_state("work").unwrap().unwrap();
+            assert_eq!(failed.seen, persisted.seen, "{mode} changed the seen-set");
+            assert_eq!(failed.cursor, persisted.cursor, "{mode} changed the cursor");
+            assert_eq!(failed.last_ok_ms, persisted.last_ok_ms, "{mode} marked success");
+            assert!(!failed.last_error.is_empty(), "{mode} did not record an error");
+            assert_eq!(rows(&db).len(), 2, "{mode} published a partial page");
+        }
+
+        std::fs::write(&mode_file, "slow").unwrap();
+        assert_eq!(tick(2_500_000), TickOutcome::Done { work: 0 });
+        let failed = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(failed.seen, persisted.seen);
+        assert_eq!(failed.cursor, persisted.cursor);
+        assert!(failed.last_error.contains("timed out"), "{}", failed.last_error);
+        let child_pid = wait_numeric_pid(&pid_file);
+        let leader_pid = wait_numeric_pid(&leader_file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if process_terminated(child_pid) && process_reaped(leader_pid) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "poll timeout left child {child_pid} or unreaped command {leader_pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_numeric_pid(path: &std::path::Path) -> u32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+                && pid > 0
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "command did not publish pid at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_terminated(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_reaped(pid: u32) -> bool {
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     #[test]
     fn a_disabled_accounts_state_is_pruned() {
         let _serial = SERIAL

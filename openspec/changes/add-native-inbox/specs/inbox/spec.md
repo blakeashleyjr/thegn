@@ -138,7 +138,8 @@ SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
 display SHALL use only the first mailbox and ignore comments when identifying
 its address or display name. A command stream that exceeds the subprocess
 output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
-cancel and reap its process group without publishing a partial page.
+terminate the command's process group, reap the direct child, and publish no
+partial page.
 
 #### Scenario: Endless pagination
 
@@ -166,4 +167,5 @@ cancel and reap its process group without publishing a partial page.
 #### Scenario: Cancelled command fetch
 
 - **WHEN** the daemon cancels a command fetch by dropping its future
-- **THEN** the subprocess group is killed and no partial page is published
+- **THEN** the command's process group is terminated, its direct child is
+  reaped, and no partial page is published
