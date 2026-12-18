@@ -3,7 +3,7 @@
 //!
 //! The vocabulary was landed by WS00-P1-13. This module now also owns the pure
 //! admission decision and the opaque handle minted from an admitted request.
-//! Host-side truth gathering and launcher migration remain outside this slice.
+//! Host-side evidence collection and launcher migration are not connected yet.
 //!
 //! Rules this vocabulary serves (T3, T7):
 //! - what an adapter enforces is computed, never claimed;
@@ -48,6 +48,12 @@ pub struct WorkspaceRef {
 pub struct AdmissionRequest {
     /// The launch class (T1).
     pub class: LaunchClass,
+    /// Whether the resolved profile is sealed, even for an owner launch.
+    pub secure_profile: bool,
+    /// Whether resolved networking requires an enforced endpoint policy.
+    /// Offline policy leaves this false; endpoint-capable policy requires
+    /// `EgressEnforced` in addition to network isolation.
+    pub requires_egress_enforcement: bool,
     /// Who authored the command.
     pub source_trust: SourceTrust,
     /// Digest of the resolved policy ceiling the launch may not exceed.
@@ -104,6 +110,8 @@ pub enum AdapterRuntime {
         fresh_or_attested: bool,
     },
     /// OpenShell candidate, enabled only after its local conformance suite passes.
+    /// This declaration is not accepted as observed evidence by core admission
+    /// until a host-owned evidence source exists.
     OpenShell {
         /// Filesystem, connection boundary, provider mediation and crash-persistence checks passed.
         conformance_passed: bool,
@@ -139,10 +147,8 @@ impl RuntimeQualification {
             ) => None,
             (
                 AdapterOs::Linux | AdapterOs::MacOs | AdapterOs::Windows,
-                AdapterRuntime::OpenShell {
-                    conformance_passed: true,
-                },
-            ) => None,
+                AdapterRuntime::OpenShell { .. },
+            ) => Some(RefusalReason::Unverified),
             (_, AdapterRuntime::Oci { fresh_or_attested: false })
             | (_, AdapterRuntime::OpenShell { conformance_passed: false }) => {
                 Some(RefusalReason::Unverified)
@@ -246,6 +252,8 @@ pub enum RefusalReason {
     CommandMismatch,
     /// The workspace identity or generation differs from the admitted request.
     WorkspaceMismatch,
+    /// A retained runtime's immutable policy identity differs from admission.
+    PolicyIdentityMismatch,
 }
 
 /// The admission verdict.
@@ -259,13 +267,12 @@ pub enum AdmissionVerdict {
 
 /// Evaluate a launch without touching the filesystem or starting a process.
 ///
-/// Untrusted launches are secure requests: they need every boundary control
-/// required by the default sealed/private-copy policy. A missing control is a
-/// refusal, never a host fallback. Interactive and declared host-trust
-/// launches are intentionally not made secure by this function; their route
-/// owns any additional user-facing policy.
+/// Untrusted launches and requests using a sealed profile are secure requests.
+/// They need every boundary control required by the resolved network policy.
+/// A missing control is a refusal, never a host fallback. Other interactive
+/// and declared host-trust launches are not made secure by this function.
 pub fn evaluate(request: &AdmissionRequest, controls: &EnforcedControls) -> AdmissionVerdict {
-    if !request.class.is_secure() {
+    if !request.class.is_secure() && !request.secure_profile {
         return AdmissionVerdict::Admit;
     }
 
@@ -277,6 +284,9 @@ pub fn evaluate(request: &AdmissionRequest, controls: &EnforcedControls) -> Admi
     }
 
     for control in secure_controls() {
+        if control == EnforcedControl::EgressEnforced && !request.requires_egress_enforcement {
+            continue;
+        }
         if !controls.has(control) {
             return AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(control));
         }
@@ -284,11 +294,12 @@ pub fn evaluate(request: &AdmissionRequest, controls: &EnforcedControls) -> Admi
     AdmissionVerdict::Admit
 }
 
-const fn secure_controls() -> [EnforcedControl; 5] {
+const fn secure_controls() -> [EnforcedControl; 6] {
     [
         EnforcedControl::FsScope,
         EnforcedControl::HomeHidden,
         EnforcedControl::NetIsolated,
+        EnforcedControl::EgressEnforced,
         EnforcedControl::DurableStorage,
         EnforcedControl::NoHostFallback,
     ]
@@ -379,6 +390,18 @@ impl LaunchAdmission {
         }
         Ok(())
     }
+
+    /// Check that a retained runtime still has the immutable policy identity
+    /// admitted for this launch.
+    pub fn validate_reuse_identity(
+        &self,
+        observed: EffectivePolicyId,
+    ) -> Result<(), RefusalReason> {
+        if self.policy_id != observed {
+            return Err(RefusalReason::PolicyIdentityMismatch);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -389,6 +412,8 @@ mod tests {
     fn request(class: LaunchClass) -> AdmissionRequest {
         AdmissionRequest {
             class,
+            secure_profile: false,
+            requires_egress_enforcement: false,
             source_trust: SourceTrust::Repo,
             ceiling_digest: [0; 32],
             workspace: Some(WorkspaceRef {
@@ -446,6 +471,8 @@ mod tests {
 
         let request = AdmissionRequest {
             class: LaunchClass::Untrusted(UntrustedKind::MergeGate),
+            secure_profile: false,
+            requires_egress_enforcement: false,
             source_trust: SourceTrust::Repo,
             ceiling_digest: [0; 32],
             workspace: Some(WorkspaceRef {
@@ -516,6 +543,10 @@ mod tests {
             .expect("qualified controls mint an admission handle");
         assert_eq!(handle.class(), request.class);
         assert_eq!(handle.policy_id(), EffectivePolicyId([0x42; 32]));
+        assert_eq!(
+            handle.validate_reuse_identity(EffectivePolicyId([0x42; 32])),
+            Ok(())
+        );
         assert_eq!(handle.workspace_generation(), Some(3));
         assert!(handle.controls().has(EnforcedControl::NoHostFallback));
         for (workspace, digest, expected) in [
@@ -557,6 +588,31 @@ mod tests {
                 "missing {missing:?} must refuse admission"
             );
         }
+    }
+
+    #[test]
+    fn launch_handle_rejects_reuse_with_mismatched_policy_identity() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let controls = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ]
+        .into_iter()
+        .fold(EnforcedControls::new(), EnforcedControls::with)
+        .for_runtime(RuntimeQualification {
+            os: AdapterOs::Linux,
+            runtime: AdapterRuntime::Bwrap,
+        });
+        let handle = LaunchAdmission::mint(&request, controls, EffectivePolicyId([0x42; 32]))
+            .expect("qualified controls mint an admission handle");
+
+        assert_eq!(
+            handle.validate_reuse_identity(EffectivePolicyId([0x43; 32])),
+            Err(RefusalReason::PolicyIdentityMismatch)
+        );
     }
 
     #[test]
@@ -666,18 +722,97 @@ mod tests {
                     fresh_or_attested: true,
                 },
             },
-            RuntimeQualification {
-                os: AdapterOs::Windows,
-                runtime: AdapterRuntime::OpenShell {
-                    conformance_passed: true,
-                },
-            },
         ];
 
         for runtime in qualified {
             let controls = controls.clone().for_runtime(runtime);
             assert_eq!(evaluate(&request, &controls), AdmissionVerdict::Admit);
             assert!(LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32])).is_ok());
+        }
+    }
+
+    #[test]
+    fn secure_runtime_refusal_matrix_covers_every_os_and_runtime_pair() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let required = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ];
+        let controls = required
+            .into_iter()
+            .fold(EnforcedControls::new(), EnforcedControls::with);
+        let operating_systems = [
+            AdapterOs::Linux,
+            AdapterOs::MacOs,
+            AdapterOs::Windows,
+            AdapterOs::Other,
+        ];
+        let runtimes = [
+            AdapterRuntime::Bwrap,
+            AdapterRuntime::Oci {
+                fresh_or_attested: true,
+            },
+            AdapterRuntime::Oci {
+                fresh_or_attested: false,
+            },
+            AdapterRuntime::OpenShell {
+                conformance_passed: true,
+            },
+            AdapterRuntime::OpenShell {
+                conformance_passed: false,
+            },
+            AdapterRuntime::Systemd,
+            AdapterRuntime::Wsl,
+            AdapterRuntime::NativeWindows,
+            AdapterRuntime::Host,
+        ];
+
+        for os in operating_systems {
+            for runtime in runtimes {
+                let expected = match (os, runtime) {
+                    (AdapterOs::Linux, AdapterRuntime::Bwrap)
+                    | (
+                        AdapterOs::Linux | AdapterOs::MacOs,
+                        AdapterRuntime::Oci {
+                            fresh_or_attested: true,
+                        },
+                    ) => AdmissionVerdict::Admit,
+                    (
+                        _,
+                        AdapterRuntime::Oci {
+                            fresh_or_attested: false,
+                        },
+                    )
+                    | (
+                        _,
+                        AdapterRuntime::OpenShell {
+                            conformance_passed: false,
+                        },
+                    )
+                    | (
+                        AdapterOs::Linux | AdapterOs::MacOs | AdapterOs::Windows,
+                        AdapterRuntime::OpenShell {
+                            conformance_passed: true,
+                        },
+                    ) => AdmissionVerdict::Refuse(RefusalReason::Unverified),
+                    _ => AdmissionVerdict::Refuse(RefusalReason::UnsupportedRuntime),
+                };
+                let controls = controls
+                    .clone()
+                    .for_runtime(RuntimeQualification { os, runtime });
+
+                assert_eq!(evaluate(&request, &controls), expected, "{os:?} {runtime:?}");
+                assert_eq!(
+                    LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32]))
+                        .map(|_| AdmissionVerdict::Admit)
+                        .unwrap_or_else(|reason| AdmissionVerdict::Refuse(reason)),
+                    expected,
+                    "{os:?} {runtime:?} handle verdict"
+                );
+            }
         }
     }
 
@@ -705,6 +840,68 @@ mod tests {
     }
 
     #[test]
+    fn secure_policy_requires_egress_evidence_for_endpoint_networking() {
+        let mut request = request(LaunchClass::Untrusted(UntrustedKind::AgentRun));
+        request.requires_egress_enforcement = true;
+        let controls = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ]
+        .into_iter()
+        .fold(EnforcedControls::new(), EnforcedControls::with)
+        .for_runtime(RuntimeQualification {
+            os: AdapterOs::Linux,
+            runtime: AdapterRuntime::Bwrap,
+        });
+
+        assert_eq!(
+            evaluate(&request, &controls),
+            AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(
+                EnforcedControl::EgressEnforced
+            ))
+        );
+    }
+
+    #[test]
+    fn sealed_owner_profile_uses_secure_adapter_admission() {
+        let mut request = request(LaunchClass::InteractiveOwner);
+        request.secure_profile = true;
+
+        assert_eq!(
+            evaluate(&request, &EnforcedControls::new()),
+            AdmissionVerdict::Refuse(RefusalReason::NoQualifiedBackend)
+        );
+    }
+
+    #[test]
+    fn openshell_candidate_stays_unavailable_without_observed_conformance() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let controls = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ]
+        .into_iter()
+        .fold(EnforcedControls::new(), EnforcedControls::with)
+        .for_runtime(RuntimeQualification {
+            os: AdapterOs::Linux,
+            runtime: AdapterRuntime::OpenShell {
+                conformance_passed: true,
+            },
+        });
+
+        assert_eq!(
+            evaluate(&request, &controls),
+            AdmissionVerdict::Refuse(RefusalReason::Unverified)
+        );
+    }
+
+    #[test]
     fn non_secure_launches_do_not_gain_a_host_fallback_from_secure_evaluation() {
         let interactive = request(LaunchClass::InteractiveOwner);
         let host_trust = request(LaunchClass::HostTrust(HostTrustKind::Editor));
@@ -717,13 +914,13 @@ mod tests {
     #[test]
     fn refused_launch_cannot_mint_a_handle() {
         let request = request(LaunchClass::Untrusted(UntrustedKind::Plugin));
+        let controls = EnforcedControls::new().for_runtime(RuntimeQualification {
+            os: AdapterOs::Linux,
+            runtime: AdapterRuntime::Bwrap,
+        });
 
         assert_eq!(
-            LaunchAdmission::mint(
-                &request,
-                EnforcedControls::new(),
-                EffectivePolicyId([0; 32]),
-            ),
+            LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32])),
             Err(RefusalReason::UnsupportedControl(EnforcedControl::FsScope))
         );
     }

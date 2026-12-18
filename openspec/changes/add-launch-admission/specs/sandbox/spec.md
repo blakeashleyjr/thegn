@@ -96,10 +96,13 @@ that operating system is verified or attested. systemd, Landlock-only, native Wi
 execution MUST be refused for secure policies. Seatbelt, MXC, WSL and virtual-machine engines SHALL be refused
 until their evidence exists. Every refused combination SHALL appear in the refusal table with a test.
 The core admission decision SHALL also require an explicit OS/runtime qualification: bwrap qualifies only on
-Linux, OCI qualifies on Linux or macOS only when fresh or attested, and an OpenShell candidate qualifies on
-Linux, macOS or Windows only after filesystem, connection-boundary, provider-mediation and persistence-across-
-gateway-crash conformance passes. systemd, WSL without inner-boundary evidence, native Windows, host execution
-and unknown OS/runtime pairs SHALL be refused before a launch handle is minted.
+Linux, OCI qualifies on Linux or macOS only when fresh or attested, and OpenShell SHALL remain unavailable
+until host-owned evidence records filesystem, connection-boundary, provider-mediation and persistence-across-
+gateway-crash conformance for the local gateway. A caller-supplied conformance declaration is not evidence.
+systemd, WSL without inner-boundary evidence, native Windows, host execution and unknown OS/runtime pairs
+SHALL be refused before a launch handle is minted. Offline requirements include filesystem scope, a hidden
+home, network isolation, durable storage and no host fallback; endpoint-capable requests additionally require
+enforced egress evidence. A sealed profile requires this qualification even for an `InteractiveOwner` class.
 
 #### Scenario: systemd is refused for a sealed untrusted launch
 
@@ -166,11 +169,21 @@ and unknown OS/runtime pairs SHALL be refused before a launch handle is minted.
 - **WHEN** a secure launch selects OCI without a fresh container or an attested policy identity
 - **THEN** admission refuses it as unverified
 
-#### Scenario: OpenShell remains a candidate until local conformance passes
+#### Scenario: OpenShell remains unavailable without host-owned evidence
 
-- **WHEN** a secure launch selects OpenShell before filesystem, connection-boundary, provider-mediation and
-  gateway-crash persistence conformance all pass
+- **WHEN** a secure launch selects OpenShell without current host-owned filesystem, connection-boundary,
+  provider-mediation and gateway-crash persistence evidence
 - **THEN** admission refuses it as unverified
+
+#### Scenario: Endpoint networking needs enforced egress
+
+- **WHEN** an offline-qualified adapter is requested for an endpoint-capable secure network policy
+- **THEN** admission refuses it unless the adapter also reports enforced egress
+
+#### Scenario: A sealed owner launch needs secure qualification
+
+- **WHEN** an `InteractiveOwner` launch requests a sealed profile
+- **THEN** it uses secure adapter qualification and refuses when the runtime or controls are unqualified
 
 ### Requirement: A secure refusal never spawns on the host
 
