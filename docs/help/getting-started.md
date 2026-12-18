@@ -23,9 +23,10 @@ project, worktree, and pane position.
 3. Run `thegn doctor` and review the detected capabilities, channel, and
    sandbox backend.
 4. If you want the optional workspace Lead, follow [[lead]]'s first-run steps
-   to configure it and log in. Run `THEGN_CHANNEL=dev thegn lead login --help`
-   for the login syntax; login requires an operator terminal and refuses calls
-   from a Lead, worker, or pipeline stage.
+   to configure it and log in. The setup flow checks the platform prerequisite:
+   bubblewrap on Linux or macOS's built-in Seatbelt. Run `THEGN_CHANNEL=dev
+   thegn lead login --help` for the login syntax; login requires an operator
+   terminal and refuses calls from a Lead, worker, or pipeline stage.
 5. If `Alt` chords do nothing, check your terminal setup; on macOS, configure
    Option as Alt. See [[terminal-compatibility]].
 6. Press `Alt-W` to open or clone a repository, then `Alt-w` to create a
