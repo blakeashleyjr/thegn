@@ -18,11 +18,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::proxy::stats::{Agg, NamedAgg, Rollup};
-use crate::usage::{AccountUsage, TokenTotals, UsageState, UsageWindow};
+use crate::usage::{AccountUsage, TokenTotals, UsageReason, UsageState, UsageWindow};
 use crate::usage_tokens::{TokenRollup, TranscriptTokens};
 use crate::view::{
     ProxyAggView, ProxyNamedAggView, ProxySpendView, TranscriptTokensView, UsageAccountView,
-    UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView, UsageView,
+    UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView, UsageView,
     UsageWindowView,
 };
 
@@ -50,6 +50,42 @@ fn window(w: &UsageWindow) -> UsageWindowView {
     }
 }
 
+fn reason(r: &UsageReason) -> UsageReasonView {
+    match r {
+        UsageReason::ConsentOff => UsageReasonView::ConsentOff,
+        UsageReason::SignedOut => UsageReasonView::SignedOut,
+        UsageReason::SessionExpired => UsageReasonView::SessionExpired,
+        UsageReason::RateLimited { retry_after } => UsageReasonView::RateLimited {
+            retry_after: retry_after.clone(),
+        },
+        UsageReason::Unreachable => UsageReasonView::Unreachable,
+        UsageReason::Http(status) => UsageReasonView::Http { status: *status },
+        UsageReason::NotInstalled => UsageReasonView::NotInstalled,
+        UsageReason::NoSessions => UsageReasonView::NoSessions,
+        UsageReason::Other(message) => UsageReasonView::Other {
+            message: message.clone(),
+        },
+    }
+}
+
+fn reason_back(r: &UsageReasonView) -> UsageReason {
+    match r {
+        UsageReasonView::ConsentOff => UsageReason::ConsentOff,
+        UsageReasonView::SignedOut => UsageReason::SignedOut,
+        UsageReasonView::SessionExpired => UsageReason::SessionExpired,
+        UsageReasonView::RateLimited { retry_after } => UsageReason::RateLimited {
+            retry_after: retry_after.clone(),
+        },
+        UsageReasonView::Unreachable => UsageReason::Unreachable,
+        UsageReasonView::Http { status } => UsageReason::Http(*status),
+        UsageReasonView::NotInstalled => UsageReason::NotInstalled,
+        UsageReasonView::NoSessions => UsageReason::NoSessions,
+        UsageReasonView::Other { message } => UsageReason::Other(message.clone()),
+        // An older daemon sent no reason: main's default for a row.
+        UsageReasonView::None => UsageReason::Other(String::new()),
+    }
+}
+
 fn account(a: &AccountUsage) -> UsageAccountView {
     UsageAccountView {
         provider: a.provider.clone(),
@@ -61,7 +97,11 @@ fn account(a: &AccountUsage) -> UsageAccountView {
             UsageState::Loading => UsageStateView::Loading,
             UsageState::Unavailable => UsageStateView::Unavailable,
         },
+        fetched_at: a.fetched_at,
+        observed_at: a.observed_at,
+        stale: a.stale,
         note: a.note.clone(),
+        reason: reason(&a.reason),
         key: a.key.clone(),
         email: a.email.clone(),
         org: a.org.clone(),
@@ -183,7 +223,11 @@ fn account_back(a: &UsageAccountView) -> AccountUsage {
             UsageStateView::Loading => UsageState::Loading,
             UsageStateView::Unavailable => UsageState::Unavailable,
         },
+        fetched_at: a.fetched_at,
+        observed_at: a.observed_at,
+        stale: a.stale,
         note: a.note.clone(),
+        reason: reason_back(&a.reason),
         key: a.key.clone(),
         email: a.email.clone(),
         org: a.org.clone(),

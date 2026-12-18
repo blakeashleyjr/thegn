@@ -324,15 +324,6 @@ impl CenterTree {
                 } else {
                     false
                 }
-                let Some(i) = panes.iter().position(|p| *p == target) else {
-                    return false;
-                };
-                panes.remove(i);
-                if i < *active {
-                    *active -= 1;
-                }
-                *active = (*active).min(panes.len() - 1);
-                true
             }
             CenterTree::Split { children, .. } => {
                 // Direct child whose only pane is `target`: a leaf, a nested

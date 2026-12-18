@@ -19,7 +19,7 @@ description = "thegn wire protocol and control-plane model, shared by every fron
 workspace = true
 
 [dependencies]
-schemars = "0.8"
+schemars = "1.2"
 serde.workspace = true
 serde_json.workspace = true
 # `theme::agent_glyph` keeps only single-cell first characters (main's fix).

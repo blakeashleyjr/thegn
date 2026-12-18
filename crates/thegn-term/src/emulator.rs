@@ -304,9 +304,10 @@ pub trait PaneEmulator: Send {
     fn snapshot_cursor_visible(&self) -> bool {
         true
     }
-    /// Cursor shape and blink mode as of the last grid snapshot.
-    fn snapshot_cursor_shape(&self) -> termwiz::surface::CursorShape {
-        termwiz::surface::CursorShape::Default
+    /// Cursor shape and blink mode as of the last grid snapshot; `None` when
+    /// the program left it at the terminal's default.
+    fn snapshot_cursor_shape(&self) -> Option<CursorStyle> {
+        None
     }
     /// Scroll the viewport up into history by `n` rows (copy-mode / scrollback).
     fn scroll_up(&mut self, _n: usize) {}
@@ -383,22 +384,6 @@ pub trait PaneEmulator: Send {
     /// Bracketed paste: when set, pastes are wrapped in `ESC[200~ … ESC[201~`.
     fn bracketed_paste(&self) -> bool {
         false
-    }
-    /// Focus-in/focus-out reporting (DECSET 1004).
-    fn focus_reporting(&self) -> bool {
-        false
-    }
-    /// Application keypad mode (DECKPAM/DECKPNM).
-    fn application_keypad(&self) -> bool {
-        false
-    }
-    /// Alternate scroll mode (DECSET 1007).
-    fn alternate_scroll(&self) -> bool {
-        false
-    }
-    /// Effective kitty keyboard protocol flags for the active screen.
-    fn kitty_flags(&self) -> u8 {
-        0
     }
     /// The mouse reporting the app requested: `(mode, SGR encoding?)`. The
     /// host forwards matching mouse events into the pane instead of using
@@ -621,7 +606,7 @@ const MAX_TERMINAL_TITLE_CHARS: usize = 128;
 
 fn safe_terminal_title(raw: &str) -> String {
     let bounded: String = raw.chars().take(MAX_TERMINAL_TITLE_CHARS * 4).collect();
-    crate::chrome_text::chrome_safe_text(&bounded)
+    thegn_proto::terminal_text::display_text(&bounded)
         .chars()
         .take(MAX_TERMINAL_TITLE_CHARS)
         .collect()
@@ -653,12 +638,12 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: AlacrittyEvent) {
         match event {
             AlacrittyEvent::Title(t) => {
-                let t = safe_terminal_title(&t);
+                let safe = safe_terminal_title(&t);
                 if let Ok(mut g) = self.title.lock() {
-                    *g = Some(t.clone());
+                    *g = Some(safe.clone());
                 }
                 TITLE_GEN.fetch_add(1, Ordering::Relaxed);
-                self.shared.push(TermEvent::Title(Some(t)));
+                self.shared.push(TermEvent::Title(Some(safe)));
             }
             AlacrittyEvent::ResetTitle => {
                 if let Ok(mut g) = self.title.lock() {
@@ -739,17 +724,18 @@ fn pack_cursor_shape(style: alacritty_terminal::vte::ansi::CursorStyle) -> u8 {
     }
 }
 
-fn unpack_cursor_shape(value: u8) -> termwiz::surface::CursorShape {
-    use termwiz::surface::CursorShape;
-    match value {
-        1 => CursorShape::BlinkingBlock,
-        2 => CursorShape::SteadyBlock,
-        3 => CursorShape::BlinkingUnderline,
-        4 => CursorShape::SteadyUnderline,
-        5 => CursorShape::BlinkingBar,
-        6 => CursorShape::SteadyBar,
-        _ => CursorShape::Default,
-    }
+fn unpack_cursor_shape(value: u8) -> Option<CursorStyle> {
+    use crate::modes::CursorShape;
+    let (shape, blinking) = match value {
+        1 => (CursorShape::Block, true),
+        2 => (CursorShape::Block, false),
+        3 => (CursorShape::Underline, true),
+        4 => (CursorShape::Underline, false),
+        5 => (CursorShape::Beam, true),
+        6 => (CursorShape::Beam, false),
+        _ => return None,
+    };
+    Some(CursorStyle { shape, blinking })
 }
 
 #[derive(Clone, Copy)]
@@ -1263,7 +1249,7 @@ impl PaneEmulator for AlacrittyEmulator {
         self.snap_cursor_visible.load(Ordering::Relaxed)
     }
 
-    fn snapshot_cursor_shape(&self) -> termwiz::surface::CursorShape {
+    fn snapshot_cursor_shape(&self) -> Option<CursorStyle> {
         let value = self.snap_cursor_shape.load(Ordering::Relaxed);
         unpack_cursor_shape(value)
     }
@@ -1484,40 +1470,6 @@ impl PaneEmulator for AlacrittyEmulator {
 
     fn bracketed_paste(&self) -> bool {
         self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
-    }
-
-    fn focus_reporting(&self) -> bool {
-        self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
-    }
-
-    fn application_keypad(&self) -> bool {
-        self.term.lock().mode().contains(TermMode::APP_KEYPAD)
-    }
-
-    fn alternate_scroll(&self) -> bool {
-        self.term.lock().mode().contains(TermMode::ALTERNATE_SCROLL)
-    }
-
-    fn kitty_flags(&self) -> u8 {
-        let term = self.term.lock();
-        let mode = term.mode();
-        let mut flags = 0;
-        if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
-            flags |= 1;
-        }
-        if mode.contains(TermMode::REPORT_EVENT_TYPES) {
-            flags |= 2;
-        }
-        if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
-            flags |= 4;
-        }
-        if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
-            flags |= 8;
-        }
-        if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
-            flags |= 16;
-        }
-        flags
     }
 
     fn mouse_mode(&self) -> (MouseMode, bool) {

@@ -345,18 +345,15 @@ impl<'de> Deserialize<'de> for TopicId {
 }
 
 impl JsonSchema for TopicId {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "TopicId".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        let mut schema = generator.subschema_for::<String>().into_object();
-        schema.metadata().description = Some(
-            "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or \
-             `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
-                .into(),
-        );
-        schema.into()
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+        })
     }
 }
 
@@ -956,8 +953,16 @@ pub struct UsageAccountView {
     /// Windows to draw (empty unless `state` is `ok`).
     pub windows: Vec<UsageWindowView>,
     pub state: UsageStateView,
+    /// When the provider last answered, epoch seconds.
+    pub fetched_at: Option<i64>,
+    /// When thegn last tried to read the account, epoch seconds.
+    pub observed_at: Option<i64>,
+    /// The windows are from an earlier successful read.
+    pub stale: bool,
     /// Why the account is unavailable (`not logged in`, ...).
     pub note: Option<String>,
+    /// The structured reason behind `note`.
+    pub reason: UsageReasonView,
     /// Stable identity of the login: dedupes rows reached by two paths and keys
     /// the history map.
     pub key: String,
@@ -968,6 +973,32 @@ pub struct UsageAccountView {
     /// The credential home the row was read from, as a (lossy) path string.
     pub home: Option<String>,
     pub tokens: Option<UsageTokenTotalsView>,
+}
+
+/// Why an account's live usage could not be read (mirrors the daemon's
+/// `UsageReason`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum UsageReasonView {
+    ConsentOff,
+    SignedOut,
+    SessionExpired,
+    RateLimited {
+        retry_after: Option<String>,
+    },
+    Unreachable,
+    Http {
+        status: u16,
+    },
+    NotInstalled,
+    NoSessions,
+    Other {
+        message: String,
+    },
+    /// No reason recorded (an older daemon, or the account is fine).
+    #[default]
+    #[serde(other)]
+    None,
 }
 
 /// One history sample of a window's `used_percent`.

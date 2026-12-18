@@ -20098,7 +20098,9 @@ async fn event_loop<T: Terminal>(
                             let row = (cur_row as usize).min(rect.rows.saturating_sub(1));
                             (
                                 Some((rect.x + col, rect.y + row)),
-                                p.emulator().snapshot_cursor_shape(),
+                                crate::wire::termwiz_cursor_shape(
+                                    p.emulator().snapshot_cursor_shape(),
+                                ),
                             )
                         }
                         _ => (None, termwiz::surface::CursorShape::Default),

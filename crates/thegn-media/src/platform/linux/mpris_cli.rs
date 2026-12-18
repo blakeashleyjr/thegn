@@ -458,10 +458,10 @@ mod tests {
 
     #[test]
     fn empty_priority_entries_are_not_passed_to_playerctl() {
-        assert_eq!(MprisCli::new(vec![String::new()]).player_arg(), None);
+        assert_eq!(MprisCli::new(vec![String::new()]).player_arg(false), None);
         assert_eq!(
             MprisCli::new(vec!["mpv".into(), String::new(), "spotify".into()])
-                .player_arg()
+                .player_arg(false)
                 .as_deref(),
             Some("--player=mpv,spotify")
         );

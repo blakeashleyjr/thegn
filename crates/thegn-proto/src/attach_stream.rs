@@ -1109,9 +1109,12 @@ mod tests {
                 EventFrame::InputAck { .. } => 9,
                 EventFrame::Notice { .. } => 13,
                 EventFrame::Unknown { .. } => 14,
+                EventFrame::SessionModel(_) => 15,
+                EventFrame::LayoutDelta(_) => 16,
+                EventFrame::FocusChanged(_) => 17,
             }
         }
-        const VARIANTS: usize = 14;
+        const VARIANTS: usize = 17;
 
         fn frames() -> Vec<(&'static str, EventFrame)> {
             vec![
@@ -1249,6 +1252,30 @@ mod tests {
                 // Appended last so every previously published fixture index
                 // remains stable.
                 ("input-ack.bin", EventFrame::InputAck { seq: 42 }),
+                (
+                    "session-model.bin",
+                    EventFrame::SessionModel(crate::control_wire::SessionModel {
+                        session_id: "s1".into(),
+                        revision: 3,
+                        model: serde_json::json!({"tabs": []}),
+                    }),
+                ),
+                (
+                    "layout-delta.bin",
+                    EventFrame::LayoutDelta(crate::control_wire::LayoutDelta {
+                        session_id: "s1".into(),
+                        base_revision: 3,
+                        revision: 4,
+                        operations: vec![serde_json::json!({"op": "focus", "pane": 2})],
+                    }),
+                ),
+                (
+                    "focus-changed.bin",
+                    EventFrame::FocusChanged(crate::control_wire::FocusChanged {
+                        session_id: "s1".into(),
+                        pane: Some(2),
+                    }),
+                ),
                 (
                     "notice.bin",
                     EventFrame::Notice {

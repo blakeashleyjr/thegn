@@ -2165,7 +2165,7 @@ pub(crate) fn snapshot_of(
         app_cursor: emu.application_cursor(),
         bracketed_paste: emu.bracketed_paste(),
         modify_other_keys,
-        kitty_keyboard_flags: emu.kitty_flags(),
+        kitty_keyboard_flags: emu.kitty_flags().bits(),
         mouse,
         sgr_mouse,
         utf8_mouse: emu.utf8_mouse(),
@@ -4288,7 +4288,7 @@ mod tests {
             assert!(restored.focus_reporting());
             assert!(restored.application_keypad());
             assert!(restored.alternate_scroll());
-            assert_eq!(restored.kitty_flags(), 5);
+            assert_eq!(restored.kitty_flags().bits(), 5);
             assert_eq!(modes.modify_other_keys_level(), 2);
         }
 
@@ -4322,7 +4322,7 @@ mod tests {
             assert!(!restored.focus_reporting());
             assert!(!restored.application_keypad());
             assert!(!restored.alternate_scroll());
-            assert_eq!(restored.kitty_flags(), 0);
+            assert_eq!(restored.kitty_flags().bits(), 0);
             assert_eq!(modes.modify_other_keys_level(), 0);
         }
     }

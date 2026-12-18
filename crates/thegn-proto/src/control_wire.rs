@@ -2109,8 +2109,11 @@ mod tests {
             EventDecoder::decode_message(&framed),
             Ok(EventFrame::Hello(Hello {
                 proto: 1,
+                proto_min: 0,
+                proto_max: 0,
                 server: "build-host-1".into(),
                 scopes: vec![Scope::Read, Scope::Git],
+                features: vec![],
             }))
         );
         // A non-list scopes field is still malformed.
