@@ -48,7 +48,10 @@ dialing and refuse any address containing a relay URL. Under `Custom` or `N0`,
 the client MAY dial relay URLs carried by the address, including when the
 address has no direct IP. `Custom` SHALL refuse relay URLs absent from its own
 list. Custom and unknown address transports SHALL always be refused, and
-address lookup SHALL remain cleared.
+address lookup SHALL remain cleared. The client relay map SHALL contain only
+relay URLs carried by that peer address, even when the selected policy permits
+additional relays. Relay URLs containing userinfo or a query SHALL be refused
+before they are passed to Iroh.
 
 #### Scenario: Default client policy refuses a relay address
 
@@ -66,3 +69,16 @@ address lookup SHALL remain cleared.
 - **WHEN** a client uses `Custom` with an address containing only its listed
   relay URL
 - **THEN** pairing and a subsequent authenticated `me` request succeed
+
+#### Scenario: Configured relay omitted from the peer address receives no traffic
+
+- **WHEN** a client policy permits a relay URL that is absent from the peer
+  address
+- **THEN** the client does not connect to that relay
+
+#### Scenario: A listed relay URL containing credentials is refused
+
+- **WHEN** a client uses `Custom` with a matching relay URL containing userinfo
+  or a query
+- **THEN** dialing fails before the URL is passed to Iroh and the error omits
+  the credential material

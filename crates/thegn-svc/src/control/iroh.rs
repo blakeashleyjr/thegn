@@ -59,7 +59,9 @@ impl RelayPolicy {
     }
 }
 
-pub(crate) fn describe_relay_urls<'a>(urls: impl IntoIterator<Item = &'a iroh::RelayUrl>) -> String {
+pub(crate) fn describe_relay_urls<'a>(
+    urls: impl IntoIterator<Item = &'a iroh::RelayUrl>,
+) -> String {
     urls.into_iter()
         .map(|relay| {
             let port = relay
@@ -98,10 +100,10 @@ pub async fn bind_control(secret: [u8; 32], policy: &RelayPolicy) -> Result<iroh
             .relay_mode(mode),
         policy,
     )
-        .clear_address_lookup()
-        .bind()
-        .await
-        .context("bind Iroh control endpoint")
+    .clear_address_lookup()
+    .bind()
+    .await
+    .context("bind Iroh control endpoint")
 }
 
 pub(crate) fn relay_mode(policy: &RelayPolicy) -> Result<iroh::endpoint::RelayMode> {

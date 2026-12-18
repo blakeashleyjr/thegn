@@ -110,7 +110,9 @@ impl std::fmt::Debug for ControlAddr {
                 .field("token", &"[REDACTED]")
                 .finish(),
             #[cfg(feature = "iroh")]
-            Self::Iroh { endpoint, relay, .. } => f
+            Self::Iroh {
+                endpoint, relay, ..
+            } => f
                 .debug_struct("Iroh")
                 .field("endpoint_id", &endpoint.id)
                 .field("addresses", &endpoint.ip_addrs().collect::<Vec<_>>())
@@ -913,7 +915,9 @@ impl ControlClient {
                 send_origin_request(client, origin, token, method, path, body, max).await
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, relay, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -1951,7 +1955,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, relay, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
                     let stream = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
@@ -2130,7 +2136,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, relay, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
                     let stream = iroh_control_stream(endpoint, relay).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
@@ -2814,24 +2822,42 @@ async fn iroh_control_stream(
         );
     }
 
+    // Iroh probes every relay in its configured map, even when the peer
+    // address has no relay entry. Keep the client map scoped to this address.
+    for url in addr.relay_urls() {
+        anyhow::ensure!(
+            !relay_url_has_credentials(url),
+            "Iroh control relay URLs must not contain credentials"
+        );
+    }
+    if let RelayPolicy::Custom(urls) = policy {
+        for url in urls {
+            anyhow::ensure!(
+                !relay_url_has_credentials(url),
+                "Iroh control relay URLs must not contain credentials"
+            );
+        }
+    }
+    let relay_mode = client_relay_mode(policy, addr)?;
+
     let endpoint = super::iroh::relay_tls(
         iroh::Endpoint::builder(Minimal)
             .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(super::iroh::relay_mode(policy)?),
+            .relay_mode(relay_mode),
         policy,
     )
     .clear_address_lookup()
     .bind()
     .await
-    .context("bind direct Iroh control endpoint")?;
+    .context("bind Iroh control client endpoint")?;
     let connection = endpoint
         .connect(addr.clone(), IROH_CONTROL_ALPN)
         .await
-        .context("connect to direct Iroh control endpoint")?;
+        .context("connect to Iroh control endpoint")?;
     let (mut send, mut recv) = connection
         .open_bi()
         .await
-        .context("open direct Iroh control stream")?;
+        .context("open Iroh control stream")?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
@@ -2843,6 +2869,29 @@ async fn iroh_control_stream(
         endpoint.close().await;
     });
     Ok(client_io)
+}
+
+#[cfg(feature = "iroh")]
+fn relay_url_has_credentials(url: &iroh::RelayUrl) -> bool {
+    !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+}
+
+#[cfg(feature = "iroh")]
+fn client_relay_mode(
+    policy: &RelayPolicy,
+    addr: &iroh::EndpointAddr,
+) -> Result<iroh::endpoint::RelayMode> {
+    use iroh::endpoint::RelayMode;
+
+    if *policy == RelayPolicy::Disabled {
+        return super::iroh::relay_mode(policy);
+    }
+    let relays = addr.relay_urls().cloned().collect::<iroh::RelayMap>();
+    if relays.is_empty() {
+        Ok(RelayMode::Disabled)
+    } else {
+        Ok(RelayMode::Custom(relays))
+    }
 }
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
