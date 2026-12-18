@@ -1423,9 +1423,65 @@ pub(crate) struct ServeOpts {
     pub advertise_host: Option<String>,
     /// Trusted CLI override for the client-facing port.
     pub advertise_port: Option<u16>,
-    /// Start the separate direct-only Iroh control listener.
+    /// Which Iroh control listener to start, if any.
     #[cfg(feature = "iroh")]
-    pub iroh_direct: bool,
+    pub iroh_listen: IrohListen,
+}
+
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IrohListen {
+    #[default]
+    Off,
+    Direct,
+    Relay,
+}
+
+#[cfg(feature = "iroh")]
+impl IrohListen {
+    pub(crate) fn from_flags(direct: bool, relay: bool) -> Self {
+        if relay {
+            Self::Relay
+        } else if direct {
+            Self::Direct
+        } else {
+            Self::Off
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn relay_policy_from_config(
+    config: &thegn_core::config_daemon::ServeIrohConfig,
+) -> Result<thegn_svc::control::iroh::RelayPolicy> {
+    use thegn_core::config_daemon::ServeRelayMode;
+    use thegn_svc::control::iroh::RelayPolicy;
+
+    let diagnostics = config.diagnostics();
+    anyhow::ensure!(
+        diagnostics.errors.is_empty(),
+        "{}",
+        diagnostics.errors.join("; ")
+    );
+    match config.relay {
+        ServeRelayMode::Off => Err(anyhow::anyhow!("thegn-refusal:iroh-relay-off").context(
+            "thegn serve --iroh-relay needs a relay policy, but `serve.iroh.relay` is \"off\"; set `serve.iroh.relay` to \"custom\" (with `serve.iroh.relay_urls`) or \"n0\", or use `--iroh-direct` for direct-only",
+        )),
+        ServeRelayMode::Custom => {
+            let urls = config
+                .relay_urls
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value
+                        .parse::<iroh::RelayUrl>()
+                        .with_context(|| format!("serve.iroh.relay_urls[{index}]"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(RelayPolicy::Custom(urls))
+        }
+        ServeRelayMode::N0 => Ok(RelayPolicy::N0),
+    }
 }
 
 fn registry_control_origin(
@@ -1591,6 +1647,16 @@ async fn run(
     // Reject an unservable endpoint before opening the daemon DB or touching
     // the registry. In particular, `--socket` is a lossless PathBuf input.
     validate_startup_socket_path(socket_override.as_deref(), &cfg.daemon)?;
+    #[cfg(feature = "iroh")]
+    let iroh_policy = serve
+        .as_ref()
+        .map(|opts| match opts.iroh_listen {
+            IrohListen::Off => Ok(None),
+            IrohListen::Direct => Ok(Some(thegn_svc::control::iroh::RelayPolicy::Disabled)),
+            IrohListen::Relay => relay_policy_from_config(&cfg.serve.iroh).map(Some),
+        })
+        .transpose()?
+        .flatten();
     let shutdown_signal = crate::platform::register_shutdown_signal();
     // The daemon is its own process: it writes its OWN file (`thegn-daemon.log`,
     // via `Role::Daemon`) so it never shares one rotation state machine with the
@@ -2142,32 +2208,55 @@ async fn run(
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             #[cfg(feature = "iroh")]
-            if opts.iroh_direct {
+            if let Some(policy) = iroh_policy {
                 let endpoint =
-                    thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;
-                let direct_addr = thegn_svc::control::iroh::direct_address(&endpoint)?;
-                let addresses: Vec<String> =
-                    direct_addr.ip_addrs().map(ToString::to_string).collect();
-                thegn_core::outln!("direct Iroh control peer: {}", direct_addr.id);
+                    thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
+                        .await?;
+                let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
+                let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
+                let relay_urls: Vec<String> =
+                    address.relay_urls().map(ToString::to_string).collect();
+                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
+                    thegn_core::outln!("direct Iroh control peer: {}", address.id);
+                } else {
+                    thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
+                }
                 for address in &addresses {
                     thegn_core::outln!("  direct address: {address}");
                 }
-                thegn_core::outln!(
-                    "create a protected direct invitation: {}",
-                    direct_invitation_command(
-                        &std::env::current_exe().context("resolve current CLI executable")?,
-                        &thegn_core::profile::name(),
-                        &direct_addr.id.to_string(),
-                        &addresses,
-                    )
-                );
+                for relay_url in &relay_urls {
+                    thegn_core::outln!("  relay URL: {relay_url}");
+                }
+                if policy == thegn_svc::control::iroh::RelayPolicy::N0 {
+                    thegn_core::outln!(
+                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
+                    );
+                }
+                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled
+                    || !addresses.is_empty()
+                {
+                    thegn_core::outln!(
+                        "create a protected direct invitation: {}",
+                        direct_invitation_command(
+                            &std::env::current_exe().context("resolve current CLI executable")?,
+                            &thegn_core::profile::name(),
+                            &address.id.to_string(),
+                            &addresses,
+                        )
+                    );
+                } else {
+                    // M-REL-5: append --relay-url when pair direct supports it.
+                    thegn_core::outln!(
+                        "relay-only invitations need `pair direct new --relay-url`, which is not available yet; pair over a direct address"
+                    );
+                }
                 let shutdown_direct = shutdown.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = shutdown_direct.cancelled_owned() => {}
                         result = thegn_svc::control::iroh::serve(endpoint, direct_state) => {
                             if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "direct Iroh control listener exited");
+                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
                             }
                         }
                     }
@@ -2199,7 +2288,7 @@ async fn run(
                 );
             }
             #[cfg(feature = "iroh")]
-            let print_startup_pair_url = !opts.no_pair_url && !opts.iroh_direct;
+            let print_startup_pair_url = !opts.no_pair_url && opts.iroh_listen == IrohListen::Off;
             #[cfg(not(feature = "iroh"))]
             let print_startup_pair_url = !opts.no_pair_url;
             if print_startup_pair_url {
@@ -2783,7 +2872,7 @@ mod tests {
                 advertise_host: None,
                 advertise_port: None,
                 #[cfg(feature = "iroh")]
-                iroh_direct: false,
+                iroh_listen: super::IrohListen::Off,
             }),
         )
         .await;
@@ -2865,6 +2954,58 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn relay_policy_from_config_maps_off_custom_n0() {
+        use thegn_core::config_daemon::{ServeIrohConfig, ServeRelayMode};
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let off = ServeIrohConfig {
+            relay: ServeRelayMode::Off,
+            relay_urls: Vec::new(),
+        };
+        let error = super::relay_policy_from_config(&off).expect_err("off relay is refused");
+        assert!(error.to_string().contains("serve.iroh.relay"), "{error}");
+        assert!(error.to_string().contains("--iroh-direct"), "{error}");
+
+        let custom = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: vec!["https://relay.example.test:3340".into()],
+        };
+        let RelayPolicy::Custom(urls) =
+            super::relay_policy_from_config(&custom).expect("custom relay maps")
+        else {
+            panic!("custom relay policy expected");
+        };
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("relay.example.test"));
+
+        let empty_custom = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: Vec::new(),
+        };
+        let error =
+            super::relay_policy_from_config(&empty_custom).expect_err("custom relay requires URLs");
+        assert!(error.to_string().contains("relay_urls"), "{error}");
+
+        let n0 = ServeIrohConfig {
+            relay: ServeRelayMode::N0,
+            relay_urls: Vec::new(),
+        };
+        assert_eq!(
+            super::relay_policy_from_config(&n0).expect("n0 maps"),
+            RelayPolicy::N0
+        );
+
+        let n0_with_url = ServeIrohConfig {
+            relay: ServeRelayMode::N0,
+            relay_urls: vec!["https://relay.example.test".into()],
+        };
+        let error =
+            super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
+        assert!(error.to_string().contains("relay_urls"), "{error}");
+    }
 
     #[cfg(unix)]
     #[test]

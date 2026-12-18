@@ -319,7 +319,7 @@ pub fn check_socket_path_len(
 
 /// `[serve.iroh]` — relay policy for the Iroh listener. Global user config
 /// only: repo overlays have no `[serve]` surface. Validated by
-/// `config validate`; not yet read by `thegn serve`.
+/// `config validate`; read by `thegn serve --iroh-relay` (dev channel).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ServeIrohConfig {
