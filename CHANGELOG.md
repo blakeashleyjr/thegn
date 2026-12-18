@@ -7,6 +7,27 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.181] — 2026-12-18
+
+### Added
+
+- `thegn serve` can listen on an Iroh relay, and control clients can opt in to dialing configured relays.
+- Workers can be configured for Codex Cloud and OpenAI Agents (each needs a secret reference and an explicit egress opt-in).
+- Search results for commands can be copied, or re-run after a confirmation.
+- Live-pane hibernation keeps typed suspension records.
+
+### Changed
+
+- Phone pairings carry a device policy, and the control API enforces it at the authorization gate.
+- Repo config overlays with an ambiguous or unsafe format are refused instead of guessed.
+- The reaper quarantines autoscale orphans that have no ownership evidence instead of destroying them.
+
+### Fixed
+
+- Dragging in the sidebar (for example, moving a workspace) keeps autoscroll and the drop indicator stable.
+- Dotfile uploads to providers that resolve outside your home directory or the Nix store are refused.
+- Hardened sandbox, devcontainer, Compose, SSH job recovery, rsync delivery, LSP request IDs, CI log caching, media playlists and the merge/pipeline launch paths against races and lost errors.
+
 ## [0.1.0-alpha.180] — 2026-12-17
 
 ### Fixed
