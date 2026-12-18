@@ -19,6 +19,6 @@ Base delivered commit: `eed0a279ec` (`feat(hibernate): persist typed live-pane s
 
 ## Open issue
 
-`python3 scripts/delivery_state.py context THE-3074` identified the designated handoff directory as `/home/blake/.local/state/thegn/worktrees/a42f78a474ac7d2e223e016da4f9bffccaf2644170b1a3f106948ef7eac8e676/pipeline/THE-3074/`. Creating that directory failed because `/home/blake/.local/state/thegn/worktrees` is mounted read-only. This checked-in handoff is the fallback; the requested per-worktree handoff could not be written in this environment.
+`python3 scripts/delivery_state.py context THE-3074` identified the designated handoff directory as `$XDG_STATE_HOME/thegn/worktrees/a42f78a474ac7d2e223e016da4f9bffccaf2644170b1a3f106948ef7eac8e676/pipeline/THE-3074/`. Creating that directory failed because `$XDG_STATE_HOME/thegn/worktrees` is mounted read-only. This checked-in handoff is the fallback; the requested per-worktree handoff could not be written in this environment.
 
 Source paths: `crates/thegn-core/src/db.rs`, `crates/thegn-core/src/db_hibernate.rs`, `crates/thegn-core/src/db_migrate.rs`, `crates/thegn-core/src/db_workspace_forget.rs`, `crates/thegn-core/src/db_workspace_forget_tests.rs`, and `openspec/specs/hibernation/spec.md`.
