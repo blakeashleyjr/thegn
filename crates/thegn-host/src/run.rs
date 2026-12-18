@@ -17210,6 +17210,17 @@ async fn event_loop<T: Terminal>(
                     }
                     if accepted.changed {
                         dirty = true;
+                        if model.dispatches.stale.is_none() {
+                            let lane_keys: Vec<String> =
+                                crate::sidebar_pipeline::lanes_with_persisted_paths(
+                                    &model.dispatches.rows,
+                                    &[],
+                                )
+                                .into_iter()
+                                .map(|lane| lane.key)
+                                .collect();
+                            dirty |= crate::panel::scope::retain_pipeline_lane(&lane_keys);
+                        }
                         // The board caches its folded rows (and its row-identity
                         // cursor) at rebuild, so a moved roster has to be pushed
                         // into it — the model swap alone would repaint the old

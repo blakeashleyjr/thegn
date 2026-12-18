@@ -42,6 +42,42 @@ static ACROSS_ALL: AtomicBool = AtomicBool::new(false);
 /// instead of only the active repo's.
 static MERGE_ALL: AtomicBool = AtomicBool::new(false);
 
+/// The lane selected in the panel's pipeline view. The panel is unique per
+/// session, so this scope is read at render time like the other panel scopes.
+static PIPELINE_LANE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The selected pipeline lane key, if the lane is still present.
+pub fn pipeline_lane() -> Option<String> {
+    PIPELINE_LANE.lock().map(|lane| lane.clone()).unwrap_or(None)
+}
+
+/// Select a pipeline lane by its sidebar-derived key, or clear the selection.
+pub fn set_pipeline_lane(key: Option<&str>) {
+    if let Ok(mut lane) = PIPELINE_LANE.lock() {
+        *lane = key.map(str::to_string);
+    }
+}
+
+/// Clear a selected lane when a fresh roster no longer contains its key.
+/// Returns true when the selection changed.
+pub(crate) fn retain_pipeline_lane(keys: &[String]) -> bool {
+    let Ok(mut selected) = PIPELINE_LANE.lock() else {
+        return false;
+    };
+    retain_pipeline_lane_key(&mut selected, keys)
+}
+
+fn retain_pipeline_lane_key(selected: &mut Option<String>, keys: &[String]) -> bool {
+    let Some(key) = selected.as_ref() else {
+        return false;
+    };
+    if keys.iter().any(|candidate| candidate == key) {
+        return false;
+    }
+    *selected = None;
+    true
+}
+
 /// Whether the Across section spans all workspaces (the toggle is on).
 pub fn across_all() -> bool {
     ACROSS_ALL.load(Ordering::Relaxed)
@@ -151,5 +187,20 @@ mod spec {
         assert!(system_all());
         set_mine_all(false);
         set_system_all(false);
+    }
+
+    #[test]
+    fn selected_pipeline_lane_is_retained_until_its_key_leaves_the_roster() {
+        let mut selected = Some("THE-694".to_string());
+        assert!(!retain_pipeline_lane_key(
+            &mut selected,
+            &["THE-694".to_string()]
+        ));
+        assert_eq!(selected.as_deref(), Some("THE-694"));
+        assert!(retain_pipeline_lane_key(
+            &mut selected,
+            &["THE-695".to_string()]
+        ));
+        assert_eq!(selected, None);
     }
 }
