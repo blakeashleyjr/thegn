@@ -767,6 +767,36 @@ mod tests {
     }
 
     #[test]
+    fn validate_refuses_two_readable_repo_overlay_formats_and_names_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("private-config");
+        let _env = thegn_core::testenv::EnvGuard::set(&[(
+            "XDG_CONFIG_HOME",
+            config_dir.to_str().unwrap(),
+        )]);
+        let init = thegn_core::util::git_cmd(dir.path())
+            .args(["init"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {:?}", init.stderr);
+
+        let toml_path = dir.path().join(".thegn.toml");
+        let yaml_path = dir.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nenabled = true\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  enabled: true\n").unwrap();
+        let main_path = dir.path().join("config.toml");
+
+        let error = validate(&main_path, Some(dir.path().to_owned())).unwrap_err();
+        assert!(error.to_string().contains("1 problem(s)"), "{error}");
+        let health = super::super::config_health::collect(&main_path, Some(dir.path()));
+        assert_eq!(health.repo_problems, 1);
+        assert!(health.findings().any(|finding| {
+            finding.message.contains(&toml_path.display().to_string())
+                && finding.message.contains(&yaml_path.display().to_string())
+        }));
+    }
+
+    #[test]
     fn config_set_does_not_count_compatibility_warnings_as_new_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

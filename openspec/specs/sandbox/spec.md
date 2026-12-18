@@ -1650,6 +1650,16 @@ headlessly.
 - **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
 - **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
 
+#### Scenario: `env create` refuses a name `env set` would refuse
+
+- **WHEN** `thegn env create <name>` runs with an empty name, a name starting
+  with `-`, or one containing `..`, `/`, `\` or a control character
+- **THEN** it validates the raw name and then the trimmed name, refusing before
+  storing any token or writing config; surrounding whitespace is trimmed, as
+  `env set` trims it
+- **AND** a padded name that trims to an existing env name is refused, while an
+  exact spelling may still update that env
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -3386,7 +3396,14 @@ output, and error descriptors.
 
 ### Requirement: Interactive env up opens before background setup finishes
 
-`thegn env up` on a provider env run from a terminal SHALL return once a shell can open and SHALL finish the deferred steps (agent install, agent logins, history sync, snapshot) in a detached `env up --wait`, whose failure is recorded in the deferred journal and shown by `env show`. `--wait` and any non-terminal run SHALL wait for every step; `--shell-ready` SHALL return without starting the background run.
+`thegn env up` on a provider env run from a terminal SHALL return once a shell can open and SHALL finish the deferred steps (agent install, agent logins, history sync, snapshot) in a detached `env up --wait`, whose failure is recorded in the deferred journal and shown by `env show`. `--wait` and any non-terminal run SHALL wait for every step; `--shell-ready` SHALL return without starting the background run. `env down` SHALL leave the deferred journal unchanged when provider-construction preflight fails before teardown begins.
+
+#### Scenario: Teardown preflight preserves deferred setup
+
+- **WHEN** `thegn env down` cannot construct the configured provider before
+  starting teardown
+- **THEN** it reports the preflight error and preserves the deferred journal
+  unchanged so deferred setup can still resume
 
 #### Scenario: Bare env up in a terminal
 

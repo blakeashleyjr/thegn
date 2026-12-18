@@ -469,7 +469,7 @@ a sandbox; the compositor prepares that lazily on first open. It runs
 `pre_create` before git and waits for post-create hooks before printing the
 new path. `wt rm` runs `pre_destroy` before teardown, then `git worktree
 remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
-prompt. A failed sandbox pull still keeps the sandbox and row; use
+prompt. A failed Git or provider file pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
 will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns

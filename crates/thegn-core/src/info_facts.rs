@@ -274,11 +274,29 @@ pub fn workspace_identity(cfg: &Config, db: &crate::db::Db, repo_root: &Path) ->
                 candidate.path.display().to_string(),
                 Source::Repo(candidate.path.display().to_string()),
             );
-            if discovery.shadow_warning().is_some() {
+            if discovery.conflict_message().is_some() {
                 field = field.warned();
             }
             fields.push(field);
         }
+        None if discovery.is_ambiguous() => fields.push(
+            Field::unknown(
+                keys::WORKSPACE_REPO_OVERLAY,
+                "Repo overlay",
+                discovery
+                    .conflict_message()
+                    .unwrap_or_else(|| "ambiguous repo overlay".into()),
+            )
+            .warned(),
+        ),
+        None if let Some(candidate) = discovery.unreadable_candidates().first() => fields.push(
+            Field::unknown(
+                keys::WORKSPACE_REPO_OVERLAY,
+                "Repo overlay",
+                format!("{}: {}", candidate.path.display(), candidate.error),
+            )
+            .warned(),
+        ),
         None => fields.push(Field::unset(
             keys::WORKSPACE_REPO_OVERLAY,
             "Repo overlay",
@@ -1452,6 +1470,31 @@ mod tests {
                 "https://example.invalid/repo?access_token=***redacted***".to_string()
             )
         );
+    }
+
+    #[test]
+    fn workspace_identity_reports_conflicting_repo_overlay_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        let toml_path = dir.path().join(".thegn.toml");
+        let yaml_path = dir.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nenabled = true\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  enabled: true\n").unwrap();
+        let db = crate::db::Db::open_memory().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        db.put_workspace(&path, "Repo", "repo").unwrap();
+
+        let overlay = workspace_identity(&Config::default(), &db, dir.path())
+            .into_iter()
+            .find(|field| field.key == keys::WORKSPACE_REPO_OVERLAY)
+            .unwrap();
+        assert!(overlay.warn);
+        assert!(matches!(
+            overlay.shown,
+            crate::info_model::Shown::Unknown(ref message)
+                if message.contains(&toml_path.display().to_string())
+                    && message.contains(&yaml_path.display().to_string())
+        ));
     }
 
     #[test]

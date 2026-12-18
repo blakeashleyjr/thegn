@@ -13,9 +13,9 @@ The trait exposes `capabilities`, `spawn(&WorkerSpec) -> WorkerId`,
 `results(&WorkerId) -> Vec<ResultArtifact>`, and
 `send_message(&WorkerId, &str) -> ()`. Each operation is checked against its
 own `WorkerCaps` bit before dispatch. `SPAWN`, `STATUS`, `CANCEL`, `RESULTS`,
-`SEND_MESSAGE`, `BUNDLE_INPUT`, and `BRANCH_OUTPUT` are independent
-capabilities; one does not imply another. In particular, Claude Cloud advertises
-message sending, bundle input, and branch output independently.
+`SEND_MESSAGE`, `BUNDLE_INPUT`, `BRANCH_INPUT`, and `BRANCH_OUTPUT` are
+independent capabilities; one does not imply another. Codex Cloud accepts a
+branch input and returns a branch result as separate capabilities.
 
 `WorkerSpec` is the validated spawn request. `model`, `effort`, and `budget_usd`
 are per-spawn overrides; managed-agent defaults resolve per-spawn, then per-env,
@@ -56,10 +56,11 @@ then eligible metered capacity. A worker is rejected when active count reaches
 dispatch. Model, effort, and budget are request preferences, not provider
 authority.
 
-Managed Agents is metered. Its effective model, effort, and budget are resolved
+OpenAI Agents is metered. Its effective model, effort, and budget are resolved
 from the per-spawn request first, the selected environment second, and global
-`[workers]` defaults last. Provider-specific kind registration and adapter
-implementation remain in THE-2849 and THE-2852.
+`[workers]` defaults last. THE-2887 owns Codex Cloud and OpenAI Agents kind
+registration, config, admission, and channel gating. Provider adapters remain
+owned by their implementation issues.
 
 ## Placement and refusal
 
@@ -133,6 +134,10 @@ active worker) and `cloud_worker_spend` (per UTC day and worker).
   `running` does not resume it; only `raise_budget` does (hard-budget
   providers get `set_budget` first, others are sent a continue message).
 - A worker past its `timeout` is cancelled by its driver.
+
+Codex Cloud and OpenAI Agents kind registration, config, admission and
+channel gating belong to THE-2887; their provider adapter implementation
+remains with its implementation issues.
 
 ## Home Manager
 

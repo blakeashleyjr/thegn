@@ -530,7 +530,7 @@ mod tests {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
                 api_version: None,
-                provider: "claude-managed".into(),
+                provider: "codex-cloud".into(),
                 ..Default::default()
             },
             ..Default::default()

@@ -66,6 +66,14 @@ config_enum! {
 }
 
 config_enum! {
+    /// OpenAI Agents worker network access. `enabled` is accepted only with
+    /// `allow_unrestricted_egress = true` because this API setting grants open egress.
+    pub enum OpenAiNetwork: "OpenAI Agents network" {
+        Disabled = "disabled", Enabled = "enabled",
+    } default = Disabled;
+}
+
+config_enum! {
     /// Which Nix installer the provisioner runs in a fresh sandbox:
     /// - `official` — the upstream `nixos.org/nix/install --no-daemon`
     ///   (single-user; the safe default + fallback).
@@ -281,6 +289,43 @@ pub struct EnvProviderConfig {
     /// default) withholds credentials. Repo overlays cannot set this field.
     #[serde(default)]
     pub native_pane_credential_grants: Vec<NativePaneCredentialGrant>,
+    /// Codex Cloud environment id.
+    pub codex_env_id: String,
+    /// Codex home directory to use for the cloud task.
+    pub codex_home: String,
+    /// Codex executable path; empty uses the provider default.
+    pub codex_bin: String,
+    /// Whether Codex should use the remote environment.
+    pub remote: bool,
+    /// Prefix used for branches pushed by Codex Cloud.
+    pub push_prefix: String,
+    /// Number of Codex Cloud attempts, when configured (1–4).
+    pub attempts: Option<u8>,
+    /// Per-environment worker model override.
+    pub model: String,
+    /// Per-environment worker effort override.
+    pub effort: String,
+    /// Worker status polling interval in seconds (zero selects the default).
+    pub poll_secs: u64,
+    /// Worker timeout in seconds (zero selects the provider default).
+    pub timeout_secs: u64,
+    /// Maximum active workers for this provider env (zero uses global policy).
+    pub max_active: u32,
+    /// Allow Codex Cloud to push its result branch.
+    pub push_ok: bool,
+    /// OpenAI Agents container size.
+    pub container_size: String,
+    /// OpenAI Agents network mode.
+    pub network: OpenAiNetwork,
+    /// Exact hostnames OpenAI Agents may reach when network access is restricted;
+    /// when supplied, the list must contain 1–100 entries.
+    pub allowed_domains: Option<Vec<String>>,
+    /// OpenAI vault identifiers made available to the worker.
+    pub vault_ids: Vec<String>,
+    /// Per-request USD budget. Required for metered OpenAI Agents workers.
+    pub budget_usd: f64,
+    /// Explicit opt-in to unrestricted OpenAI Agents egress.
+    pub allow_unrestricted_egress: bool,
     /// How the interactive pane attaches: native API exec (PTY-over-WebSocket,
     /// no vendor CLI) vs the `interactive_command` CLI bridge. `auto` (default)
     /// prefers native when the provider supports it.
@@ -448,6 +493,24 @@ impl EnvProviderConfig {
             && self.api_key_env.is_empty()
             && self.api_version.is_none()
             && self.native_pane_credential_grants.is_empty()
+            && self.codex_env_id.is_empty()
+            && self.codex_home.is_empty()
+            && self.codex_bin.is_empty()
+            && !self.remote
+            && self.push_prefix.is_empty()
+            && self.attempts.is_none()
+            && self.model.is_empty()
+            && self.effort.is_empty()
+            && self.poll_secs == 0
+            && self.timeout_secs == 0
+            && self.max_active == 0
+            && !self.push_ok
+            && self.container_size.is_empty()
+            && self.network == OpenAiNetwork::Disabled
+            && self.allowed_domains.is_none()
+            && self.vault_ids.is_empty()
+            && self.budget_usd == 0.0
+            && !self.allow_unrestricted_egress
             && self.exec == ProviderExecMode::Auto
             && self.connect == ProviderConnect::Exec
             && self.transport == RemoteTransport::Mosh
@@ -655,6 +718,8 @@ config_enum! {
         Vercel = "vercel",
         ClaudeManaged = "claude-managed",
         ClaudeCloud = "claude-cloud",
+        CodexCloud = "codex-cloud",
+        OpenaiAgents = "openai-agents",
     } default = Custom;
 }
 
@@ -714,21 +779,29 @@ impl EnvProviderKind {
 
     /// Capabilities exposed by this kind's agent-only worker adapter.
     pub fn worker_caps(self) -> Option<crate::worker::WorkerCaps> {
-        if self != Self::ClaudeCloud {
-            return None;
-        }
         use crate::worker::WorkerCaps;
-        Some(
-            WorkerCaps::SPAWN
-                .union(WorkerCaps::SEND_MESSAGE)
-                .union(WorkerCaps::BUNDLE_INPUT)
-                .union(WorkerCaps::BRANCH_OUTPUT),
-        )
+        match self {
+            Self::ClaudeCloud => Some(
+                WorkerCaps::SPAWN
+                    .union(WorkerCaps::SEND_MESSAGE)
+                    .union(WorkerCaps::BUNDLE_INPUT)
+                    .union(WorkerCaps::BRANCH_OUTPUT),
+            ),
+            Self::CodexCloud => Some(WorkerCaps::CODEX_CLOUD),
+            Self::OpenaiAgents => Some(WorkerCaps::OPENAI_AGENTS),
+            _ => None,
+        }
     }
 
-    /// Billing class for this kind's worker requests.
+    /// Billing class for agent-only worker requests. OpenAI Agents usage is
+    /// metered; Claude Cloud and Codex Cloud are covered by the user's
+    /// existing allocation.
     pub fn worker_billing(self) -> Option<crate::worker::BillingClass> {
-        (self == Self::ClaudeCloud).then_some(crate::worker::BillingClass::Included)
+        match self {
+            Self::ClaudeCloud | Self::CodexCloud => Some(crate::worker::BillingClass::Included),
+            Self::OpenaiAgents => Some(crate::worker::BillingClass::Metered),
+            _ => None,
+        }
     }
 
     /// Self-suspends on idle without thegn's help (the warm-pool policy's
@@ -1631,6 +1704,8 @@ mod tests {
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
             EnvProviderKind::ClaudeCloud,
+            EnvProviderKind::CodexCloud,
+            EnvProviderKind::OpenaiAgents,
         ] {
             match kind {
                 EnvProviderKind::Fly
@@ -1644,7 +1719,9 @@ mod tests {
                 | EnvProviderKind::Sprites
                 | EnvProviderKind::Machine0
                 | EnvProviderKind::ClaudeManaged
-                | EnvProviderKind::ClaudeCloud => {
+                | EnvProviderKind::ClaudeCloud
+                | EnvProviderKind::CodexCloud
+                | EnvProviderKind::OpenaiAgents => {
                     assert!(!kind.lifetime_reaped(), "{kind:?} has no lifetime reaper");
                 }
             }
@@ -1664,6 +1741,8 @@ mod tests {
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
             EnvProviderKind::ClaudeCloud,
+            EnvProviderKind::CodexCloud,
+            EnvProviderKind::OpenaiAgents,
         ] {
             match kind {
                 EnvProviderKind::Hetzner | EnvProviderKind::Daytona | EnvProviderKind::Vercel => {
@@ -1675,7 +1754,9 @@ mod tests {
                 | EnvProviderKind::Fly
                 | EnvProviderKind::Machine0
                 | EnvProviderKind::ClaudeManaged
-                | EnvProviderKind::ClaudeCloud => {
+                | EnvProviderKind::ClaudeCloud
+                | EnvProviderKind::CodexCloud
+                | EnvProviderKind::OpenaiAgents => {
                     assert!(!kind.live_unverified(), "{kind:?} is not live-unverified");
                 }
             }
@@ -1706,6 +1787,8 @@ mod tests {
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
             EnvProviderKind::ClaudeCloud,
+            EnvProviderKind::CodexCloud,
+            EnvProviderKind::OpenaiAgents,
         ] {
             let paid = matches!(kind, EnvProviderKind::Vercel | EnvProviderKind::Sprites);
             assert_eq!(kind.eager_create_enabled(), !paid, "{kind:?}");
@@ -1816,6 +1899,8 @@ mod tests {
             (EnvProviderKind::Vercel, true, false, true),
             (EnvProviderKind::ClaudeManaged, false, false, false),
             (EnvProviderKind::ClaudeCloud, false, false, false),
+            (EnvProviderKind::CodexCloud, false, false, false),
+            (EnvProviderKind::OpenaiAgents, false, false, false),
         ];
         assert_eq!(
             table.len(),
@@ -1833,6 +1918,8 @@ mod tests {
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
             EnvProviderKind::ClaudeCloud,
+            EnvProviderKind::CodexCloud,
+            EnvProviderKind::OpenaiAgents,
         ] {
             let row = table
                 .iter()
@@ -1865,5 +1952,123 @@ mod tests {
         assert!(!caps.contains(WorkerCaps::RESULTS));
         assert_eq!(kind.worker_billing(), Some(BillingClass::Included));
         assert_eq!(EnvProviderKind::Sprites.worker_caps(), None);
+    }
+
+    #[test]
+    fn cloud_worker_provider_keys_parse_and_round_trip() {
+        let codex_config = r#"
+provider = "codex-cloud"
+codex_env_id = "codex-env"
+codex_home = "/home/agent/.codex"
+codex_bin = "/usr/bin/codex"
+remote = true
+push_prefix = "codex/"
+attempts = 4
+model = "gpt-test"
+effort = "high"
+poll_secs = 5
+timeout_secs = 900
+max_active = 3
+push_ok = true
+"#;
+        let codex: EnvProviderConfig = toml::from_str(codex_config).expect("Codex keys parse");
+        assert_eq!(codex.provider, "codex-cloud");
+        assert_eq!(codex.codex_env_id, "codex-env");
+        assert_eq!(codex.codex_home, "/home/agent/.codex");
+        assert_eq!(codex.codex_bin, "/usr/bin/codex");
+        assert!(codex.remote);
+        assert_eq!(codex.push_prefix, "codex/");
+        assert_eq!(codex.attempts, Some(4));
+        assert_eq!(codex.model, "gpt-test");
+        assert_eq!(codex.effort, "high");
+        assert_eq!(codex.poll_secs, 5);
+        assert_eq!(codex.timeout_secs, 900);
+        assert_eq!(codex.max_active, 3);
+        assert!(codex.push_ok);
+        let codex_round_trip: EnvProviderConfig =
+            toml::from_str(&toml::to_string(&codex).expect("Codex keys serialize"))
+                .expect("serialized Codex config parses");
+        assert_eq!(codex_round_trip.codex_env_id, codex.codex_env_id);
+        assert_eq!(codex_round_trip.codex_home, codex.codex_home);
+        assert_eq!(codex_round_trip.codex_bin, codex.codex_bin);
+        assert_eq!(codex_round_trip.remote, codex.remote);
+        assert_eq!(codex_round_trip.push_prefix, codex.push_prefix);
+        assert_eq!(codex_round_trip.attempts, codex.attempts);
+        assert_eq!(codex_round_trip.model, codex.model);
+        assert_eq!(codex_round_trip.effort, codex.effort);
+        assert_eq!(codex_round_trip.poll_secs, codex.poll_secs);
+        assert_eq!(codex_round_trip.timeout_secs, codex.timeout_secs);
+        assert_eq!(codex_round_trip.max_active, codex.max_active);
+        assert_eq!(codex_round_trip.push_ok, codex.push_ok);
+
+        let openai_config = r#"
+provider = "openai-agents"
+api_key_env = "env:OPENAI_API_KEY"
+api_base = "https://api.example.test/v1"
+container_size = "medium"
+network = "disabled"
+allowed_domains = ["api.example.test"]
+vault_ids = ["vault-1"]
+budget_usd = 2.5
+allow_unrestricted_egress = false
+"#;
+        let openai: EnvProviderConfig =
+            toml::from_str(openai_config).expect("OpenAI Agents keys parse");
+        assert_eq!(openai.provider, "openai-agents");
+        assert_eq!(openai.api_key_env, "env:OPENAI_API_KEY");
+        assert_eq!(openai.api_base, "https://api.example.test/v1");
+        assert_eq!(openai.container_size, "medium");
+        assert_eq!(openai.network, OpenAiNetwork::Disabled);
+        assert_eq!(
+            openai.allowed_domains,
+            Some(vec!["api.example.test".to_owned()])
+        );
+        assert_eq!(openai.vault_ids, vec!["vault-1".to_owned()]);
+        assert_eq!(openai.budget_usd, 2.5);
+        assert!(!openai.allow_unrestricted_egress);
+        let openai_round_trip: EnvProviderConfig =
+            toml::from_str(&toml::to_string(&openai).expect("OpenAI keys serialize"))
+                .expect("serialized OpenAI config parses");
+        assert_eq!(openai_round_trip.api_key_env, openai.api_key_env);
+        assert_eq!(openai_round_trip.api_base, openai.api_base);
+        assert_eq!(openai_round_trip.container_size, openai.container_size);
+        assert_eq!(openai_round_trip.network, openai.network);
+        assert_eq!(openai_round_trip.allowed_domains, openai.allowed_domains);
+        assert_eq!(openai_round_trip.vault_ids, openai.vault_ids);
+        assert_eq!(openai_round_trip.budget_usd, openai.budget_usd);
+        assert_eq!(
+            openai_round_trip.allow_unrestricted_egress,
+            openai.allow_unrestricted_egress
+        );
+    }
+
+    #[test]
+    fn cloud_worker_kinds_declare_caps_and_billing() {
+        use crate::worker::{BillingClass, WorkerCaps};
+
+        assert_eq!(
+            EnvProviderKind::of("codex-cloud"),
+            EnvProviderKind::CodexCloud
+        );
+        assert_eq!(
+            EnvProviderKind::of("openai-agents"),
+            EnvProviderKind::OpenaiAgents
+        );
+        assert_eq!(
+            EnvProviderKind::CodexCloud.worker_caps(),
+            Some(WorkerCaps::CODEX_CLOUD)
+        );
+        assert_eq!(
+            EnvProviderKind::OpenaiAgents.worker_caps(),
+            Some(WorkerCaps::OPENAI_AGENTS)
+        );
+        assert_eq!(
+            EnvProviderKind::CodexCloud.worker_billing(),
+            Some(BillingClass::Included)
+        );
+        assert_eq!(
+            EnvProviderKind::OpenaiAgents.worker_billing(),
+            Some(BillingClass::Metered)
+        );
     }
 }

@@ -893,7 +893,9 @@ On Vercel the agent install and snapshot also run after the prompt now.
   `thegn::startup` tracing target.
 - A background phase that was interrupted or failed resumes on the next open and
   shows in `thegn env show`. A failure also raises a notice.
-- `thegn env down` and deleting the worktree cancel it.
+- `thegn env down` cancels it when destruction starts, and deleting the worktree
+  cancels it. If `env down` fails during provider preflight, the deferred setup
+  journal remains unchanged so the setup can still resume.
 
 ### Agent login sync
 
@@ -976,7 +978,7 @@ applying either reaper.
 
 | command                         | behaviour                                                                                                                                                                                                                                                                                                                                    | instead                                                                      |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
+| `wt rm`, TUI delete             | pulls Git commits and synced files first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
 | `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                                                                                                                                                                 | `env down --force`, or `env down --stop` to park it                          |
 | `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                   | `env down --worktree <wt>` or `wt rm <wt>` first                             |
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                             | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |

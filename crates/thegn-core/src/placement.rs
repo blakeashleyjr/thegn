@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn agent_only_transport_refusal_is_exact_and_starts_no_process() {
         let placement = Placement::AgentOnly {
-            provider: "claude-cloud".into(),
+            provider: "codex-cloud".into(),
             environment: "cloud-dev".into(),
         };
         let refusal = placement.transport_refusal().expect("agent-only refusal");

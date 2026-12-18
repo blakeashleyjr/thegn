@@ -33,6 +33,29 @@ impl WorkerCaps {
     /// Provider enforces a per-worker spend cap server-side (`set_budget`)
     /// and reports `budget_reached`. Without it thegn interrupts at the cap.
     pub const HARD_BUDGET: Self = Self(1 << 14);
+    /// Ordered provider transcript is available.
+    pub const TRANSCRIPT: Self = Self(1 << 15);
+    /// Provider can run several attempts and pick one (best-of-N).
+    pub const BEST_OF_N: Self = Self(1 << 16);
+    /// Provider accepts a branch as task input.
+    pub const BRANCH_INPUT: Self = Self(1 << 17);
+
+    /// Capabilities explicitly assigned to Codex Cloud in THE-2887: it can
+    /// start and inspect work, accept branch input, return a branch result, and
+    /// run best-of-N, but cannot be cancelled or receive follow-up messages.
+    pub const CODEX_CLOUD: Self = Self(
+        Self::SPAWN.0
+            | Self::STATUS.0
+            | Self::RESULTS.0
+            | Self::BRANCH_INPUT.0
+            | Self::BRANCH_OUTPUT.0
+            | Self::BEST_OF_N.0,
+    );
+
+    /// OpenAI Agents lifecycle contract from THE-2887: start, inspect, cancel,
+    /// and retrieve work. Other capabilities are not advertised.
+    pub const OPENAI_AGENTS: Self =
+        Self(Self::SPAWN.0 | Self::STATUS.0 | Self::CANCEL.0 | Self::RESULTS.0);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -421,6 +444,35 @@ mod tests {
         );
         assert!(worker_egress_warning(WorkerEgressPolicy::Unrestricted));
         assert_eq!(resolve_worker_egress(WorkerCaps::default(), None), None);
+    }
+
+    #[test]
+    fn cloud_worker_caps_are_provider_specific() {
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::SPAWN));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::STATUS));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::RESULTS));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BRANCH_INPUT));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BRANCH_OUTPUT));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BEST_OF_N));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::CANCEL));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::SEND_MESSAGE));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BUNDLE_INPUT));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::INTERRUPT));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::APPROVE));
+        assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::TRANSCRIPT));
+
+        assert!(WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::SPAWN));
+        assert!(WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::STATUS));
+        assert!(WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::CANCEL));
+        assert!(WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::RESULTS));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::SEND_MESSAGE));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BUNDLE_INPUT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BRANCH_OUTPUT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BRANCH_INPUT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::INTERRUPT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::APPROVE));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::TRANSCRIPT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BEST_OF_N));
     }
 
     #[test]

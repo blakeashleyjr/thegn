@@ -14,12 +14,10 @@ TOML fragments. The trusted files are TOML; `--config` changes the main file's
 path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `.thegn.yml`, or `.thegn.json` is a separate untrusted overlay for
 `[sandbox]` (trust-clamped), `[keybinds]`, `[notifications]`, `[issues]`, the
-`env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
-and JSON; discovery selects the first readable regular file and warns about
-lower-priority readable candidates. Repo overlays are limited to 4 MiB; an
-oversized candidate is reported unreadable and skipped during tolerant config
-loading. Queue-agent admission refuses to proceed when that rejection hides a
-higher-priority overlay, because it may contain sandbox policy.
+`env` selector, and metrics detection/refusal data. TOML, YAML, YML, and JSON
+are accepted individually. If multiple candidates exist, thegn refuses to load
+any of them and names the conflicting paths. Repo overlays are limited to
+4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
@@ -1055,6 +1053,18 @@ raise it over MCP with `agents_may_raise_budget = true`.
 Worker spend today shows on the top bar's `fleet` meter as `wk $x` (`wk ≥ $x`
 while a cost report is stale). Worker settings do not add
 provider support or enable a provider by themselves.
+
+The agent-only providers `codex-cloud` and `openai-agents` run worker requests
+without a shell transport and are available on the dev channel only. Codex
+Cloud accepts `codex_env_id`, `codex_home`, `codex_bin`, `remote`,
+`push_prefix`, `attempts` (1–4), `model`, `effort`, `poll_secs`,
+`timeout_secs`, `max_active` and `push_ok`; it uses the signed-in Codex account
+and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
+`api_base`, `container_size`, `network`, `allowed_domains`, `vault_ids` and
+`budget_usd`; it is metered and requires a positive budget. `network = "enabled"`
+requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
+must be exact hostnames without wildcards. `allowed_domains` may be omitted;
+when specified, it must contain 1–100 entries.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

@@ -266,16 +266,22 @@ resume that state.
 `thegn config validate` SHALL strict-check every configuration layer it can
 locate — the main file, the active profile overlay, and (when run inside a
 repository or given `--repo <path>`) the repo `.thegn.*` overlay in whichever
-of its supported formats it is written — reporting every key present in a
-document but absent from that layer's schema as `path: unknown key`, with a
-nearest-key hint when one is within two edits. Type failures MUST name the
-dotted key and expected/actual type. Every problem MUST be prefixed with the
-file that carries it. Map-valued tables accept any name; legacy sections the
-loader already warns about are not double-reported; an absent layer is
-skipped without comment. The exit code MUST be non-zero when any layer has a
-problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning, but a failure to
-deserialize the remaining configuration MUST still be reported as an error.
+of its supported formats it is written — reporting every genuine key absent
+from that layer's schema as `path: unknown key`, with a nearest-key hint when
+one is within two edits. A marker appearing inside an enum or other value
+diagnostic MUST NOT change that diagnostic's classification. Type failures
+MUST name the dotted key and expected/actual type. Every problem MUST be
+prefixed with the file that carries it. Map-valued tables accept any name;
+legacy sections the loader already warns about are not double-reported; an
+absent layer is skipped without comment. The exit code MUST be non-zero when
+any layer has a problem. Syntax diagnostics MUST identify their source
+format. Lenient load MUST keep dropping unknown keys with at most a warning,
+but a failure to deserialize the remaining configuration MUST still be
+reported as an error. The declared `metrics` serde aliases SHALL be accepted
+in trusted layers and compose as their canonical fields. Non-finite display
+floats in trusted layers SHALL be retained with warnings, while non-finite
+duration values and literal null for required numeric fields SHALL be
+rejected.
 
 #### Scenario: Typo'd key
 
@@ -313,6 +319,27 @@ deserialize the remaining configuration MUST still be reported as an error.
   key and `[stats] battery_warn = 256`
 - **THEN** validation warns about the unknown key and reports the deserialization
   failure as an error
+
+#### Scenario: Metrics aliases compose in trusted layers
+
+- **WHEN** the base file uses `metrics.interval-secs` and
+  `metrics.max-body-bytes` and the selected profile uses `metrics.timeout-ms`
+- **THEN** admission applies their values to the canonical metrics fields
+  without treating a serialized default and alias as duplicate fields
+
+#### Scenario: Non-finite display floats are retained with warnings
+
+- **WHEN** trusted layers set `media.volume_step` or an entry in
+  `stats.refresh_rates` to a non-finite float
+- **THEN** admission retains the effective value and reports a warning for
+  that display setting
+- **AND** a non-finite duration remains an admission error
+
+#### Scenario: Literal null is invalid for required numeric fields
+
+- **WHEN** a JSON or YAML repo overlay sets
+  `notifications.sound.volume` to `null`
+- **THEN** validation reports a numeric type error for that field
 
 ### Requirement: The home-manager module derives from the schema
 
@@ -379,29 +406,23 @@ the in-app writer; `thegn config` has no `unset` action.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` in that precedence order. The first existing
-readable regular file wins; absent paths, symlinks, special files, and other
-unreadable candidates are skipped and reported as unreadable. A selected
-regular file wins even when its syntax is invalid; it MUST NOT fall through to
-a lower-precedence file. When more than one readable candidate exists, the
-load MUST warn once, naming the file used and the readable file(s) ignored, by
-path only (never echoing file contents). A candidate over the source size
-limit is unreadable, and existing unreadable candidates MUST remain visible to
-config validation and health reporting. Queue agent admission MUST refuse to
-proceed when a higher-priority candidate was rejected for exceeding this
-limit, since the omitted file may contain sandbox policy.
+`.thegn.yml`, or `.thegn.json`. Exactly one readable regular candidate may be
+loaded; symlinks, special files, and other unreadable candidates are reported
+as unreadable. When more than one `.thegn.*` candidate exists in a repo root,
+the load MUST refuse all of them and report the candidate paths without
+echoing file contents, and queue agent admission MUST refuse to proceed. A
+candidate over the source size limit is unreadable, and existing unreadable
+candidates MUST remain visible to config validation and health reporting.
 
-#### Scenario: A shadowed overlay is named
+#### Scenario: Multiple repo overlay formats are refused
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
-- **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
-  ignored
+- **THEN** neither file is applied and the diagnostic names both paths
 
 #### Scenario: An oversized overlay is skipped and reported
 
-- **WHEN** a repo root contains an oversized `.thegn.toml` and a readable
-  `.thegn.yaml`
-- **THEN** the `.thegn.yaml` is applied
+- **WHEN** a repo root contains only an oversized `.thegn.toml`
+- **THEN** no repo overlay is applied
 - **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers

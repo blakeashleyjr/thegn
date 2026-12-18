@@ -13,6 +13,9 @@
 - [x] 4. Keep agent-only envs behind the experimental cloud-worker gate on
       stable and available on dev. Provider-kind registration and live graduation
       proof remain pending in THE-2868 until the adapter is integrated.
+- [x] 4b. THE-2887: Codex Cloud and OpenAI Agents kind registration, config,
+      admission, capabilities, billing and channel gating; provider adapter
+      implementation remains in its follow-on issues.
 - [x] 5. Specify provider capabilities, async contract, transitions, routing,
       results, and safe diagnostics. THE-2873 itself was inaccessible, so the
       contract details use the supplied review requirements and remain unverified
@@ -71,3 +74,8 @@
       worker spend on the top bar and budget alerts. The `thegn worker budget`
       CLI verb and its HTTP/MCP routes remain: no `thegn worker` surface exists in
       this checkout yet.
+
+- [ ] 12. THE-2887 adds Codex Cloud and OpenAI Agents provider registration,
+      config, admission, capabilities, billing, and channel gating. Its Linear
+      project maps to Thegn hosted execution — pools and recovery; capability-row
+      and Codex Cloud billing confirmation against the epic remains outstanding.
