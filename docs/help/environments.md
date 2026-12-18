@@ -1096,7 +1096,9 @@ standard output is returned unchanged.
 A remote checkout with commits or changes made since thegn last synced it is kept for recovery, and thegn shows how to recover it.
 An interrupted SSH staging transfer can retry only for the same remote authority,
 destination, and source commit; other incomplete attempts stay in place for
-reconciliation. The destination is not marked synced until staging is complete.
+reconciliation. Promotion and attempt cleanup refuse symlinked ownership paths
+and preserve them for manual reconciliation. The destination is not marked
+synced until staging is complete.
 
 On provider placements, an explicit isolation request thegn cannot enforce is
 refused before provisioning, credential access or upload. Without such a

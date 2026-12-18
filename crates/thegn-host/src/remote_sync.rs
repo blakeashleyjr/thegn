@@ -420,7 +420,9 @@ fn attempt_identity(
 fn claim_command(slug: &str, identity: &str) -> String {
     format!(
         "set -e; d=\"$HOME/thegn-worktrees\"/{slug}; s=\"$d.thegn-staging\"; stage_owner=\"$s.thegn-owner\"; marker=\"$d.thegn-incomplete\"; bundle=\"$d.bundle\"; owner=\"$bundle.thegn-owner\"; lock=\"$d.thegn-lock\"; identity={identity}; \
+         if [ -L \"$(dirname \"$d\")\" ]; then printf '%s' 'remote worktree root is not a real directory' >&2; exit 1; fi; \
          mkdir -p \"$(dirname \"$d\")\"; \
+         if [ ! -d \"$(dirname \"$d\")\" ]; then printf '%s' 'remote worktree root is not a real directory' >&2; exit 1; fi; \
          set -C; \
          if [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$s\" ] && [ ! -L \"$s\" ] && [ ! -e \"$stage_owner\" ] && [ ! -L \"$stage_owner\" ] && [ ! -e \"$marker\" ] && [ ! -L \"$marker\" ] && [ ! -e \"$bundle\" ] && [ ! -L \"$bundle\" ] && [ ! -e \"$owner\" ] && [ ! -L \"$owner\" ] && mkdir \"$lock\"; then \
               if mkdir \"$s\"; then \
@@ -494,7 +496,13 @@ fn restore_command(dir: &str, bundle: &str, branch: &str, recursive_submodules: 
 
 fn promote_command(staging: &str, dir: &str) -> String {
     format!(
-        "set -e; s={s}; d={d}; \
+        "set -e; s={s}; d={d}; p=$(dirname \"$d\"); \
+         if [ -L \"$p\" ] || [ ! -d \"$p\" ] || \
+            [ -L \"$s\" ] || [ ! -d \"$s\" ] || \
+            [ -L \"$d\" ] || \
+            [ -L \"$s.thegn-owner\" ] || [ -L \"$s/.git\" ]; then \
+              printf '%s' 'remote staging or destination identity changed; staging retained for reconciliation' >&2; exit 1; \
+         fi; \
          if [ -e \"$d\" ] || [ -L \"$d\" ] || [ -L \"$s\" ] || [ ! -d \"$s\" ]; then \
               printf '%s' 'remote destination appeared during sync; staging retained for reconciliation' >&2; exit 1; \
          fi; \
@@ -564,6 +572,7 @@ fn refresh_command(dir: &str, branch: &str, recursive_submodules: bool) -> Strin
     format!(
         "set -e; d={d}; record={record}; git -C \"$d\" fetch -q {bundle} HEAD; \\
 if [ -e \"$record\" ]; then \\
+if [ -L \"$record\" ]; then printf '%s\\n' 'remote synced-state identity changed; checkout retained for reconciliation' >&2; exit 3; fi; \\
 expected_head=$(sed -n '2p' \"$record\"); expected_tree=$(sed -n '1p' \"$record\"); \\
 current_head=$(git -C \"$d\" rev-parse HEAD) || {{ printf '%s\\n' 'could not compute remote worktree state; checkout retained for reconciliation' >&2; exit 3; }}; \\
 current_tree=$({state_tree_command}) || {{ printf '%s\\n' 'could not compute remote worktree state; checkout retained for reconciliation' >&2; exit 3; }}; \\
@@ -603,8 +612,11 @@ fn record_command(dir: &str) -> String {
 
 fn cleanup_attempt_command(dir: &str, identity: &str) -> String {
     format!(
-        "set -e; for f in {marker} {stage_owner} {bundle_owner}; do \\
-         if [ \"$(cat \"$f\" 2>/dev/null)\" = {identity} ]; then rm -f \"$f\"; fi; \\
+        "set -e; root=$(dirname {marker}); \\
+         if [ -L \"$root\" ] || [ ! -d \"$root\" ]; then printf '%s\\n' 'remote worktree root identity changed; cleanup refused' >&2; exit 1; fi; \\
+         for f in {marker} {stage_owner} {bundle_owner}; do \\
+         if [ -L \"$f\" ]; then printf '%s\\n' 'remote ownership path is a symlink; cleanup refused' >&2; exit 1; fi; \\
+         if [ -f \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" = {identity} ]; then rm -f \"$f\"; fi; \\
          done",
         marker = q(&format!("{dir}.thegn-incomplete")),
         stage_owner = q(&format!("{dir}.thegn-staging.thegn-owner")),
@@ -1634,6 +1646,21 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn destination_claim_refuses_symlinked_root() {
+        let home = temp_home("claim-symlink-root");
+        let target = home.join("redirected-worktrees");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, home.join("thegn-worktrees")).unwrap();
+
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
+
+        assert!(!result.status.success());
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn new_destination_claim_preserves_preexisting_bundle() {
         let home = temp_home("claim-bundle-leftover");
@@ -1699,6 +1726,58 @@ mod tests {
         assert!(String::from_utf8_lossy(&result.stderr).contains(
             "remote destination appeared during sync; staging retained for reconciliation"
         ));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promote_refuses_symlinked_parent_and_preserves_staging() {
+        let home = temp_home("promote-symlink-parent");
+        let actual_root = home.join("remote-worktrees");
+        std::fs::create_dir_all(&actual_root).unwrap();
+        let staging = actual_root.join("fresh.thegn-staging");
+        let destination = home.join("thegn-worktrees/fresh");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("payload"), b"staged").unwrap();
+        std::os::unix::fs::symlink(&actual_root, home.join("thegn-worktrees")).unwrap();
+
+        let result = run_sh(
+            &home,
+            &promote_command(staging.to_str().unwrap(), destination.to_str().unwrap()),
+        );
+
+        assert!(!result.status.success());
+        assert!(staging.is_dir());
+        assert_eq!(std::fs::read(staging.join("payload")).unwrap(), b"staged");
+        assert!(!actual_root.join("fresh").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_attempt_preserves_symlinked_marker() {
+        let home = temp_home("cleanup-symlink-marker");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let external = home.join("external-owner");
+        std::fs::write(&external, b"attempt-a").unwrap();
+        let marker = root.join("fresh.thegn-incomplete");
+        std::os::unix::fs::symlink(&external, &marker).unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command("$HOME/thegn-worktrees/fresh", "attempt-a"),
+        );
+
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cleanup refused"));
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&external).unwrap(), b"attempt-a");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2556,6 +2635,49 @@ mod tests {
             run_git_output(&checkout, &["rev-parse", "HEAD"]),
             remote_head
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_refuses_symlinked_synced_record_before_reset() {
+        let home = temp_home("refresh-symlink-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+        );
+        let outside_record = home.join("outside-record");
+        std::fs::write(&outside_record, "untrusted contents\n").unwrap();
+        let record = home.join("checkout.thegn-synced");
+        std::os::unix::fs::symlink(&outside_record, &record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
+        );
+        assert_eq!(std::fs::read(&outside_record).unwrap(), b"untrusted contents\n");
         std::fs::remove_dir_all(home).unwrap();
     }
 
