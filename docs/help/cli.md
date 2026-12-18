@@ -665,11 +665,13 @@ document on stdout with no ANSI: `wt list`, `repo list`, `repo recent`,
 `env list`, `host list`, `host discover`, `ci runs`, `share list`,
 `forward list`, `merge list`, `session list`, `pair list`, `map`, and
 `wt new --json`, and `autopilot status`. Treat those shapes as a stable API.
-`autopilot status --json` returns `{enabled, repo, runs}`; `runs` contains only
-bounded issue identity, lifecycle, worktree/branch, PR, timestamps, and reason
-fields. It never starts, stops, retries, or exposes issue bodies, commands,
-secrets, or CI logs. With autopilot disabled it reports the disabled state and
-an empty/bounded journal view. (`notify list --json`
+`autopilot status --json` returns `{enabled, repo, capability_hold, runs}`;
+`capability_hold` is null or contains a typed code and reason, including when
+the run list is empty. `runs` contains only bounded issue identity, lifecycle,
+worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
+retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
+disabled it reports the disabled state and an empty/bounded journal view.
+(`notify list --json`
 is NDJSON and `doctor --json` is a single object — both historical.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,

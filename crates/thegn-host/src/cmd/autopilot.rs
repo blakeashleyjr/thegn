@@ -58,10 +58,12 @@ pub(crate) fn status_from(cfg: &Config, start: &Path, json: bool) -> Result<()> 
     .ok_or_else(|| anyhow::anyhow!("could not resolve repository root: {}", start.display()))?;
     let (policy, root_s) = status_target(cfg, &root)?;
     let runs = thegn_core::db::Db::open()?.list_autopilot_runs(&root_s, 100)?;
+    let capability_hold = capability_hold_projection(policy.enabled);
     if json {
         return super::emit_json(&serde_json::json!({
             "enabled": policy.enabled,
             "repo": root_s,
+            "capability_hold": capability_hold,
             "runs": runs,
         }));
     }
@@ -70,6 +72,13 @@ pub(crate) fn status_from(cfg: &Config, start: &Path, json: bool) -> Result<()> 
         return Ok(());
     }
     thegn_core::outln!("autopilot enabled ({root_s})");
+    if let Some(hold) = capability_hold {
+        thegn_core::outln!(
+            "autopilot held ({}): {}",
+            hold["code"].as_str().unwrap_or("unknown"),
+            hold["reason"].as_str().unwrap_or("capability unavailable")
+        );
+    }
     if runs.is_empty() {
         thegn_core::outln!("no autopilot runs");
         return Ok(());
@@ -78,6 +87,20 @@ pub(crate) fn status_from(cfg: &Config, start: &Path, json: bool) -> Result<()> 
         thegn_core::outln!("{}", run_line(run));
     }
     Ok(())
+}
+
+fn capability_hold_projection(enabled: bool) -> Option<serde_json::Value> {
+    let hold = enabled
+        .then(crate::autopilot_driver::autopilot_pickup_hold)
+        .flatten();
+    hold.as_deref().and_then(|detail| {
+        thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(detail).map(|code| {
+            serde_json::json!({
+                "code": code.as_str(),
+                "reason": detail.lines().next().unwrap_or(detail),
+            })
+        })
+    })
 }
 
 /// One human status line. Issue ids and reasons come from tracker providers
@@ -107,6 +130,15 @@ fn run_line(run: &thegn_core::autopilot::AutopilotSummary) -> String {
 #[cfg(test)]
 mod tests {
     use thegn_core::autopilot::{AutopilotIssueKey, AutopilotState, AutopilotSummary};
+
+    #[test]
+    fn status_projection_reports_typed_hold_without_runs() {
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let hold = super::capability_hold_projection(true).expect("enabled status hold");
+        assert_eq!(hold["code"], "unsupported_headless_platform");
+        assert!(hold["reason"].as_str().unwrap().contains("THE-235"));
+        assert!(super::capability_hold_projection(false).is_none());
+    }
 
     #[test]
     fn status_line_makes_provider_text_inert() {

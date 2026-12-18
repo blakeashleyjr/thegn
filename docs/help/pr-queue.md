@@ -195,6 +195,9 @@ Tasks appear under their PR with role, status, and revision. Select a queued
 task and press `h` (**handle**), or choose `pr-review-task-handle` / “PR review
 task: handle queued” in the palette. Refresh only creates or revises roster
 tasks; it never launches their agents automatically.
+If the platform has no headless runner, the action reports the typed
+`unsupported_headless_platform` hold and reason. The task stays queued, and its
+row displays the hold until the next model refresh.
 
 Handling runs the saved prompt off the event loop with the configured role.
 An agent exit alone is not success: thegn verifies that the PR head moved from

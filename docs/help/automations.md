@@ -97,7 +97,9 @@ read-only.
 - `thegn automations rm <name>` removes a stored rule. Config rules are
   read-only.
 - `thegn automations runs [rule] [--limit N] [--json]` shows recent audited runs:
-  time, rule, trigger, action, outcome, autonomy and error.
+  time, rule, trigger, action, outcome, autonomy, typed headless capability
+  code when present, and error. Capability holds are audited as skips before
+  admission, so they do not spend the rule once key or spawn budget.
   Human output makes terminal controls in stored/provider text inert; `--json`
   preserves the machine-readable values.
 - `thegn automations pause` and `resume`: see Pause and resume below.

@@ -596,6 +596,8 @@ impl Db {
 }
 
 fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
+    let skip_reason: Option<String> = row.get(9)?;
+    let error: Option<String> = row.get(10)?;
     Ok(AutomationRunRow {
         id: row.get(0)?,
         rule_id: row.get(1)?,
@@ -606,8 +608,12 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
         action_cap: row.get(6)?,
         action_summary: row.get(7)?,
         outcome: row.get(8)?,
-        skip_reason: row.get(9)?,
-        error: row.get(10)?,
+        headless_capability_code: skip_reason
+            .as_deref()
+            .or(error.as_deref())
+            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail),
+        skip_reason,
+        error,
         started_at: row.get(11)?,
         finished_at: row.get(12)?,
         autonomy: row.get(13)?,

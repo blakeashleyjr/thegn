@@ -757,6 +757,8 @@ pub struct ReviewTaskRow {
     pub status: thegn_core::issue::AgentDispatchStatus,
     pub source_revision: String,
     pub worktree_path: String,
+    /// Transient capability refusal from the most recent handle attempt.
+    pub hold_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

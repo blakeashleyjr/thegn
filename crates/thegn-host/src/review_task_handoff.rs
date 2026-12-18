@@ -820,6 +820,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("handle.db")).unwrap();
         let task = task(&db);
+        let before = task.clone();
         let message = handle_loaded(
             &db,
             &Config::default(),
@@ -830,10 +831,7 @@ mod tests {
             task.clone(),
         );
         assert!(message.contains("could not be resolved"));
-        assert_eq!(
-            db.get_review_task(task.id).unwrap().unwrap().status,
-            AgentDispatchStatus::Queued
-        );
+        assert_eq!(db.get_review_task(task.id).unwrap().unwrap(), before);
         assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 
@@ -842,6 +840,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("handle.db")).unwrap();
         let task = task(&db);
+        let before = task.clone();
         let _unsupported = crate::agent_run::force_headless_unsupported();
         let message = handle_loaded(
             &db,
@@ -857,10 +856,13 @@ mod tests {
             thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&message),
             Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
         );
-        assert_eq!(
-            db.get_review_task(task.id).unwrap().unwrap().status,
-            AgentDispatchStatus::Queued
-        );
+        let projection = crate::handlers::pr_queue::review_task_outcome(task.id, message.clone());
+        assert!(matches!(
+            projection,
+            crate::handlers::pr_queue::PrqMsg::ReviewTaskHeld { task_id, ref detail }
+                if task_id == task.id && detail == &message
+        ));
+        assert_eq!(db.get_review_task(task.id).unwrap().unwrap(), before);
         assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 
