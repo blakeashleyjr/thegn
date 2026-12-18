@@ -253,7 +253,8 @@ impl Waker for NoWake {
 
 enum Transport {
     Socket(ControlClient),
-    InProcess(InProcessHost),
+    // Boxed: the hosted service handle is far larger than a socket client.
+    InProcess(Box<InProcessHost>),
 }
 
 /// The frontend's handle on the control API. Cheap to clone; clones share one
@@ -274,7 +275,7 @@ impl ControlHandle {
     /// bound on the first session open.
     pub(crate) fn in_process(seed: InProcessSeed, waker: Arc<dyn Waker>) -> Self {
         Self {
-            transport: Arc::new(Transport::InProcess(InProcessHost::new(seed))),
+            transport: Arc::new(Transport::InProcess(Box::new(InProcessHost::new(seed)))),
             waker,
             features: Arc::default(),
         }

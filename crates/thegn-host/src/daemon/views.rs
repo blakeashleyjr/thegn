@@ -2306,7 +2306,7 @@ fn read_glyph_facts(rows: Vec<thegn_core::models::WorktreeRow>) -> HashMap<Strin
                 let (ahead, behind) = reads
                     .ahead_behind
                     .unwrap_or_default()
-                    .map_or((0, 0), |(a, b)| (a, b));
+                    .unwrap_or((0, 0));
                 (
                     dirty,
                     u32::try_from(ahead).unwrap_or(u32::MAX),

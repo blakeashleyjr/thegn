@@ -44,14 +44,6 @@ pub struct UsagePayload {
     pub history: std::collections::BTreeMap<String, Vec<(i64, f32)>>,
 }
 
-/// Discard a spend result if the proxy was disabled while its poll was in flight.
-pub(crate) fn proxy_spend_if_enabled(
-    enabled: bool,
-    spend: Option<thegn_core::proxy::stats::Rollup>,
-) -> Option<thegn_core::proxy::stats::Rollup> {
-    if enabled { spend } else { None }
-}
-
 /// A rollup plus how many transcripts contain omitted data. The count travels
 /// with the numbers so the UI can say the total is a floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,19 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_proxy_discards_a_spend_result_from_an_in_flight_poll() {
-        let spend = thegn_core::proxy::stats::Rollup {
-            totals: thegn_core::proxy::stats::Agg {
-                requests: 1,
-                cost_usd: 0.25,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(proxy_spend_if_enabled(false, Some(spend)).is_none());
-    }
-
-    #[test]
     fn disabling_proxy_refresh_clears_spend_from_open_overlay() {
         let spend = thegn_core::proxy::stats::Rollup {
             totals: thegn_core::proxy::stats::Agg {
@@ -929,7 +908,8 @@ mod tests {
             120,
             40,
         ));
-        let spend = proxy_spend_if_enabled(false, Some(spend));
+        // The proxy was disabled: the refresh carries no spend.
+        let spend: Option<thegn_core::proxy::stats::Rollup> = None;
         assert!(apply_usage(
             &mut slot,
             &[],

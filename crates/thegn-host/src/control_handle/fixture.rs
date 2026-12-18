@@ -61,9 +61,9 @@ pub(super) fn hosted_with_scopes(
         thegn_core::control::ScopeSet::of(scopes),
     );
     ControlHandle {
-        transport: Arc::new(Transport::InProcess(
+        transport: Arc::new(Transport::InProcess(Box::new(
             super::in_process::InProcessHost::new(seed(state, name)).with_authority(authority),
-        )),
+        ))),
         waker: Arc::new(CountingWaker::default()),
         features: Arc::default(),
     }
