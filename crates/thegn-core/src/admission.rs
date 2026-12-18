@@ -80,6 +80,78 @@ pub enum EnforcedControl {
     Limits,
 }
 
+/// Host operating system used to qualify an adapter for a secure policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdapterOs {
+    /// Linux host.
+    Linux,
+    /// macOS host.
+    MacOs,
+    /// Windows host.
+    Windows,
+    /// An operating system without a qualified secure adapter.
+    Other,
+}
+
+/// Runtime implementation whose evidence is being admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdapterRuntime {
+    /// bubblewrap with its own network namespace.
+    Bwrap,
+    /// OCI runtime using `--network none` and durable external workspace storage.
+    Oci {
+        /// The container is fresh or has an attested immutable policy identity.
+        fresh_or_attested: bool,
+    },
+    /// OpenShell candidate, enabled only after its local conformance suite passes.
+    OpenShell {
+        /// Filesystem, connection boundary, provider mediation and crash-persistence checks passed.
+        conformance_passed: bool,
+    },
+    /// systemd sandboxing, which does not provide the required private filesystem boundary.
+    Systemd,
+    /// Windows Subsystem for Linux without an attested inner Linux boundary.
+    Wsl,
+    /// Native Windows process isolation.
+    NativeWindows,
+    /// Direct host execution.
+    Host,
+}
+
+/// An OS/runtime pair and the evidence needed to decide whether it can enforce a secure policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RuntimeQualification {
+    /// Host operating system running the adapter.
+    pub os: AdapterOs,
+    /// Concrete adapter and its runtime-specific evidence.
+    pub runtime: AdapterRuntime,
+}
+
+impl RuntimeQualification {
+    fn secure_refusal(self) -> Option<RefusalReason> {
+        match (self.os, self.runtime) {
+            (AdapterOs::Linux, AdapterRuntime::Bwrap) => None,
+            (
+                AdapterOs::Linux | AdapterOs::MacOs,
+                AdapterRuntime::Oci {
+                    fresh_or_attested: true,
+                },
+            ) => None,
+            (
+                AdapterOs::Linux | AdapterOs::MacOs | AdapterOs::Windows,
+                AdapterRuntime::OpenShell {
+                    conformance_passed: true,
+                },
+            ) => None,
+            (_, AdapterRuntime::Oci { fresh_or_attested: false })
+            | (_, AdapterRuntime::OpenShell { conformance_passed: false }) => {
+                Some(RefusalReason::Unverified)
+            }
+            _ => Some(RefusalReason::UnsupportedRuntime),
+        }
+    }
+}
+
 impl EnforcedControl {
     /// Every control, in bit order.
     pub const ALL: [EnforcedControl; 8] = [
@@ -111,6 +183,7 @@ impl EnforcedControl {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnforcedControls {
     bits: u32,
+    runtime: Option<RuntimeQualification>,
     /// Human-readable evidence lines (manifest row, host report, attestation).
     pub evidence: Vec<String>,
 }
@@ -125,6 +198,13 @@ impl EnforcedControls {
     #[must_use]
     pub fn with(mut self, control: EnforcedControl) -> Self {
         self.bits |= control.bit();
+        self
+    }
+
+    /// Attach the OS/runtime evidence that produced these controls.
+    #[must_use]
+    pub fn for_runtime(mut self, runtime: RuntimeQualification) -> Self {
+        self.runtime = Some(runtime);
         self
     }
 
@@ -156,6 +236,8 @@ pub enum RefusalReason {
     UnsupportedControl(EnforcedControl),
     /// The adapter is not verified for a secure policy.
     Unverified,
+    /// The adapter is not supported for secure policies on this operating system.
+    UnsupportedRuntime,
     /// No backend on this host qualifies for the policy.
     NoQualifiedBackend,
     /// The only option left would run the launch on the host.
@@ -185,6 +267,13 @@ pub enum AdmissionVerdict {
 pub fn evaluate(request: &AdmissionRequest, controls: &EnforcedControls) -> AdmissionVerdict {
     if !request.class.is_secure() {
         return AdmissionVerdict::Admit;
+    }
+
+    let Some(runtime) = controls.runtime else {
+        return AdmissionVerdict::Refuse(RefusalReason::NoQualifiedBackend);
+    };
+    if let Some(reason) = runtime.secure_refusal() {
+        return AdmissionVerdict::Refuse(reason);
     }
 
     for control in secure_controls() {
@@ -386,7 +475,12 @@ mod tests {
     #[test]
     fn secure_launch_refuses_at_first_missing_boundary_control() {
         let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
-        let controls = EnforcedControls::new().with(EnforcedControl::FsScope);
+        let controls = EnforcedControls::new()
+            .with(EnforcedControl::FsScope)
+            .for_runtime(RuntimeQualification {
+                os: AdapterOs::Linux,
+                runtime: AdapterRuntime::Bwrap,
+            });
 
         assert_eq!(
             evaluate(&request, &controls),
@@ -411,7 +505,11 @@ mod tests {
         ];
         let controls = required
             .into_iter()
-            .fold(EnforcedControls::new(), EnforcedControls::with);
+            .fold(EnforcedControls::new(), EnforcedControls::with)
+            .for_runtime(RuntimeQualification {
+                os: AdapterOs::Linux,
+                runtime: AdapterRuntime::Bwrap,
+            });
 
         assert_eq!(evaluate(&request, &controls), AdmissionVerdict::Admit);
         let handle = LaunchAdmission::mint(&request, controls, EffectivePolicyId([0x42; 32]))
@@ -448,13 +546,162 @@ mod tests {
                 .filter_map(|(candidate_index, control)| {
                     (candidate_index != index).then_some(control)
                 })
-                .fold(EnforcedControls::new(), EnforcedControls::with);
+                .fold(EnforcedControls::new(), EnforcedControls::with)
+                .for_runtime(RuntimeQualification {
+                    os: AdapterOs::Linux,
+                    runtime: AdapterRuntime::Bwrap,
+                });
             assert_eq!(
                 evaluate(&request, &controls),
                 AdmissionVerdict::Refuse(RefusalReason::UnsupportedControl(missing)),
                 "missing {missing:?} must refuse admission"
             );
         }
+    }
+
+    #[test]
+    fn secure_runtime_qualification_refuses_unsupported_or_unverified_pairs() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let required = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ];
+        let controls = required
+            .into_iter()
+            .fold(EnforcedControls::new(), EnforcedControls::with);
+        let refusals = [
+            (
+                AdapterOs::MacOs,
+                AdapterRuntime::Bwrap,
+                RefusalReason::UnsupportedRuntime,
+            ),
+            (
+                AdapterOs::Linux,
+                AdapterRuntime::Oci {
+                    fresh_or_attested: false,
+                },
+                RefusalReason::Unverified,
+            ),
+            (
+                AdapterOs::Windows,
+                AdapterRuntime::Oci {
+                    fresh_or_attested: true,
+                },
+                RefusalReason::UnsupportedRuntime,
+            ),
+            (
+                AdapterOs::Linux,
+                AdapterRuntime::OpenShell {
+                    conformance_passed: false,
+                },
+                RefusalReason::Unverified,
+            ),
+            (
+                AdapterOs::Windows,
+                AdapterRuntime::Systemd,
+                RefusalReason::UnsupportedRuntime,
+            ),
+            (
+                AdapterOs::Windows,
+                AdapterRuntime::Wsl,
+                RefusalReason::UnsupportedRuntime,
+            ),
+            (
+                AdapterOs::Windows,
+                AdapterRuntime::NativeWindows,
+                RefusalReason::UnsupportedRuntime,
+            ),
+            (
+                AdapterOs::Linux,
+                AdapterRuntime::Host,
+                RefusalReason::UnsupportedRuntime,
+            ),
+        ];
+
+        for (os, runtime, expected) in refusals {
+            let controls = controls.clone().for_runtime(RuntimeQualification { os, runtime });
+            assert_eq!(
+                evaluate(&request, &controls),
+                AdmissionVerdict::Refuse(expected),
+                "{os:?} with {runtime:?} must refuse before a handle can be minted"
+            );
+            assert_eq!(
+                LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32])),
+                Err(expected),
+                "{os:?} with {runtime:?} must not mint a spawn admission"
+            );
+        }
+    }
+
+    #[test]
+    fn secure_runtime_qualification_accepts_only_qualified_offline_adapters() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let required = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ];
+        let controls = required
+            .into_iter()
+            .fold(EnforcedControls::new(), EnforcedControls::with);
+        let qualified = [
+            RuntimeQualification {
+                os: AdapterOs::Linux,
+                runtime: AdapterRuntime::Bwrap,
+            },
+            RuntimeQualification {
+                os: AdapterOs::Linux,
+                runtime: AdapterRuntime::Oci {
+                    fresh_or_attested: true,
+                },
+            },
+            RuntimeQualification {
+                os: AdapterOs::MacOs,
+                runtime: AdapterRuntime::Oci {
+                    fresh_or_attested: true,
+                },
+            },
+            RuntimeQualification {
+                os: AdapterOs::Windows,
+                runtime: AdapterRuntime::OpenShell {
+                    conformance_passed: true,
+                },
+            },
+        ];
+
+        for runtime in qualified {
+            let controls = controls.clone().for_runtime(runtime);
+            assert_eq!(evaluate(&request, &controls), AdmissionVerdict::Admit);
+            assert!(LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32])).is_ok());
+        }
+    }
+
+    #[test]
+    fn secure_launch_without_runtime_qualification_refuses() {
+        let request = request(LaunchClass::Untrusted(UntrustedKind::TestRun));
+        let controls = [
+            EnforcedControl::FsScope,
+            EnforcedControl::HomeHidden,
+            EnforcedControl::NetIsolated,
+            EnforcedControl::DurableStorage,
+            EnforcedControl::NoHostFallback,
+        ]
+        .into_iter()
+        .fold(EnforcedControls::new(), EnforcedControls::with);
+
+        assert_eq!(
+            evaluate(&request, &controls),
+            AdmissionVerdict::Refuse(RefusalReason::NoQualifiedBackend)
+        );
+        assert_eq!(
+            LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32])),
+            Err(RefusalReason::NoQualifiedBackend)
+        );
     }
 
     #[test]

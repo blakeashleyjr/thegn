@@ -95,6 +95,11 @@ verified OS-level network isolation, and durable private storage for private-cop
 that operating system is verified or attested. systemd, Landlock-only, native Windows Job Object and host
 execution MUST be refused for secure policies. Seatbelt, MXC, WSL and virtual-machine engines SHALL be refused
 until their evidence exists. Every refused combination SHALL appear in the refusal table with a test.
+The core admission decision SHALL also require an explicit OS/runtime qualification: bwrap qualifies only on
+Linux, OCI qualifies on Linux or macOS only when fresh or attested, and an OpenShell candidate qualifies on
+Linux, macOS or Windows only after filesystem, connection-boundary, provider-mediation and persistence-across-
+gateway-crash conformance passes. systemd, WSL without inner-boundary evidence, native Windows, host execution
+and unknown OS/runtime pairs SHALL be refused before a launch handle is minted.
 
 #### Scenario: systemd is refused for a sealed untrusted launch
 
@@ -150,6 +155,22 @@ until their evidence exists. Every refused combination SHALL appear in the refus
 
 - **WHEN** a secure policy resolves to bwrap or an OCI backend whose enforced controls cover the requirement
 - **THEN** admission mints a handle carrying the effective-policy identity
+
+#### Scenario: Runtime qualification is specific to the operating system
+
+- **WHEN** a secure launch selects bwrap outside Linux, OCI outside Linux or macOS, or an unknown OS/runtime pair
+- **THEN** admission refuses it before minting a launch handle
+
+#### Scenario: OCI reuse needs freshness or attestation
+
+- **WHEN** a secure launch selects OCI without a fresh container or an attested policy identity
+- **THEN** admission refuses it as unverified
+
+#### Scenario: OpenShell remains a candidate until local conformance passes
+
+- **WHEN** a secure launch selects OpenShell before filesystem, connection-boundary, provider-mediation and
+  gateway-crash persistence conformance all pass
+- **THEN** admission refuses it as unverified
 
 ### Requirement: A secure refusal never spawns on the host
 
