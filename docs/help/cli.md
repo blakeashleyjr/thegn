@@ -272,6 +272,11 @@ tracking keeps its legacy id-only identity.
 `thegn issue handoff THE-123` creates and prints the current worktree's
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
+If a sandbox does not provide the writable handoff mount, rerun the command
+through the allowed host path or restore that mount. If a read-only command
+finds a non-empty WAL without its index, the sandbox cannot recover it; retry
+through the allowed host or daemon path. MCP reports an unreachable daemon as
+a JSON-RPC unavailable error and recommends the same host or daemon recovery.
 
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the

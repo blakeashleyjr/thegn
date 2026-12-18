@@ -420,6 +420,13 @@ fn capture_hosts_from_store(
                         observed: *observed,
                         supported: *supported,
                     },
+                    _ if read_only_state
+                        && error.chain().any(|cause| {
+                            matches!(
+                                cause.downcast_ref::<thegn_core::db::ReadOnlyOpenError>(),
+                                Some(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex { .. })
+                            )
+                        }) => HostStoreFailure::ReadOnlyWalWithoutIndex,
                     _ => HostStoreFailure::Open(bounded_detail(&format!("{error:#}"))),
                 },
             );
@@ -507,10 +514,10 @@ pub(crate) fn admit_process(
     for diagnostic in published.trace().diagnostics() {
         thegn_core::config::config_warn(&diagnostic.message);
     }
-    if hosts_note.is_some() {
-        thegn_core::config::config_warn(
-            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry",
-        );
+    if let Some(note) = hosts_note {
+        thegn_core::config::config_warn(&format!(
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry ({note})"
+        ));
     }
     Ok(published)
 }

@@ -248,6 +248,93 @@ fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() {
+    let mut fixture = Fixture::new();
+    let init = thegn_core::util::git_cmd(&fixture.path("cwd"))
+        .args(["init", "--quiet"])
+        .status()
+        .expect("initialize handoff worktree");
+    assert!(init.success(), "git init failed: {init}");
+
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    command.env("THEGN_SANDBOX", "1");
+    command.env("THEGN_HANDOFF_STATE_HOME", "/proc");
+    let handoff = fixture.run_command(command);
+    assert!(!handoff.status.success(), "read-only handoff mount succeeded");
+    assert!(
+        handoff.stderr.contains("issue handoff path is unavailable")
+            && handoff.stderr.contains("writable handoff mount"),
+        "missing sandbox recovery guidance: {}",
+        handoff.stderr
+    );
+
+    let db_path = fixture.path("state").join("thegn/thegn.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    fs::write(&db_path, b"not a SQLite database").unwrap();
+    let mut storage_command = fixture.command(
+        &fixture.binary(),
+        &["env", "show"],
+        None,
+        false,
+    );
+    storage_command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    let storage = fixture.run_command(storage_command);
+    assert!(!storage.status.success(), "corrupt state database succeeded");
+    assert!(
+        !storage.stderr.contains("sandbox restriction")
+            && !storage.stderr.contains("writable handoff mount"),
+        "unrelated storage failure was mislabeled: {}",
+        storage.stderr
+    );
+}
+
+#[test]
+fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("config").join("mcp-write.toml");
+    fs::write(&config, "[mcp.serve]\nscopes = [\"read\", \"write\"]\n").unwrap();
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["mcp", "serve", "--scopes", "write"],
+        Some(&config),
+        false,
+    );
+    command.env("THEGN_CONTROL_SOCKET", fixture.path("missing-control.sock"));
+    command.env("THEGN_SANDBOX", "1");
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notify_push\",\"arguments\":{\"title\":\"fixture\"}}}\n"
+    );
+    let output = fixture.run_command_with_stdin(command, input.as_bytes());
+    assert!(output.status.success(), "MCP process failed: {}", output.stderr);
+    let responses = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let response = responses.iter().find(|value| value["id"] == 2).unwrap();
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["error"]["code"], -32003);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.contains("daemon endpoint unavailable")
+                    && message.contains("allowed host")
+                    && message.contains("thegn daemon")
+            }),
+        "missing MCP recovery guidance: {response}"
+    );
+}
+
 #[test]
 fn static_output_ignores_missing_malformed_config_and_invalid_overrides() {
     for malformed in [false, true] {

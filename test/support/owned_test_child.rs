@@ -1,6 +1,6 @@
 //! Shared test-only exact-child custody, extracted from the static CLI fixture.
 //! Each including test binary owns its own bounded slot registry.
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStdin, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,9 @@ impl OwnedChild {
             self.child.take();
         }
         status
+    }
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|child| child.stdin.take())
     }
     pub(crate) fn terminate(&mut self, budget: Duration) -> bool {
         let Some(child) = self.child.as_mut() else {

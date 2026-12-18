@@ -164,6 +164,9 @@ pub(crate) enum HostStoreFailure {
     MigrationPolicy(String),
     /// The state DB was advanced by a newer build.
     NewerSchema { observed: i64, supported: i64 },
+    /// A read-only sandbox cannot recover a WAL whose shared-memory index is
+    /// absent; host definitions are therefore unavailable for this process.
+    ReadOnlyWalWithoutIndex,
     /// The state DB could not be opened or migrated.
     Open(String),
     /// The strict host-table read refused the stored definitions.
@@ -182,6 +185,9 @@ impl std::fmt::Display for HostStoreFailure {
             } => write!(
                 f,
                 "state database schema v{observed} is newer than this build (v{supported}); run the newer build"
+            ),
+            Self::ReadOnlyWalWithoutIndex => f.write_str(
+                "sandbox restriction: state database has an uncheckpointed WAL without its index; retry through the allowed host or daemon path",
             ),
             Self::Open(detail) => write!(f, "state database could not be opened: {detail}"),
             Self::Definitions(_) => f.write_str("stored host definitions could not be admitted"),

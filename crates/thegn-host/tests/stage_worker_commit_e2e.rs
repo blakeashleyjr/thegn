@@ -603,6 +603,7 @@ fn run_read_only_bwrap(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("THEGN_CHANNEL", "stable")
+        .env("THEGN_SANDBOX", "1")
         .env_remove("THEGN_LOG")
         .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
         .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY");
@@ -1035,6 +1036,41 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .find(|candidate| candidate.is_file())
         .expect("prerequisite check found bwrap");
     let state_dir = state.state_home();
+    let wal_root = tempfile::tempdir().expect("private residual-WAL state root");
+    let wal_db_path = wal_root.path().join("state/thegn/thegn.db");
+    fs::create_dir_all(wal_db_path.parent().expect("residual-WAL DB parent"))
+        .expect("create residual-WAL DB parent");
+    let wal_db = thegn_core::db::Db::open_at(&wal_db_path).expect("create residual-WAL DB");
+    wal_db
+        .set_worktree_env("/repo/residual-wal", "saved")
+        .expect("write residual-WAL fixture row");
+    let wal_path = wal_db_path.with_file_name("thegn.db-wal");
+    assert!(
+        fs::metadata(&wal_path)
+            .expect("residual WAL exists while its connection is open")
+            .len()
+            > 0
+    );
+    fs::remove_file(wal_db_path.with_file_name("thegn.db-shm"))
+        .expect("remove residual-WAL shared-memory index");
+    let wal_failure = run_read_only_bwrap(
+        &bwrap,
+        captures.path(),
+        "readonly-wal-without-index",
+        wal_root.path(),
+        &repo,
+        &["info", "--json"],
+    );
+    let wal_stderr = String::from_utf8_lossy(&wal_failure.stderr);
+    assert!(!wal_failure.status.success(), "WAL without index was accepted");
+    assert!(
+        wal_stderr.contains("sandbox restriction")
+            && wal_stderr.contains("sandbox cannot recover it")
+            && wal_stderr.contains("allowed host or daemon path"),
+        "missing residual-WAL recovery guidance: {wal_stderr}"
+    );
+    assert!(!wal_stderr.contains(wal_db_path.to_string_lossy().as_ref()));
+    drop(wal_db);
     let before = tree_snapshot(&state_dir);
     for (label, args) in [
         (

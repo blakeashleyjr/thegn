@@ -592,6 +592,23 @@ all merge queue rows unchanged.
   the daemon inventory or the read-only DB cache with its source label
 - **AND** a write-scoped tool is refused
 
+#### Scenario: Read-only state cannot safely join a residual WAL
+
+- **WHEN** a read-scope MCP state lookup encounters a non-empty WAL without
+  its shared-memory index in a read-only sandbox
+- **THEN** MCP returns a valid JSON-RPC error that identifies the sandbox
+  restriction without exposing the database path
+- **AND** the message directs the caller to retry through the allowed host or
+  daemon path
+
+#### Scenario: A sandbox cannot reach the notification endpoint
+
+- **WHEN** a notification write cannot reach the daemon control endpoint from
+  a sandbox
+- **THEN** MCP returns a valid JSON-RPC unavailable error with guidance to
+  retry through the allowed host or start the daemon
+- **AND** authorization and storage failures retain their own error messages
+
 ### Requirement: The catalog is callable generically
 
 `thegn api list` SHALL print the capability catalog (id, surfaces, required scope); `thegn api schema` SHALL emit the control wire schema; `thegn api call <cap>` SHALL resolve the capability's HTTP route from the route table and perform it over the control socket with JSON parameters and output — with no per-verb client code, so a newly routed verb is immediately callable.

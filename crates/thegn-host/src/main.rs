@@ -1276,6 +1276,9 @@ pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(message) = sandbox_state_error_message(error) {
+        return message;
+    }
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
         return refusal.to_string();
     }
@@ -1386,6 +1389,49 @@ fn user_error_message(error: &anyhow::Error) -> String {
         return error.to_string();
     }
     GENERIC_USER_ERROR.to_string()
+}
+
+/// Safe diagnostics for state and handoff failures caused by sandbox mounts.
+/// Paths and lower-level storage details are deliberately omitted.
+pub(crate) fn sandbox_state_error_message(error: &anyhow::Error) -> Option<String> {
+    if error
+        .chain()
+        .any(|cause| cause.is::<thegn_core::db::ReadOnlyOpenError>())
+    {
+        return Some(
+            concat!(
+                "The state database has an uncheckpointed WAL without its index; ",
+                "the sandbox cannot recover it. Retry through the allowed host or daemon path."
+            )
+            .to_string(),
+        );
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::cmd::issue::HandoffUnavailable>())
+    {
+        return Some(
+            concat!(
+                "The issue handoff path is unavailable inside this sandbox. ",
+                "Retry through the allowed host path or restore the writable handoff mount."
+            )
+            .to_string(),
+        );
+    }
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
+    }) {
+        return Some(
+            concat!(
+                "The sandbox denied access to a required writable state path. ",
+                "Retry through the allowed host or daemon path."
+            )
+            .to_string(),
+        );
+    }
+    None
 }
 
 const GENERIC_USER_ERROR: &str = "The command could not complete. Check the command options and current daemon state, then retry.";
@@ -1789,6 +1835,32 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn sandbox_wal_failure_gets_a_safe_recovery_message() {
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = user_error_message(&error);
+        assert!(message.contains("sandbox cannot recover it"));
+        assert!(message.contains("allowed host or daemon path"));
+        assert!(!message.contains("/private/state"));
+    }
+
+    #[test]
+    fn missing_handoff_path_gets_a_safe_recovery_message() {
+        let error = anyhow::Error::new(crate::cmd::issue::HandoffUnavailable)
+            .context(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let message = user_error_message(&error);
+        assert!(message.contains("issue handoff path is unavailable"));
+        assert!(message.contains("writable handoff mount"));
+    }
+
+    #[test]
+    fn unrelated_storage_error_keeps_the_generic_cli_diagnostic() {
+        let error = anyhow::anyhow!("database table is malformed");
+        assert_eq!(user_error_message(&error), GENERIC_USER_ERROR);
     }
 
     #[test]

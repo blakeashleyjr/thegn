@@ -12,6 +12,17 @@ use crate::cmd::resolve_worktree;
 
 pub(crate) const HANDOFF_STATE_HOME_ENV: &str = "THEGN_HANDOFF_STATE_HOME";
 
+#[derive(Debug)]
+pub(crate) struct HandoffUnavailable;
+
+impl std::fmt::Display for HandoffUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("issue handoff directory is unavailable")
+    }
+}
+
+impl std::error::Error for HandoffUnavailable {}
+
 /// Issue subcommands (mirrors the legacy `IssueAction`).
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -207,7 +218,12 @@ pub(crate) fn print_handoff(issue: &str) -> Result<()> {
     let root = thegn_core::util::git_out_path(&cwd, &["rev-parse", "--show-toplevel"])?;
     let root = std::fs::canonicalize(root)?;
     let directory = issue_handoff_dir(&root, &issue)?;
-    std::fs::create_dir_all(&directory)?;
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+            return anyhow::Error::new(error).context(HandoffUnavailable);
+        }
+        anyhow::Error::new(error)
+    })?;
     outln!("{}", directory.display());
     Ok(())
 }
