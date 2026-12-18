@@ -702,6 +702,13 @@ fn env_timeout(var: &str, default_secs: u64) -> Duration {
 }
 
 impl BridgeClient {
+    /// Whether this peer can prove cleanup for descendants that escape the
+    /// command's initial process group. Current peers only supervise that
+    /// group, so panel reads must remain unavailable.
+    pub fn supports_verified_panel_process_tree_cleanup(&self) -> bool {
+        false
+    }
+
     /// Build a client over an already-connected duplex stream (the transport's
     /// reader and writer halves). For a subprocess transport these are the
     /// child's stdout and stdin; for tests, two ends of a socket/pipe.
@@ -945,7 +952,51 @@ impl BridgeClient {
         env: &[(String, String)],
         cancel: &BridgeCancelHandle,
     ) -> Result<CancellableExecOutcome> {
-        let timeout = self.read_timeout.min(MAX_CANCELLABLE_READ_TIMEOUT);
+        self.exec_read_cancellable_while(argv, cwd, env, cancel, || {
+            cancel.0.canceled.load(Ordering::Acquire)
+        })
+    }
+
+    /// Run an acknowledged cancellable read while polling a shared owner flag.
+    /// The bridge request still owns its own request-scoped handle, so each
+    /// command in a multi-command operation can use the same caller flag.
+    pub fn exec_read_cancellable_while(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        cancel: &BridgeCancelHandle,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<CancellableExecOutcome> {
+        self.exec_read_cancellable_while_with_limits(
+            argv,
+            cwd,
+            env,
+            cancel,
+            self.read_timeout,
+            MAX_CAPTURE_BYTES,
+            is_cancelled,
+        )
+    }
+
+    /// Run an acknowledged read under caller limits, capped by bridge limits.
+    pub fn exec_read_cancellable_while_with_limits(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        cancel: &BridgeCancelHandle,
+        caller_timeout: Duration,
+        stdout_cap: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<CancellableExecOutcome> {
+        let timeout = caller_timeout
+            .min(self.read_timeout)
+            .min(MAX_CANCELLABLE_READ_TIMEOUT);
+        if timeout.is_zero() {
+            return Ok(CancellableExecOutcome::TimedOut);
+        }
+        let stdout_cap = stdout_cap.min(MAX_CAPTURE_BYTES);
         let params = serde_json::to_value(CancellableExecParams {
             argv: argv.iter().map(|value| (*value).to_owned()).collect(),
             cwd: cwd.map(str::to_owned),
@@ -985,7 +1036,8 @@ impl BridgeClient {
         let deadline = Instant::now() + MAX_QUEUED_WAIT + timeout + CANCELLABLE_CLEANUP_BOUND;
         let mut cancel_sent = false;
         loop {
-            if cancel.0.canceled.load(Ordering::Acquire) && !cancel_sent {
+            if is_cancelled() && !cancel_sent {
+                cancel.cancel();
                 if let Err(error) = self.send_exec_cancel(request_id) {
                     self.pending.lock().unwrap().remove(&request_id);
                     return Err(error);
@@ -999,8 +1051,18 @@ impl BridgeClient {
             }
             match rx.recv_timeout(left.min(Duration::from_millis(20))) {
                 Ok(Ok(value)) => {
-                    return serde_json::from_value::<CancellableExecOutcome>(value)
-                        .context("decode cancellable bridge read result");
+                    let outcome = serde_json::from_value::<CancellableExecOutcome>(value)
+                        .context("decode cancellable bridge read result")?;
+                    return match outcome {
+                        CancellableExecOutcome::Completed(result) => {
+                            if result.stdout_bytes()?.len() > stdout_cap {
+                                Ok(CancellableExecOutcome::Truncated)
+                            } else {
+                                Ok(CancellableExecOutcome::Completed(result))
+                            }
+                        }
+                        other => Ok(other),
+                    };
                 }
                 Ok(Err(error)) if error.contains("unknown method") => {
                     return Ok(CancellableExecOutcome::Unavailable);
@@ -3896,6 +3958,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cancellable_bridge_read_applies_caller_deadline_and_capture_limit_after_cleanup() {
+        let client = connect();
+        let limited = client
+            .exec_read_cancellable_while_with_limits(
+                &["sh", "-c", "printf four"],
+                None,
+                &[],
+                &BridgeCancelHandle::default(),
+                Duration::from_secs(2),
+                2,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(limited, CancellableExecOutcome::Truncated);
+
+        let timed_out = client
+            .exec_read_cancellable_while_with_limits(
+                &["sh", "-c", "sleep 30"],
+                None,
+                &[],
+                &BridgeCancelHandle::default(),
+                Duration::from_millis(50),
+                MAX_CAPTURE_BYTES,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(timed_out, CancellableExecOutcome::TimedOut);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn duplicate_cancellable_request_id_keeps_the_original_registration() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("duplicate-live.pid");
@@ -4988,6 +5081,111 @@ mod tests {
         drop_key(&key);
         assert!(for_loc(&loc).is_none());
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn panel_reads_use_registered_provider_authority_and_workdir_with_typed_cancellation() {
+        use crate::git::{
+            PanelGitRead, panel_hunks, panel_submodule_preview, panel_submodule_scan,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use thegn_core::{git_run::GitPolicy, remote::GitLoc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let client = Arc::new(connect());
+        client
+            .exec(&["git", "init", "-q", "-b", "main"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.name", "Panel Fixture"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        client
+            .exec(
+                &["git", "config", "user.email", "panel@example.invalid"],
+                Some(&path),
+                &[],
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("a.rs"), "before\n").unwrap();
+        std::fs::write(dir.path().join(".gitmodules"), "").unwrap();
+        client
+            .exec(&["git", "add", "a.rs", ".gitmodules"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(&["git", "commit", "-qm", "first"], Some(&path), &[])
+            .unwrap();
+        let old = client
+            .exec(&["git", "rev-parse", "HEAD"], Some(&path), &[])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        std::fs::write(dir.path().join("a.rs"), "middle\n").unwrap();
+        client
+            .exec(&["git", "add", "a.rs"], Some(&path), &[])
+            .unwrap();
+        client
+            .exec(&["git", "commit", "-qm", "second"], Some(&path), &[])
+            .unwrap();
+        let new = client
+            .exec(&["git", "rev-parse", "HEAD"], Some(&path), &[])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        std::fs::write(dir.path().join("a.rs"), "after\n").unwrap();
+
+        let loc = GitLoc::provider(vec!["panel-test".into(), path.clone()], path.clone());
+        let key = bridge_key(&loc).unwrap();
+        assert!(!client.supports_verified_panel_process_tree_cleanup());
+        register(&key, client);
+        let policy = GitPolicy::read(Duration::from_secs(5));
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        assert!(matches!(
+            panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        assert!(matches!(
+            panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+
+        let wrong_authority =
+            GitLoc::provider(vec!["unregistered-panel-test".into()], path.clone());
+        assert!(matches!(
+            panel_hunks(&wrong_authority, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        let wrong_workdir =
+            GitLoc::provider(vec!["panel-test".into(), path.clone()], "/missing/workdir");
+        assert!(!matches!(
+            panel_hunks(&wrong_workdir, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Ready(_)
+        ));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            panel_hunks(&loc, "HEAD", "a.rs", 16, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        assert!(matches!(
+            panel_submodule_preview(&loc, &old, &new, 8, &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        assert!(matches!(
+            panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            PanelGitRead::Unavailable
+        ));
+        drop_key(&key);
     }
 
     #[test]

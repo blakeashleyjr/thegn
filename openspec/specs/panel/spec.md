@@ -339,11 +339,24 @@ invariant. Git hunk and submodule preview jobs SHALL share a small global
 concurrency bound, coalesce repeated submodule scans to one active and one
 pending request per worktree generation, and discard results whose worktree,
 generation, operation, or path ownership is no longer current.
+Panel hunk, submodule preview, and submodule scan reads for a provider-backed
+worktree SHALL use that worktree's registered bridge authority and exact
+provider workdir. They SHALL carry typed outcomes and a shared cancellation
+signal; a canceled provider read SHALL complete only after the bridge confirms
+process-tree cleanup. Providers without the acknowledged cancellable bridge
+read SHALL report unavailable, and SSH command-prefix reads SHALL remain
+unavailable.
 
 #### Scenario: Background refresh
 
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
+
+#### Scenario: Read panel Git data in a provider worktree
+
+- **WHEN** a provider worktree has a connected bridge that supports acknowledged cancellable reads
+- **THEN** hunk, submodule preview, and submodule scan commands run through that authority at its recorded workdir
+- **AND** cancellation does not complete until the bridge acknowledges process cleanup
 
 ### Requirement: Rollback confirms current change state
 

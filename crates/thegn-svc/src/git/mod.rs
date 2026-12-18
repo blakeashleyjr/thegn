@@ -84,6 +84,8 @@ const READ_ONLY_CONFIG: &[&str] = &[
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
+    "core.fsmonitor=false",
+    "-c",
     "submodule.recurse=false",
 ];
 
@@ -4048,11 +4050,13 @@ mod tests {
                 &GitLoc::Local(std::path::PathBuf::from("/tmp/repo")),
                 &["status", "--porcelain=v1"]
             ),
-            // `util::git_cmd` adds the fsmonitor override for every local
-            // command, so the read fence carries the hooks and recursion guards.
+            // Read-side Git must not invoke repo-configured hooks, fsmonitor,
+            // or recursive submodule commands.
             vec![
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
                 "-c",
                 "submodule.recurse=false",
                 "status",
