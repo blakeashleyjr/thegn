@@ -455,13 +455,11 @@ fn log(
     let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
     let cached = (cfg.ci.log_cache_runs > 0 && identity.resolved)
         .then(|| {
-            Db::open()
-                .ok()
-                .and_then(|db| {
-                    db.get_ci_log_for_attempt(&key, run_id, job_id, identity.attempt)
-                        .ok()
-                        .flatten()
-                })
+            Db::open().ok().and_then(|db| {
+                db.get_ci_log_for_attempt(&key, run_id, job_id, identity.attempt)
+                    .ok()
+                    .flatten()
+            })
         })
         .flatten();
     let cached = cached.filter(|entry| {
@@ -1049,6 +1047,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init/remote in a temp repo, never on the event loop"
+    )]
     fn log_miss_writes_and_reads_each_observed_attempt() {
         let gh_bin = tempfile::tempdir().unwrap();
         let gh = gh_bin.path().join("gh");

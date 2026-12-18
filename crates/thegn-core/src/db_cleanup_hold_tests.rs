@@ -302,18 +302,17 @@ fn cleanup_retry_defer_allows_missing_result_only_for_identity_repair() {
         next_at: 987_654,
         class_id: None,
     };
-    assert!(!db
-        .defer_merge_cleanup(&selected, ordinary_retry)
-        .unwrap());
+    assert!(!db.defer_merge_cleanup(&selected, ordinary_retry).unwrap());
 
     let identity_retry = CleanupRetry {
         attempts: 1,
         next_at: 987_654,
         class_id: Some("identity".into()),
     };
-    assert!(db
-        .defer_merge_cleanup(&selected, identity_retry.clone())
-        .unwrap());
+    assert!(
+        db.defer_merge_cleanup(&selected, identity_retry.clone())
+            .unwrap()
+    );
     assert_eq!(
         db.list_merge_queue().unwrap()[0].error_detail.as_deref(),
         Some(identity_retry.marker().as_str())

@@ -655,12 +655,13 @@ impl MediaBackend for MprisZbus {
             }
             let path =
                 OwnedObjectPath::try_from(path).map_err(|e| MediaError::Backend(e.to_string()))?;
+            let args = (path,);
             let mut call = std::pin::pin!(self.conn.call_method(
                 Some(owner.as_str()),
                 MPRIS_PATH,
                 Some(PLAYLISTS_IFACE),
                 "ActivatePlaylist",
-                &(path,),
+                &args,
             ));
             std::future::poll_fn(|cx| {
                 match crate::mpv::dispatch_mutation(|| call.as_mut().poll(cx)) {

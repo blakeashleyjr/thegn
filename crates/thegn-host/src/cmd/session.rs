@@ -1760,6 +1760,7 @@ fn resolve_branch(wt: &str) -> String {
     crate::worktree_snapshot::current_branch(Path::new(wt)).unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_stage_launch_intent(
     db: &Db,
     cfg: &Config,
@@ -1812,9 +1813,7 @@ fn stage_launch_issuer(
                 name,
                 owner,
                 generation,
-            } => {
-                serde_json::to_string(&("lead-fenced", name, owner, generation))?
-            }
+            } => serde_json::to_string(&("lead-fenced", name, owner, generation))?,
             LeadProof::Lease { name, owner } => {
                 serde_json::to_string(&("lead-lease", name, owner))?
             }
@@ -3876,12 +3875,9 @@ mod open_stage_tests {
         )
         .expect("dispatch env");
         assert_eq!(env.len(), 4);
-        assert!(
-            env.iter().any(|(key, value)| {
-                key == thegn_core::issue::DISPATCH_ROW_ENV
-                    && value == &intent.dispatch_id.to_string()
-            })
-        );
+        assert!(env.iter().any(|(key, value)| {
+            key == thegn_core::issue::DISPATCH_ROW_ENV && value == &intent.dispatch_id.to_string()
+        }));
         let spec = thegn_svc::control::OpenSpec {
             env: env.clone(),
             ..Default::default()

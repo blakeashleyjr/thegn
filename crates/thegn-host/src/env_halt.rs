@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn cloud_worker_clamp_reaches_selected_env_diagnostic() {
-        crate::channel_state::record_clamped(&[Feature::CloudWorkers]);
+        crate::channel_state::record_clamped(&[thegn_core::channel::Feature::CloudWorkers]);
         let stable = unresolved_env_reason("worker");
         assert!(stable.contains("stable channel"));
         assert!(stable.contains("THEGN_CHANNEL=dev"));

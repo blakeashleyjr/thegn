@@ -2161,7 +2161,7 @@ async fn observe_until_exit(
         let wait_until = deadline.map_or(next_note, |deadline| deadline.min(next_note));
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
             Err(_) => {
-                if deadline.map_or(true, |deadline| next_note <= deadline) {
+                if deadline.is_none_or(|deadline| next_note <= deadline) {
                     if deadline.is_none() && wait_timed_out(observed.elapsed(), timeout) {
                         detach(&stream.control).await;
                         return Ok((WaitStatus::Timeout, ring.bytes()));
@@ -2349,13 +2349,11 @@ mod tests {
         )
         .expect("insert existing active row");
 
-        let error = crate::cmd::session_track::refuse_duplicate_track(
-            &db,
-            "linear:THE-3069",
-            &worktree,
-        )
-        .expect_err("duplicate is rejected by admission");
-        let error = error.context("tracked session opened but dispatch tracking failed; session was killed");
+        let error =
+            crate::cmd::session_track::refuse_duplicate_track(&db, "linear:THE-3069", &worktree)
+                .expect_err("duplicate is rejected by admission");
+        let error = error
+            .context("tracked session opened but dispatch tracking failed; session was killed");
         let refusal = super::tracked_run_refusal_json(&error).expect("typed refusal maps to JSON");
         let document = super::super::serialize_terminal_json(&refusal).expect("serialize JSON");
         let parsed: serde_json::Value = serde_json::from_str(&document).expect("one JSON document");
@@ -2369,7 +2367,7 @@ mod tests {
     async fn agent_run_command_reports_active_dispatch_refusal_from_open_admission() {
         use thegn_core::config::DaemonConfig;
 
-        let state = IsolatedState::with_runtime_dir();
+        let state = IsolatedState::new();
         let worktree_path = state.root().join("command-tracked-repo");
         std::fs::create_dir_all(&worktree_path).expect("create tracked repo");
         assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
@@ -2434,7 +2432,11 @@ mod tests {
         )
         .await
         .expect_err("agent run refuses an active dispatch");
-        assert!(error.downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>().is_some());
+        assert!(
+            error
+                .downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>()
+                .is_some()
+        );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
@@ -2986,9 +2988,13 @@ mod tests {
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
-        let reviewer =
-            model_credentials_required("remote", &run_harness(&cfg, "reviewer", None), &provider, None)
-                .expect("a role whose command is claude is a Claude run");
+        let reviewer = model_credentials_required(
+            "remote",
+            &run_harness(&cfg, "reviewer", None),
+            &provider,
+            None,
+        )
+        .expect("a role whose command is claude is a Claude run");
         assert!(reviewer.to_string().contains("login_homes.claude"));
         assert!(
             model_credentials_required(
@@ -3001,8 +3007,13 @@ mod tests {
             "the selected backend's harness decides"
         );
         assert!(
-            model_credentials_required("remote", &run_harness(&cfg, "fixer", None), &provider, None)
-                .is_none()
+            model_credentials_required(
+                "remote",
+                &run_harness(&cfg, "fixer", None),
+                &provider,
+                None
+            )
+            .is_none()
         );
         assert_eq!(run_harness(&cfg, "claude", None), "claude");
     }
@@ -3022,12 +3033,9 @@ mod tests {
         )
         .expect("config parses");
         let attempted = ["only".to_string()];
-        let retry = super::super::agent::choose_backend_for_retry_excluding(
-            &cfg,
-            "worker",
-            &attempted,
-        )
-        .expect("no candidate is not a selection failure");
+        let retry =
+            super::super::agent::choose_backend_for_retry_excluding(&cfg, "worker", &attempted)
+                .expect("no candidate is not a selection failure");
         assert_eq!(retry, None);
     }
 
@@ -3044,7 +3052,10 @@ mod tests {
     #[test]
     fn overflowed_wait_deadline_uses_elapsed_duration_for_timeout_decision() {
         let timeout = Duration::from_secs(u64::MAX);
-        assert!(!super::wait_timed_out(timeout - Duration::from_secs(1), timeout));
+        assert!(!super::wait_timed_out(
+            timeout - Duration::from_secs(1),
+            timeout
+        ));
         assert!(super::wait_timed_out(timeout, timeout));
     }
 

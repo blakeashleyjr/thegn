@@ -245,6 +245,7 @@ const UNKNOWN_KEY: &str = ": unknown key";
 const HINT_PREFIX: &str = "(did you mean `";
 
 /// Split walk errors into (errors, ignorable warnings) under `policy`.
+#[cfg(test)]
 pub(crate) fn split_unknown_keys(
     messages: Vec<String>,
     policy: UnknownKeys,
@@ -367,8 +368,7 @@ pub fn validate_diagnostics_with_policy(
         })
         .collect();
     let (schema_errors, unknown_keys) = validate_normalized(&normalized.body);
-    let (errors, ignorable) =
-        split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
+    let (errors, ignorable) = split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
     diagnostics.extend(ignorable.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Warning,
         message,
@@ -1750,7 +1750,15 @@ pub(crate) fn validate_schema_value_structured<T: schemars::JsonSchema>(
 ) -> Vec<SchemaDiagnostic> {
     let root = RootSchema::for_type::<T>();
     let mut errs = Vec::new();
-    walk_object(&root.schema, &root, value, "", &mut errs, &mut Vec::new(), true);
+    walk_object(
+        &root.schema,
+        &root,
+        value,
+        "",
+        &mut errs,
+        &mut Vec::new(),
+        true,
+    );
     errs
 }
 
@@ -3272,20 +3280,28 @@ template = "image:registry.example/dev:1"
         assert!(validate_str(valid_openai).is_empty(), "{valid_openai}");
 
         let opted_in_egress = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\nallow_unrestricted_egress = true\n";
-        assert!(validate_str(opted_in_egress).is_empty(), "{opted_in_egress}");
+        assert!(
+            validate_str(opted_in_egress).is_empty(),
+            "{opted_in_egress}"
+        );
 
         let hundred_hosts = vec!["\"api.example.test\""; 100].join(", ");
         let hundred_domains = format!(
             "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_hosts}]\n"
         );
-        assert!(validate_str(&hundred_domains).is_empty(), "{hundred_domains}");
+        assert!(
+            validate_str(&hundred_domains).is_empty(),
+            "{hundred_domains}"
+        );
         let hundred_one_hosts = vec!["\"api.example.test\""; 101].join(", ");
         let hundred_one_domains = format!(
             "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_one_hosts}]\n"
         );
-        assert!(validate_str(&hundred_one_domains)
-            .iter()
-            .any(|error| error.contains("allowed_domains") && error.contains("1..=100")));
+        assert!(
+            validate_str(&hundred_one_domains)
+                .iter()
+                .any(|error| error.contains("allowed_domains") && error.contains("1..=100"))
+        );
 
         for (body, field, reason) in [
             (
@@ -3648,12 +3664,16 @@ template = "image:registry.example/dev:1"
         let diagnostics =
             validate_diagnostics_with_policy(key_marker, UnknownKeys::RejectSecurityRelevant);
         assert!(
-            diagnostics.iter().any(|d| d.severity == ValidationSeverity::Warning
-                && d.message.contains("future: unknown key: unknown key")),
+            diagnostics
+                .iter()
+                .any(|d| d.severity == ValidationSeverity::Warning
+                    && d.message.contains("future: unknown key: unknown key")),
             "{diagnostics:?}"
         );
         assert!(
-            diagnostics.iter().all(|d| d.severity != ValidationSeverity::Error),
+            diagnostics
+                .iter()
+                .all(|d| d.severity != ValidationSeverity::Error),
             "{diagnostics:?}"
         );
         // The genuine unknown-key shapes keep their relaxed treatment.

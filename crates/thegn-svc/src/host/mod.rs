@@ -162,55 +162,61 @@ fn lower_iroh_with(
     // dumbpipe prints its bound listen address; scrape the port off-thread
     // with a deadline (both streams — versions differ on where it lands). The
     // lines seen before then are kept so an early exit can say why.
-    let stdout_tail = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::VecDeque::<String>::new(),
-    ));
-    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::VecDeque::<String>::new(),
-    ));
+    let stdout_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+        String,
+    >::new()));
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+        String,
+    >::new()));
     let ticket = i.ticket.trim().to_string();
     let (tx, rx) = std::sync::mpsc::channel::<u16>();
-    let scan = |r: Box<dyn std::io::Read + Send>,
-                tx: std::sync::mpsc::Sender<u16>,
-                tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
-        let ticket = ticket.clone();
-        thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
-            let reader = std::io::BufReader::new(r);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(idx) = line.find("127.0.0.1:") {
-                    let rest = &line[idx + "127.0.0.1:".len()..];
-                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(p) = digits.parse::<u16>()
-                        && p != 0
-                    {
-                        if tx.send(p).is_err() {
-                            tracing::debug!(target: "thegn::host", "iroh: port found after the waiter gave up");
+    let scan =
+        |r: Box<dyn std::io::Read + Send>,
+         tx: std::sync::mpsc::Sender<u16>,
+         tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
+            let ticket = ticket.clone();
+            thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
+                let reader = std::io::BufReader::new(r);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(idx) = line.find("127.0.0.1:") {
+                        let rest = &line[idx + "127.0.0.1:".len()..];
+                        let digits: String =
+                            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(p) = digits.parse::<u16>()
+                            && p != 0
+                        {
+                            if tx.send(p).is_err() {
+                                tracing::debug!(target: "thegn::host", "iroh: port found after the waiter gave up");
+                            }
+                            return;
                         }
-                        return;
+                    }
+                    let clean = line
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>();
+                    let clean = if ticket.is_empty() {
+                        clean
+                    } else {
+                        clean.replace(ticket.as_str(), "[redacted]")
+                    };
+                    if !clean.trim().is_empty()
+                        && let Ok(mut kept) = tail.lock()
+                    {
+                        if kept.len() == IROH_TAIL_LINES {
+                            kept.pop_front();
+                        }
+                        kept.push_back(clean.trim().to_string());
                     }
                 }
-                let clean = line
-                    .chars()
-                    .filter(|ch| !ch.is_control())
-                    .collect::<String>();
-                let clean = if ticket.is_empty() {
-                    clean
-                } else {
-                    clean.replace(ticket.as_str(), "[redacted]")
-                };
-                if !clean.trim().is_empty()
-                    && let Ok(mut kept) = tail.lock()
-                {
-                    if kept.len() == IROH_TAIL_LINES {
-                        kept.pop_front();
-                    }
-                    kept.push_back(clean.trim().to_string());
-                }
-            }
-        });
-    };
+            });
+        };
     if let Some(out) = child.stdout.take() {
-        scan(Box::new(out), tx.clone(), std::sync::Arc::clone(&stdout_tail));
+        scan(
+            Box::new(out),
+            tx.clone(),
+            std::sync::Arc::clone(&stdout_tail),
+        );
     }
     if let Some(err) = child.stderr.take() {
         scan(Box::new(err), tx, std::sync::Arc::clone(&stderr_tail));
@@ -1767,11 +1773,9 @@ impl HostRunner for OciRunner {
         }
         note("installing podman via the detected package manager".into());
         let out = self
-            .exec_with_progress(
-                INSTALL_PODMAN_SCRIPT,
-                Duration::from_secs(900),
-                &mut || note("package-manager install still running".into()),
-            )
+            .exec_with_progress(INSTALL_PODMAN_SCRIPT, Duration::from_secs(900), &mut || {
+                note("package-manager install still running".into())
+            })
             .map_err(|f| f.cerr("install"))?;
         if !out.ok {
             return Err(out.cerr("install"));
@@ -1810,7 +1814,7 @@ impl HostRunner for OciRunner {
         let tag_exists = self.exists_test("image", &tag)?;
         let target_exists = self.exists_test("image", &target)?;
         image_present_with(
-            &bin,
+            bin,
             &target,
             &tag,
             &tag_exists,
@@ -1999,9 +2003,15 @@ mod tests {
 
         let output = drain.finish_by(Instant::now() + Duration::from_millis(100));
 
-        assert!(!output.is_empty(), "the reader should capture before cutoff");
+        assert!(
+            !output.is_empty(),
+            "the reader should capture before cutoff"
+        );
         assert!(pid_alive(child.id()), "writer must continue after cutoff");
-        assert!(captured.lock().unwrap().is_none(), "capture buffer is released");
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "capture buffer is released"
+        );
         kill_exec_tree(&mut child, true);
     }
 
@@ -2034,13 +2044,8 @@ mod tests {
     fn child_was_reaped_or_reap(pid: u32) -> bool {
         // SAFETY: pid is the direct child recorded from the still-live Child
         // passed to exec_argv_with in this test.
-        let result = unsafe {
-            libc::waitpid(
-                pid as libc::pid_t,
-                std::ptr::null_mut(),
-                libc::WNOHANG,
-            )
-        };
+        let result =
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
         if result == -1 {
             return std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
         }
@@ -2203,9 +2208,15 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{error}");
         assert!(error.contains("exited"), "{error}");
         assert!(error.contains("invalid ticket: bad base32"), "{error}");
-        assert!(!error.contains("stdout progress"), "stderr has priority: {error}");
+        assert!(
+            !error.contains("stdout progress"),
+            "stderr has priority: {error}"
+        );
         assert!(!error.contains("not-a-ticket"), "ticket redacted: {error}");
-        assert!(!error.contains('\u{1b}'), "terminal controls stripped: {error}");
+        assert!(
+            !error.contains('\u{1b}'),
+            "terminal controls stripped: {error}"
+        );
         assert!(!error.contains("within"), "not a deadline: {error}");
     }
 
@@ -2295,7 +2306,9 @@ mod tests {
 
         let (repair, script) = run_with(17);
         assert_eq!(repair.unwrap_err().class, ErrorClass::Permanent);
-        assert!(script.contains("podman tag example/image@sha256:abc thegn:managed && exit 0; exit 1"));
+        assert!(
+            script.contains("podman tag example/image@sha256:abc thegn:managed && exit 0; exit 1")
+        );
 
         let (transport, _) = run_with(255);
         assert_eq!(transport.unwrap_err().class, ErrorClass::Transient);

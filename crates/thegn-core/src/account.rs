@@ -21,7 +21,6 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::store::{AccountStore, WorkspaceStore};
 use crate::util;
-use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Read;
@@ -1038,7 +1037,10 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
             .collect::<Vec<_>>(),
     );
     if shared.contains(name) {
-        anyhow::bail!("account '{name}' shares a credential directory with another account");
+        crate::msg::warn(&format!(
+            "account '{name}' shares a credential directory with another account; refusing to use it"
+        ));
+        return None;
     }
     if normalization_ambiguous(&entries).contains(name) {
         crate::msg::warn(&format!(
@@ -1048,7 +1050,10 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
     }
     let (_, dir, managed) = entries.into_iter().find(|(n, _, _)| n == name)?;
     if managed && let Err(error) = managed_home_check(provider_id, name, &dir) {
-        return Err(error.into());
+        crate::msg::warn(&format!(
+            "account '{name}' has a relocated managed credential home; refusing to use it: {error}"
+        ));
+        return None;
     }
     if managed {
         match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
@@ -1079,12 +1084,18 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
     } else if cfg.accounts.iter().any(|account| {
         account.provider == provider_id
             && account.name == name
-            && account.dir.as_deref().is_some_and(|value| value.trim().is_empty())
+            && account
+                .dir
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
     }) || dir.as_os_str().is_empty()
     {
-        anyhow::bail!("account '{name}' has an empty credential directory")
+        crate::msg::warn(&format!(
+            "account '{name}' has an empty credential directory; refusing to use it"
+        ));
+        None
     } else {
-        Ok(Some(dir))
+        Some(dir)
     }
 }
 
@@ -1106,7 +1117,9 @@ pub fn account_dir_checked(
     }
     account_dir(cfg, db, provider_id, name)
         .map(Some)
-        .ok_or_else(|| anyhow::anyhow!("account '{name}' has no safe, uniquely owned credential home"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("account '{name}' has no safe, uniquely owned credential home")
+        })
 }
 
 fn legacy_aliases(
@@ -1348,11 +1361,7 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
 
 /// Checked picker listing. A failed account registry read is surfaced so the
 /// picker cannot present a partial list as complete.
-pub fn list_checked(
-    cfg: &Config,
-    db: &Db,
-    provider_id: &str,
-) -> anyhow::Result<Vec<AccountInfo>> {
+pub fn list_checked(cfg: &Config, db: &Db, provider_id: &str) -> anyhow::Result<Vec<AccountInfo>> {
     let entries = resolved_entries(cfg, db, provider_id)?;
     let conflicting = conflicting_names(&entries);
     let shared = shared_dirs(
@@ -2364,7 +2373,10 @@ mod tests {
         });
 
         let expected = PathBuf::from("/creds/work ");
-        assert_eq!(account_dir(&cfg, &db, "codex", "work"), Some(expected.clone()));
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "work"),
+            Some(expected.clone())
+        );
         assert_eq!(list_checked(&cfg, &db, "codex").unwrap()[0].dir, expected);
     }
 

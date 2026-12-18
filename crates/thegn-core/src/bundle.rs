@@ -3871,10 +3871,12 @@ mod tests {
         let resolved = compose(&cfg, &db, "/wt", None, None);
 
         assert!(!resolved.unreadable.is_empty());
-        assert!(resolved
-            .unreadable
-            .iter()
-            .any(|line| line.contains("account \"work\"")));
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("account \"work\""))
+        );
         assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/fallback"));
     }
 
@@ -3907,17 +3909,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        crate::identity::set_active(&db, crate::identity::Bind::Worktree, "/wt", None, "selected")
+        crate::identity::set_active(&db, crate::bundle::Bind::Worktree, "/wt", None, "selected")
             .unwrap();
 
         let resolved = compose(&cfg, &db, "/wt", None, None);
 
         assert!(!resolved.unreadable.is_empty());
-        assert!(resolved
-            .unreadable
-            .iter()
-            .any(|line| line.contains("identity \"selected\"")));
-        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/creds/fallback"));
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("identity \"selected\""))
+        );
+        assert_eq!(
+            get(&resolved.overrides, "CODEX_HOME"),
+            Some("/creds/fallback")
+        );
     }
 
     #[test]

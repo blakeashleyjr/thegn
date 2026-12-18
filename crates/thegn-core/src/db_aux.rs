@@ -2772,7 +2772,7 @@ impl WorktreeAuxStore for Db {
             return Ok(PrAgentAdmission::Refused(refusal));
         }
         if let Some(candidate) = request.ci_candidate {
-            let Some(attempt_key) = crate::db_ci::ci_autofix_attempt_key(&candidate) else {
+            let Some(attempt_key) = crate::db_ci::ci_autofix_attempt_key(candidate) else {
                 return Ok(PrAgentAdmission::Refused(
                     PrAgentRefusal::DuplicateCandidate,
                 ));

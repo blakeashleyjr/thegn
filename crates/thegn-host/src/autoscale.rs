@@ -75,6 +75,7 @@ fn forget_engine_host_def(db: &Db, name: &str) {
     }
 }
 
+#[cfg(test)]
 fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig) -> Result<bool> {
     use thegn_core::host_config::same_host_authority;
     let Some((_, actual)) = db
@@ -96,6 +97,7 @@ fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig)
     Ok(true)
 }
 
+#[cfg(test)]
 fn destroy_orphan_and_cleanup(
     name: &str,
     cleanup: impl FnOnce() -> Result<()>,
@@ -759,7 +761,7 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
                 ));
                 continue;
             }
-            Err(error) => {
+            Ok(thegn_svc::vps::Inventory::UnknownError(error)) | Err(error) => {
                 thegn_core::msg::warn(&format!(
                     "placement: autoscale orphan scan for {}/{} failed ({error:#}); no candidates changed",
                     t.provider, t.size
@@ -1303,7 +1305,10 @@ mod tests {
         replaced.updated_at += 1;
         assert!(!capacity_plan_unchanged(&planned, Ok(Some(replaced))));
         assert!(!capacity_plan_unchanged(&planned, Ok(None)));
-        assert!(!capacity_plan_unchanged(&planned, Err(anyhow::anyhow!("db unavailable"))));
+        assert!(!capacity_plan_unchanged(
+            &planned,
+            Err(anyhow::anyhow!("db unavailable"))
+        ));
     }
 
     #[test]

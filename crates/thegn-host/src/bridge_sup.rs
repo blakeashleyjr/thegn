@@ -95,11 +95,6 @@ impl BridgeSupervisor {
     /// `host_path` is the local worktree path (the close thread's disconnect key).
     /// Best-effort: a spawn failure is logged and leaves the per-op git path as
     /// the fallback (no panic, never blocks — call off the event loop).
-    pub fn connect(&self, loc: &GitLoc, workdir: &str, host_path: &str, cmd: Command) {
-        let ticket = self.begin_connect(host_path);
-        self.connect_with_ticket(loc, workdir, host_path, cmd, ticket);
-    }
-
     pub(crate) fn connect_with_ticket(
         &self,
         loc: &GitLoc,

@@ -309,8 +309,6 @@ pub struct EnvProviderConfig {
     pub poll_secs: u64,
     /// Worker timeout in seconds (zero selects the provider default).
     pub timeout_secs: u64,
-    /// Maximum active workers for this provider env (zero uses global policy).
-    pub max_active: u32,
     /// Allow Codex Cloud to push its result branch.
     pub push_ok: bool,
     /// OpenAI Agents container size.
@@ -503,7 +501,6 @@ impl EnvProviderConfig {
             && self.effort.is_empty()
             && self.poll_secs == 0
             && self.timeout_secs == 0
-            && self.max_active == 0
             && !self.push_ok
             && self.container_size.is_empty()
             && self.network == OpenAiNetwork::Disabled

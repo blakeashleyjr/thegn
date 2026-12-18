@@ -1694,9 +1694,13 @@ fn sandbox_pull_guard_with(
 
 /// Split the pull guard's proven-absent sandbox name from the boolean the
 /// teardown policy consumes, so the caller can clear provider markers.
+/// The pull guard result the teardown policy consumes: notes, and whether the
+/// sandbox is already consumed.
+type PullGuardResult = Result<(Vec<String>, bool), String>;
+
 fn split_gone_sandbox(
     guard: Result<(Vec<String>, Option<String>), String>,
-) -> (Result<(Vec<String>, bool), String>, Option<String>) {
+) -> (PullGuardResult, Option<String>) {
     match guard {
         Ok((notes, gone)) => {
             let consumed = gone.is_some();
@@ -1983,11 +1987,7 @@ mod remote_session_reaper_tests {
         assert_eq!(scripts.len(), 1, "{arguments}");
         let script = &scripts[0];
         assert!(script.contains("/srv/work/feature"), "{script}");
-        assert_eq!(
-            script.matches(" awk ").count(),
-            1,
-            "{script}"
-        );
+        assert_eq!(script.matches(" awk ").count(), 1, "{script}");
         assert!(script.contains("THEGN_REAP_WORKTREE=/srv/work/feature awk "));
         assert!(script.contains("kill -TERM \"$pid\""), "{script}");
         assert!(script.contains(".cache/thegn/dtach/*) rel="), "{script}");
@@ -2046,7 +2046,11 @@ mod remote_session_reaper_tests {
             .collect::<Vec<_>>();
         assert!(args.starts_with(&["-o".into(), "BatchMode=yes".into()]));
         assert_eq!(args[args.len() - 2], "test-host.invalid");
-        assert!(args.last().unwrap().starts_with("/bin/sh -c 'if decoded=$(printf %s "));
+        assert!(
+            args.last()
+                .unwrap()
+                .starts_with("/bin/sh -c 'if decoded=$(printf %s ")
+        );
         let scripts = decoded_scripts(&args.join("\n"));
         assert_eq!(scripts.len(), 1, "{args:?}");
         let script = &scripts[0];
@@ -2111,6 +2115,7 @@ struct ProviderTeardownContext<'a> {
     discard_file_sync: bool,
 }
 
+#[derive(Debug)]
 struct ProviderTeardownOutcome {
     notes: Vec<String>,
     sync_succeeded: bool,
@@ -3277,7 +3282,7 @@ mod tests {
         let destroy_calls = std::cell::Cell::new(0);
         let result = provider_teardown_after_pulls(
             ProviderSyncResult::Succeeded,
-            binding_error,
+            split_gone_sandbox(binding_error).0,
             ProviderTeardownContext {
                 loc_is_provider: true,
                 placement: &provider_placement(),

@@ -767,6 +767,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init in a temp repo, never on the event loop"
+    )]
     fn validate_refuses_two_readable_repo_overlay_formats_and_names_both_paths() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("private-config");

@@ -1811,6 +1811,7 @@ mod tests {
                 body: None,
                 priority: IssuePriority::None,
                 project_id: None,
+                ..Default::default()
             })
             .await
             .unwrap();

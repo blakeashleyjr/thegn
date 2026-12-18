@@ -56,14 +56,16 @@ impl Drop for ProviderTeardownOverride {
     }
 }
 
-pub(crate) fn provider_teardown_override(
-    path: &str,
-) -> Option<(
+/// A fixture's provider sync result, pull guard, destroy result and destroy
+/// call counter for one worktree path.
+pub(crate) type ProviderTeardownFixture = (
     Result<(), String>,
     Result<(Vec<String>, bool), String>,
     Result<crate::agent_teardown::Teardown, String>,
     Rc<Cell<usize>>,
-)> {
+);
+
+pub(crate) fn provider_teardown_override(path: &str) -> Option<ProviderTeardownFixture> {
     PROVIDER_OVERRIDE.with(|slot| {
         slot.borrow()
             .as_ref()

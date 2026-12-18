@@ -1363,7 +1363,10 @@ async fn await_state(
             // further frame, so re-run the level checks now rather than wait
             // for one (THE-3646).
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                if let Some(out) = exit_result.as_deref().and_then(DaemonService::retained_exit) {
+                if let Some(out) = exit_result
+                    .as_deref()
+                    .and_then(DaemonService::retained_exit)
+                {
                     return out;
                 }
                 if let Some(out) = svc.exit_level_check(session).await {
@@ -4485,9 +4488,8 @@ impl ControlApi for DaemonService {
                                 // level-check before going back to `recv`
                                 // (THE-3646).
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    if let Some(out) = retained
-                                        .as_deref()
-                                        .and_then(Self::retained_exit)
+                                    if let Some(out) =
+                                        retained.as_deref().and_then(Self::retained_exit)
                                     {
                                         return out;
                                     }
@@ -5085,22 +5087,17 @@ impl ControlApi for DaemonService {
             let (client, current_context, identity) = tokio::task::spawn_blocking(move || {
                 let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
                 let loc = thegn_core::remote::GitLoc::for_worktree(&identity_path);
-                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
+                let (client, context) = thegn_svc::ci::provider_and_context_for_deadline(
                     &loc,
                     &cfg,
                     detail_cancel,
                     Some(deadline),
-                ) else {
-                    return None;
-                };
+                )?;
                 let detail = client
                     .run_detail(&loc, &identity_run)
                     .map_err(|error| error.to_string());
-                let identity = crate::ci_refresh::log_fill_identity(
-                    &detail,
-                    &identity_run,
-                    &identity_job,
-                );
+                let identity =
+                    crate::ci_refresh::log_fill_identity(&detail, &identity_run, &identity_job);
                 Some((client, context, identity))
             })
             .await
@@ -5162,6 +5159,7 @@ impl ControlApi for DaemonService {
                 });
             }
 
+            let context = current_context;
             let provider_path = path.clone();
             let run_for_provider = run_id_owned.clone();
             let job_for_provider = job_id_owned.clone();
@@ -10738,7 +10736,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.source, "provider");
-        assert!(marker.exists(), "a failed identity lookup must miss the cache");
+        assert!(
+            marker.exists(),
+            "a failed identity lookup must miss the cache"
+        );
     }
 
     #[tokio::test]
@@ -12957,6 +12958,7 @@ esac
                 id: id.into(),
                 worktree: None,
                 program: "claude".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
@@ -13060,9 +13062,19 @@ esac
         let out = waiter.await.expect("join").expect("wait resolves");
         assert!(out.matched, "the lagged waiter must not time out");
         assert_eq!(out.condition, "exited");
-        assert_eq!(out.exit_code, Some(7), "the retained terminal code is reported");
-        assert!(svc.tombstone("s1").await.is_none(), "the graveyard evicted the target");
-        assert!(svc.sessions.lock().await.contains_key("s1"), "the live entry remains");
+        assert_eq!(
+            out.exit_code,
+            Some(7),
+            "the retained terminal code is reported"
+        );
+        assert!(
+            svc.tombstone("s1").await.is_none(),
+            "the graveyard evicted the target"
+        );
+        assert!(
+            svc.sessions.lock().await.contains_key("s1"),
+            "the live entry remains"
+        );
     }
 
     /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
@@ -17544,9 +17556,10 @@ mod identity_env_tests {
             "17".into(),
         )];
         let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(out
-            .iter()
-            .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV));
+        assert!(
+            out.iter()
+                .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV)
+        );
     }
 }
 

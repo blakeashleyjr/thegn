@@ -555,9 +555,8 @@ fn media_error_outcome(error: &thegn_media::MediaError) -> MediaOpOutcome {
         }
         thegn_media::MediaError::Busy(_) => MediaOpOutcome::Busy,
         thegn_media::MediaError::Timeout(_) => MediaOpOutcome::TimedOut,
-        thegn_media::MediaError::Cancelled(_) | thegn_media::MediaError::Shutdown(_) => {
-            MediaOpOutcome::Failed
-        }
+        thegn_media::MediaError::Cancelled(_) => MediaOpOutcome::Cancelled,
+        thegn_media::MediaError::Shutdown(_) => MediaOpOutcome::Failed,
     }
 }
 

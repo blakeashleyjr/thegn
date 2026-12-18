@@ -9,7 +9,7 @@ use std::pin::Pin;
 
 /// Optional operations an agent-only worker provider implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WorkerCaps(u16);
+pub struct WorkerCaps(u32);
 
 impl WorkerCaps {
     pub const SPAWN: Self = Self(1 << 0);

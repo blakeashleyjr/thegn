@@ -2235,6 +2235,7 @@ fn download_and_apply(
 
 #[cfg(test)]
 mod tests {
+    use super::{BeforeDestroy, pull_before_destroy_with};
     use super::{
         MAX_PULL_BUNDLE_BYTES, MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome,
         PullReport, PullTransport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,

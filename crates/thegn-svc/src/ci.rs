@@ -956,6 +956,7 @@ fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_log_line(
     lines: &mut VecDeque<String>,
     kept_bytes: &mut usize,
