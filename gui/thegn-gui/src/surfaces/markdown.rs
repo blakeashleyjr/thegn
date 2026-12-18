@@ -208,6 +208,9 @@ pub fn inlines(src: &str) -> Vec<Span> {
                 .split_once('|')
                 .map_or((inner.as_str(), inner.as_str()), |(a, b)| (a, b));
             flush(&mut buf, &mut out);
+            // `[[page#section]]` opens the page; the viewer has no in-page
+            // anchors, so the section part is dropped.
+            let id = id.split_once('#').map_or(id, |(page, _)| page);
             out.push(Span::Link {
                 target: Target::Page(id.trim().to_string()),
                 label: label.trim().to_string(),

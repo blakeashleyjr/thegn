@@ -455,9 +455,20 @@ async fn script(h: &ControlHandle) -> Vec<String> {
     h.notify_mark_read(1).await.unwrap();
     h.notify_mark_all_read(None).await.unwrap();
     t.push("notifications: marked one and all read".into());
-    h.pairing_approve("no-such-pairing").await.unwrap();
-    h.pairing_revoke("no-such-pairing").await.unwrap();
-    t.push("pairings: approve and revoke routed".into());
+    // Main answers an unknown pairing id with not_found on both verbs; the
+    // transcript pins that both transports refuse it the same way.
+    let outcome = |r: Result<(), HandleError>| match r {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => refusal(&e),
+    };
+    t.push(format!(
+        "pairings: approve unknown: {}",
+        outcome(h.pairing_approve("no-such-pairing").await.map(|_| ()))
+    ));
+    t.push(format!(
+        "pairings: revoke unknown: {}",
+        outcome(h.pairing_revoke("no-such-pairing").await.map(|_| ()))
+    ));
 
     // --- the event feed is greeted and then reports the open ----------------
     let mut events = h.events(FeedFilter::default()).await.unwrap();

@@ -5517,6 +5517,11 @@ async fn pump_attach(
             }
             alive = super::http_liveness::next_remote_tick(&mut liveness) => {
                 if alive == Some(false) {
+                    // A revoked credential is told why (policy close) even when
+                    // the liveness check fires first; the write is bounded.
+                    if !pairing_is_live(&state, &ctx).await {
+                        close_revoked_socket(&mut socket).await;
+                    }
                     // Drop the half-open socket now; a close-frame write could itself block.
                     break;
                 }

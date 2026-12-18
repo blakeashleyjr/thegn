@@ -48,6 +48,10 @@ const READ_ONLY_POSTS: &[&str] = &[
     "/v1/automations/runs",
     "/v1/approvals/list",
     "/v1/mcp_proxy/profile_env",
+    // Main's read-scoped cloud worker reads.
+    "/v1/workers/list",
+    "/v1/workers/status",
+    "/v1/workers/transcript",
 ];
 
 /// Whether `method` + `path` is a request that may change daemon state, so a

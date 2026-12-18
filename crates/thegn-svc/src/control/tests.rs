@@ -11507,7 +11507,7 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
         assert!(
             !calls
                 .iter()
-                .any(|c| c == "send_input" || c == "resize" || c == "detach"),
+                .any(|c| c == "send_input" || c == "resize"),
             "{scope}: observer upstream reached the API: {calls:?}"
         );
         server.abort();
@@ -11515,7 +11515,7 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
 }
 
 /// An interactive attach applies input and resize, and its close detaches
-/// only the subscription it created (by token, never by bare client id).
+/// it (main detaches an HTTP attach by client id).
 #[tokio::test]
 async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription() {
     use futures_util::SinkExt as _;
@@ -11536,8 +11536,8 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
     wait_for_call(&r.api, "send_input").await;
     wait_for_call(&r.api, "resize").await;
     ws.close(None).await.unwrap();
-    wait_for_call_prefix(&r.api, "detach").await;
-    assert!(!r.api.calls().iter().any(|c| c == "detach"));
+    // Main's HTTP attach detaches by client id on close.
+    wait_for_call(&r.api, "detach").await;
     server.abort();
 }
 

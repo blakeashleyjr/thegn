@@ -457,8 +457,13 @@ async fn reconnect_resnapshots_and_discards_stale_deltas() {
     assert_eq!(attaches.len(), 2);
     assert!(attaches[0].1, "first attach asks for history");
     assert!(!attaches[1].1, "a reconnect must not duplicate scrollback");
+    // The daemon gives every observer stream its own `:observer:<nonce>`
+    // subscription id (main); the client's own id before it is what a
+    // reconnect keeps.
+    let caller_id = |id: &str| id.split(":observer:").next().unwrap_or(id).to_owned();
     assert_eq!(
-        attaches[0].0, attaches[1].0,
+        caller_id(&attaches[0].0),
+        caller_id(&attaches[1].0),
         "a reconnect keeps its client id"
     );
 }

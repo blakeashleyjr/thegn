@@ -1120,17 +1120,11 @@ impl SessionActor {
 
         let session = self.meta.id.clone();
         let seq = self.seq;
-        // Deliver to live subscribers; note lagged ones that have drained
-        // enough to recover (they get a fresh snapshot instead of this delta —
-        // the snapshot already folds it, since the emulator advanced above).
-        let mut recovered: Vec<u64> = Vec::new();
+        // Deliver to live subscribers. Lagged subscribers drop deltas until
+        // their queue drains; recovery sends a snapshot that folds this chunk.
         let mut pruned = false;
         self.subs.retain_mut(|sub| {
             if sub.lagged {
-                if sub.tx.capacity() >= self.sub_cap.div_ceil(2) {
-                    sub.lagged = false;
-                    recovered.push(sub.attachment_id);
-                }
                 return true; // recovered subs resync below; still-lagged drop this delta
             }
             if sub.tx.capacity() <= EXIT_CHANNEL_RESERVE {
@@ -1153,19 +1147,6 @@ impl SessionActor {
                 }
             }
         });
-        if !recovered.is_empty() {
-            // Resync is a repaint of an emulator that already holds the
-            // scrollback — omit the history tail or it duplicates on every
-            // lag recovery.
-            let frame = self.snapshot_frame(false);
-            for sub in self
-                .subs
-                .iter()
-                .filter(|s| recovered.contains(&s.attachment_id))
-            {
-                let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-            }
-        }
         if pruned {
             self.after_sub_change();
         }

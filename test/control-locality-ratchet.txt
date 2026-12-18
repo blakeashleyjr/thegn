@@ -44,6 +44,7 @@ thegn-svc/src/control/http.rs::events_sse::.is_local() = 1  # SSE keep-alive onl
 thegn-svc/src/control/http.rs::mint_ws_ticket::implicit_local_admin( = 1  # a ticket is token-backed only when the bearer was not an implicit local admin; admitted callers are refused earlier
 thegn-svc/src/control/http.rs::pump_attach::.is_local() = 1  # liveness ping only for remote sockets; not an entitlement
 thegn-svc/src/control/http.rs::pump_events::.is_local() = 1  # liveness ping only for remote sockets (half-open detection); not an entitlement
+thegn-svc/src/control/http.rs::revoke_pairing_local::implicit_local_admin( = 1  # main's local daemon-management revoke, carried unchanged: refuses any bearer and requires a same-uid peer (transport locality). Not re-audited against an admitted push-inbox dispatch in this rebase
 thegn-svc/src/control/http_lead.rs::lead_post::implicit_local_admin( = 1  # approvals.redeem is open to the local transport and the inbox but never a token; same-uid peer being allowed is an open owner decision (S1 report)
 thegn-svc/src/control/stream_guard.rs::new::.is_local() = 1  # PairingWatch: no revocation feed to subscribe for a ctx without a pairing row
 thegn-svc/src/control/stream_guard.rs::revokes::.is_local() = 1  # a Revoked frame names a stored pairing; local has none

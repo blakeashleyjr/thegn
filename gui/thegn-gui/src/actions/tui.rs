@@ -3,7 +3,7 @@
 //! The GUI reuses the TUI's `ACTION_SPECS` ids wherever the action is the same
 //! (see `UiAction::id`), so a `[keybinds]` line means one thing in both
 //! frontends. [`implemented`] lists the ones the GUI runs today; the test
-//! below prints, from `test/action-routes.tsv` (the audit of all 158 ids), the
+//! below prints, from `test/action-routes.tsv` (the audit of all 169 ids), the
 //! ones it does not, grouped by route.
 
 use super::id_table;
@@ -17,6 +17,25 @@ use super::id_table;
 /// `move-item-down` as `Catalog`); a `CatalogMissing` action is listed here
 /// only if the GUI is built ahead of its verb.
 pub const PROPOSED: &[(&str, &str)] = &[];
+
+/// TUI actions main added after the GUI's route audit (the native-client
+/// rebase onto alpha.180-182) that the GUI does not implement yet: TUI-side
+/// surfaces (key list, log viewer, repo map, content and file palettes,
+/// placement explain/plan, mark-unread) and split rotation, which has no
+/// `SessionOp` in `thegn-ui-core`. Shrink-only: remove an id when the GUI
+/// implements it. These are the only Local and Session ids allowed unmapped.
+pub const MAIN_PENDING: &[&str] = &[
+    "mark-unread",
+    "open-keys",
+    "open-logs",
+    "open-repo-map",
+    "palette-content",
+    "palette-files",
+    "placement-explain",
+    "placement-plan",
+    "rotate-split-ccw",
+    "rotate-split-cw",
+];
 
 /// TUI actions the GUI implements as a different feature under the same id: the
 /// recorder records the GUI's composed view, the first-run walkthrough writes
@@ -109,7 +128,7 @@ mod tests {
             "the GUI has a native monospace font picker"
         );
         let rows = rows();
-        assert_eq!(rows.len(), 158, "the audit lists every ACTION_SPECS id");
+        assert_eq!(rows.len(), 169, "the audit lists every ACTION_SPECS id");
         for id in implemented() {
             let route = rows
                 .iter()
@@ -138,7 +157,7 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 131 of the 158 ids (the three of the first daemon
+    /// The audited count: 131 of the 169 ids (the three of the first daemon
     /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
     /// 128 below, which are the 69-action baseline plus
     /// the following 21 actions verified end to end, the nine seat-local media
@@ -233,13 +252,22 @@ mod tests {
         // `enter-replay`, `export-cast`, `search-global` and the four drawer
         // actions, landed with the second parity lane): the gap is closed and
         // may not reopen.
-        let local_session_left: usize = ["Local", "Session"]
+        // Main's later actions in [`MAIN_PENDING`] are the stated exception.
+        let local_session_left: Vec<&str> = ["Local", "Session"]
             .iter()
-            .map(|r| by_route.get(r).map_or(0, |e| e.1.len()))
-            .sum();
-        assert_eq!(
-            local_session_left, 0,
-            "a Local or Session action lost its native implementation"
-        );
+            .flat_map(|r| by_route.get(r).map(|e| e.1.clone()).unwrap_or_default())
+            .collect();
+        for id in &local_session_left {
+            assert!(
+                MAIN_PENDING.contains(id),
+                "{id}: a Local or Session action lost its native implementation"
+            );
+        }
+        for id in MAIN_PENDING {
+            assert!(
+                local_session_left.contains(id),
+                "{id} is implemented now; remove it from MAIN_PENDING"
+            );
+        }
     }
 }

@@ -108,7 +108,6 @@ ProducersStatus	cli-only: reached by a thegn CLI verb or the Lead's MCP tool str
 AgentDispatch	mcp-only: reached through the MCP server's agent.dispatch tool, which writes its roster row in the MCP process; the compositor never calls it
 AgentRun	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
 ApplyLayout	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
-CalendarIngest	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
 IssuesCreate	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
 LayoutRead	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it
 LayoutWrite	main-verb: a main verb the rebased handle does not reach yet (CLI/daemon over ControlClient); wire a ControlHandle method when the compositor needs it

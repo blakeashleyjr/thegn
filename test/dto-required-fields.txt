@@ -83,6 +83,8 @@ schema.CommentBody.body
 schema.CommitBody.message
 schema.CommitBody.worktree
 schema.DetachBody.client_id
+schema.DevicePolicySummary.capability_ids
+schema.DevicePolicySummary.worktree_count
 schema.DispatchLeadReq.lease
 schema.DispatchLeadReq.owner
 schema.DispatchPutReq.agent_name
@@ -180,6 +182,10 @@ schema.OpenSpec.cols
 schema.OpenSpec.rows
 schema.OpenWorktreeBody.repo
 schema.PairBody.code
+schema.PairReply.approved
+schema.PairReply.pairing_id
+schema.PairReply.scopes
+schema.PairReply.token
 schema.PluginStatusRow.bridge
 schema.PluginStatusRow.coalesced
 schema.PluginStatusRow.in_flight
