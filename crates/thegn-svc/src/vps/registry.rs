@@ -72,9 +72,26 @@ impl ScopedKey {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn controller(&self) -> &str {
+        &self.controller
+    }
 }
 
 /// Scoped identity paired with the existing lifecycle payload.
+/// Fly's key uses its canonical app name while the payload keeps the sandbox name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedRecord {
     pub key: ScopedKey,
@@ -93,9 +110,10 @@ pub struct LegacyMigrationProof {
 impl ScopedRecord {
     pub fn new(key: ScopedKey, record: VpsRecord) -> Result<Self> {
         anyhow::ensure!(
-            record.name == key.name,
+            record.name == key.name || record.provider == "fly",
             "vps registry: scoped key name mismatch"
         );
+        checked_name(&record.name)?;
         anyhow::ensure!(
             record.provider == key.provider,
             "vps registry: scoped provider mismatch"
@@ -118,9 +136,10 @@ fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
     )?;
     anyhow::ensure!(key == row.key, "vps registry: malformed scoped identity");
     anyhow::ensure!(
-        row.record.name == key.name,
+        row.record.name == key.name || row.record.provider == "fly",
         "vps registry: scoped key name mismatch"
     );
+    checked_name(&row.record.name)?;
     anyhow::ensure!(
         row.record.provider == key.provider,
         "vps registry: scoped provider mismatch"
@@ -636,6 +655,34 @@ pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>>
     };
     let _lock = lock_ledger(&root)?;
     read_scoped_locked(&root, key)
+}
+
+/// Read every valid scoped row while holding the shared registry lock.
+pub fn list_scoped_at(d: &Path) -> Result<Vec<ScopedRecord>> {
+    let Some(root) = open_root(d, false)? else {
+        return Ok(Vec::new());
+    };
+    let _lock = lock_ledger(&root)?;
+    let Some(directory) = open_scoped_dir(&root, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for file_name in directory.file_names()? {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if Path::new(file_name).extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let mut file = directory.open_regular_nofollow(file_name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let row: ScopedRecord = serde_json::from_slice(&bytes)?;
+        validate_scoped_record(&row)?;
+        anyhow::ensure!(scoped_path(&row.key)? == file_name, "scoped record path mismatch");
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 fn read_scoped_locked(

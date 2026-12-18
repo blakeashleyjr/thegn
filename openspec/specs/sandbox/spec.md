@@ -1259,8 +1259,9 @@ record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
-resource name. Scoped rows SHALL use contained paths and exact-key compare
-updates/removals under the shared registry lock. Capacity checks SHALL include
+resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
+contained paths and exact-key compare updates/removals under the shared registry
+lock. Capacity checks SHALL include
 all controllers in the same provider authority and account, plus unreadable or
 ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
 available to Sprites and Vercel and may be migrated only after the caller's
@@ -1269,7 +1270,11 @@ resource id to the locked legacy snapshot. Authorities SHALL be canonicalized
 and credential-bearing authority inputs refused. Migration SHALL durably sync
 the scoped directory and its parent before retiring the legacy row, including
 when retrying an already published destination. Strict scoped reads SHALL take
-the shared registry lock so they cannot observe an in-progress migration.
+the shared registry lock so they cannot observe an in-progress migration. Fly
+create, resolve, owner checks, and confirmed destroy SHALL use the exact scoped
+key. An ambiguous legacy Fly row SHALL remain intact and block reuse, and a
+scoped creating intent SHALL not enter the legacy name-only reaper's destructive
+candidate set.
 VPS and Sprites registry intent guards SHALL remove records through the
 registry lock only while the record still exactly matches the reserved intent.
 New guarded intents SHALL carry a unique identity so same-second replacements
@@ -1332,6 +1337,16 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: Fly lifecycle operations isolate identical names by scope
+
+- **WHEN** Fly rows share an app name but differ by provider authority, account,
+  or controller id
+- **THEN** reservation, ready publication, IP resolution, owner checks, and
+  confirmed retirement address only the exact scope
+- **AND** an ambiguous legacy Fly row remains intact and blocks a new create
+- **AND** a scoped in-flight create is not a destructive candidate for the
+  legacy name-only Fly reaper
 
 #### Scenario: A stale intent guard preserves a replacement record
 
