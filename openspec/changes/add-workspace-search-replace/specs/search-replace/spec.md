@@ -195,6 +195,9 @@ recorded as a listed gap until it lands.
 - **THEN** the bounded JSON array remains on stdout and stderr identifies the
   limit and signals truncation
 
+The `--apply` flag requires `--replace`; it cannot be used by itself as a
+headless write request.
+
 #### Scenario: Apply requires the write scope
 
 - **WHEN** a caller holding only the read scope invokes the
