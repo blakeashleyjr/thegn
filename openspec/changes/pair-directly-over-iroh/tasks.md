@@ -11,4 +11,7 @@
       behavior, and how to return to existing HTTP pairing.
 - [x] Add protocol tests for valid redemption, peer ID preservation, scope
       checks, revocation, expiry, replay, wrong identity, and no implicit admin.
-- [ ] Verify same-LAN pairing and reconnect from Apple-silicon macOS to Linux.
+- [ ] Verify same-LAN pairing, reconnect, and revocation from Apple-silicon
+      macOS to Linux; capture evidence that the flow works without Tailscale,
+      dumbpipe, a relay, or hosted address lookup; and confirm that incompatible
+      NAT or firewall rules produce a clear direct-path failure diagnostic.
