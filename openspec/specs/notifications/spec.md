@@ -539,13 +539,17 @@ error beside other accounts' rows, and leave their rows and state unchanged.
 These rows and read states SHALL remain account-scoped after the database is
 reopened.
 
-#### Scenario: Repeated item ids survive a failed refresh and restart
+#### Scenario: Repeated item ids survive a cross-account failed refresh and restart
 
-- **WHEN** two accounts contain an item with the same provider id, one row is
-  marked read, and the other account fails its next refresh
+- **WHEN** `work` and `personal` contain an item with the same provider id,
+  `work`'s row is marked read, `personal` fails its next refresh, and `empty`
+  successfully returns no items
 - **THEN** reopening the database preserves both account-specific rows and
-  their separate read states, and the Notifications section can resolve each
-  selected row to its own account and item
+  their separate read states; `work` and `empty` record the second tick as
+  their latest successful refresh while `personal` retains the first tick;
+  the Notifications section resolves each visible selection to its own account
+  and item, displays `personal`'s error beside `work`'s row, and adds no row
+  for `empty`
 
 #### Scenario: An empty account and a failed account do not hide good rows
 

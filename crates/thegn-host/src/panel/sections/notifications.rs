@@ -103,6 +103,17 @@ pub(crate) fn visible_indices(
     idx
 }
 
+/// Resolve the selected notification through the same order the section
+/// renders, including read visibility and approval pinning.
+pub(crate) fn selected_notification<'a>(
+    panel: &'a crate::panel::PanelData,
+    ui: &crate::panel::PanelUi,
+) -> Option<&'a Notification> {
+    visible_indices(panel, ui)
+        .get(ui.notifications_cursor)
+        .and_then(|&i| panel.notifications.get(i))
+}
+
 /// True for an approval-request row (`agent_attention` with a well-formed
 /// `approval:` source ref).
 pub(crate) fn is_approval(n: &Notification) -> bool {

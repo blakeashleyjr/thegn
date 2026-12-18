@@ -27657,7 +27657,11 @@ async fn event_loop<T: Terminal>(
                                             );
                                         }
                                         Section::Notifications => {
-                                            let selected = crate::panel::sections::notifications::visible_indices(&model.panel, &panel_ui).get(panel_ui.notifications_cursor).and_then(|&i| model.panel.notifications.get(i)).cloned();
+                                            let selected = crate::panel::sections::notifications::selected_notification(
+                                                &model.panel,
+                                                &panel_ui,
+                                            )
+                                            .cloned();
                                             if let Some(notification) = selected {
                                                 let groups: Vec<(String, usize)> = session
                                                     .worktrees
@@ -29329,12 +29333,10 @@ async fn event_loop<T: Terminal>(
                             // predicate the renderer uses — a hand-rolled copy
                             // here (missing the worktree_path filter term)
                             // acted on a different row than the highlight.
-                            let notif_id = crate::panel::sections::notifications::visible_indices(
+                            let notif_id = crate::panel::sections::notifications::selected_notification(
                                 &model.panel,
                                 &panel_ui,
                             )
-                            .get(panel_ui.notifications_cursor)
-                            .and_then(|&i| model.panel.notifications.get(i))
                             .map(|n| n.id);
                             if notif_id.is_none() {
                                 model.status = "No notification selected".into();
