@@ -300,13 +300,19 @@ accounting.
 ### Requirement: Model proxy charges use an idempotent request and attempt ledger
 
 The durable accounting store SHALL separate metadata-only requests, provider
-attempts, immutable cost receipts, budget holds, scope allocations and rebuilt
-scope balances. A request idempotency key SHALL be unique; replay with the same
+attempts, immutable cost receipts, attempt-level budget holds, append-only
+receipt adjustments, scope memberships and rebuilt scope balances. A request
+idempotency key SHALL be unique within its principal and operation namespace;
+replay with the same
 canonical body digest SHALL return the existing request, while reuse with a
 different digest SHALL conflict. Each dispatched provider attempt SHALL have
 one canonical receipt, including unsuccessful attempts, and replaying its
-settlement SHALL not create a second receipt. Scope allocations SHALL refer to
-that receipt rather than copy the charge. Legacy request cost values SHALL be
+settlement SHALL not create a second receipt. Scope memberships SHALL refer to
+that receipt rather than copy a caller-supplied charge. Projection balances
+SHALL derive actual and local-billed values from receipts and immutable
+adjustments, keeping unknown actual and local-billed counts separate. Tenant
+identity SHALL be part of membership and balance keys.
+Legacy request cost values and known historical scope associations SHALL be
 retained with their original source and uncertainty; a legacy zero SHALL not be
 treated as known actual spend unless the source establishes that fact. Known
 zero local billing and unknown actual cost SHALL remain distinguishable. Jobs
@@ -330,6 +336,19 @@ compute correlation SHALL remain separate from this model proxy ledger.
   are rebuilt more than once
 - **THEN** each scope points to the one receipt and each rebuild returns the
   same totals, retaining known zero separately from unknown cost
+
+#### Scenario: Receipt adjustments are immutable and idempotent
+
+- **WHEN** a signed correction is appended to a receipt and the same correction
+  key is delivered again
+- **THEN** the correction is applied once, the original receipt is unchanged,
+  and every scope projection reflects the corrected total
+
+#### Scenario: Tenant namespaces and balances remain isolated
+
+- **WHEN** two principals submit the same client idempotency key and body and
+  allocate work to identically named worktrees
+- **THEN** their requests and balances remain independent
 
 #### Scenario: Legacy cost values migrate with uncertainty intact
 

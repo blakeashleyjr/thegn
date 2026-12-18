@@ -78,9 +78,9 @@ pub use hibernate::{HibernationRow, HibernationStore};
 pub use host::HostStore;
 pub use intent::{IntentRow, IntentStore};
 pub use model_proxy::{
-    ModelProxyAttemptReceipt, ModelProxyBudgetStateRow, ModelProxyLedgerRequest,
-    ModelProxyRequestRow, ModelProxyScopeAllocation, ModelProxyScopeBalance, ModelProxyStore,
-    ModelProxySubmission,
+    ModelProxyAttemptHold, ModelProxyAttemptReceipt, ModelProxyBudgetStateRow,
+    ModelProxyLedgerRequest, ModelProxyReceiptAdjustment, ModelProxyRequestRow,
+    ModelProxyScopeAllocation, ModelProxyScopeBalance, ModelProxyStore, ModelProxySubmission,
 };
 pub use notification::{NotificationStore, UsageAlertWrite};
 pub use placement::{
