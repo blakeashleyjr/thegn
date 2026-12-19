@@ -1831,7 +1831,7 @@ pub(crate) fn confirmed_gone_forget(
 /// [`crate::sidebar::is_external`]): string and path-component comparison
 /// only, with the repo's `worktree_roots` expanded once per root. A remote
 /// row (set `location`) is thegn's own by construction and never asks.
-fn row_is_external(
+pub(crate) fn row_is_external(
     repo_root: &str,
     worktree: &str,
     folder_id: Option<i64>,
@@ -3688,8 +3688,12 @@ pub(crate) fn build_model(
         sidebar_workspaces,
         workspace_envs,
         zone_catalog,
-        sidebar_db_worktrees,
-        sidebar_db_folders,
+        // The view feed owns the sidebar's registry rows and folders. Keep
+        // these tree inputs empty until its first complete daemon snapshot;
+        // the DB rows above remain local hydration inputs for status and
+        // workspace recovery only.
+        sidebar_db_worktrees: Vec::new(),
+        sidebar_db_folders: Vec::new(),
         sidebar_db_terminals,
         disk_warn_threshold_gb: app_cfg.disk.warn_threshold_gb,
         procs_disabled: !app_cfg.monitor.processes,

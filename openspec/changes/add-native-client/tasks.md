@@ -387,6 +387,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       session-list hydration and periodic re-probe.
 - [ ] 8b.3b The TUI draws worktrees from the view stream; delete their
       in-process hydration and ratchet lines.
+      - [x] Worktree rows consume complete sidebar snapshots through the normal
+            tree rebuild path (THE-2560).
 - [ ] 8b.4 Panel sections, bars and remaining zones move to view topics, one
       zone per change, each deleting its ratchet lines.
 - [ ] 8b.5 The TUI's layout goes through the daemon-owned session model

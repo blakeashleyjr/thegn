@@ -152,6 +152,7 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
             workspace_slug: "app".into(),
             workspace_name: "repo".into(),
             workspace_kind: "repo".into(),
+            tab_name: "app/a".into(),
             repo_root: "/repo".into(),
             branch: "feat".into(),
             position: 7,
@@ -160,6 +161,8 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
             env_name: Some("dev".into()),
             sandbox_backend: Some("bwrap".into()),
             sandbox_profile: Some("locked".into()),
+            env_degraded: false,
+            external: false,
             dirty: 2,
             ahead: 3,
             behind: 4,
@@ -217,6 +220,171 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
         rows[0].label, "hydrated label",
         "empty body retains last good"
     );
+}
+
+#[test]
+fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() {
+    let mut model = crate::chrome::FrameModel::default();
+    model.sidebar_workspaces = vec![(
+        "app".into(),
+        "repo".into(),
+        "repo".into(),
+        "/repo".into(),
+    )];
+    let first = SidebarView {
+        worktrees: vec![
+            sidebar_worktree("/repo/a", "a"),
+            sidebar_worktree("/repo/b", "b"),
+        ],
+        ..SidebarView::default()
+    };
+    assert!(apply_sidebar_tree_inputs(&mut model, &first));
+    let session = crate::session::Session::default();
+    let mut view = crate::sidebar::ViewState::default();
+    let mut rows = crate::sidebar::build_rows(
+        &session,
+        &model.sidebar_workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &model.sidebar_db_worktrees,
+        &model.sidebar_db_folders,
+        &model.sidebar_db_terminals,
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .count(),
+        2
+    );
+
+    view.collapsed.insert("app".into());
+    rows = crate::sidebar::build_rows(
+        &session,
+        &model.sidebar_workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &model.sidebar_db_worktrees,
+        &model.sidebar_db_folders,
+        &model.sidebar_db_terminals,
+    );
+    assert!(rows
+        .iter()
+        .any(|row| row.kind == crate::sidebar::RowKind::Worktree && !row.visible));
+
+    let updated = SidebarView {
+        worktrees: vec![sidebar_worktree("/repo/b", "renamed")],
+        ..SidebarView::default()
+    };
+    assert!(apply_sidebar_tree_inputs(&mut model, &updated));
+    view.collapsed.clear();
+    rows = crate::sidebar::build_rows(
+        &session,
+        &model.sidebar_workspaces,
+        &view,
+        &crate::sidebar::SidebarStatus::default(),
+        &model.sidebar_db_worktrees,
+        &model.sidebar_db_folders,
+        &model.sidebar_db_terminals,
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("renamed")
+    );
+
+    let mut provider = sidebar_worktree("/repo/b", "renamed");
+    provider.dirty = 1;
+    provider.ahead = 4;
+    provider.behind = 2;
+    provider.env_name = Some("cloud".into());
+    provider.sandbox_backend = Some("provider".into());
+    provider.sandbox_profile = Some("locked".into());
+    provider.env_degraded = true;
+    provider.pr = Some(thegn_core::view::SidebarPrView {
+        number: 17,
+        state: "OPEN".into(),
+    });
+    provider.ci = Some("pass".into());
+    let provider_view = SidebarView {
+        worktrees: vec![provider],
+        ..SidebarView::default()
+    };
+    assert!(apply_sidebar(&mut rows, &provider_view));
+    let row = rows.iter().find(|row| row.kind == crate::sidebar::RowKind::Worktree).unwrap();
+    assert_eq!(
+        row.git.as_ref().map(|git| (git.ahead, git.behind)),
+        Some((4, 2))
+    );
+    assert_eq!(row.env_name.as_deref(), Some("cloud"));
+    assert_eq!(row.sandbox_backend.as_deref(), Some("provider"));
+    assert_eq!(row.sandbox_profile.as_deref(), Some("locked"));
+    assert!(row.env_degraded);
+    assert_eq!(row.pr_number, Some(17));
+    assert_eq!(row.ci_state, Some(crate::sidebar::CiBadge::Pass));
+
+    let mut external = sidebar_worktree("/repo/b", "renamed");
+    external.external = true;
+    external.env_degraded = true;
+    assert!(apply_sidebar_tree_inputs(
+        &mut model,
+        &SidebarView {
+            worktrees: vec![external],
+            ..SidebarView::default()
+        }
+    ));
+    assert!(model.sidebar_db_worktrees[0].external);
+    assert!(model.sidebar_db_worktrees[0].env_degraded);
+
+    assert!(apply_sidebar_tree_inputs(&mut model, &SidebarView::default()));
+    assert!(
+        model.sidebar_db_worktrees.is_empty(),
+        "a complete empty snapshot removes the final row"
+    );
+    let mut truncated = first.clone();
+    truncated.truncated = true;
+    assert!(!apply_sidebar_tree_inputs(&mut model, &truncated));
+    assert!(
+        model.sidebar_db_worktrees.is_empty(),
+        "a truncated snapshot preserves the last good state"
+    );
+}
+
+fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
+    SidebarWorktreeView {
+        id: path.into(),
+        path: path.into(),
+        workspace_slug: "app".into(),
+        workspace_name: "repo".into(),
+        workspace_kind: "repo".into(),
+        tab_name: format!("app/{branch}"),
+        repo_root: "/repo".into(),
+        branch: branch.into(),
+        position: 0,
+        created_at: 0,
+        location: String::new(),
+        env_name: None,
+        sandbox_backend: None,
+        sandbox_profile: None,
+        env_degraded: false,
+        external: false,
+        dirty: 0,
+        ahead: 0,
+        behind: 0,
+        pr: None,
+        ci: None,
+        tier: None,
+        pinned: None,
+        folder: None,
+    }
 }
 
 #[test]
@@ -514,6 +682,7 @@ async fn pump(
             if applied.sessions.is_some() {
                 all.sessions = applied.sessions;
             }
+            all.tree |= applied.tree;
             if done(model) {
                 return all;
             }

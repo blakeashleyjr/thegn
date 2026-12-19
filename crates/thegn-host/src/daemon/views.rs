@@ -2288,6 +2288,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         .map(|template| template.name.clone())
         .collect();
     let mut worktrees = Vec::with_capacity(rows.len());
+    let mut external_roots = HashMap::new();
     for row in rows {
         let id = worktree_id(&row.worktree);
         let (dirty, ahead, behind) = git_facts.get(&row.worktree).copied().unwrap_or_default();
@@ -2320,6 +2321,26 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                     .to_owned()
                 })
             });
+        let env_degraded = row.location.is_empty()
+            && row.env_name.as_deref().is_some_and(|env| {
+                !env.is_empty()
+                    && env != "default"
+                    && match svc.config.env.get(env) {
+                        Some(config) => matches!(
+                            config.placement,
+                            thegn_core::config::PlacementMode::Provider
+                        ),
+                        None => true,
+                    }
+            });
+        let external = row.location.is_empty()
+            && crate::hydrate::row_is_external(
+                &row.repo_root,
+                &row.worktree,
+                row.folder_id,
+                &svc.config,
+                &mut external_roots,
+            );
         worktrees.push(SidebarWorktreeView {
             id,
             path: row.worktree.clone(),
@@ -2337,6 +2358,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 .get(&row.repo_root)
                 .map(|(_, kind)| kind.clone())
                 .unwrap_or_else(|| "repo".into()),
+            tab_name: row.tab_name.clone(),
             repo_root: row.repo_root.clone(),
             branch: branch_observations
                 .get(&row.worktree)
@@ -2351,6 +2373,8 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             // not the sandbox backend the user selected.
             sandbox_backend: row.observed_backend.clone(),
             sandbox_profile: row.sandbox_profile.clone(),
+            env_degraded,
+            external,
             dirty,
             ahead,
             behind,

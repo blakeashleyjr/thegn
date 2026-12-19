@@ -592,10 +592,10 @@ pub struct FrameModel {
     /// in the same pass as `workspace_envs`. Read by the sidebar workspace chip
     /// (via `sidebar_status.zones`) and the zone palette flows.
     pub zone_catalog: ZoneCatalog,
-    /// Worktrees registered for workspaces NOT loaded in the session (their
-    /// sidebar rows switch workspace on activate).
+    /// Worktrees from the daemon's complete sidebar view. Rows in workspaces
+    /// not loaded in the session switch workspace on activate.
     pub sidebar_db_worktrees: Vec<crate::sidebar::DbWorktree>,
-    /// All folders for loaded workspaces, straight from DB, used by row builder.
+    /// All folders from the daemon's sidebar view, used by the row builder.
     pub sidebar_db_folders: Vec<thegn_core::models::FolderRow>,
     /// All terminals, straight from DB, used by row builder.
     pub sidebar_db_terminals: Vec<thegn_core::models::TerminalRow>,

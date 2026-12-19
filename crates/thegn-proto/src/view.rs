@@ -724,6 +724,10 @@ pub struct SidebarWorktreeView {
     pub workspace_slug: String,
     pub workspace_name: String,
     pub workspace_kind: String,
+    /// Persistent tab identity used to activate the worktree in an existing
+    /// session, which can differ from `{workspace_slug}/{branch}` for legacy
+    /// branch names.
+    pub tab_name: String,
     /// Owning workspace root and branch identity, used to place the row in
     /// the client-side tree and construct its existing activation target.
     pub repo_root: String,
@@ -737,6 +741,10 @@ pub struct SidebarWorktreeView {
     pub env_name: Option<String>,
     pub sandbox_backend: Option<String>,
     pub sandbox_profile: Option<String>,
+    /// A provider environment pin that resolved to local content.
+    pub env_degraded: bool,
+    /// A local checkout outside thegn's managed roots and not filed by the user.
+    pub external: bool,
     pub dirty: u32,
     pub ahead: u32,
     pub behind: u32,
@@ -2283,6 +2291,8 @@ mod tests {
                 "env_name":"dev",
                 "sandbox_backend":"container",
                 "sandbox_profile":"strict",
+                "env_degraded":false,
+                "external":false,
                 "dirty":2,
                 "ahead":3,
                 "behind":4,
@@ -2321,6 +2331,7 @@ mod tests {
                     workspace_slug: "app".into(),
                     workspace_name: "Application".into(),
                     workspace_kind: "repo".into(),
+                    tab_name: String::new(),
                     repo_root: "/repos/app".into(),
                     branch: "fix/sidebar".into(),
                     position: 7,
@@ -2329,6 +2340,8 @@ mod tests {
                     env_name: Some("dev".into()),
                     sandbox_backend: Some("container".into()),
                     sandbox_profile: Some("strict".into()),
+                    env_degraded: false,
+                    external: false,
                     dirty: 2,
                     ahead: 3,
                     behind: 4,

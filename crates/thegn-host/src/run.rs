@@ -16011,6 +16011,11 @@ async fn event_loop<T: Terminal>(
                 bars_dirty |= applied.bars;
                 sidebar_dirty |= applied.sidebar;
                 dirty |= applied.chrome || applied.statusbar;
+                if applied.tree {
+                    sb.rebuild(&mut model, &session);
+                    sidebar_dirty = true;
+                    dirty |= view_feed.apply_cached_sidebar_metadata(&mut model);
+                }
                 if applied.weather {
                     // An open calendar popup carries the same reading — handed
                     // the model's field, so the block and the bar can never

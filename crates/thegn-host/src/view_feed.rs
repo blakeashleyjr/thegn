@@ -139,6 +139,9 @@ pub(crate) struct Applied {
     pub usage: bool,
     /// A session registry snapshot or delta landed for the open status modal.
     pub sessions: Option<crate::detail::DaemonSessions>,
+    /// The daemon-owned tree inputs changed and the sidebar controller must
+    /// rebuild rows from them before rendering.
+    pub tree: bool,
 }
 
 /// Replace the modal's roster from the latest complete topic body. Session
@@ -498,15 +501,16 @@ impl ViewFeed {
                 }
                 TopicId::Sidebar => {
                     if let Some(view) = self.cache.sidebar() {
-                        let old_worktree_count = model
-                            .sidebar_rows
-                            .iter()
-                            .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
-                            .count();
-                        let new_worktree_count = view.worktrees.len();
+                        let old_worktree_count = model.sidebar_db_worktrees.len();
+                        let tree_changed = apply_cached_tree_inputs(model, &self.cache);
+                        let new_worktree_count = model.sidebar_db_worktrees.len();
                         let rows_changed = apply_sidebar(&mut model.sidebar_rows, view);
-                        let layout_changed = old_worktree_count != new_worktree_count;
-                        if rows_changed || layout_changed {
+                        let layout_changed =
+                            !view.truncated && old_worktree_count != new_worktree_count;
+                        if tree_changed {
+                            applied.tree = true;
+                        }
+                        if rows_changed || layout_changed || tree_changed {
                             applied.raise(if layout_changed {
                                 Channel::Chrome
                             } else {
@@ -516,15 +520,39 @@ impl ViewFeed {
                     }
                 }
                 TopicId::Worktrees => {
-                    // These companion topics are subscribed alongside the
-                    // composed sidebar snapshot for consumers that need their
-                    // richer session/worktree detail. The current renderer
-                    // consumes the composed sidebar body.
+                    let old_worktree_count = model.sidebar_db_worktrees.len();
+                    if apply_cached_tree_inputs(model, &self.cache) {
+                        let layout_changed = old_worktree_count != model.sidebar_db_worktrees.len();
+                        applied.tree = true;
+                        applied.raise(if layout_changed {
+                            Channel::Chrome
+                        } else {
+                            channel(&topic)
+                        });
+                    }
                 }
                 _ => {}
             }
         }
+        // Hydration results can land between daemon frames. Reassert the
+        // last-good daemon snapshot on every loop pass so a local model swap
+        // cannot silently restore stale worktree membership.
+        if apply_cached_tree_inputs(model, &self.cache) {
+            applied.tree = true;
+            applied.raise(Channel::Sidebar);
+        }
         applied
+    }
+
+    /// Apply daemon-owned provider fields after the controller has rebuilt the
+    /// rows from the registry-shaped tree inputs.
+    pub(crate) fn apply_cached_sidebar_metadata(
+        &self,
+        model: &mut crate::chrome::FrameModel,
+    ) -> bool {
+        self.cache
+            .sidebar()
+            .is_some_and(|view| apply_sidebar(&mut model.sidebar_rows, view))
     }
 
     /// Ask the service for a fresh build of a time-driven topic: an explicit
@@ -616,10 +644,86 @@ impl ViewFeed {
     }
 }
 
-/// Fold a sidebar snapshot into the existing renderer model. Service facts
-/// update matching rows; client-owned ordering and interaction state stay in
-/// the model. Empty bodies are treated as incomplete snapshots and retain the
-/// last-good rows.
+/// Replace the tree's registry-shaped inputs from one complete daemon sidebar
+/// snapshot. The row builder remains the sole owner of filtering, collapse,
+/// ordering and row identity; this only replaces its source data.
+fn apply_sidebar_tree_inputs(
+    model: &mut crate::chrome::FrameModel,
+    view: &SidebarView,
+) -> bool {
+    if view.truncated {
+        return false;
+    }
+    let folders: Vec<thegn_core::models::FolderRow> = view
+        .folders
+        .iter()
+        .map(|folder| thegn_core::models::FolderRow {
+            folder_id: folder.folder_id,
+            repo_path: folder.repo_root.clone(),
+            name: folder.name.clone(),
+            position: folder.position,
+            created_at: 0,
+        })
+        .collect();
+    let worktrees: Vec<crate::sidebar::DbWorktree> = view
+        .worktrees
+        .iter()
+        .map(|wire| crate::sidebar::DbWorktree {
+            slug: wire.workspace_slug.clone(),
+            branch: wire.branch.clone(),
+            repo_path: wire.repo_root.clone(),
+            tab_name: wire.tab_name.clone(),
+            path: wire.path.clone(),
+            folder_id: wire.folder.as_deref().and_then(|name| {
+                view.folders
+                    .iter()
+                    .find(|folder| folder.repo_root == wire.repo_root && folder.name == name)
+                    .map(|folder| folder.folder_id)
+            }),
+            sandbox_backend: wire.sandbox_backend.clone(),
+            env_name: wire.env_name.clone(),
+            sandbox_profile: wire.sandbox_profile.clone(),
+            env_degraded: wire.env_degraded,
+            external: wire.external,
+        })
+        .collect();
+    let changed = model.sidebar_db_worktrees != worktrees || model.sidebar_db_folders != folders;
+    if changed {
+        model.sidebar_db_worktrees = worktrees;
+        model.sidebar_db_folders = folders;
+    }
+    changed
+}
+
+/// Use the composed sidebar rows for their rich tree data, gated by the
+/// registry topic when it has a complete body. A gap or truncated sidebar
+/// leaves the previous model untouched.
+fn apply_cached_tree_inputs(
+    model: &mut crate::chrome::FrameModel,
+    cache: &ViewCache,
+) -> bool {
+    let Some(sidebar) = cache.sidebar().filter(|view| !view.truncated) else {
+        return false;
+    };
+    if let Some(worktrees) = cache.worktrees().filter(|view| !view.truncated) {
+        let allowed: std::collections::HashSet<&str> = worktrees
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.as_str())
+            .collect();
+        let mut membership = sidebar.clone();
+        membership
+            .worktrees
+            .retain(|row| allowed.contains(row.path.as_str()));
+        apply_sidebar_tree_inputs(model, &membership)
+    } else {
+        apply_sidebar_tree_inputs(model, sidebar)
+    }
+}
+
+/// Fold provider and git facts onto existing renderer rows. Complete tree
+/// membership is handled separately by `apply_sidebar_tree_inputs`; this
+/// metadata fold leaves client-owned row and interaction state intact.
 pub(crate) fn apply_sidebar(rows: &mut [crate::sidebar::SidebarRow], view: &SidebarView) -> bool {
     if view.truncated || view.worktrees.is_empty() {
         return false;
@@ -643,6 +747,7 @@ pub(crate) fn apply_sidebar(rows: &mut [crate::sidebar::SidebarRow], view: &Side
             row.env_name.clone(),
             row.sandbox_backend.clone(),
             row.sandbox_profile.clone(),
+            row.env_degraded,
         );
         row.workspace_slug.clone_from(&wire.workspace_slug);
         let glyphs = row
@@ -662,6 +767,7 @@ pub(crate) fn apply_sidebar(rows: &mut [crate::sidebar::SidebarRow], view: &Side
         row.env_name.clone_from(&wire.env_name);
         row.sandbox_backend.clone_from(&wire.sandbox_backend);
         row.sandbox_profile.clone_from(&wire.sandbox_profile);
+        row.env_degraded = wire.env_degraded;
         changed |= before
             != (
                 row.workspace_slug.clone(),
@@ -671,6 +777,7 @@ pub(crate) fn apply_sidebar(rows: &mut [crate::sidebar::SidebarRow], view: &Side
                 row.env_name.clone(),
                 row.sandbox_backend.clone(),
                 row.sandbox_profile.clone(),
+                row.env_degraded,
             );
     }
     changed
