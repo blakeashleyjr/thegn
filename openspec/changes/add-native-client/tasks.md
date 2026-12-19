@@ -1,5 +1,12 @@
 # Tasks — add-native-client
 
+THE-2522 review follow-up: sidebar/worktree membership and selected panel/bar
+view consumption, startup from the last published snapshot, and shared TUI/native
+renderer parity remain open. The existing implementation in this worktree does
+not complete those tasks. Keep the specialized Git watcher and numerical
+performance-budget evidence in their separate issues; no Mac-hosted gate receipt
+is available for the reviewed implementation commit.
+
 Each milestone lands alone and leaves the TUI behaviour-identical. Iterate with
 `just quick <crate>` and targeted `cargo nextest run -p <crate> <filter>`; the
 full gate runs once per milestone.
