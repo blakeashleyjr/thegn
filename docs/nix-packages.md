@@ -13,6 +13,7 @@ one currently built by each attribute.
 | `.#dev`            | Experimental dev-channel host, installed as `thegn-dev`.                              | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
 | `.#thegn-dev`      | Alias of the dev-channel host package.                                                | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
 | `.#thegn-musl`     | Static musl bridge binary for provider microVMs.                                      | the bridge itself                                          |
+| `.#thegn-server-image` | Versioned Linux OCI image for the host-neutral `thegn serve` runtime (x86_64-linux). | Bundles `thegn-musl`                                     |
 
 ## Run without installing
 

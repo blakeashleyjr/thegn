@@ -344,6 +344,13 @@
         meta.license = with pkgs.lib.licenses; [mit asl20];
       };
 
+      # Host-neutral Linux server image. The server image is x86_64 because its
+      # bundled static worker (`thegn-musl`) targets x86_64 Linux.
+      thegnServerImage = import ./nix/thegn-server-image.nix {
+        inherit pkgs thegn thegnMusl;
+        version = cargoVersion;
+      };
+
       # `nix build .#default` / `nix profile install .#default` ships the host
       # `thegn` AND — on x86_64-linux — the static-musl `thegn-musl` bridge beside
       # it, so `bridge_sup::bridge_binary_path()` auto-discovers the bridge from ANY
@@ -747,6 +754,9 @@
           # Fly.io boot image: sshd entrypoint + baked toolchain, so a Fly machine
           # boots straight into a reachable shell (`template = "image:<ref>"`).
           fly-sandbox-image = import ./nix/fly-sandbox-image.nix {inherit pkgs rustToolchain;};
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          thegn-server-image = thegnServerImage;
         }
         # Wine for `just test-windows-wine` (test/wine-runner.sh), which RUNS the
         # x86_64-pc-windows-gnu test binaries rather than only typechecking them.
