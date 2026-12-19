@@ -2381,7 +2381,6 @@
     },
     "SessionModel": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "type": "string"
@@ -2402,7 +2401,6 @@
     },
     "LayoutDelta": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "type": "string"
@@ -2487,7 +2485,6 @@
       "oneOf": [
         {
           "type": "object",
-          "additionalProperties": false,
           "properties": {
             "outcome": {
               "type": "string",
@@ -2504,7 +2501,6 @@
         },
         {
           "type": "object",
-          "additionalProperties": false,
           "properties": {
             "outcome": {
               "type": "string",
@@ -2521,7 +2517,6 @@
         },
         {
           "type": "object",
-          "additionalProperties": false,
           "properties": {
             "outcome": {
               "type": "string",
