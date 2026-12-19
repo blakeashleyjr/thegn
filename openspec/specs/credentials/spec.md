@@ -204,6 +204,27 @@ separate audit-file config is advertised.
 - **THEN** an audit event records the ref name, the backend that answered,
   `provider:fly` as consumer, and success — and contains no token bytes
 
+### Requirement: Doctor reports headless secret custody posture
+
+`thegn doctor` SHALL include a host-neutral headless posture report that flags
+configured `keyring:` SecretRefs and referenced files whose Unix permission
+bits are not exactly `0600`. The report SHALL name fields without reading or
+printing secret contents, and SHALL treat missing files and platforms without
+Unix mode bits as unknown rather than as permission findings.
+
+#### Scenario: Keyring references are visible to headless operators
+
+- **WHEN** doctor inspects a config containing a configured `keyring:` ref
+- **THEN** the headless posture report lists that field as keyring-only without
+  attempting to resolve or reveal its value
+
+#### Scenario: A file reference has broader permissions
+
+- **WHEN** a configured `file:` reference points to a file whose mode is not
+  `0600`
+- **THEN** doctor reports the field and observed mode without reading its
+  contents
+
 #### Scenario: Destroy with no custody row is audited as absent
 
 - **WHEN** provider destroy retires an instance that has no managed SSH

@@ -357,6 +357,27 @@ remain discoverable through the catalog or generated schemas.
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.
 
+`thegn doctor` SHALL include host-neutral headless posture findings for
+Sprites environments with omitted `model_credentials`, live approved
+admin-scoped remote pairings, and a configured non-loopback `[serve].bind`.
+The pairing check SHALL ignore codes, pending, revoked, and expired rows.
+
+#### Scenario: Headless Sprites credentials are implicit
+
+- **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
+  omitted
+- **THEN** the posture report names that env
+
+#### Scenario: Remote admin pairing remains live
+
+- **WHEN** doctor inspects an approved, unrevoked, unexpired admin-scoped token
+- **THEN** the posture report flags its label without exposing its token hash
+
+#### Scenario: TCP listener is exposed beyond loopback
+
+- **WHEN** the configured TCP bind address is not loopback
+- **THEN** the posture report shows the bind address as a finding
+
 #### Scenario: Ordinary pairing code redeems and attaches
 
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
