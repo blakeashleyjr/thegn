@@ -357,17 +357,17 @@ pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<()
     if !policy.allows(verb) {
         return Err(DeviceRefusal::Capability { verb });
     }
-    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
-        return Err(DeviceRefusal::WaitRegex { verb });
-    }
     let Some(worktree) = facts
         .worktree
         .filter(|worktree| !worktree.trim().is_empty())
     else {
-        return Err(DeviceRefusal::NoWorktree { verb });
+        return Err(DeviceRefusal::WorktreeNotAllowed { verb });
     };
     if !allows_worktree(policy, worktree) {
         return Err(DeviceRefusal::WorktreeNotAllowed { verb });
+    }
+    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
+        return Err(DeviceRefusal::WaitRegex { verb });
     }
     if device_rule == DeviceRule::Input && policy.input_agent_panes_only && !facts.is_agent_pane {
         return Err(DeviceRefusal::NotAgentPane { verb });
@@ -522,15 +522,25 @@ mod tests {
     }
 
     #[test]
-    fn session_without_worktree_is_refused() {
+    fn session_without_worktree_uses_the_forbidden_target_refusal() {
         for worktree in [None, Some("  ")] {
             assert_eq!(
                 check_target(&phone(), &target(Verb::Snapshot, worktree)),
-                Err(DeviceRefusal::NoWorktree {
+                Err(DeviceRefusal::WorktreeNotAllowed {
                     verb: Verb::Snapshot,
                 })
             );
         }
+    }
+
+    #[test]
+    fn worktree_authorization_precedes_regex_wait_refusal() {
+        let mut facts = target(Verb::Wait, None);
+        facts.wait_uses_regex = true;
+        assert_eq!(
+            check_target(&phone(), &facts),
+            Err(DeviceRefusal::WorktreeNotAllowed { verb: Verb::Wait })
+        );
     }
 
     #[test]

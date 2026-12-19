@@ -2183,31 +2183,88 @@ async fn device_snapshot_outside_allowlist_is_403() {
 
 #[tokio::test]
 async fn device_unknown_session_and_forbidden_session_look_the_same() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     place(&r, "s2", Some("/wt-b"), true);
+    place(&r, "no_worktree", None, true);
     let token = phone_token(&r);
 
-    for (path_a, path_b) in [
-        ("/v1/sessions/s2/snapshot", "/v1/sessions/nope/snapshot"),
-        ("/v1/sessions/s2/input", "/v1/sessions/nope/input"),
+    let mut expected_audit_targets = Vec::new();
+    for (path, method, body) in [
+        ("snapshot", "GET", None),
+        ("input", "POST", Some(r#"{"text":"hi","enter":true}"#)),
+        (
+            "wait",
+            "POST",
+            Some(r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#),
+        ),
     ] {
-        let body = path_a
-            .ends_with("/input")
-            .then_some(r#"{"text":"hi","enter":true}"#);
+        for forbidden_id in ["s2", "no_worktree"] {
+            let forbidden = call_response(
+                &r,
+                method,
+                &format!("/v1/sessions/{forbidden_id}/{path}"),
+                Some(&token),
+                body,
+            )
+            .await;
+            let unknown = call_response(
+                &r,
+                method,
+                &format!("/v1/sessions/nope/{path}"),
+                Some(&token),
+                body,
+            )
+            .await;
+            assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+            assert_eq!(unknown.status(), forbidden.status());
+            let forbidden_body = axum::body::to_bytes(forbidden.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let unknown_body = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(forbidden_body, unknown_body);
+            expected_audit_targets.extend([forbidden_id, "nope"]);
+            let records = captured.records();
+            for (expected_target, record) in expected_audit_targets
+                .iter()
+                .rev()
+                .take(2)
+                .zip(records.iter().rev().take(2))
+            {
+                assert_eq!(
+                    record.get("outcome").map(String::as_str),
+                    Some("device_policy")
+                );
+                assert_eq!(
+                    record.get("resource").map(String::as_str),
+                    Some(*expected_target)
+                );
+            }
+        }
+    }
+
+    // A regex wait must not disclose its condition-specific refusal for an
+    // unknown or worktree-forbidden target.
+    let regex_body =
+        Some(r#"{"condition":{"kind":"output_matches","regex":"x"},"timeout_ms":1000}"#);
+    for forbidden_id in ["s2", "no_worktree"] {
         let forbidden = call_response(
             &r,
-            if body.is_some() { "POST" } else { "GET" },
-            path_a,
+            "POST",
+            &format!("/v1/sessions/{forbidden_id}/wait"),
             Some(&token),
-            body,
+            regex_body,
         )
         .await;
         let unknown = call_response(
             &r,
-            if body.is_some() { "POST" } else { "GET" },
-            path_b,
+            "POST",
+            "/v1/sessions/nope/wait",
             Some(&token),
-            body,
+            regex_body,
         )
         .await;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -2219,7 +2276,32 @@ async fn device_unknown_session_and_forbidden_session_look_the_same() {
             .await
             .unwrap();
         assert_eq!(forbidden_body, unknown_body);
+        expected_audit_targets.extend([forbidden_id, "nope"]);
     }
+
+    let records = captured.records();
+    assert_eq!(records.len(), expected_audit_targets.len());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.get("outcome").map(String::as_str) == Some("device_policy"))
+    );
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record
+                .get("resource")
+                .map(String::as_str)
+                .unwrap_or_default())
+            .collect::<Vec<_>>(),
+        expected_audit_targets
+    );
+    assert!(
+        r.api
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("session_facts:"))
+    );
 }
 
 #[tokio::test]
@@ -2272,6 +2354,40 @@ async fn device_input_to_shell_pane_is_403() {
     let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
     assert!(error.error.contains("may only type into agent panes"));
     assert_eq!(r.api.calls(), ["session_facts:s1"]);
+}
+
+#[tokio::test]
+async fn device_input_to_shell_pane_is_refused_when_policy_disables_agent_only_input() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"]);
+    policy.input_agent_panes_only = false;
+    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+
+    let response = call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/input",
+        Some(&token),
+        Some(r#"{"text":"hi","enter":true}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.contains("may only type into agent panes"));
+    assert_eq!(r.api.calls(), ["session_facts:s1"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s1"));
 }
 
 #[tokio::test]
@@ -2359,6 +2475,27 @@ async fn device_wait_timeout_is_clamped() {
         );
         assert_eq!(r.api.wait_timeouts.lock().unwrap().last(), Some(&expected));
     }
+}
+
+#[tokio::test]
+async fn device_wait_negative_timeout_is_clamped_to_zero() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    assert_eq!(
+        call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/wait",
+            Some(&token),
+            Some(r#"{"condition":{"kind":"exited"},"timeout_ms":-5000}"#),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(*r.api.wait_timeouts.lock().unwrap(), [Some(0)]);
 }
 
 #[tokio::test]

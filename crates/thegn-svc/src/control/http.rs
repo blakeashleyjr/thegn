@@ -800,6 +800,14 @@ async fn device_target_gate(
     if let Err(refusal) = thegn_core::device_policy::check_target(&device.policy, &target_facts) {
         return Err(device_refusal(ctx, verb, session, &refusal));
     }
+    if verb == Verb::SendInput && !facts.is_agent_pane {
+        return Err(device_refusal(
+            ctx,
+            verb,
+            session,
+            &thegn_core::device_policy::DeviceRefusal::NotAgentPane { verb },
+        ));
+    }
     if is_audited(verb) {
         audit(ctx, verb, audit_resource(session), AuditOutcome::Ok);
     }
@@ -2113,7 +2121,7 @@ pub(super) async fn wait(
     }
     let timeout_ms = if ctx.device.is_some() {
         match timeout_ms {
-            Some(timeout) => Some(timeout.min(thegn_core::device_policy::DEVICE_MAX_WAIT_MS)),
+            Some(timeout) => Some(timeout.clamp(0, thegn_core::device_policy::DEVICE_MAX_WAIT_MS)),
             None => {
                 return device_refusal(
                     &ctx,

@@ -12,11 +12,11 @@ SHALL be audited with outcome `device_policy` and the requested session id as
 the resource. Non-device callers SHALL retain the existing path without a
 session-facts lookup.
 
-Input SHALL be allowed only for agent panes when the policy requires
-agent-only input. Snapshot and wait SHALL remain allowed for non-agent panes
-in an allowed worktree. A device wait SHALL provide `timeout_ms`, and the
-effective timeout SHALL be no greater than 30000 milliseconds. A device wait
-using `output_matches` SHALL be refused.
+Input SHALL be allowed only for agent panes in an allowed worktree, regardless
+of the stored policy's agent-only input setting. Snapshot and wait SHALL remain
+allowed for non-agent panes in an allowed worktree. A device wait SHALL provide
+`timeout_ms` in the range 0 to 30000 milliseconds; negative values SHALL be
+clamped to 0. A device wait using `output_matches` SHALL be refused.
 
 #### Scenario: Snapshot of an allowed worktree is permitted
 
