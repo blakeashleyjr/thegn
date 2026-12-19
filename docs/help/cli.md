@@ -320,7 +320,7 @@ the warning is kept off JSON stdout.
 
 ### Secrets
 
-`thegn secret set|rm|list|migrate|audit|ssh rotate` manage the credential
+`thegn secret set|rm|list|migrate|seal|audit|ssh rotate` manage the credential
 broker without printing secret values. `rm` reports the keyring and file
 outcomes and exits nonzero if keyring removal fails, its outcome is unknown, or
 file removal fails; retry once the keyring responds when its outcome is unknown.
@@ -362,6 +362,12 @@ The managed file store (the keyring fallback) refuses to read token files
 accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
+
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
+managed file entries with authenticated encryption. The environment variable
+is removed from the host process during startup; the key file must be
+owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+the key source available to resolve sealed entries after restart.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token

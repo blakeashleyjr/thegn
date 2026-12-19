@@ -309,6 +309,7 @@ mod search_overlay;
 mod search_sources;
 mod search_worker;
 mod secret;
+mod secret_seal;
 mod sections;
 mod seg;
 mod selected_runner;
@@ -668,7 +669,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::config::Action,
     },
-    /// Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys.
+    /// Credential broker: store/remove/list/migrate/seal/audit secrets, rotate SSH keys.
     Secret {
         #[command(subcommand)]
         action: cmd::secret::Action,
@@ -2101,6 +2102,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     );
     // Resolve MCP's scope ceiling before migration and profile rerooting so
     // only an effective read grant takes the read-only startup path.
+    let startup_secret_config = thegn_core::config::Config::load_layered(
+        &CliProfileEnv {
+            cli_profile: cli.profile.as_deref(),
+        },
+        &cli.overrides,
+        cli.config.clone(),
+    );
+    secret_seal::install(startup_secret_config.secrets.key_source.as_deref());
     let startup_mcp_config = matches!(
         cli.command.as_ref(),
         Some(Command::Mcp {

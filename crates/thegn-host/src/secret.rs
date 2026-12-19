@@ -1514,8 +1514,15 @@ fn write_private_with(
     token: &str,
 ) -> Result<()> {
     validate_file_token_size(token)?;
+    let value = if crate::secret_seal::enabled() {
+        let key = crate::secret_seal::key_material()
+            .map_err(|error| anyhow::anyhow!("managed secret sealing is unavailable: {error}"))?;
+        crate::secret_seal::seal(token.trim().as_bytes(), key)?
+    } else {
+        token.trim().as_bytes().to_vec()
+    };
     private
-        .write_owner_only_atomic(name, token.trim().as_bytes())
+        .write_owner_only_atomic(name, &value)
         .map(|_| ())
         .with_context(|| {
             format!(
@@ -1703,9 +1710,21 @@ fn file_get_with(
         )));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SECRET_BYTES + 1)
+    file.take(MAX_SECRET_BYTES + 128)
         .read_to_end(&mut bytes)
         .map_err(|e| SecretError::denied(e.to_string()))?;
+    if bytes.len() as u64 > MAX_SECRET_BYTES + 128 {
+        return Err(SecretError::denied("secret file exceeds size limit"));
+    }
+    if bytes.starts_with(b"TGSEAL01") {
+        let key = crate::secret_seal::key_material().map_err(|error| {
+            SecretError::unavailable(format!(
+                "managed secret is sealed but its key source is unavailable ({error}); configure [secrets].key_source"
+            ))
+        })?;
+        bytes = crate::secret_seal::unseal(&bytes, key)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+    }
     if bytes.len() as u64 > MAX_SECRET_BYTES {
         return Err(SecretError::denied("secret file exceeds size limit"));
     }
@@ -1849,6 +1868,62 @@ fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String
     }
     names.sort();
     Ok(names)
+}
+
+/// Migrate managed file entries from plaintext to authenticated envelopes.
+pub(crate) fn seal_file_entries() -> Result<usize> {
+    if !crate::secret_seal::enabled() {
+        anyhow::bail!("configure [secrets].key_source before sealing managed secrets");
+    }
+    crate::secret_seal::key_material()
+        .map_err(|error| anyhow::anyhow!("managed secret sealing is unavailable: {error}"))?;
+    let dir = secrets_dir()?;
+    let _lock = lock_secrets_in(&dir).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let private = open_secrets_in(&dir)?;
+    let accounts = file_list_with(&private).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut sealed = 0;
+    for account in accounts {
+        let name = resolve_token_name(&private, &account)?;
+        let value = file_get_with(&private, &name, &account)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let mut file = private.open_regular_nofollow(&name)?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(MAX_SECRET_BYTES + 128).read_to_end(&mut bytes)?;
+        if bytes.starts_with(b"TGSEAL01") {
+            continue;
+        }
+        write_private_with(&private, &name, &value)?;
+        sealed += 1;
+    }
+    private.sync()?;
+    Ok(sealed)
+}
+
+pub(crate) fn unsealed_file_entries() -> Result<Vec<String>, SecretError> {
+    let dir = secrets_dir().map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let _lock =
+        lock_secrets_in(&dir).map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let private =
+        open_secrets_in(&dir).map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let accounts = file_list_with(&private)?;
+    let mut unsealed = Vec::new();
+    for account in accounts {
+        let name = resolve_token_name(&private, &account)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        let mut file = private
+            .open_regular_nofollow(&name)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        use std::io::Read;
+        let mut prefix = [0_u8; 8];
+        let read = file
+            .read(&mut prefix)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        if read < prefix.len() || &prefix != b"TGSEAL01" {
+            unsealed.push(account);
+        }
+    }
+    Ok(unsealed)
 }
 
 /// The environment-variable backend (read-only).

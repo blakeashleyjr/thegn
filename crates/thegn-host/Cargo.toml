@@ -94,6 +94,7 @@ schemars = "1.2"
 # zbus Secret Service store on Linux. A missing Secret Service falls back to a
 # 0600 file / env var. zbus 6 support is waiting on the store's upstream port.
 keyring = { version = "4", default-features = false, features = ["v1"] }
+ring = "0.17.14"
 # Compositor substrate (Phase 1). Feature set is pinned at the workspace level.
 tokio = { workspace = true }
 # Embedded host nix binary cache (src/nixcache.rs): an axum HTTP server that serves
