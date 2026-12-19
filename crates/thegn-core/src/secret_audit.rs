@@ -91,6 +91,29 @@ impl SecretAudit {
             outcome = self.outcome.as_str(),
             "secret resolve",
         );
+        // Resolution is performed off the render loop. Keep the tracing event
+        // as the existing sink, and persist the same value-free metadata for
+        // `creds audit`; failure to open the optional state DB must not block
+        // credential use.
+        match crate::db::Db::open() {
+            Ok(db) => {
+                let row = crate::db_credentials::CredentialAuditRow {
+                    at: crate::util::now(),
+                    actor: self.consumer.clone(),
+                    action: "resolve".into(),
+                    credential_id: Some(self.ref_name.clone()),
+                    worktree: None,
+                    sandbox: None,
+                    outcome: self.outcome.as_str().into(),
+                };
+                if let Err(error) = db.record_credential_audit(&row) {
+                    tracing::warn!(target: "thegn::secret::audit", %error, "could not persist secret audit row");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "thegn::secret::audit", %error, "credential audit DB unavailable")
+            }
+        }
     }
 }
 
@@ -138,5 +161,20 @@ mod tests {
             a.ref_name
         );
         assert_eq!(a.backend, "literal");
+    }
+
+    #[test]
+    fn audit_rows_redact_every_secret_test_corpus_value() {
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            let reference = SecretRef::parse(credential.value, BareAs::Literal);
+            let audit = SecretAudit::new(&reference, "fixture", SecretOutcome::Resolved);
+            let encoded = serde_json::to_string(&audit).unwrap();
+            assert!(
+                !encoded.contains(credential.value),
+                "audit row leaked {}",
+                credential.name
+            );
+            assert!(!format!("{audit:?}").contains(credential.value));
+        }
     }
 }

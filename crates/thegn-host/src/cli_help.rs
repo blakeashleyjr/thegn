@@ -87,6 +87,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "voice",
             "config",
             "secret",
+            "creds",
             "keys",
             "theme",
             "skills",

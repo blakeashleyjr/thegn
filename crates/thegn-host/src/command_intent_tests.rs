@@ -133,6 +133,7 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         case!(Command::Recent { .. }, ["recent"]);
         case!(Command::RepoTrust { .. }, ["repo-trust"]);
         case!(Command::Secret { .. }, ["secret", "list"]);
+        case!(Command::Creds { .. }, ["creds", "list"]);
         case!(Command::Proxy { .. }, ["proxy", "status"]);
         case!(Command::Env { .. }, ["env", "list"]);
         case!(Command::Zone { .. }, ["zone", "list"]);

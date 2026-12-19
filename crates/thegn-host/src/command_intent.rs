@@ -87,6 +87,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             | cmd::config::Action::Explain { .. } => SourceInspection,
             cmd::config::Action::Edit | cmd::config::Action::Set { .. } => Recovery,
         },
+        Command::Creds { .. } => SourceInspection,
         Command::Api { action } => match action {
             cmd::api::Action::List { json } => Static(StaticIntent::ApiList { json: *json }),
             cmd::api::Action::Coverage { json } => {

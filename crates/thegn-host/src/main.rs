@@ -673,6 +673,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::secret::Action,
     },
+    /// Inventory configured credential sources and inspect their audit history.
+    Creds {
+        #[command(subcommand)]
+        action: cmd::creds::Action,
+    },
     /// Model proxy: status/stats (read), start/stop (admin) — tier routing,
     /// failover, cost accounting. Opt-in via `[model_proxy]`.
     Proxy {
@@ -2777,6 +2782,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             cmd::config::run(&cfg, action, config_path, repo_context.clone())
         }
         Command::Secret { action } => cmd::secret::run(&cfg, action, config_path),
+        Command::Creds { action } => cmd::creds::run(&cfg, action),
         Command::Proxy { action } => cmd::proxy::run(&cfg, action),
         Command::Env { action } => cmd::env::run(&cfg, action),
         Command::Zone { action } => cmd::zone::run(&cfg, action),

@@ -6,6 +6,25 @@ TBD - created by archiving change add-credential-broker. Update Purpose after ar
 
 ## Requirements
 
+### Requirement: Credential inventory and audit persistence are value-free
+
+The local `thegn creds list|show|audit` commands SHALL project configured
+credential references with their storage location and consumers. The SQLite
+`credentials`, `credential_leases`, and `credential_audit` tables SHALL store
+metadata only and SHALL NOT contain credential values. Credential audit rows
+SHALL be retained for no more than 90 days.
+
+#### Scenario: Credential inventory contains no values
+
+- **WHEN** configured SecretRefs are listed or shown
+- **THEN** output identifies their source and consumers without resolving or
+  printing the referenced value
+
+#### Scenario: Credential audit retention is bounded
+
+- **WHEN** a credential audit event is persisted
+- **THEN** records older than 90 days are pruned
+
 ### Requirement: A typed SecretRef is the single secret-reference vocabulary
 
 Every configuration field that names a secret SHALL parse, once at config

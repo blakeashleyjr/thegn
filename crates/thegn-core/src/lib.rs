@@ -132,6 +132,7 @@ mod db_ci;
 pub mod db_clone_provenance;
 pub mod db_compute;
 mod db_control;
+pub mod db_credentials;
 mod db_dispatch;
 mod db_dispatch_capability;
 mod schema_compat;

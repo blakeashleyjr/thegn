@@ -277,7 +277,7 @@ mod db_open_memo;
 /// (THE-3074).
 /// v140: CI log rows are keyed by provider run attempt as well as job identity.
 /// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
-pub const SCHEMA_VERSION: i64 = 141;
+pub const SCHEMA_VERSION: i64 = 142;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2455,6 +2455,7 @@ impl Db {
                     crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     crate::db_migrate::verify_v140_schema(&conn)?;
                     crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_migrate::verify_v142_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3358,6 +3359,7 @@ impl Db {
             crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             crate::db_migrate::verify_v140_schema(&conn)?;
             crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_migrate::verify_v142_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
