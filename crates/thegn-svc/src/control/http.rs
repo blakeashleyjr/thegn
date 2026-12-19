@@ -732,10 +732,78 @@ async fn authed_with(
     // A mutating call that authorized: record its attribution. (The action's
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
-    if is_audited(verb) {
+    // Device target verbs record success after their session facts pass the
+    // device fence; doing it here would emit `ok` before a later refusal.
+    if is_audited(verb) && !(ctx.device.is_some() && device_target_verb(verb)) {
         audit(&ctx, verb, audit_target, AuditOutcome::Ok);
     }
     Ok(ctx)
+}
+
+fn device_target_verb(verb: Verb) -> bool {
+    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput)
+}
+
+fn device_refusal(
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    refusal: &thegn_core::device_policy::DeviceRefusal,
+) -> Response {
+    audit(
+        ctx,
+        verb,
+        audit_resource(target),
+        AuditOutcome::DevicePolicy,
+    );
+    error_json(
+        StatusCode::FORBIDDEN,
+        ControlErrorCode::NoScope,
+        &refusal.to_string(),
+    )
+}
+
+/// M-POL-6: resolve a device caller's target session and fence it to the
+/// worktrees (and agent panes for input) in the device policy. Non-device
+/// callers take the existing path without a session-facts lookup.
+#[allow(clippy::result_large_err)]
+async fn device_target_gate(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    verb: Verb,
+    session: &str,
+    wait_uses_regex: bool,
+) -> Result<(), Response> {
+    let Some(device) = &ctx.device else {
+        return Ok(());
+    };
+    let facts = match state.api.session_facts(session).await {
+        Ok(facts) => facts,
+        Err(error) => {
+            if matches!(&error, ControlError::Internal(_)) {
+                tracing::warn!(%error, "device target session facts lookup failed");
+            }
+            return Err(device_refusal(
+                ctx,
+                verb,
+                session,
+                &thegn_core::device_policy::DeviceRefusal::WorktreeNotAllowed { verb },
+            ));
+        }
+    };
+    let target_facts = thegn_core::device_policy::TargetFacts {
+        verb,
+        worktree: facts.worktree.as_deref(),
+        is_agent_pane: facts.is_agent_pane,
+        wait_uses_regex,
+    };
+    if let Err(refusal) = thegn_core::device_policy::check_target(&device.policy, &target_facts) {
+        return Err(device_refusal(ctx, verb, session, &refusal));
+    }
+    if is_audited(verb) {
+        audit(ctx, verb, audit_resource(session), AuditOutcome::Ok);
+    }
+    Ok(())
 }
 
 /// Small adapter helper shared by the split-out CI handlers.
@@ -1491,10 +1559,13 @@ pub(super) async fn snapshot(
     headers: HeaderMap,
     Path(s): Path<String>,
 ) -> Response {
-    let ctx = match authed(&state, &headers, Verb::Snapshot).await {
+    let ctx = match authed_target(&state, &headers, Verb::Snapshot, &s).await {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if let Err(response) = device_target_gate(&state, &ctx, Verb::Snapshot, &s, false).await {
+        return response;
+    }
     match state.api.snapshot(&s).await {
         Ok(EventFrame::PaneSnapshot {
             session,
@@ -1830,7 +1901,8 @@ pub(super) async fn send_input(
     };
     // Decode before the auth check so a Lead-confined caller's exact PTY
     // bytes (Enter included) are the shape `lead_confine::check` judges; a
-    // malformed body still answers only after authentication.
+    // malformed body still answers only after authentication and the device
+    // target fence.
     let decoded: Result<Vec<u8>, &'static str> = match (&body.b64, &body.text) {
         (Some(b64), None) => base64::engine::general_purpose::STANDARD
             .decode(b64)
@@ -1854,6 +1926,9 @@ pub(super) async fn send_input(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if let Err(response) = device_target_gate(&state, &ctx, Verb::SendInput, &s, false).await {
+        return response;
+    }
     let bytes = match decoded {
         Ok(bytes) => bytes,
         Err(message) => {
@@ -2024,14 +2099,36 @@ pub(super) async fn wait(
     Path(s): Path<String>,
     body: axum::Json<WaitBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::Wait).await {
-        return r;
+    let ctx = match authed_target(&state, &headers, Verb::Wait, &s).await {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    let WaitBody {
+        condition,
+        timeout_ms,
+    } = body.0;
+    let uses_regex = matches!(&condition, WaitCondition::OutputMatches { .. });
+    if let Err(response) = device_target_gate(&state, &ctx, Verb::Wait, &s, uses_regex).await {
+        return response;
     }
-    match state
-        .api
-        .wait(&s, body.0.condition, body.0.timeout_ms)
-        .await
-    {
+    let timeout_ms = if ctx.device.is_some() {
+        match timeout_ms {
+            Some(timeout) => Some(timeout.min(thegn_core::device_policy::DEVICE_MAX_WAIT_MS)),
+            None => {
+                return device_refusal(
+                    &ctx,
+                    Verb::Wait,
+                    &s,
+                    &thegn_core::device_policy::DeviceRefusal::WaitNeedsTimeout {
+                        verb: Verb::Wait,
+                    },
+                );
+            }
+        }
+    } else {
+        timeout_ms
+    };
+    match state.api.wait(&s, condition, timeout_ms).await {
         Ok(outcome) => axum::Json(outcome).into_response(),
         Err(e) => e.into_response(),
     }
