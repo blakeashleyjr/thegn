@@ -3,7 +3,7 @@
 //! *out* to a remote MCP server and calls its tools). Purpose-built for
 //! [machine0](https://docs.machine0.io)'s remote MCP endpoint
 //! (`https://app.machine0.io/mcp`, auth via an `x-api-key` header), but the
-//! transport is generic JSON-RPC 2.0 `tools/call`.
+//! transport is generic JSON-RPC 2.0 `tools/list` and `tools/call`.
 //!
 //! The endpoint is a **Streamable-HTTP** MCP server: a `POST` may answer with a
 //! single `application/json` body *or* a one-shot `text/event-stream` (SSE)
@@ -165,6 +165,7 @@ pub const DEFAULT_ENDPOINT: &str = "https://app.machine0.io/mcp";
 /// can clear on a retry; other 4xx are terminal.
 const ATTEMPTS: u32 = 3;
 const BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const MAX_TOOLS_LIST_PAGES: usize = 10;
 
 /// A JSON-RPC MCP client over HTTP. Owns its reqwest client; cheap to clone the
 /// endpoint/key but the `session`/`id` state is per-instance.
@@ -312,6 +313,161 @@ impl Mcp0Client {
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         self.call_tool_with_options(name, arguments, false, None)
             .await
+    }
+
+    /// List MCP tool names, following pagination up to a fixed page bound.
+    /// This is a read, so transient transport failures may be retried.
+    pub async fn list_tools(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_TOOLS_LIST_PAGES {
+            let (page_names, next_cursor) = self.list_tools_page(cursor.as_deref()).await?;
+            names.extend(page_names);
+            let Some(next_cursor) = next_cursor.filter(|cursor| !cursor.is_empty()) else {
+                return Ok(names);
+            };
+            anyhow::ensure!(
+                seen_cursors.insert(next_cursor.clone()),
+                "machine0 mcp tools/list: server repeated a pagination cursor"
+            );
+            cursor = Some(next_cursor);
+        }
+        anyhow::bail!("machine0 mcp tools/list: exceeded the {MAX_TOOLS_LIST_PAGES}-page limit")
+    }
+
+    async fn list_tools_page(&self, cursor: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
+        let mut session = self.ensure_initialized(false).await;
+        let authority = crate::provider::authority_key(&self.endpoint)
+            .context("machine0 mcp tools/list: endpoint")?;
+        let mut attempt = 0;
+        let mut session_refreshed = false;
+        let mut last = String::new();
+        while attempt < ATTEMPTS {
+            let this_attempt = attempt;
+            attempt += 1;
+            let permit = crate::provider::CONTROL_GATE
+                .acquire(&authority)
+                .await
+                .context("machine0 mcp tools/list")?;
+            let request_id = self.id();
+            let mut params = serde_json::Map::new();
+            if let Some(cursor) = cursor {
+                params.insert("cursor".to_string(), Value::String(cursor.to_string()));
+            }
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/list",
+                "params": params,
+            });
+            let mut req = self
+                .http
+                .post(&self.endpoint)
+                .header("x-api-key", &self.api_key)
+                .header("MCP-Protocol-Version", PROTOCOL_VERSION)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .timeout(CONTROL_TIMEOUT)
+                .json(&body);
+            if let Some(session_id) = &session {
+                req = req.header("Mcp-Session-Id", session_id);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if !status.is_success() {
+                        if status == reqwest::StatusCode::UNAUTHORIZED {
+                            return Err(crate::provider::lifecycle_status_error(
+                                "machine0",
+                                "mcp tools/list",
+                                status,
+                            ));
+                        }
+                        if status == reqwest::StatusCode::NOT_FOUND
+                            && let Some(stale) = session.as_deref()
+                        {
+                            self.reset_session(stale).await;
+                            if !session_refreshed {
+                                drop(resp);
+                                drop(permit);
+                                session_refreshed = true;
+                                session = self.ensure_initialized(false).await;
+                                attempt = this_attempt;
+                                continue;
+                            }
+                        }
+                        drop(resp);
+                        last = format!("machine0 mcp tools/list: HTTP {status}");
+                        if transient_status(status) && this_attempt + 1 < ATTEMPTS {
+                            drop(permit);
+                            tokio::time::sleep(BACKOFF).await;
+                            continue;
+                        }
+                        if definite_refusal_status(status) {
+                            return Err(DefiniteRefusal::transport(last).into());
+                        }
+                        return Err(TransportStatus(last).into());
+                    }
+                    let text = crate::provider::response_text(resp, "machine0", "mcp tools/list")
+                        .await
+                        .context("machine0 mcp tools/list: read response")?;
+                    let rpc = parse_rpc_body(&content_type, &text, request_id)
+                        .context("machine0 mcp tools/list: decode response")?;
+                    if rpc.error.is_some() {
+                        return Err(JsonRpcError(
+                            "machine0 mcp tools/list: server returned a JSON-RPC error".to_string(),
+                        )
+                        .into());
+                    }
+                    let result = rpc.result.ok_or_else(|| {
+                        anyhow!("machine0 mcp tools/list: response had no result")
+                    })?;
+                    let tools = result
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            anyhow!("machine0 mcp tools/list: result had no tools array")
+                        })?;
+                    let names = tools
+                        .iter()
+                        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect();
+                    let next_cursor = result
+                        .get("nextCursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    return Ok((names, next_cursor));
+                }
+                Err(error) => {
+                    let should_retry = retryable_err(&error) && this_attempt + 1 < ATTEMPTS;
+                    last = format!(
+                        "machine0 mcp tools/list: {}",
+                        crate::provider::redacted_transport_error(
+                            "machine0",
+                            "mcp tools/list",
+                            &error
+                        )
+                    );
+                    if should_retry {
+                        drop(permit);
+                        tokio::time::sleep(BACKOFF).await;
+                        continue;
+                    }
+                    return Err(anyhow!(last));
+                }
+            }
+        }
+        Err(anyhow!(last))
     }
 
     /// Call a tool with a caller-owned JSON-RPC id. Machine0 create intents
@@ -522,7 +678,13 @@ pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result
         .split_once(';')
         .map_or(content_type, |(media_type, _)| media_type);
     if !media_type.trim().eq_ignore_ascii_case("text/event-stream") {
-        return serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode");
+        let response =
+            serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode")?;
+        anyhow::ensure!(
+            rpc_id_matches(Some(&response.id), request_id),
+            "json-rpc response id did not match request id"
+        );
+        return Ok(response);
     }
     let events = sse_data_events(body);
     if events.is_empty() {
@@ -774,6 +936,148 @@ pub(super) mod tests {
 
     fn ok_result(id: u64) -> String {
         format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"ok":true}}}}}}"#)
+    }
+
+    #[tokio::test]
+    async fn list_tools_follows_next_cursor() {
+        let mut pages = 0;
+        let (endpoint, server) = scripted_server(move |request| {
+            if request.contains(r#""method":"initialize""#)
+                || request.contains("notifications/initialized")
+            {
+                return Some(http_response("202 Accepted", "", "application/json", ""));
+            }
+            pages += 1;
+            let id = request_rpc_id(request);
+            let body = if pages == 1 {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"vm_list"}}],"nextCursor":"page-2"}}}}"#)
+            } else {
+                assert!(request.contains(r#""cursor":"page-2""#));
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"vm_stop"}}]}}}}"#)
+            };
+            Some(http_response("200 OK", "", "application/json", &body))
+        })
+        .await;
+
+        let names = Mcp0Client::new(&endpoint, "test-api-key")
+            .list_tools()
+            .await
+            .unwrap();
+
+        assert_eq!(names, vec!["vm_list".to_string(), "vm_stop".to_string()]);
+        assert_eq!(server.await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn list_tools_rejects_a_mismatched_json_response_id() {
+        let (endpoint, server) = scripted_server(|request| {
+            if request.contains(r#""method":"initialize""#)
+                || request.contains("notifications/initialized")
+            {
+                return Some(http_response("202 Accepted", "", "application/json", ""));
+            }
+            let id = request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[{{"name":"vm_stop"}}]}}}}"#,
+                id + 1
+            );
+            Some(http_response("200 OK", "", "application/json", &body))
+        })
+        .await;
+
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .list_tools()
+            .await
+            .expect_err("tools/list must reject a response for a different request id");
+
+        assert!(format!("{error:#}").contains("response id did not match request id"));
+        assert_eq!(server.await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_tools_errors_do_not_expose_server_supplied_credentials() {
+        const CREDENTIAL: &str = "credential-sentinel-from-server";
+        for json_rpc_error in [false, true] {
+            let (endpoint, server) = scripted_server(move |request| {
+                if request.contains(r#""method":"initialize""#)
+                    || request.contains("notifications/initialized")
+                {
+                    return Some(http_response("202 Accepted", "", "application/json", ""));
+                }
+                if json_rpc_error {
+                    let id = request_rpc_id(request);
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"{CREDENTIAL}"}}}}"#
+                    );
+                    Some(http_response("200 OK", "", "application/json", &body))
+                } else {
+                    Some(http_response("400 Bad Request", "", "text/plain", CREDENTIAL))
+                }
+            })
+            .await;
+
+            let error = Mcp0Client::new(&endpoint, "test-api-key")
+                .list_tools()
+                .await
+                .expect_err("server error must fail tools/list");
+
+            assert!(
+                !format!("{error:#}").contains(CREDENTIAL),
+                "server-supplied text must not be rendered in diagnostics"
+            );
+            assert_eq!(server.await.unwrap(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_tools_refuses_an_oversized_success_body() {
+        let (endpoint, server) = scripted_server(|request| {
+            if request.contains(r#""method":"initialize""#)
+                || request.contains("notifications/initialized")
+            {
+                return Some(http_response("202 Accepted", "", "application/json", ""));
+            }
+            let body = vec![b'x'; crate::provider::CONTROL_BODY_LIMIT + 1];
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&body);
+            response.extend_from_slice(b"\r\n0\r\n\r\n");
+            Some(response)
+        })
+        .await;
+
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .list_tools()
+            .await
+            .expect_err("oversized tools/list response must be refused");
+
+        assert!(format!("{error:#}").contains("body limit"));
+        assert_eq!(server.await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_tools_reports_a_torn_success_body() {
+        let (endpoint, server) = scripted_server(|request| {
+            if request.contains(r#""method":"initialize""#)
+                || request.contains("notifications/initialized")
+            {
+                Some(http_response("202 Accepted", "", "application/json", ""))
+            } else {
+                Some(torn_success_response())
+            }
+        })
+        .await;
+
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .list_tools()
+            .await
+            .expect_err("torn tools/list response must fail");
+
+        assert!(format!("{error:#}").contains("response body failed"));
+        assert_eq!(server.await.unwrap(), 3);
     }
 
     #[tokio::test]
@@ -1076,6 +1380,18 @@ pub(super) mod tests {
         let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
         let r = parse_rpc_body("text/event-stream; charset=utf-8", sse, 1).unwrap();
         assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_json_rejects_a_mismatched_response_id() {
+        let body = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+        let error = parse_rpc_body("application/json", body, 1).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("response id did not match request id")
+        );
     }
 
     #[test]
