@@ -7,8 +7,9 @@
 //! change either. So instead of the full `refresh_tab_model` (whose
 //! `sidebar::build_rows` walks every workspace × worktree with per-row
 //! allocations, the only O(N) work on the switch keystroke),
-//! [`refresh_tab_model_switch`] patches the existing rows in place with one
-//! zero-allocation pass ([`retarget_active`]).
+//! `refresh_tab_model_switch` patches the existing rows in place with one
+//! zero-allocation pass (`retarget_active`) when the active workspace stays
+//! the same. A workspace identity change rebuilds the sidebar fold immediately.
 //!
 //! # Contract
 //!
@@ -16,13 +17,13 @@
 //! `refresh_tab_model` is the active pointer** (which group / which tab is
 //! focused). Its callers are exactly:
 //!
-//! - `Action::NextTab` / `Action::PrevTab` ([`cycle_tab`])
-//! - `Action::NextWorktree` / `Action::PrevWorktree` ([`cycle_worktree`])
+//! - `Action::NextTab` / `Action::PrevTab` (`cycle_tab`)
+//! - `Action::NextWorktree` / `Action::PrevWorktree` (`cycle_worktree`)
 //! - `activate_row_target`'s pure-focus arms (`RowTarget::Tab`, and the
 //!   terminal sentinel when the group is already resident)
 //!
-//! Everything else — workspace switch, terminal materialize, hydration
-//! arrival, worktree create/delete, filter/collapse/sort/reorder — keeps
+//! Everything else — terminal materialize, hydration arrival, worktree
+//! create/delete, filter/collapse/sort/reorder — keeps
 //! calling the full `refresh_tab_model`. The locked
 //! `retarget_matches_full_rebuild_*` tests below pin patch ≡ rebuild for a
 //! pure pointer move across every sort mode.
@@ -43,7 +44,8 @@ use crate::session::Session;
 ///   also owns the cwd fallback the stat-based path had), and
 /// - **no workspace-list merge** — the workspace set cannot change on an
 ///   in-workspace switch, and
-/// - [`retarget_active`] instead of `SidebarState::rebuild`/`build_rows`.
+/// - `retarget_active` patches same-workspace moves and rebuilds the sidebar
+///   only when its active-workspace fold must change.
 pub(crate) fn refresh_tab_model_switch(
     model: &mut FrameModel,
     session: &Session,
@@ -75,7 +77,7 @@ pub(crate) fn refresh_tab_model_switch(
 
 /// The full sidebar/model rebuild for a switch (extracted from the ratchet-pinned
 /// `run.rs`; re-exported as `crate::run::refresh_tab_model`). Unlike the light
-/// [`refresh_tab_model_switch`], this re-derives the workspace list and rebuilds
+/// `refresh_tab_model_switch`, this re-derives the workspace list and rebuilds
 /// every row — used whenever more than the active pointer changed (workspace
 /// switch, worktree create/delete, hydration arrival, filter/sort).
 pub(crate) fn refresh_tab_model(model: &mut FrameModel, session: &Session, sb: &mut SidebarState) {
@@ -143,6 +145,20 @@ pub(crate) fn refresh_tab_model(model: &mut FrameModel, session: &Session, sb: &
 /// then replays `SidebarState::rebuild`'s tail: cursor-follows-active while
 /// the sidebar is unfocused, clamp, and mirror into the model.
 pub(crate) fn retarget_active(sb: &mut SidebarState, model: &mut FrameModel, session: &Session) {
+    let previous_workspace = model
+        .sidebar_rows
+        .iter()
+        .find(|row| row.kind.is_worktree() && row.active)
+        .map(|row| row.workspace_slug.clone());
+    let next_workspace = session
+        .active_group()
+        .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+        .and_then(|group| crate::sidebar::split_tab(&group.name).map(|(slug, _)| slug));
+    if previous_workspace != next_workspace {
+        sb.view.inactive_workspace_open.clear();
+        sb.rebuild(model, session);
+        return;
+    }
     for row in &mut model.sidebar_rows {
         if let Some(crate::sidebar::RowTarget::Tab(gi, ref mut ti)) = row.tab_target {
             row.active = gi == session.active;
@@ -564,6 +580,37 @@ mod tests {
             sb.cursor,
             visible_index_of_active(&model),
             "unfocused sidebar follows the active row"
+        );
+    }
+
+    #[test]
+    fn workspace_switch_rebuilds_fold_expires_openings_and_moves_cursor_immediately() {
+        let mut session = session_two_workspaces();
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        let mut sb = SidebarState::default();
+        sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
+        sb.view
+            .inactive_workspace_open
+            .insert(("app".into(), "lib".into()));
+        crate::run::refresh_tab_model(&mut model, &session, &mut sb);
+
+        session.switch_to(3);
+        retarget_active(&mut sb, &mut model, &session);
+
+        let row = |slug: &str, label: &str| {
+            model.sidebar_rows.iter().find(|row| {
+                row.workspace_slug == slug && row.kind.is_worktree() && row.label == label
+            })
+        };
+        assert!(row("app", "home").is_some_and(|home| home.visible));
+        assert!(row("app", "feat").is_some_and(|feat| !feat.visible));
+        assert!(row("lib", "home").is_some_and(|home| home.visible && home.active));
+        assert!(sb.view.inactive_workspace_open.is_empty());
+        assert_eq!(
+            sb.selected_row(&model)
+                .map(|selected| selected.workspace_slug.as_str()),
+            Some("lib"),
+            "the cursor follows the newly active workspace in the same model update"
         );
     }
 

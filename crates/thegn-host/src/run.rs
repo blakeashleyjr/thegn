@@ -1883,6 +1883,14 @@ impl SidebarState {
             &model.sidebar_db_folders,
             &model.sidebar_db_terminals,
         );
+        let active = session
+            .active_group()
+            .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+            .and_then(|group| crate::sidebar::split_tab(&group.name).map(|(slug, _)| slug))
+            .unwrap_or_default();
+        self.view
+            .inactive_workspace_open
+            .retain(|(anchor, _)| anchor == &active);
         drop(rows_span);
         crate::handlers::worktree_delete::hide_pending_deletes(
             &mut model.sidebar_rows,

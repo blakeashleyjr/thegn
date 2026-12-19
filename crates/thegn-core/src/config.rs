@@ -2501,8 +2501,8 @@ pub struct GitCommand {
 // UI and sidebar presentation settings live in the `config_ui` sibling module;
 // re-exported so the canonical `config::UiConfig` path keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
-    SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, InactiveWorkspaces,
+    SidebarConfig, SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -6241,6 +6241,7 @@ pub struct ConfigOverlay {
     pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
+    pub sidebar_inactive_workspaces: Option<InactiveWorkspaces>,
     pub palette_atuin_history: Option<bool>,
     pub accent: Option<String>,
     pub focus_border: Option<String>,
@@ -6344,6 +6345,10 @@ impl ConfigOverlay {
         );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
+        set!(
+            base.sidebar.inactive_workspaces,
+            self.sidebar_inactive_workspaces
+        );
         set!(base.palette.atuin_history, self.palette_atuin_history);
         set!(base.theme.accent, self.accent);
         set!(base.theme.focus_border, self.focus_border);
@@ -6598,6 +6603,13 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
     }
     o.profile = env.get("THEGN_PROFILE");
+    if let Some(v) = env.get("THEGN_SIDEBAR_INACTIVE_WORKSPACES") {
+        o.sidebar_inactive_workspaces = parse_enum_env(
+            &v,
+            "THEGN_SIDEBAR_INACTIVE_WORKSPACES",
+            InactiveWorkspaces::from_str_validated,
+        );
+    }
     if let Some(v) = env.get("THEGN_PALETTE_ATUIN_HISTORY") {
         o.palette_atuin_history = parse_bool(&v, "THEGN_PALETTE_ATUIN_HISTORY");
     }
