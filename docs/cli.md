@@ -700,16 +700,24 @@ prints the relay URL and warns that n0's relays see connection metadata, not
 content. `relay = "off"` refuses with the `serve.iroh.relay` config key.
 Startup prints the peer ID, any direct addresses and the relay URL. Relay mode
 cannot be combined with `--iroh-direct`.
-Until `pair direct new` accepts `--relay-url`, an invitation still needs a
-direct address:
+Use `--relay-url` to include relay URLs in an invitation. Redeem then dials
+only through those relays and saves them in the profile. Invitation files are
+versioned JSON (v2); older files without `v` still redeem.
 
 ```sh
 thegn serve --iroh-relay --no-pair-url
 ```
 
 On the server, use the printed peer ID and addresses to create a protected
-invitation file. This command mints the existing scoped one-time code and
-writes it directly to an owner-only file:
+invitation file with the printed direct address or relay URL. This command
+mints the existing scoped one-time code and writes it directly to an owner-only file:
+
+```sh
+thegn pair direct new --endpoint-id <peer-id> --relay-url https://relay.example.com \\
+  --out invite.json
+```
+
+For a direct IP invitation, use:
 
 ```sh
 thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \\
@@ -727,7 +735,7 @@ thegn pair direct me home
 The bearer is stored through Thegn's OS keyring, with its protected secret-file
 fallback; it is not printed or accepted in argv. Profile metadata is kept in a
 private state directory. The client pins the invited peer ID and uses only the
-explicit IP addresses. Requests use the existing scoped token and revocation
+explicit IP addresses and relay URLs. Requests use the existing scoped token and revocation
 state. Revoke it on the server with `thegn pair revoke <pairing-id>`. This
 experimental surface requires the dev release channel.
 
