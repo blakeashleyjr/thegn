@@ -104,7 +104,7 @@ impl App {
 
     /// `export-cast`: ask to write the open replay, or selected pane history, as a
     /// `.cast` file.
-    pub(super) fn export_cast(&mut self, fx: &mut Vec<Effect>) {
+    pub(super) fn export_cast(&mut self) {
         if cfg!(target_arch = "wasm32") {
             self.native_action_unavailable(WEB_UNAVAILABLE);
             return;

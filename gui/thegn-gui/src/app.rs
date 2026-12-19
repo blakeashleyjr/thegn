@@ -3046,7 +3046,7 @@ impl App {
                 from_tail,
             } => self.jump_to_search_hit(pane, &line, from_tail, fx),
             UiAction::EnterReplay => self.enter_replay(fx),
-            UiAction::ExportCast => self.export_cast(fx),
+            UiAction::ExportCast => self.export_cast(),
             UiAction::Refresh => fx.push(Effect::Net(NetCmd::Refresh)),
             UiAction::Redraw => {
                 self.damage.full = true;

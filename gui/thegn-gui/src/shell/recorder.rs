@@ -1,7 +1,9 @@
 //! Desktop-local asciicast recording for the composed GUI state.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read as _, Write};
+use std::io::{BufWriter, Write};
+#[cfg(test)]
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -133,14 +135,12 @@ impl Recorder {
     }
 }
 
-/// The newest GUI recording on disk: its file name and its text. The recorder
-/// names files `gui_<nanoseconds>_<n>.cast`, so the greatest name is the
+/// The newest GUI recording in `dir`: its file name and its text. Only the
+/// tests read recordings back now; the app exports the selected pane history.
+/// The recorder names files `gui_<nanoseconds>_<n>.cast`, so the greatest name is the
 /// newest. Nothing here follows a symlink or reads more than
 /// [`MAX_CAST_BYTES`](crate::surfaces::replay::MAX_CAST_BYTES).
-pub(crate) fn read_latest() -> Result<(String, String), String> {
-    read_latest_in(&recording_dir()?)
-}
-
+#[cfg(test)]
 fn read_latest_in(dir: &Path) -> Result<(String, String), String> {
     let nothing = || crate::surfaces::replay::NOTHING_RECORDED.to_string();
     let entries = fs::read_dir(dir).map_err(|e| match e.kind() {
@@ -186,6 +186,7 @@ fn read_latest_in(dir: &Path) -> Result<(String, String), String> {
 }
 
 /// Whether two metadata describe the same file (device and inode on unix).
+#[cfg(test)]
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
