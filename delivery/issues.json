@@ -2592,6 +2592,13 @@
       "changes": [
         "select-sprites-api-generation"
       ]
+    },
+    {
+      "issue": "THE-3712",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-sprites-journey"
+      ]
     }
   ]
 }

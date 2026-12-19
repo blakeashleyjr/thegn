@@ -240,7 +240,7 @@ pub enum Action {
     },
     /// Record an existing sprite as thegn's so thegn may delete it later (asks for confirmation)
     Adopt(super::env_adopt::AdoptArgs),
-    /// Remove this controller's Sprites ledger record without contacting Sprites.
+    /// Relinquish this controller's Sprites ownership without contacting Sprites.
     Disown {
         /// The sprite name as recorded in the ledger.
         name: String,

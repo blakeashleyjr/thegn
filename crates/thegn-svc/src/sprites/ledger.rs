@@ -69,6 +69,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
 
 fn in_scope(record: &VpsRecord, scope: &OwnerScope) -> bool {
     record.provider == LEDGER_PROVIDER
+        && record.state != "disowned"
         && !scope.owner.is_empty()
         && !scope.account.is_empty()
         && record.owner == scope.owner
@@ -388,14 +389,19 @@ pub fn disown(name: &str, owner: &str) -> Result<()> {
 }
 
 /// [`disown`] against an explicit ledger directory. The provider, controller,
-/// and existence checks happen under the ledger lock; other records are left
-/// untouched.
+/// and existence checks happen under the ledger lock; the record becomes a
+/// non-owning tombstone so this controller's reaper can hide the handed-over
+/// sprite while continuing to report other unrecorded inventory.
 pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
     registry::checked_name(name).context("sprites: invalid sprite name")?;
     if owner.is_empty() {
         bail!("sprites: no controller id; refusing to disown {name}");
     }
-    let removed = registry::remove_locked_at(dir, name, |existing| {
+    let mut found = false;
+    registry::update_locked_at(dir, name, |existing| {
+        let Some(mut existing) = existing else {
+            return Ok(None);
+        };
         if existing.provider != LEDGER_PROVIDER {
             bail!(
                 "sprites: the ledger name {name} belongs to another provider ({}); left alone",
@@ -405,10 +411,19 @@ pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
         if existing.owner != owner {
             bail!("sprites: {name} is recorded by another controller; left alone");
         }
-        Ok(true)
+        if existing.state == "disowned" {
+            bail!("sprites: {name} is already disowned");
+        }
+        if existing.state != "ready" {
+            bail!("sprites: {name} is not ready; refusing to disown an unresolved create");
+        }
+        found = true;
+        existing.state = "disowned".into();
+        existing.instance_id.clear();
+        Ok(Some(existing))
     })
     .with_context(|| format!("sprites: cannot disown {name} in the ledger"))?;
-    if !removed {
+    if !found {
         bail!("sprites: no ledger record for {name}; refusing to disown an unknown sprite");
     }
     Ok(())
@@ -774,18 +789,21 @@ mod tests {
     }
 
     #[test]
-    fn disown_removes_this_controllers_sprite_and_refuses_unknown_names() {
+    fn disown_stops_owning_sprite_and_refuses_unknown_names() {
         let (_state, dir) = ledger();
         reserve_at(dir.path(), &scope(), "sx-handover", 0)
             .unwrap()
             .preserve();
+        commit_at(dir.path(), &scope(), "sx-handover").unwrap();
 
         disown_at(dir.path(), "sx-handover", "ctl-a").unwrap();
-        assert!(
-            registry::read_checked_at(dir.path(), "sx-handover")
-                .unwrap()
-                .is_none()
-        );
+        let tombstone = registry::read_checked_at(dir.path(), "sx-handover")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.state, "disowned");
+        assert!(scoped_record_at(dir.path(), &scope(), "sx-handover")
+            .unwrap()
+            .is_none());
         let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
         assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
     }

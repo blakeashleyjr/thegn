@@ -52,17 +52,18 @@ recorded by this host" and never deleted by thegn.
 
 ### Requirement: Disown a sprite during handover
 
-`thegn env disown <name>` SHALL remove only a Sprites ledger record owned by
-the current controller, without calling the Sprites API. It SHALL refuse an
-unknown name and leave records belonging to another provider or controller
-untouched. After disowning, the sprite SHALL no longer be treated as recorded
-by this controller; it may appear as unrecorded and SHALL never be deleted by
-this controller's reaper.
+`thegn env disown <name>` SHALL remove this controller's ownership of a Sprites
+ledger record without calling the Sprites API. It SHALL retain a non-owning
+handover marker so `env reap` omits that name, while continuing to report other
+unrecorded inventory. It SHALL refuse an unknown name and leave records
+belonging to another provider or controller untouched. A disowned sprite SHALL
+never be deleted by this controller's reaper.
 
 #### Scenario: Disown a recorded sprite
 
 - **WHEN** the current controller disowns a sprite in its ledger
-- **THEN** the ledger record is removed and the sprite itself is unchanged
+- **THEN** the record no longer proves ownership, `env reap` omits the sprite,
+  and the sprite itself is unchanged
 
 #### Scenario: Unknown sprite name
 

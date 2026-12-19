@@ -1,10 +1,10 @@
-//! `thegn env disown <name>` removes this controller's Sprites ledger record.
+//! `thegn env disown <name>` relinquishes this controller's Sprites ownership.
 //! It is a ledger-only handover operation and never calls the Sprites API.
 
 use anyhow::{Context, Result};
 use thegn_core::outln;
 
-/// Remove the current controller's ledger record for `name`.
+/// Relinquish the current controller's ownership of `name`.
 pub fn run(name: &str) -> Result<()> {
     thegn_svc::vps::registry::checked_name(name)
         .with_context(|| format!("env disown: {name:?} is not a valid sprite name"))?;
