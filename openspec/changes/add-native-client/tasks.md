@@ -25,7 +25,9 @@ unit.
 ### A — shared API and transport
 
 - [x] A1 (THE-3202) enforce shared-crate boundaries and wasm coverage.
-- [ ] A2a (THE-3203) move protocol modules into `thegn-proto` with core re-exports.
+- [x] A2a (THE-3203) move protocol modules into `thegn-proto` with core re-exports.
+  - Landed `control_error`, `term_snapshot`, `termcaps`, `terminal_text` and `thread_name`.
+  - The parity `ControlErrorCode` additions are deferred to B2; the current schema stays byte-identical.
 - [ ] A2b (THE-3204) move remaining shared theme, terminal and control DTOs.
 - [ ] A2c (THE-3205) complete shared protocol extraction and ratchets.
 - [ ] A3 (THE-3206) carry shared protocol contract documentation.

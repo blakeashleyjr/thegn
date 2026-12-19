@@ -64,7 +64,7 @@ const CORE_FORBIDDEN: &[&str] = &[
 /// an OS-call crate or an async runtime as a direct dependency. A new shared
 /// crate is added here in the change that creates it. Keep in step with the
 /// `check-wasm` recipe's crate list in the justfile.
-const PORTABLE_CRATES: &[&str] = &[];
+const PORTABLE_CRATES: &[&str] = &["thegn-proto"];
 
 /// Direct dependencies no portable crate may take. Workspace crates that carry
 /// these (core, svc, host and the native leaves) are listed too, because
@@ -206,6 +206,17 @@ fn shared_crates_are_wasm_clean() {
         problems.extend(portable_violations(krate, deps));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn proto_depends_only_on_wire_leaf_deps() {
+    let members = members();
+    let deps = &members["thegn-proto"];
+    assert!(
+        deps.iter()
+            .all(|dep| matches!(dep.as_str(), "schemars" | "serde" | "serde_json")),
+        "thegn-proto normal dependencies must stay within the wire leaf set: {deps:?}"
+    );
 }
 
 #[test]

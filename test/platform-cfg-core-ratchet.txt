@@ -1,6 +1,7 @@
-# Files in crates/thegn-core/src (outside termcaps.rs / sandbox*) that carry a
-# platform #[cfg]. thegn-core is substrate-agnostic; per-OS behaviour should be
-# data handed in by the host or a platform table. Debt to burn down.
+# Files in crates/thegn-core/src (outside sandbox*) that carry a platform
+# #[cfg]. `termcaps.rs` and its Kani proof moved to thegn-proto in THE-3203.
+# thegn-core is substrate-agnostic; per-OS behaviour should be data handed in
+# by the host or a platform table. Debt to burn down.
 #
 # SHRINK-ONLY. Enforced by `platform_cfgs_are_pinned` in
 # crates/thegn-core/src/platform_ratchet_tests.rs; `just ratchet-update`.

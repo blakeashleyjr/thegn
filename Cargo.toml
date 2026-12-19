@@ -4,6 +4,7 @@ members = [
   "crates/thegn-cas",
   "crates/thegn-guest-proto",
   "crates/thegn-sandbox-proto",
+  "crates/thegn-proto",
   "crates/thegn-job-spec",
   "crates/thegn-jobs",
   "crates/thegn-lease",
@@ -269,6 +270,7 @@ thegn-svc = { path = "crates/thegn-svc" }
 thegn-metrics = { path = "crates/thegn-metrics" }
 thegn-media = { path = "crates/thegn-media" }
 thegn-sandbox-proto = { path = "crates/thegn-sandbox-proto" }
+thegn-proto = { path = "crates/thegn-proto" }
 thegn-proc = { path = "crates/thegn-proc" }
 # --- dev/bench tooling ---
 criterion = { version = "0.8", features = ["html_reports"] }

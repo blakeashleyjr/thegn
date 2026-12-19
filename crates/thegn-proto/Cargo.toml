@@ -1,0 +1,19 @@
+[package]
+name = "thegn-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "thegn wire protocol and control-plane model, shared by every frontend"
+
+[lints]
+workspace = true
+
+[dependencies]
+schemars = "1.2"
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+unicode-width.workspace = true

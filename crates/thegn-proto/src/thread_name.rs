@@ -1,6 +1,6 @@
 //! Named OS threads for attribution in `/proc/<pid>/task/*/comm`.
 
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
 /// Spawn a thread with a stable name visible to OS-level thread attribution.
 ///
@@ -19,13 +19,30 @@ where
 /// Try to spawn a named thread, returning an error if the OS refuses it.
 ///
 /// Use this where a refused thread must degrade instead of panicking.
+///
+/// On `wasm32-unknown-unknown` (a browser) there are no threads: this always
+/// returns [`std::io::ErrorKind::Unsupported`] without touching `std::thread`,
+/// so shared code that wants background work must take this error path (or be
+/// driven from the caller's event loop) — and must not call [`spawn_named`],
+/// which would panic.
 pub fn try_spawn_named<F, T>(name: &'static str, f: F) -> std::io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
     debug_assert!(name.starts_with("thegn-") && name.len() <= 15);
-    thread::Builder::new().name(name.to_owned()).spawn(f)
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        drop(f);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("cannot spawn thread {name}: no threads on wasm32-unknown-unknown"),
+        ))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::thread::Builder::new().name(name.to_owned()).spawn(f)
+    }
 }
 
 #[cfg(test)]

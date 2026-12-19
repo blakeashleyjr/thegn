@@ -152,7 +152,7 @@ check-cross:
     # AppleScript media). thegn-core/-svc/-host are NOT here — ring and bundled
     # sqlite need a real cross cc. -jobs and -lease are omitted because
     # rusqlite bundles sqlite, so they also need a target C compiler.
-    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-guest-proto thegn-sandbox-proto tg-kit"
+    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-guest-proto thegn-sandbox-proto thegn-proto tg-kit"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
@@ -185,7 +185,7 @@ check-cross:
 # list is PORTABLE_CRATES in crates/thegn-core/tests/crate_boundaries.rs
 # (`shared_crates_are_wasm_clean`): that test forbids the wrong DIRECT
 # dependencies, this proves the whole graph compiles there. Keep the two lists
-# in step; each shared-crate slice adds its name to both. Empty until A2a.
+# in step; each shared-crate slice adds its name to both.
 check-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -199,9 +199,9 @@ check-wasm:
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
       exit 0
     fi
-    crates=()
+    crates=(thegn-proto)
     if [ "${#crates[@]}" -eq 0 ]; then
-      echo "check-wasm: no shared crates yet — nothing to check." >&2
+      echo "check-wasm: no shared crates configured — nothing to check." >&2
       exit 0
     fi
     for crate in "${crates[@]}"; do
@@ -886,14 +886,14 @@ coverage:
     # produces a false-low (or false-high) line %, which can spuriously fail the
     # gate locally (CI's clean checkout never sees this).
     cargo llvm-cov clean --workspace
-    cargo llvm-cov -p thegn-core --lib --fail-under-lines 95 \
+    cargo llvm-cov -p thegn-core -p thegn-proto --lib --fail-under-lines 95 \
       --ignore-filename-regex '{{cov_ignore}}' \
       --lcov --output-path target/coverage/lcov.info
-    @echo "coverage: core ≥95% lines"
+    @echo "coverage: core and proto ≥95% lines"
 
 # Coverage as a browsable HTML report (target/llvm-cov/html).
 coverage-html:
-    cargo llvm-cov -p thegn-core --lib --html \
+    cargo llvm-cov -p thegn-core -p thegn-proto --lib --html \
       --ignore-filename-regex '{{cov_ignore}}'
 
 # --- quality --------------------------------------------------------------
@@ -1259,21 +1259,15 @@ test-windows-sandbox-selftest:
     bash test/windows-device-runner-selftest.sh
 
 # Formal verification (bounded model checking, CBMC via Kani) of the pure
-# color-quantization math in `thegn-core::termcaps` (the `#[cfg(kani)]`
+# color-quantization math in `thegn-proto::termcaps` (the `#[cfg(kani)]`
 # proofs). Opt-in and machine-local: needs a one-time `cargo install --locked
 # kani-verifier && cargo kani setup`. Deliberately NOT part of `just ci` — Kani's
 # bundled CBMC toolchain is non-hermetic and the solve is slow.
 #
-# KNOWN BLOCKER (spike finding, 2026-07-07, kani 0.67.0): this does not currently
-# compile. Kani must build all of `thegn-core`, and its transitive dep
-# `libsqlite3-sys` (via `rusqlite`) uses the unstable `cfg_select!` in its build
-# script, which Kani's pinned `nightly-2025-11-21` rejects. The 5 harnesses WERE
-# verified (all SUCCESSFUL, ~1.2s) by extracting the color fns verbatim into a
-# standalone dep-free crate. To run in-tree, either Kani's toolchain must advance
-# past that dep, or the pure-math module must be split into a leaf crate with no
-# heavy deps. Until then, treat the `#[cfg(kani)]` proofs as documentation.
+# The proofs now live in the portable leaf crate, so Kani no longer has to
+# build the core's sqlite dependency graph.
 verify-kani:
-    cargo kani -p thegn-core
+    cargo kani -p thegn-proto
 
 # Live integration tests against the REAL Sprites API (creates + destroys throwaway
 # sprites — real cloud spend). Sources SPRITES_TOKEN from .envrc.local. Validates

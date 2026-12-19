@@ -666,7 +666,7 @@ pub fn glyphs(level: UnicodeLevel) -> &'static GlyphSet {
 
 /// A resolvable glyph token — the missing half of the token vocabulary.
 ///
-/// Colors already have [`crate::theme`]'s slot/hue tokens, resolved once per
+/// Colors already have `thegn-core::theme`'s slot/hue tokens, resolved once per
 /// line against the live palette; glyphs had only bare [`GlyphSet`] field reads
 /// scattered across draw sites (the glyph-literal ratchet debt). This enum names
 /// each chrome glyph as a token so element content — and any draw site — can

@@ -115,7 +115,9 @@ crates/thegn-core/src/sandbox_tests.rs
 crates/thegn-core/src/semantic.rs
 crates/thegn-core/src/ssh_creds.rs
 crates/thegn-core/src/startup.rs
-crates/thegn-core/src/termcaps.rs
+# THE-3203 moved this existing ignored-result pin with termcaps.rs; this adds
+# no ignored-result debt.
+crates/thegn-proto/src/termcaps.rs
 crates/thegn-core/src/test_support/ratchet.rs
 crates/thegn-core/src/util.rs
 crates/thegn-core/src/worktree.rs
