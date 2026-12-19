@@ -264,13 +264,25 @@
       "summary": "Crash core shipped; fallback notification and end-to-end evidence remain."
     },
     {
-      "change": "add-egress-policy-core",
+      "change": "add-egress-host-pattern-grammar",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Linear THE-2112 (Sandbox & Remote 04) owns the one host-pattern grammar requirement, but that project is outside the checked-in delivery inventory, so it is not mapped here.",
-      "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered; archive once the egress policy-core programme folds it.",
-      "archive_path": "openspec/changes/archive/2026-12-01-add-egress-policy-core/"
+      "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered.",
+      "archive_path": "openspec/changes/archive/2026-12-01-add-egress-host-pattern-grammar/"
+    },
+    {
+      "change": "add-egress-policy-core",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2094",
+          "project": "Sandbox & Remote 04"
+        }
+      ],
+      "summary": "Pure egress policy contract for host patterns, post-resolution guards, precedence, versioned presets, and fail-closed allowlist routing."
     },
     {
       "change": "add-first-run-tour",

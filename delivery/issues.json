@@ -798,6 +798,13 @@
       ]
     },
     {
+      "issue": "THE-2094",
+      "project": "Sandbox & Remote 04",
+      "changes": [
+        "add-egress-policy-core"
+      ]
+    },
+    {
       "issue": "THE-2099",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
