@@ -90,10 +90,9 @@ impl HiddenInput {
             }
             start_composing.set(true);
             start_composition_session.set(Some(start_session.get()));
-            let _ = start_proxy.send_event(UserEvent::ImePreedit {
-                session: start_session.get(),
-                text: String::new(),
-            });
+            if let Some(event) = composition_start(start_session.get(), start_accepting.get()) {
+                let _ = start_proxy.send_event(event);
+            }
         }) as Box<dyn FnMut(_)>);
         element
             .add_event_listener_with_callback("compositionstart", start.as_ref().unchecked_ref())?;
@@ -109,10 +108,14 @@ impl HiddenInput {
                 && update_accepting.get()
                 && update_composition_session.get() == Some(update_session_generation.get())
             {
-                let _ = update_proxy.send_event(UserEvent::ImePreedit {
-                    session: update_session.get(),
-                    text: event.data().unwrap_or_default(),
-                });
+                if let Some(preedit) = composition_update(
+                    update_session.get(),
+                    update_composition_session.get(),
+                    update_accepting.get(),
+                    event.data().unwrap_or_default(),
+                ) {
+                    let _ = update_proxy.send_event(preedit);
+                }
             }
         }) as Box<dyn FnMut(_)>);
         element.add_event_listener_with_callback(
@@ -132,16 +135,12 @@ impl HiddenInput {
             if take_composition(&end_composing)
                 && active_session == Some(end_session_generation.get())
             {
-                let text = event.data().unwrap_or_default();
-                if end_accepting.get() && !text.is_empty() {
-                    let _ = end_proxy.send_event(UserEvent::ImeCommit {
-                        session: end_session.get(),
-                        text,
-                    });
-                } else if text.is_empty() {
-                    let _ = end_proxy.send_event(UserEvent::ImeCancel {
-                        session: end_session.get(),
-                    });
+                if let Some(result) = composition_end(
+                    end_session.get(),
+                    end_accepting.get(),
+                    event.data().unwrap_or_default(),
+                ) {
+                    let _ = end_proxy.send_event(result);
                 }
             }
             reset_input(&end_element);
@@ -172,22 +171,23 @@ impl HiddenInput {
                 return;
             }
             let text = input_element.value();
-            if !should_commit_input(
+            let had_text = !text.is_empty();
+            let commit = input_commit(
                 input_composing.get(),
                 composition_input,
-                !text.is_empty(),
                 input_accepting.get(),
-            ) {
-                if !text.is_empty() {
+                text,
+                input_session.get(),
+            );
+            if let Some(commit) = commit {
+                reset_input(&input_element);
+                let _ = input_proxy.send_event(commit);
+            } else {
+                if had_text {
                     reset_input(&input_element);
                 }
                 return;
             }
-            reset_input(&input_element);
-            let _ = input_proxy.send_event(UserEvent::ImeCommit {
-                session: input_session.get(),
-                text,
-            });
         }) as Box<dyn FnMut(_)>);
         element.add_event_listener_with_callback("input", input.as_ref().unchecked_ref())?;
 
@@ -371,10 +371,11 @@ impl HiddenInput {
             1.0
         };
         let style = self.element.style();
-        let _ = style.set_property("left", &format!("{}px", x / scale));
-        let _ = style.set_property("top", &format!("{}px", y / scale));
-        let _ = style.set_property("width", &format!("{}px", (w / scale).max(1.0)));
-        let _ = style.set_property("height", &format!("{}px", (h / scale).max(1.0)));
+        let css = css_anchor((x, y, w, h), scale);
+        let _ = style.set_property("left", &format!("{}px", css.0));
+        let _ = style.set_property("top", &format!("{}px", css.1));
+        let _ = style.set_property("width", &format!("{}px", css.2));
+        let _ = style.set_property("height", &format!("{}px", css.3));
         // Keep the textarea passive until a real pointer gesture. Calling
         // focus here is asynchronous relative to the gesture and browsers
         // reject it as a soft-keyboard activation.
@@ -405,6 +406,57 @@ impl HiddenInput {
 
 pub(crate) fn accepts_session(current: u64, event: u64) -> bool {
     current == event
+}
+
+pub(crate) fn composition_start(session: u64, accepting: bool) -> Option<UserEvent> {
+    accepting.then_some(UserEvent::ImePreedit {
+        session,
+        text: String::new(),
+    })
+}
+
+pub(crate) fn composition_update(
+    session: u64,
+    composition_session: Option<u64>,
+    accepting: bool,
+    text: String,
+) -> Option<UserEvent> {
+    (accepting && composition_session == Some(session))
+        .then_some(UserEvent::ImePreedit { session, text })
+}
+
+pub(crate) fn composition_end(session: u64, accepting: bool, text: String) -> Option<UserEvent> {
+    if !text.is_empty() && accepting {
+        Some(UserEvent::ImeCommit { session, text })
+    } else if text.is_empty() {
+        Some(UserEvent::ImeCancel { session })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn input_commit(
+    composing: bool,
+    composition_input: bool,
+    accepting: bool,
+    text: String,
+    session: u64,
+) -> Option<UserEvent> {
+    should_commit_input(composing, composition_input, !text.is_empty(), accepting)
+        .then_some(UserEvent::ImeCommit { session, text })
+}
+
+pub(crate) fn css_anchor(
+    area: (f32, f32, f32, f32),
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (x, y, w, h) = area;
+    (x / scale, y / scale, (w / scale).max(1.0), (h / scale).max(1.0))
 }
 
 fn advance_session(session: &Cell<u64>) -> u64 {

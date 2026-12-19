@@ -563,6 +563,153 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn hidden_input_composition_tracks_pane_caret_and_resnapshot() {
+        use crate::shell::UserEvent;
+
+        let (mut a, id) = app_with_shell();
+        attached(&mut a, id, 40, 120);
+        a.panes[&id].term.feed(b"hello\r\nab");
+        let pane_rect = a.content_of(id).expect("focused pane has geometry");
+        let cell = a.cell;
+        let first_area = (
+            pane_rect.x + 2.0 * cell.0,
+            pane_rect.y + cell.1,
+            cell.0,
+            cell.1,
+        );
+        assert_eq!(a.ime_cursor_area(), Some(first_area));
+        assert_eq!(
+            crate::web_ime::css_anchor(first_area, 2.5),
+            (
+                first_area.0 / 2.5,
+                first_area.1 / 2.5,
+                first_area.2 / 2.5,
+                first_area.3 / 2.5,
+            ),
+            "the hidden textarea candidate anchor uses CSS pixels"
+        );
+
+        let session = 41;
+        let start = crate::web_ime::composition_start(session, true)
+            .expect("compositionstart reaches the app");
+        assert!(matches!(start, UserEvent::ImePreedit { session: 41, .. }));
+        for preedit in ["に", "にほ"] {
+            let event = crate::web_ime::composition_update(
+                session,
+                Some(session),
+                true,
+                preedit.into(),
+            )
+            .expect("active composition update reaches the app");
+            let UserEvent::ImePreedit { text, .. } = event else {
+                panic!("compositionupdate must produce preedit")
+            };
+            let effects = a.update(UiEvent::ImePreedit {
+                text: text.clone(),
+                cursor: Some((text.len(), text.len())),
+            });
+            assert!(pane_inputs(&effects).is_empty());
+            assert_eq!(a.preedit().map(|p| p.text.as_str()), Some(preedit));
+            assert_eq!(a.ime_cursor_area(), Some(first_area));
+        }
+        let UserEvent::ImeCommit { text, .. } = crate::web_ime::composition_end(
+            session,
+            true,
+            "日本".into(),
+        )
+        .expect("compositionend commits text") else {
+            panic!("compositionend must produce a commit")
+        };
+        let effects = a.update(UiEvent::Ime(text));
+        assert_eq!(pane_inputs(&effects), vec![(id, "日本".as_bytes().to_vec())]);
+
+        // Backgrounding invalidates the old session before its delayed commit
+        // can be delivered; the accepted cancellation clears visual preedit.
+        let old_session = session;
+        let current_session = old_session + 1;
+        a.update(UiEvent::ImePreedit {
+            text: "中".into(),
+            cursor: Some((3, 3)),
+        });
+        let UserEvent::ImeCancel { session: cancel_session } =
+            crate::web_ime::composition_end(current_session, true, String::new())
+                .expect("empty compositionend cancels")
+        else {
+            panic!("empty compositionend must cancel")
+        };
+        assert_eq!(cancel_session, current_session);
+        a.update(UiEvent::ImePreedit {
+            text: String::new(),
+            cursor: None,
+        });
+        assert!(!crate::web_ime::accepts_session(current_session, old_session));
+        assert_eq!(a.preedit(), None);
+
+        a.update(UiEvent::Net(NetEvent::PaneStatus {
+            pane: id,
+            status: PaneStatus::Reconnecting("backgrounded".into()),
+        }));
+        assert!(!a.ime_target_ready());
+        a.panes[&id].term.resync(40, 120, b"\x1b[8;11H");
+        attached(&mut a, id, 40, 120);
+        let resumed_rect = a.content_of(id).expect("resumed pane remains laid out");
+        let resumed_area = (
+            resumed_rect.x + 10.0 * cell.0,
+            resumed_rect.y + 7.0 * cell.1,
+            cell.0,
+            cell.1,
+        );
+        assert_eq!(a.ime_cursor_area(), Some(resumed_area));
+        assert_eq!(
+            crate::web_ime::css_anchor(resumed_area, 2.5),
+            (
+                resumed_area.0 / 2.5,
+                resumed_area.1 / 2.5,
+                resumed_area.2 / 2.5,
+                resumed_area.3 / 2.5,
+            )
+        );
+        let resumed_session = current_session + 1;
+        let UserEvent::ImePreedit { text, .. } = crate::web_ime::composition_update(
+            resumed_session,
+            Some(resumed_session),
+            true,
+            "かな".into(),
+        )
+        .expect("new session can compose after resnapshot") else {
+            panic!("compositionupdate must produce preedit")
+        };
+        assert!(pane_inputs(&a.update(UiEvent::ImePreedit {
+            cursor: Some((text.len(), text.len())),
+            text,
+        }))
+        .is_empty());
+        let UserEvent::ImeCommit { text, .. } = crate::web_ime::input_commit(
+            false,
+            false,
+            true,
+            "仮名".into(),
+            resumed_session,
+        )
+        .expect("mobile input-only edit commits") else {
+            panic!("eligible input event must commit")
+        };
+        assert_eq!(
+            pane_inputs(&a.update(UiEvent::Ime(text))),
+            vec![(id, "仮名".as_bytes().to_vec())]
+        );
+        assert!(crate::web_ime::input_commit(
+            false,
+            true,
+            true,
+            "stale".into(),
+            resumed_session,
+        )
+        .is_none());
+    }
+
     fn pane_inputs(effects: &[Effect]) -> Vec<(PaneId, Vec<u8>)> {
         effects
             .iter()

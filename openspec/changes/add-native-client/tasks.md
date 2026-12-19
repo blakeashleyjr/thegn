@@ -332,7 +332,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 
 - [ ] 7.1 Static bundle serving from a configured directory: the config key,
       its example, generated help, env-overlay coverage and ratchets.
-- [ ] 7.2a Browser/mobile IME composition through the hidden input: preedit,
+- [x] 7.2a Browser/mobile IME composition through the hidden input: preedit,
       committed text and reconnect/resnapshot, with the candidate anchor kept
       at the focused pane's real caret geometry.
 - [ ] 7.2b Clipboard; refusal of a non-loopback plaintext origin with an
