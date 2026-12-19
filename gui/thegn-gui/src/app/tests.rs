@@ -1617,25 +1617,30 @@ fn switch_font_opens_a_picker_and_selection_changes_the_local_font() {
 fn singleton_font_picker_can_replace_an_unavailable_saved_family() {
     let mut a = app();
     a.surfaces.prefs.font_family = Some("Unavailable Mono".into());
+    a.update(UiEvent::SystemFontsLoading);
     a.update(UiEvent::FontFamilies {
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    assert!(
-        a.notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("Unavailable Mono"))
-    );
+    assert!(a.notice.is_none(), "the fallback loads before discovery finishes");
+    a.update(UiEvent::SystemFontsReady {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(a
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("Unavailable Mono")));
     a.update(key('p', cs()));
     for ch in "Switch font".chars() {
         a.update(key(ch, Mods::NONE));
     }
     a.update(named(Key::Enter));
     assert!(a.palette.as_ref().is_some_and(|palette| {
-        palette
-            .items
-            .iter()
-            .any(|item| item.action == UiAction::SelectFont("DejaVu Sans Mono".into()))
+        palette.items.iter().any(|item| {
+            item.action == UiAction::SelectFont("DejaVu Sans Mono".into())
+                && item.label == "Bundled font: DejaVu Sans Mono (current)"
+        })
     }));
     for ch in "DejaVu Sans Mono".chars() {
         a.update(key(ch, Mods::NONE));
@@ -1646,6 +1651,81 @@ fn singleton_font_picker_can_replace_an_unavailable_saved_family() {
         Effect::PersistConfig { cfg: config, .. }
             if config.font_family.as_deref() == Some("DejaVu Sans Mono")
     )));
+}
+
+#[test]
+fn bundled_font_can_be_selected_from_the_normal_palette_before_discovery_finishes() {
+    let mut a = app();
+    a.surfaces.prefs.font_family = Some("Unavailable Mono".into());
+    a.update(UiEvent::SystemFontsLoading);
+    a.update(UiEvent::FontFamilies {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(a.notice.is_none(), "unavailable saved-font notice is deferred");
+
+    a.update(key('p', cs()));
+    for ch in "Switch font".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    a.update(named(Key::Enter));
+    assert!(a.palette.as_ref().is_some_and(|palette| {
+        palette.items.iter().any(|item| {
+            item.action == UiAction::SelectFont("DejaVu Sans Mono".into())
+                && item.label == "Bundled font: DejaVu Sans Mono (current)"
+        })
+    }));
+
+    for ch in "DejaVu Sans Mono".chars() {
+        a.update(key(ch, Mods::NONE));
+    }
+    let fx = a.update(named(Key::Enter));
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::PersistConfig { cfg, .. }
+            if cfg.font_family.as_deref() == Some("DejaVu Sans Mono")
+    )));
+    assert_eq!(
+        a.surfaces.prefs.font_family.as_deref(),
+        Some("DejaVu Sans Mono")
+    );
+
+    a.update(UiEvent::SystemFontsReady {
+        families: vec!["DejaVu Sans Mono".into(), "Installed Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(
+        a.notice
+            .as_deref()
+            .is_none_or(|notice| !notice.contains("Unavailable Mono")),
+        "choosing the fallback replaces the unavailable saved choice"
+    );
+}
+
+#[test]
+fn font_picker_discovery_keeps_the_unavailable_saved_family_notice_visible() {
+    let mut a = app();
+    a.surfaces.prefs.font_family = Some("Unavailable Mono".into());
+    a.update(UiEvent::SystemFontsLoading);
+    a.update(UiEvent::FontFamilies {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    a.update(UiEvent::Action(UiAction::SwitchFont));
+    assert!(a
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("loading")));
+
+    a.update(UiEvent::SystemFontsReady {
+        families: vec!["DejaVu Sans Mono".into()],
+        selected: "DejaVu Sans Mono".into(),
+    });
+    assert!(a
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("Unavailable Mono")));
+    assert!(a.palette.is_some(), "the picker remains open after discovery");
 }
 
 #[test]

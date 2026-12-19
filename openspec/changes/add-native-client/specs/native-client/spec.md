@@ -174,6 +174,37 @@ active.
 - **WHEN** the user commits composed text while an editor mode is active
 - **THEN** the committed text is sent to the focused PTY as text
 
+### Requirement: The GUI selects and persists a local monospace family
+
+The GUI SHALL offer locally discovered monospace families through the
+`switch-font` palette action, apply the selected family to terminal text, and
+persist the selection in that client's configuration. A family change SHALL
+refresh cell and decoration metrics and redraw existing rows while preserving
+pane emulators, scrollback, and selections. The bundled DejaVu Sans Mono face
+SHALL remain selectable and visibly identified as bundled when system
+discovery yields no usable additional family. A saved family that is not
+available on the current host SHALL be rejected and the client SHALL use the
+bundled fallback.
+
+#### Scenario: Select a locally discovered family
+
+- **WHEN** a user opens `switch-font` and selects a discovered family
+- **THEN** the local renderer uses that family, recomputes cell metrics,
+  redraws existing rows, retains pane state, and saves the choice in client
+  configuration
+
+#### Scenario: The saved family is unavailable
+
+- **WHEN** a saved family is absent from the local font database
+- **THEN** the client rejects it, uses DejaVu Sans Mono, and leaves terminal
+  panes usable
+
+#### Scenario: No additional family is available
+
+- **WHEN** the host has no additional usable monospace family
+- **THEN** the picker still offers DejaVu Sans Mono
+- **AND** the picker identifies DejaVu Sans Mono as the bundled option
+
 ### Requirement: The graphical client survives disconnection and skew
 
 The graphical client SHALL treat a lost connection, an expired token, a denied

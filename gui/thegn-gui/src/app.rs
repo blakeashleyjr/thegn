@@ -89,6 +89,9 @@ pub enum UiEvent {
         /// Current terminal family.
         selected: String,
     },
+    /// Native startup is scanning installed fonts while exposing the bundled
+    /// catalog immediately.
+    SystemFontsLoading,
     /// Monospaced families exposed by the renderer and its active family.
     FontFamilies {
         /// Picker entries.
@@ -1375,7 +1378,11 @@ impl App {
     }
 
     /// Take the renderer's picker list and the family it is using.
-    fn apply_font_families(&mut self, families: Vec<String>, selected: String) {
+    fn apply_font_families(
+        &mut self,
+        families: Vec<String>,
+        selected: String,
+    ) -> bool {
         self.font_families = families;
         let unavailable = self
             .surfaces
@@ -1385,12 +1392,22 @@ impl App {
             .filter(|saved| *saved != selected.as_str())
             .map(str::to_owned);
         self.mono_family = selected;
-        if let Some(saved) = unavailable {
-            self.notice = Some(format!(
-                "saved monospace font is unavailable: {saved}; using {}",
-                self.mono_family
-            ));
+        let notice = if self.font_scan != FontScan::Requested {
+            unavailable.map(|saved| {
+                format!(
+                    "saved monospace font is unavailable: {saved}; using {}",
+                    self.mono_family
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
+            self.notice = Some(notice);
             self.damage.statusbar = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1410,7 +1427,7 @@ impl App {
 
     /// The installed fonts arrived while the picker was open on the bundled
     /// list: show the full one (a half-typed filter is not carried over).
-    fn refresh_font_picker(&mut self) {
+    fn refresh_font_picker(&mut self, preserve_notice: bool) {
         let showing_fonts = self.palette.as_ref().is_some_and(|palette| {
             !palette.all.is_empty()
                 && palette
@@ -1421,7 +1438,9 @@ impl App {
         if showing_fonts {
             self.open_palette_with(self.font_picker_actions());
         }
-        self.notice = Some(format!("{} fonts available", self.font_families.len()));
+        if !preserve_notice {
+            self.notice = Some(format!("{} fonts available", self.font_families.len()));
+        }
         self.damage.statusbar = true;
     }
 
@@ -1568,11 +1587,12 @@ impl App {
             }
             UiEvent::SystemFontsReady { families, selected } => {
                 self.font_scan = FontScan::Done;
-                self.apply_font_families(families, selected);
+                let unavailable_notice = self.apply_font_families(families, selected);
                 if std::mem::take(&mut self.font_picker_waiting) {
-                    self.refresh_font_picker();
+                    self.refresh_font_picker(unavailable_notice);
                 }
             }
+            UiEvent::SystemFontsLoading => self.font_scan = FontScan::Requested,
             UiEvent::Focused(f) => {
                 self.window_focused = f;
                 // The cursor is hollow in an unfocused window and the pane
@@ -3321,6 +3341,13 @@ impl App {
                             format!("Profile: {name} ✓ (current)")
                         } else {
                             format!("Profile: {name}")
+                        }
+                    }
+                    UiAction::SelectFont(name) if name == "DejaVu Sans Mono" => {
+                        if name == &self.mono_family {
+                            format!("Bundled font: {name} (current)")
+                        } else {
+                            format!("Bundled font: {name}")
                         }
                     }
                     UiAction::SelectFont(name) if name == &self.mono_family => {

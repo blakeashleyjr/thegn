@@ -392,3 +392,22 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       synchronization with the TUI, reconnection and resnapshot, and desktop
       accessibility. Record failures and unresolved cases. This qualification
       remains unverified until the evidence is recorded.
+
+## THE-2516 — native GUI font picker acceptance handoff
+
+The source-level acceptance contract for local font selection, client config
+persistence, refreshed cell and decoration metrics, retained pane scrollback
+and selections, unavailable saved-family fallback, and visible bundled-font
+identification is recorded in the native-client spec above. Reviewed source
+commit `5317545c431c5895bb1785850495a36e04c407d9` against parity baseline
+`cf3435a3d21d42fa9ddc5f21ab5e24a9187a2f30`; this fix pass adds the startup
+fallback regression and immediate bundled catalog publication.
+
+The original `c72cd0257c` handoff left Mac-hosted proof pending. The parity
+baseline records successful GUI/shared tests and clippy. It does not record the
+macOS cross checks or the pixel suite as passed. The font-picker source
+fixtures and the changes in this fix pass were not executed on a Mac;
+coordinator verification remains pending for the normal palette path, actual
+cell width and height plus layout, retained scrollback and selection, restart
+persistence, and the bundled-only fallback. No platform gate is claimed as
+passed by this handoff.

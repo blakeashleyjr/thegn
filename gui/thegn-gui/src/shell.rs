@@ -992,32 +992,29 @@ impl Shell {
         #[cfg(not(target_arch = "wasm32"))]
         self.core.pacer.set_visibility(Visibility::Focused);
         // A saved family the bundled fonts do not have can only be an
-        // installed one: the scan starts now (after the window exists) and
-        // the picker list is reported when it answers.
-        let awaiting_fonts = if let Some(family) = self.opts.config.font_family.as_deref()
+        // installed one: start discovery after the window exists, while the
+        // initial picker list still exposes the bundled fallback.
+        if let Some(family) = self.opts.config.font_family.as_deref()
             && !gfx.text.set_monospace_family(family)
         {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                self.update_no_loop(UiEvent::SystemFontsLoading);
                 self.start_font_scan();
-                true
             }
             #[cfg(target_arch = "wasm32")]
             {
                 log::warn!("configured monospace font is unavailable: {family}");
-                false
             }
-        } else {
-            false
-        };
-        if !awaiting_fonts {
-            let font_families = gfx.text.monospace_families();
-            let selected_font = gfx.text.monospace_family().to_string();
-            self.update_no_loop(UiEvent::FontFamilies {
-                families: font_families,
-                selected: selected_font,
-            });
         }
+        // Publish the bundled families immediately. The installed-font scan
+        // may take time, but the fallback remains usable while it runs.
+        let font_families = gfx.text.monospace_families();
+        let selected_font = gfx.text.monospace_family().to_string();
+        self.update_no_loop(UiEvent::FontFamilies {
+            families: font_families,
+            selected: selected_font,
+        });
         // A saved font size takes effect before the first cell is measured.
         gfx.view.set_font_px(&mut gfx.text, self.app.mono_px);
         let cell = gfx.view.cell_size(&mut gfx.text);
