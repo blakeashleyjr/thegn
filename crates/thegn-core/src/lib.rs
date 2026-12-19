@@ -115,6 +115,7 @@ pub mod connectivity;
 pub mod control;
 pub mod control_audit;
 pub mod control_error;
+pub mod control_invite;
 pub mod control_wire;
 pub mod cpu_attrib;
 pub mod custom_cmd;

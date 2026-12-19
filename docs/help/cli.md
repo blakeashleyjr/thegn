@@ -422,9 +422,9 @@ no-daemon error. There is no new config key.
 listener and prints only its stable peer ID and concrete direct IP addresses.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
-`thegn pair direct new --endpoint-id <id> --address <ip:port> --out invite.json`
+`thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address. Transfer the file securely. On the receiving peer,
+the printed direct address or relay URL. Transfer the file securely. On the receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
@@ -442,8 +442,11 @@ control listener with the `[serve.iroh]` relay policy: `custom` uses
 connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
-on the dev channel only. Invitations still need a direct address until
-`pair direct new` gains `--relay-url`.
+on the dev channel only. Supply at least one `--address` or `--relay-url`.
+The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
+may use only those relays, plus any direct IP addresses supplied in the
+invitation, and saves the relay URLs in the profile. Invitations are versioned
+JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 

@@ -2080,6 +2080,13 @@
       ]
     },
     {
+      "issue": "THE-3135",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "version-iroh-invitation"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [

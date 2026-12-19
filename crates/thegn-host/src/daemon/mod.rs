@@ -1473,6 +1473,10 @@ fn relay_policy_from_config(
                 .iter()
                 .enumerate()
                 .map(|(index, value)| {
+                    anyhow::ensure!(
+                        thegn_core::control_invite::is_valid_relay_url(value),
+                        "serve.iroh.relay_urls[{index}] must be HTTPS without credentials, query, or fragment"
+                    );
                     value
                         .parse::<iroh::RelayUrl>()
                         .with_context(|| format!("serve.iroh.relay_urls[{index}]"))
@@ -1497,6 +1501,7 @@ fn direct_invitation_command(
     profile: &str,
     peer_id: &str,
     addresses: &[String],
+    relay_urls: &[String],
 ) -> String {
     let mut command = format!(
         "THEGN_CHANNEL=dev {} --profile {} pair direct new --endpoint-id {}",
@@ -1507,6 +1512,10 @@ fn direct_invitation_command(
     for address in addresses {
         command.push_str(" --address ");
         command.push_str(&shell_quote_arg(address));
+    }
+    for relay_url in relay_urls {
+        command.push_str(" --relay-url ");
+        command.push_str(&shell_quote_arg(relay_url));
     }
     command.push_str(" --scope read --out invite.json");
     command
@@ -2232,9 +2241,7 @@ async fn run(
                         "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
                     );
                 }
-                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled
-                    || !addresses.is_empty()
-                {
+                if !addresses.is_empty() || !relay_urls.is_empty() {
                     thegn_core::outln!(
                         "create a protected direct invitation: {}",
                         direct_invitation_command(
@@ -2242,12 +2249,8 @@ async fn run(
                             &thegn_core::profile::name(),
                             &address.id.to_string(),
                             &addresses,
+                            &relay_urls,
                         )
-                    );
-                } else {
-                    // M-REL-5: append --relay-url when pair direct supports it.
-                    thegn_core::outln!(
-                        "relay-only invitations need `pair direct new --relay-url`, which is not available yet"
                     );
                 }
                 let shutdown_direct = shutdown.clone();
@@ -2981,6 +2984,15 @@ mod tests {
         assert_eq!(urls.len(), 1);
         assert_eq!(urls[0].host_str(), Some("relay.example.test"));
 
+        let credentialed = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: vec!["https://user:secret@relay.example.test".into()],
+        };
+        let error = super::relay_policy_from_config(&credentialed)
+            .expect_err("credentials in relay URLs are refused");
+        assert!(error.to_string().contains("relay_urls[0]"));
+        assert!(!error.to_string().contains("secret"));
+
         let empty_custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: Vec::new(),
@@ -3051,11 +3063,35 @@ mod tests {
             "work profile",
             "peer-id",
             &["192.0.2.7:4567".into(), "[fd00::1]:4568".into()],
+            &[],
         );
         assert_eq!(
             command,
             "THEGN_CHANNEL=dev '/nix/store/dev package/bin/thegn-dev' --profile 'work profile' pair direct new --endpoint-id 'peer-id' --address '192.0.2.7:4567' --address '[fd00::1]:4568' --scope read --out invite.json"
         );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn direct_pair_startup_hint_includes_relays_for_relay_only_and_mixed_addresses() {
+        let relay_urls = ["https://relay.example.com/".into()];
+        let relay_only = direct_invitation_command(
+            std::path::Path::new("thegn"),
+            "default",
+            "peer-id",
+            &[],
+            &relay_urls,
+        );
+        assert!(relay_only.contains("--relay-url 'https://relay.example.com/'"));
+        let mixed = direct_invitation_command(
+            std::path::Path::new("thegn"),
+            "default",
+            "peer-id",
+            &["192.0.2.7:4567".into()],
+            &relay_urls,
+        );
+        assert!(mixed.contains("--address '192.0.2.7:4567'"));
+        assert!(mixed.contains("--relay-url 'https://relay.example.com/'"));
     }
 
     #[cfg(unix)]

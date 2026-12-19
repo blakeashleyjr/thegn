@@ -4666,6 +4666,18 @@
       "summary": "Continuously prove staged workers can commit without escaping configured containment."
     },
     {
+      "change": "version-iroh-invitation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3135",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Version direct Iroh invitations, accept legacy v1 files, carry relay URLs through redemption and profiles, and parse QR text invitations."
+    },
+    {
       "change": "worktree-delete-stops-programs",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
