@@ -1337,6 +1337,13 @@
       ]
     },
     {
+      "issue": "THE-2721",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "cost-per-agent-run"
+      ]
+    },
+    {
       "issue": "THE-2725",
       "project": "Agent & Workflow Platform",
       "changes": [
