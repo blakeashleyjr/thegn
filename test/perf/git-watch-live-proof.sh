@@ -174,13 +174,34 @@ grep -q 'view_snapshot' "$artifact/sidebar.ndjson" || fail 'sidebar subscriber d
 grep -q 'view_snapshot' "$artifact/panel.ndjson" || fail 'panel subscriber did not receive its initial view snapshot'
 milestone 'both_initial_view_snapshots_received'
 
-thread_ids() {
-  local task comm
-  for task in "/proc/$daemon_pid"/task/*; do
+thread_ids_from() {
+  local task_root="$1" task comm
+  for task in "$task_root"/*; do
+    [[ -d $task ]] || continue
     comm="$(cat "$task/comm" 2>/dev/null || true)"
-    [[ $comm == thegn-gitwatch ]] && basename "$task"
+    if [[ $comm == thegn-gitwatch ]]; then basename "$task"; fi
   done
+  return 0
 }
+
+thread_ids() {
+  thread_ids_from "/proc/$daemon_pid/task"
+}
+
+# Keep the enumeration edge cases covered even when the watcher starts too
+# quickly to expose them naturally on this proof run.
+thread_id_fixtures="$artifact/thread-id-fixtures"
+mkdir -p "$thread_id_fixtures/zero" "$thread_id_fixtures/match-then-other/101" \
+  "$thread_id_fixtures/match-then-other/102"
+printf 'ordinary-thread\n' >"$thread_id_fixtures/match-then-other/101/comm"
+printf 'thegn-gitwatch\n' >"$thread_id_fixtures/match-then-other/102/comm"
+[[ -z $(thread_ids_from "$thread_id_fixtures/zero") ]] || fail 'empty watcher enumeration was not empty'
+printf 'thegn-gitwatch\n' >"$thread_id_fixtures/match-then-other/101/comm"
+printf 'ordinary-thread\n' >"$thread_id_fixtures/match-then-other/102/comm"
+[[ $(thread_ids_from "$thread_id_fixtures/match-then-other") == 101 ]] ||
+  fail 'watcher enumeration failed when a non-watcher followed the match'
+rm -rf "$thread_id_fixtures"
+milestone 'thread_id_empty_and_mixed_enumerations_passed'
 for _ in $(seq 1 100); do
   thread_ids >"$artifact/watcher-thread-ids-before.txt"
   [[ -s "$artifact/watcher-thread-ids-before.txt" ]] && break
@@ -191,6 +212,61 @@ done
   exit 1
 }
 milestone 'git_watcher_thread_ready'
+
+# Measure the native sidebar and whole-panel routes together after their first
+# builds have settled, across the 15 s PR and 30 s CI refresh windows. Git has
+# no timer of its own, so no Git subprocess should start in this interval.
+stage='subscribed_idle_sample'
+subscribed_secs="${THE2499_SUBSCRIBED_SECONDS:-60}"
+if ! { [[ $subscribed_secs =~ ^[0-9]+$ ]] && ((subscribed_secs >= 30 && subscribed_secs <= 120)); }; then
+  fail 'THE2499_SUBSCRIBED_SECONDS must be 30..120 (default 60)'
+fi
+sleep 3
+subscribed_start_epoch="$(date -u +%s.%N)"
+date -u +%FT%TZ >"$artifact/subscribed-idle-start-utc.txt"
+milestone 'subscribed_idle_interval_started'
+sleep "$subscribed_secs"
+subscribed_end_epoch="$(date -u +%s.%N)"
+date -u +%FT%TZ >"$artifact/subscribed-idle-end-utc.txt"
+milestone 'subscribed_idle_interval_ended'
+python3 - "$artifact/daemon-execve.log" "$subscribed_start_epoch" "$subscribed_end_epoch" \
+  "$artifact/subscribed-idle-assertions.txt" <<'PY'
+import pathlib, re, sys
+trace = pathlib.Path(sys.argv[1])
+start, end, result = float(sys.argv[2]), float(sys.argv[3]), pathlib.Path(sys.argv[4])
+events, git_events = [], []
+trace_records = 0
+record = re.compile(
+    r'^(?:(?:\[pid\s+\d+\]\s+)?(?P<time>\d+\.\d+)(?:\s+\d+)?|'
+    r'\d+\s+(?P<time_bare_pid>\d+\.\d+))\s+execve\("(?P<path>(?:\\.|[^\"])*)"'
+)
+for line in trace.read_text(errors="replace").splitlines():
+    match = record.match(line)
+    if not match:
+        if "execve(" in line:
+            raise SystemExit(f"could not parse execve trace record: {line}")
+        continue
+    trace_records += 1
+    timestamp = float(match.group("time") or match.group("time_bare_pid"))
+    executable = match.group("path")
+    if start <= timestamp <= end:
+        events.append(line)
+        if re.search(r"(?:^|/)git(?:-[^/\"]+)?$", executable):
+            git_events.append(line)
+if not trace_records:
+    raise SystemExit("trace contains no execve records; startup tracing was not established")
+result.write_text(
+    f"subscribed_idle_start_epoch={start:.9f}\nsubscribed_idle_end_epoch={end:.9f}\n"
+    f"subscribed_idle_window_seconds={end-start:.3f}\n"
+    f"execve_count={len(events)}\ngit_execve_starts={len(git_events)}\n"
+    f"trace_records_parseable=true\n"
+    f"assertion={'PASS' if not git_events else 'FAIL'}\n"
+    + ("" if not git_events else "git_execve_events:\n" + "\n".join(git_events) + "\n")
+)
+if git_events:
+    raise SystemExit("Git subprocess activity occurred while native subscribers were idle")
+PY
+milestone 'subscribed_idle_assertions_passed'
 
 # Ordinary Git commands are typed into separate live PTYs; wait for the
 # daemon-published state bodies to contain each result (no control mutation).
@@ -224,6 +300,33 @@ for line in open(sys.argv[1], errors="replace"):
     body = json.dumps(frame.get("body", {}), sort_keys=True)
     if "proof-file" in body: found = True
 if not found: raise SystemExit("panel subscriber never published the live untracked file")
+PY
+python3 - "$artifact/sidebar.ndjson" "$repo" "$artifact/sidebar-before-commit.rev" <<'PY'
+import json, pathlib, sys, time
+path, repo, result = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
+def objects(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values(): yield from objects(child)
+    elif isinstance(value, list):
+        for child in value: yield from objects(child)
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline:
+    candidates = []
+    for line in path.read_text(errors="replace").splitlines():
+        try: frame = json.loads(line)
+        except json.JSONDecodeError: continue
+        if isinstance(frame.get("rev"), int) and any(
+            obj.get("path") == repo and isinstance(obj.get("dirty"), int) and obj["dirty"] > 0
+            for obj in objects(frame.get("body", {}))
+        ):
+            candidates.append(frame["rev"])
+    if candidates:
+        result.write_text(f"{max(candidates)}\n")
+        break
+    time.sleep(.1)
+else:
+    raise SystemExit("sidebar never published the main worktree's dirty badge")
 PY
 wc -c <"$artifact/panel-before-commit.ndjson" >"$artifact/panel-before-commit.bytes"
 "$THEGN_BIN" session send --session "$session_main" --text \
@@ -300,15 +403,56 @@ def records(path):
         try: result.append(json.loads(line))
         except json.JSONDecodeError: pass
     return result
+def objects(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values(): yield from objects(child)
+    elif isinstance(value, list):
+        for child in value: yield from objects(child)
+def git_refresh_seen(frames, topic, baseline_rev):
+    for frame in frames:
+        if (frame.get("topic") == topic
+                and frame.get("kind") in ("view_snapshot", "view_delta")
+                and not frame.get("stale", False)
+                and isinstance(frame.get("rev"), int)
+                and frame["rev"] > baseline_rev):
+            if "proof-file" not in json.dumps(frame.get("body", {}), sort_keys=True):
+                return True
+    return False
+def linked_branch_seen(frames, path, branch):
+    return any(obj.get("path") == path and obj.get("branch") == branch
+               for frame in frames for obj in objects(frame.get("body", {})))
+def main_dirty_cleared(frames, path, baseline_rev):
+    return any(isinstance(frame.get("rev"), int) and frame["rev"] > baseline_rev
+               and obj.get("path") == path and obj.get("dirty") == 0
+               for frame in frames for obj in objects(frame.get("body", {})))
+
+# Regression cases: unrelated panel sections cannot satisfy a Git refresh,
+# and a branch on another sidebar row cannot satisfy the linked checkout.
+assert not git_refresh_seen([{
+    "topic": "panel:wt_main:pr", "kind": "view_delta", "rev": 99,
+    "body": {"state": "ready"},
+}], "panel:wt_main:git", 2)
+assert not linked_branch_seen([{"body": {"worktrees": [
+    {"path": "/other", "branch": "pane-checkout-live"},
+]}}], "/linked", "pane-checkout-live")
+baseline = records(out / "panel-before-commit.ndjson")
+baseline_git = [frame for frame in baseline
+                if isinstance(frame.get("topic"), str)
+                and frame["topic"].startswith("panel:")
+                and frame["topic"].endswith(":git")
+                and "proof-file" in json.dumps(frame.get("body", {}), sort_keys=True)]
+if not baseline_git:
+    raise SystemExit("no baseline Git section frame contains proof-file")
+git_topic = baseline_git[-1]["topic"]
+baseline_rev = baseline_git[-1].get("rev")
+if not isinstance(baseline_rev, int):
+    raise SystemExit("baseline Git section frame has no revision")
 while time.monotonic() < deadline:
-    side, panel = records(out / "sidebar.ndjson"), records(out / "panel.ndjson")
-    # Canonical frames carry topic/body and frame_kind. Nested JSON varies only
-    # in the protocol envelope; stringify the body for stable field matching.
-    side_text = "\n".join(json.dumps(x, sort_keys=True) for x in side)
-    panel_text = "\n".join(json.dumps(x, sort_keys=True) for x in panel)
-    branch_seen = "pane-checkout-live" in side_text and str(linked) in side_text
-    # Panel Git facts expose status rows, not commit messages. The runner
-    # captured the untracked row before commit; the later frame must clear it.
+    side = records(out / "sidebar.ndjson")
+    panel = records(out / "panel.ndjson")
+    # Read only new frames after the captured untracked-file state. PR/CI
+    # frames are excluded by topic, and the Git body must advance its revision.
     baseline_bytes = int((out / "panel-before-commit.bytes").read_text())
     with (out / "panel.ndjson").open(errors="replace") as source:
         source.seek(baseline_bytes)
@@ -316,18 +460,27 @@ while time.monotonic() < deadline:
         for line in source:
             try: post_commit.append(json.loads(line))
             except json.JSONDecodeError: pass
-    panel_bodies = [json.dumps(x.get("body", {}), sort_keys=True) for x in post_commit]
-    commit_seen = bool(panel_bodies) and '"proof-file"' not in panel_bodies[-1]
-    if branch_seen and commit_seen:
+    branch_seen = linked_branch_seen(side, str(linked), "pane-checkout-live")
+    dirty_baseline = int((out / "sidebar-before-commit.rev").read_text())
+    dirty_cleared = main_dirty_cleared(side, str(repo), dirty_baseline)
+    commit_seen = git_refresh_seen(post_commit, git_topic, baseline_rev)
+    if branch_seen and dirty_cleared and commit_seen:
         (out / "refresh-assertions.json").write_text(json.dumps({
             "sidebar_checkout_branch_refreshed": True,
-            "panel_commit_git_facts_refreshed": True,
+            "sidebar_main_dirty_badge_cleared": True,
+            "sidebar_dirty_baseline_rev": dirty_baseline,
+            "git_section_commit_facts_refreshed": True,
+            "git_topic": git_topic,
+            "git_baseline_rev": baseline_rev,
             "sidebar_frames": len(side), "panel_frames": len(panel),
         }, indent=2) + "\n")
         break
     time.sleep(.1)
 else:
-    raise SystemExit(f"subscriber refresh missing: branch={branch_seen}, commit={commit_seen}")
+    raise SystemExit(
+        f"subscriber refresh missing: linked_branch={branch_seen}, "
+        f"main_dirty_cleared={dirty_cleared}, git_commit={commit_seen}"
+    )
 PY
 
 # Drop one route and prove the watcher remains while whole-panel Git interest

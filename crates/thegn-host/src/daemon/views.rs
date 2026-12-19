@@ -95,6 +95,12 @@ pub(crate) type Roster = Vec<(String, String)>;
 /// One worktree's sidebar glyph facts: `(dirty, ahead, behind)`.
 pub(crate) type GlyphFacts = (u32, u32, u32);
 
+#[derive(Default)]
+struct GlyphCache {
+    entries: HashMap<String, (u64, GlyphFacts)>,
+    generations: HashMap<String, u64>,
+}
+
 /// Refusal notices a subscription may have waiting at once.
 const REFUSALS_WAITING: usize = 2 * MAX_TOPICS_PER_CONNECTION;
 
@@ -700,7 +706,7 @@ struct HubInner {
     /// Per-worktree glyph facts the sidebar build reuses, keyed by registered
     /// path. Git events, panel pokes, and roster changes invalidate entries;
     /// elapsed time alone never causes a git read.
-    glyphs: Mutex<HashMap<String, GlyphFacts>>,
+    glyphs: Mutex<GlyphCache>,
     /// Pacing per canonical key; see [`Gate`].
     gates: Mutex<HashMap<TopicId, Arc<Gate>>>,
     /// Bounds concurrent builds across every topic.
@@ -782,7 +788,7 @@ impl ViewHub {
                 roster_refresh: AtomicBool::new(false),
                 roster_issued: AtomicU64::new(0),
                 roster_applied: Mutex::new(0),
-                glyphs: Mutex::new(HashMap::new()),
+                glyphs: Mutex::new(GlyphCache::default()),
                 gates: Mutex::new(HashMap::new()),
                 builds: tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS),
                 next_conn: AtomicU64::new(1),
@@ -838,7 +844,27 @@ impl ViewHub {
     /// The cached glyph facts of `path`, if present.
     pub(crate) fn glyph_facts(&self, path: &str) -> Option<GlyphFacts> {
         let glyphs = self.inner.glyphs.lock().unwrap_or_else(|p| p.into_inner());
-        glyphs.get(path).copied()
+        let key = path_key(path);
+        let generation = glyphs.generations.get(&key).copied().unwrap_or_default();
+        glyphs
+            .entries
+            .get(&key)
+            .filter(|(cached_generation, _)| *cached_generation == generation)
+            .map(|(_, facts)| *facts)
+    }
+
+    /// The invalidation generation a blocking Git read must carry back when
+    /// storing its result.
+    pub(crate) fn glyph_generation(&self, path: &str) -> u64 {
+        let key = path_key(path);
+        self.inner
+            .glyphs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generations
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Remember the glyph facts just read for each of `fresh`, and forget
@@ -850,10 +876,36 @@ impl ViewHub {
     ) {
         let mut glyphs = self.inner.glyphs.lock().unwrap_or_else(|p| p.into_inner());
         for (path, facts) in fresh {
-            glyphs.insert(path, facts);
+            let key = path_key(&path);
+            let generation = glyphs.generations.get(&key).copied().unwrap_or_default();
+            glyphs.entries.insert(key, (generation, facts));
         }
-        let live: std::collections::HashSet<&str> = roster.into_iter().collect();
-        glyphs.retain(|path, _| live.contains(path.as_str()));
+        let live: std::collections::HashSet<String> = roster.into_iter().map(path_key).collect();
+        glyphs.entries.retain(|path, _| live.contains(path));
+        glyphs.generations.retain(|path, _| live.contains(path));
+    }
+
+    /// Store observations only when no invalidation arrived during their Git
+    /// read, and return the observations that remain current.
+    pub(crate) fn store_glyph_facts_if_current<'a>(
+        &self,
+        fresh: impl IntoIterator<Item = (String, u64, GlyphFacts)>,
+        roster: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, GlyphFacts> {
+        let mut glyphs = self.inner.glyphs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut accepted = HashMap::new();
+        for (path, read_generation, facts) in fresh {
+            let key = path_key(&path);
+            let generation = glyphs.generations.get(&key).copied().unwrap_or_default();
+            if generation == read_generation {
+                glyphs.entries.insert(key, (generation, facts));
+                accepted.insert(path, facts);
+            }
+        }
+        let live: std::collections::HashSet<String> = roster.into_iter().map(path_key).collect();
+        glyphs.entries.retain(|path, _| live.contains(path));
+        glyphs.generations.retain(|path, _| live.contains(path));
+        accepted
     }
 
     /// Ask a topic to rebuild (no-op when nobody subscribes to it). A poke of a
@@ -1075,13 +1127,22 @@ impl HubInner {
     fn refresh_watch(&self, topics: &HashMap<TopicId, TopicState>) {
         let want = self.watch_interest(topics);
         let me = self.me.clone();
-        self.git_watch.reconcile(want, move || -> OnChange {
+        let newly_watched = self.git_watch.reconcile_and_report(want, move || -> OnChange {
             Arc::new(move |path: &str| {
                 if let Some(hub) = me.upgrade() {
                     hub.git_changed(path);
                 }
             })
         });
+        if !newly_watched.is_empty() {
+            let mut glyphs = self.glyphs.lock().unwrap_or_else(|p| p.into_inner());
+            for path in newly_watched {
+                let key = path_key(&path);
+                let generation = glyphs.generations.entry(key.clone()).or_default();
+                *generation = generation.wrapping_add(1);
+                glyphs.entries.remove(&key);
+            }
+        }
     }
 
     /// Drop the cached glyph facts of the worktree `topic` is a panel of.
@@ -1096,10 +1157,10 @@ impl HubInner {
         };
         if let Some(path) = path {
             let key = path_key(&path);
-            self.glyphs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|cached, _| path_key(cached) != key);
+            let mut glyphs = self.glyphs.lock().unwrap_or_else(|p| p.into_inner());
+            let generation = glyphs.generations.entry(key.clone()).or_default();
+            *generation = generation.wrapping_add(1);
+            glyphs.entries.retain(|cached, _| path_key(cached) != key);
         }
     }
 
@@ -2127,11 +2188,16 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             Some(facts) => {
                 git_facts.insert(row.worktree.clone(), facts);
             }
-            None => missing.push(row.clone()),
+            None => missing.push((row.clone(), svc.views.glyph_generation(&row.worktree))),
         }
     }
     if !missing.is_empty() {
-        let read = match tokio::task::spawn_blocking(move || read_glyph_facts(missing)).await {
+        let generations: HashMap<String, u64> = missing
+            .iter()
+            .map(|(row, generation)| (row.worktree.clone(), *generation))
+            .collect();
+        let rows_to_read = missing.into_iter().map(|(row, _)| row).collect();
+        let read = match tokio::task::spawn_blocking(move || read_glyph_facts(rows_to_read)).await {
             Ok(read) => read,
             Err(error) => {
                 return build_failed(
@@ -2140,15 +2206,38 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 );
             }
         };
-        svc.views.store_glyph_facts(
-            read.iter().map(|(path, facts)| (path.clone(), *facts)),
+        let current = svc.views.store_glyph_facts_if_current(
+            read.iter()
+                .filter_map(|(path, facts)| {
+                    generations
+                        .get(path)
+                        .map(|generation| (path.clone(), *generation, *facts))
+                }),
             rows.iter().map(|row| row.worktree.as_str()),
         );
-        git_facts.extend(read);
+        git_facts.extend(current);
     } else {
         svc.views
             .store_glyph_facts([], rows.iter().map(|row| row.worktree.as_str()));
     }
+    let rows_for_observation = rows.clone();
+    let branch_observations = match tokio::task::spawn_blocking(move || {
+        crate::worktree_snapshot::observe_rows(
+            &*crate::git_handle::get(),
+            &rows_for_observation,
+            crate::worktree_snapshot::RemoteRead::BridgedOnly,
+        )
+    })
+    .await
+    {
+        Ok(observations) => observations,
+        Err(error) => {
+            return build_failed(
+                &TopicId::Sidebar,
+                &ControlError::Internal(anyhow::anyhow!("sidebar branch task: {error}")),
+            );
+        }
+    };
     let pr_rows = match svc.pr_status().await {
         Ok(rows) => rows,
         Err(error) => return build_failed(&TopicId::Sidebar, &error),
@@ -2249,7 +2338,11 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 .map(|(_, kind)| kind.clone())
                 .unwrap_or_else(|| "repo".into()),
             repo_root: row.repo_root.clone(),
-            branch: row.branch.clone(),
+            branch: branch_observations
+                .get(&row.worktree)
+                .and_then(|observation| observation.display_branch(&row.branch))
+                .unwrap_or("")
+                .to_owned(),
             position: row.position,
             created_at: row.created_at,
             location: row.location.clone(),

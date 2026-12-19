@@ -304,6 +304,17 @@ impl GitFactsWatch {
     /// Make the watched set exactly `desired`. An empty set stops the thread;
     /// a non-empty one starts it if needed. Never blocks on registration.
     pub(super) fn reconcile(&self, desired: HashSet<String>, on_change: impl FnOnce() -> OnChange) {
+        let _newly_watched = self.reconcile_and_report(desired, on_change);
+    }
+
+    /// Make the watched set exactly `desired` and report paths that gained
+    /// coverage. An empty set stops the thread; a non-empty one starts it if
+    /// needed. Never blocks on registration.
+    pub(super) fn reconcile_and_report(
+        &self,
+        desired: HashSet<String>,
+        on_change: impl FnOnce() -> OnChange,
+    ) -> HashSet<String> {
         let mut running = self
             .running
             .lock()
@@ -314,7 +325,7 @@ impl GitFactsWatch {
             {
                 tracing::trace!(target: "thegn::views", "git facts watcher already gone");
             }
-            return;
+            return HashSet::new();
         }
         if running.is_none() {
             let (tx, rx) = mpsc::channel::<Msg>();
@@ -348,13 +359,14 @@ impl GitFactsWatch {
                 }
                 Err(error) => {
                     tracing::warn!(target: "thegn::views", %error, "git facts watcher thread not started");
-                    return;
+                    return HashSet::new();
                 }
             }
         }
         let Some(r) = running.as_mut() else {
-            return;
+            return HashSet::new();
         };
+        let newly_watched = desired.difference(&r.watched).cloned().collect();
         for path in desired.difference(&r.watched.clone()) {
             if r.tx.send(Msg::Watch(path.clone())).is_err() {
                 tracing::trace!(target: "thegn::views", "git facts watcher gone");
@@ -366,6 +378,7 @@ impl GitFactsWatch {
             }
         }
         r.watched = desired;
+        newly_watched
     }
 }
 

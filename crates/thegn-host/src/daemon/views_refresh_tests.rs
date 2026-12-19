@@ -673,3 +673,73 @@ async fn a_head_change_rebuilds_the_sidebar_and_forgets_only_that_worktrees_fact
     sub.control.unsubscribe(&[TopicId::Sidebar]);
     assert!(!hub.git_watch_running());
 }
+
+#[tokio::test]
+async fn reconnecting_git_coverage_invalidates_facts_from_the_unwatched_interval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_checkout(tmp.path(), "reconnected");
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    hub.register_paths(&roster_of(&[&path]));
+    let sub = hub.connect();
+
+    sub.control.subscribe(&[TopicId::Sidebar]);
+    assert!(hub.git_watch_running());
+    hub.store_glyph_facts([(path.clone(), (1, 0, 0))], [path.as_str()]);
+    assert_eq!(hub.glyph_facts(&path), Some((1, 0, 0)));
+    sub.control.unsubscribe(&[TopicId::Sidebar]);
+    assert!(!hub.git_watch_running());
+
+    std::fs::write(
+        std::path::Path::new(&path).join(".git/HEAD"),
+        "ref: refs/heads/changed-while-unwatched\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(hub.glyph_facts(&path), Some((1, 0, 0)));
+
+    sub.control.subscribe(&[TopicId::Sidebar]);
+    assert!(hub.git_watch_running());
+    assert_eq!(
+        hub.glyph_facts(&path),
+        None,
+        "resuming watcher coverage invalidates the stale cached facts"
+    );
+    sub.control.unsubscribe(&[TopicId::Sidebar]);
+}
+
+#[test]
+fn an_invalidation_during_a_blocked_glyph_read_rejects_its_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fake_checkout(tmp.path(), "blocked-read");
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    let generation = hub.glyph_generation(&path);
+    let read_started = Arc::new(std::sync::Barrier::new(2));
+    let finish_read = Arc::new(std::sync::Barrier::new(2));
+    let worker_hub = hub.clone();
+    let worker_path = path.clone();
+    let worker_started = read_started.clone();
+    let worker_finish = finish_read.clone();
+    let worker = std::thread::spawn(move || {
+        worker_started.wait();
+        worker_finish.wait();
+        worker_hub.store_glyph_facts_if_current(
+            [(worker_path.clone(), generation, (3, 0, 0))],
+            [worker_path.as_str()],
+        )
+    });
+
+    read_started.wait();
+    hub.poke(&TopicId::Panel(path.clone()));
+    finish_read.wait();
+    let accepted = worker.join().unwrap();
+    assert!(accepted.is_empty(), "the stale read must not be installed");
+    assert_eq!(hub.glyph_facts(&path), None);
+}
