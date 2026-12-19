@@ -29,21 +29,30 @@ Expected cold start: Python about 30 to 60 ms, Node about 40 to 80 ms, Rust abou
   self-contained (no plugin API or P1/P2 code) and uses `serde_json` and `base64`. Children: `raw` (`cat`,
   the baseline), `rust` (this bench binary re-executed with `--echo-child`), and `python`
   (`examples/plugins/python/bench_echo.py`, stdlib only, skipped with a message if `python3` is missing).
-  It reports throughput for 1 B, 1 KiB, 32 KiB and 1 MiB bursts, cold start (spawn to first echo), and
-  1-byte p50 and p99 (`LATENCY` lines). Bursts over 32 KiB are split into 32 KiB frames. Every child is
-  waited on.
+  Criterion reports serial round-trip timings and decimal-byte throughput. Additional `LATENCY` lines
+  contain individually sampled p50/p99 burst completion for 1 B, 1 KiB, 32 KiB and 1 MiB. `PIPELINE`
+  lines report sustained pipelined throughput in decimal MB/s, matching the spike's throughput method.
+  `COLD` lines report the median of 20 individual spawn-to-first-echo samples. Bursts over 32 KiB are
+  split into 32 KiB frames. The writer and reader run concurrently for 32 KiB and larger bursts. Child
+  ownership kills and reaps on failed paths; normal completion checks successful exit status.
 - `examples/plugins/python/bench_echo.py`: the Python echo child.
 - The earlier one-run spike `scripts/spikes/ws10-p2-04.sh` (probe in `scripts/spikes/probes/plugin-framing/`)
-  measures the same thing and writes a verdict. Either path may produce the numbers.
+  measures the same workloads and writes a verdict. Its release executable is
+  `plugin-framing-spike`, as auto-discovered from its package name.
 
 ## Reproduction command
 
 Run the spike on a quiet Linux host and preserve its output/evidence directory with this record:
 `scripts/spikes/ws10-p2-04.sh <private-evidence-directory>`. It measures all four burst sizes and
 emits per-size throughput, p50/p99 latency, cold-start p50, host metadata, and the decision-rule
-verdict. The permanent Criterion target is `cargo bench -p thegn-svc --bench plugin_framing`; it
-provides the repeatable benchmark cases. macOS numbers are advisory and only apply if the W0 Mac is
-available. No command was run for this lane because builds and benchmarks were explicitly forbidden.
+verdict. The permanent target is `cargo bench -p thegn-svc --bench plugin_framing`; its `PIPELINE`
+lines are the canonical sustained throughput values for the decision, while `LATENCY` supplies
+individual burst percentiles and `COLD` supplies an individual-sample median. Criterion's own serial
+timing groups are supplementary and are not interchangeable with pipelined throughput. Evaluate the
+20 MB/s threshold on sustained 32 KiB `PIPELINE` throughput. Evaluate added 1-byte p99 as framed
+`LATENCY` `size=1` p99 minus raw `LATENCY` `size=1` p99, separately for Rust and Python. macOS numbers
+are advisory and only apply if the W0 Mac is available. No command was run for this lane because
+builds and benchmarks were explicitly forbidden.
 
 The standalone probe and runner were introduced by `70fb005f67` (`scripts/spikes/probes/plugin-framing/`
 and `scripts/spikes/ws10-p2-04.sh`). No run output or evidence directory was found in this worktree, so

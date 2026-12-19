@@ -11,6 +11,7 @@
 //! results are advisory (B9). Every child is waited on before its bench ends.
 
 use std::io::{BufRead, BufReader, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -82,9 +83,51 @@ fn echo_child() {
 }
 
 struct Peer {
-    child: Child,
+    reaper: ChildReaper,
     w: ChildStdin,
     r: BufReader<ChildStdout>,
+}
+
+/// Owns the child across panics so every spawned process is reaped.
+struct ChildReaper(Option<Child>);
+
+impl ChildReaper {
+    fn terminate(&mut self) {
+        if let Some(child) = &mut self.0 {
+            // best-effort: release a concurrent writer after the reader detects a bad reply.
+            match child.kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let status = child.wait().expect("reap echo child");
+            assert!(status.success(), "echo child exited unsuccessfully: {status}");
+        }
+    }
+}
+
+impl Drop for ChildReaper {
+    #[allow(clippy::disallowed_macros)] // failure diagnostics belong on benchmark stderr
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // best-effort: a failed benchmark path must still terminate and reap its child.
+            match child.kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(_) => {}
+            }
+            // best-effort: kill may report InvalidInput if the child exited between operations.
+            match child.wait() {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 impl Peer {
@@ -99,15 +142,20 @@ impl Peer {
         let w = child.stdin.take().expect("echo child stdin");
         let stdout = child.stdout.take().expect("echo child stdout");
         let r = BufReader::with_capacity(1 << 20, stdout);
-        Self { child, w, r }
+        Self {
+            reaper: ChildReaper(Some(child)),
+            w,
+            r,
+        }
     }
 
     /// Close the pipes first (the child exits on EOF), then reap the child.
     fn finish(self) {
-        let Self { mut child, w, r } = self;
+        let Self { reaper, w, r } = self;
         drop(w);
         drop(r);
-        child.wait().expect("reap echo child");
+        let mut reaper = reaper;
+        reaper.finish();
     }
 }
 
@@ -147,22 +195,29 @@ fn read_chunks(r: &mut impl BufRead, framed: bool, payload: &[u8]) {
     }
 }
 
-/// One burst: write every 32 KiB chunk, then read every echo back. Bursts over
-/// one chunk write and read concurrently so a full pipe cannot deadlock.
+/// One burst writes and drains concurrently, including raw 32 KiB payloads.
 fn round_trip(p: &mut Peer, framed: bool, payload: &[u8]) {
-    let Peer { w, r, .. } = p;
-    if payload.len() <= CHUNK {
-        write_frame(w, framed, 0, payload);
+    let Peer { w, r, reaper, .. } = p;
+    if payload.len() < CHUNK {
+        for (seq, chunk) in payload.chunks(CHUNK).enumerate() {
+            write_frame(w, framed, seq as u64, chunk);
+        }
         read_chunks(r, framed, payload);
         return;
     }
     std::thread::scope(|s| {
-        s.spawn(move || {
-            for (seq, chunk) in payload.chunks(CHUNK).enumerate() {
-                write_frame(w, framed, seq as u64, chunk);
-            }
-        });
-        read_chunks(r, framed, payload);
+        std::thread::Builder::new()
+            .name("plugin-framing-writer".into())
+            .spawn_scoped(s, move || {
+                for (seq, chunk) in payload.chunks(CHUNK).enumerate() {
+                    write_frame(w, framed, seq as u64, chunk);
+                }
+            })
+            .expect("spawn scoped benchmark writer");
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| read_chunks(r, framed, payload))) {
+            reaper.terminate();
+            resume_unwind(panic);
+        }
     });
 }
 
@@ -180,7 +235,7 @@ fn bench_framing(c: &mut Criterion, kinds: &[Kind]) {
     for &kind in kinds {
         for size in SIZES {
             let payload = vec![b'a'; size];
-            group.throughput(Throughput::Bytes(size as u64));
+            group.throughput(Throughput::BytesDecimal(size as u64));
             group.bench_with_input(
                 BenchmarkId::new(kind.name(), size),
                 &payload,
@@ -191,8 +246,13 @@ fn bench_framing(c: &mut Criterion, kinds: &[Kind]) {
                 },
             );
         }
-        // Cold start: spawn to first echo, the child process included.
-        group.bench_function(BenchmarkId::new(kind.name(), "cold_start"), |b| {
+    }
+    group.finish();
+
+    // Separate group prevents the previous payload throughput from labeling cold start.
+    let mut cold = c.benchmark_group("plugin_framing_cold_start");
+    for &kind in kinds {
+        cold.bench_function(kind.name(), |b| {
             b.iter_custom(|iters| {
                 let mut total = Duration::ZERO;
                 for _ in 0..iters {
@@ -206,7 +266,7 @@ fn bench_framing(c: &mut Criterion, kinds: &[Kind]) {
             })
         });
     }
-    group.finish();
+    cold.finish();
 }
 
 /// Nearest-rank percentile over sorted samples.
@@ -215,27 +275,81 @@ fn pct(sorted: &[u128], p: f64) -> u128 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// One-byte keystroke echo latency, p50 and p99, printed for the decision record.
+#[allow(clippy::disallowed_macros)] // benchmark measurements are emitted for the decision record
 fn latency_report(kind: Kind) {
-    let mut peer = Peer::spawn(kind);
-    let mut lat = Vec::with_capacity(LATENCY_ROUNDS);
-    for i in 0..(LATENCY_WARMUP + LATENCY_ROUNDS) {
-        let t = Instant::now();
-        round_trip(&mut peer, kind.framed(), b"k");
-        if i >= LATENCY_WARMUP {
-            lat.push(t.elapsed().as_micros());
+    for size in SIZES {
+        let payload = vec![b'k'; size];
+        let mut peer = Peer::spawn(kind);
+        let mut lat = Vec::with_capacity(LATENCY_ROUNDS);
+        for i in 0..(LATENCY_WARMUP + LATENCY_ROUNDS) {
+            let t = Instant::now();
+            round_trip(&mut peer, kind.framed(), &payload);
+            if i >= LATENCY_WARMUP {
+                lat.push(t.elapsed().as_micros());
+            }
         }
+        peer.finish();
+        lat.sort_unstable();
+        println!(
+            "LATENCY label={} size={} p50_us={} p99_us={}",
+            kind.name(),
+            size,
+            pct(&lat, 50.0),
+            pct(&lat, 99.0)
+        );
     }
-    peer.finish();
-    lat.sort_unstable();
-    println!(
-        "LATENCY label={} size=1 p50_us={} p99_us={}",
-        kind.name(),
-        pct(&lat, 50.0),
-        pct(&lat, 99.0)
-    );
 }
 
+/// Measure sustained pipelined round trips, matching the spike's decision metric.
+#[allow(clippy::disallowed_macros)] // benchmark measurements are emitted for the decision record
+fn pipeline_report(kind: Kind) {
+    for size in SIZES {
+        let payload = vec![b'a'; size.min(CHUNK)];
+        let frames_per_burst = size.div_ceil(CHUNK);
+        let bursts = if size == CHUNK { 2000 } else { (2000 / frames_per_burst).max(1) };
+        let mut peer = Peer::spawn(kind);
+        let Peer { w, r, .. } = &mut peer;
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("plugin-framing-pipeline-writer".into())
+                .spawn_scoped(s, move || {
+                    for burst in 0..bursts {
+                        for frame in 0..frames_per_burst {
+                            let seq = (burst * frames_per_burst + frame) as u64;
+                            write_frame(w, kind.framed(), seq, &payload);
+                        }
+                    }
+                })
+                .expect("spawn scoped pipeline writer");
+            let mut line = String::new();
+            for _ in 0..(bursts * frames_per_burst) {
+                read_frame(r, kind.framed(), &mut line);
+            }
+        });
+        let elapsed = start.elapsed().as_secs_f64();
+        let mbps = (size * bursts) as f64 / elapsed / 1_000_000.0;
+        peer.finish();
+        println!("PIPELINE label={} size={} mbps={mbps:.2}", kind.name(), size);
+    }
+}
+
+/// Sample individual cold starts and report their median in milliseconds.
+#[allow(clippy::disallowed_macros)] // benchmark measurements are emitted for the decision record
+fn cold_start_report(kind: Kind) {
+    let mut samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let start = Instant::now();
+        let mut peer = Peer::spawn(kind);
+        round_trip(&mut peer, kind.framed(), b"x");
+        samples.push(start.elapsed().as_micros());
+        peer.finish();
+    }
+    samples.sort_unstable();
+    println!("COLD label={} p50_us={}", kind.name(), pct(&samples, 50.0));
+}
+
+#[allow(clippy::disallowed_macros)] // benchmark status and measurements are user-facing output
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--echo-child") {
         echo_child();
@@ -251,6 +365,8 @@ fn main() {
     bench_framing(&mut c, &kinds);
     for &kind in &kinds {
         latency_report(kind);
+        pipeline_report(kind);
+        cold_start_report(kind);
     }
     c.final_summary();
 }
