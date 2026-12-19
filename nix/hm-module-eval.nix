@@ -19,6 +19,15 @@
       });
       default = {};
     };
+    options.assertions = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          assertion = lib.mkOption {type = lib.types.bool;};
+          message = lib.mkOption {type = lib.types.str;};
+        };
+      });
+      default = [];
+    };
   };
 
   minimal = lib.evalModules {
@@ -173,6 +182,39 @@
           notificationsDndAllowPriority = "notice";
           notificationsSoundMinPriority = "notice";
           notificationsSoundPerKind = {agent_blocked = "bell";};
+          notificationsRules = [
+            {
+              name = "agent completion";
+              kind = "agent_done";
+              kinds = ["agent_done"];
+              worktree = "feature/example";
+              source = "build-host-1";
+              message = "finished";
+              min_priority = "notice";
+              modes = ["silent"];
+              profile = "quiet";
+              set_priority = "alert";
+              route = ["inbox" "desktop" "toast" "sound"];
+              mute = false;
+              drop = false;
+              stop = true;
+            }
+            {
+              kind = "agent_failed";
+              kinds = [];
+              worktree = "";
+              source = "";
+              message = "";
+              modes = [];
+              route = [];
+              mute = false;
+              drop = false;
+              stop = false;
+            }
+          ];
+          notificationsModes.quiet.label = "Quiet";
+          notificationsModes.silent = {};
+          notificationsActiveMode = "silent";
           activityEnabled = false;
           activityRedRequiresAgent = false;
           activityAgentPrograms = ["claude" "my-agent"];
@@ -338,6 +380,32 @@
   oversizedUsageCritPercent = evalWithOptions {usageCritPercent = 100.5;};
   oversizedActivityRunawayCoreFraction = evalWithOptions {activityRunawayCoreFraction = 1.5;};
   negativeActivityQuietGraceSecs = evalWithOptions {activityQuietGraceSecs = -1;};
+  invalidNotificationRulePriority = evalWithOptions {
+    notificationsRules = [{min_priority = "urgent";}];
+  };
+  invalidNotificationRuleRoute = evalWithOptions {
+    notificationsRules = [{route = ["push:missing"];}];
+  };
+  invalidNotificationRuleLocalRoute = evalWithOptions {
+    notificationsRules = [{route = ["webhook"];}];
+  };
+  oversizedNotificationRuleCollection = evalWithOptions {
+    notificationsRules = builtins.genList (_: {}) 4096;
+  };
+  oversizedNotificationRuleString = evalWithOptions {
+    notificationsRules = [{name = builtins.concatStringsSep "" (builtins.genList (_: "x") 65537);}];
+  };
+  oversizedCombinedNotificationTables = evalWithOptions {
+    notificationsRules = builtins.genList (_: {}) 2500;
+    notificationsModes = builtins.listToAttrs (builtins.genList (index: {
+      name = "mode-${builtins.toString index}";
+      value = {};
+    }) 2000);
+  };
+  omittedNotificationRuleSound = evalWithOptions {
+    notificationsRules = [{sound = "bell";}];
+  };
+  unmanagedConfig = evalWithOptions {manageConfig = false;};
 
   minimalConfig = minimal.config.xdg.configFile."thegn/config.toml".source;
   maximalConfig = maximal.config.xdg.configFile."thegn/config.toml".source;
@@ -356,8 +424,16 @@ in
   assert !(builtins.tryEval (builtins.deepSeq oversizedUsageCritPercent.config.programs.thegn.usageCritPercent true)).success;
   assert !(builtins.tryEval (builtins.deepSeq oversizedActivityRunawayCoreFraction.config.programs.thegn.activityRunawayCoreFraction true)).success;
   assert !(builtins.tryEval (builtins.deepSeq negativeActivityQuietGraceSecs.config.programs.thegn.activityQuietGraceSecs true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq invalidNotificationRulePriority.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq invalidNotificationRuleRoute.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq invalidNotificationRuleLocalRoute.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq oversizedNotificationRuleCollection.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.tryEval (builtins.deepSeq oversizedNotificationRuleString.config.programs.thegn.notificationsRules true)).success;
+  assert !(builtins.all (entry: entry.assertion) oversizedCombinedNotificationTables.config.assertions);
+  assert !(builtins.tryEval (builtins.deepSeq omittedNotificationRuleSound.config.programs.thegn.notificationsRules true)).success;
   assert minimal.config.home.packages == [thegn];
   assert maximal.config.home.packages == [thegn];
+  assert !(builtins.tryEval (builtins.deepSeq unmanagedConfig.config.xdg.configFile."thegn/config.toml" true)).success;
     pkgs.runCommand "thegn-hm-module-eval" {} ''
       set -euo pipefail
       export HOME="$TMPDIR"
@@ -371,5 +447,48 @@ in
         cat "$config"
         ${thegn}/bin/thegn --config "$config" config validate
       done
+
+      ${pkgs.python3}/bin/python3 - ${minimalConfig} ${maximalConfig} <<'PY'
+      import sys
+      import tomllib
+
+      with open(sys.argv[1], "rb") as file:
+          assert "notifications" not in tomllib.load(file)
+      with open(sys.argv[2], "rb") as file:
+          notifications = tomllib.load(file)["notifications"]
+      assert notifications["rules"] == [
+          {
+              "name": "agent completion",
+              "kind": "agent_done",
+              "kinds": ["agent_done"],
+              "worktree": "feature/example",
+              "source": "build-host-1",
+              "message": "finished",
+              "min_priority": "notice",
+              "modes": ["silent"],
+              "profile": "quiet",
+              "set_priority": "alert",
+              "route": ["inbox", "desktop", "toast", "sound"],
+              "mute": False,
+              "drop": False,
+              "stop": True,
+          },
+          {
+              "kind": "agent_failed",
+              "kinds": [],
+              "worktree": "",
+              "source": "",
+              "message": "",
+              "modes": [],
+              "route": [],
+              "mute": False,
+              "drop": False,
+              "stop": False,
+          },
+      ]
+      assert all("sound" not in rule for rule in notifications["rules"])
+      assert notifications["modes"] == {"quiet": {"label": "Quiet"}, "silent": {}}
+      assert notifications["active_mode"] == "silent"
+      PY
       touch $out
     ''
