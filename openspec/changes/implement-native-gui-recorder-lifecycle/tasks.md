@@ -2,4 +2,6 @@
 - [x] Flush the cast on stop and show the finalized path only after flush succeeds.
 - [x] Surface start, frame-write and finalization failures in the UI.
 - [x] Cover valid asciicast output and repeated start/stop with distinct files.
+- [ ] Move recorder filesystem work off the native event loop while preserving ordered frame writes and lifecycle notices.
+- [ ] Cover action-driven repeat start/present/stop and start, frame-write and finalization failures.
 - [ ] Run focused Mac-hosted recorder tests and the native GUI build gate.
