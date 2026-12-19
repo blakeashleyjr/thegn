@@ -167,6 +167,30 @@ thegn env reap --provider sprites --unrecorded
 
 This cannot be combined with `--apply`.
 
+## Hand over Sprites to another controller
+
+Use this sequence when moving existing Sprites from one thegn controller to
+another. New sprites are created by the receiving server after M1 is accepted;
+this handover is only for sprites that already exist.
+
+1. Stop starting agents on the old controller and wait for running agents to
+   finish.
+2. Push every branch from the old controller and save the sprite-to-worktree
+   mapping from `thegn env list --json`.
+3. On the receiving server, clone the repository and create the worktrees.
+   Reattach existing sprites through their creation marker, or record them with
+   `thegn env adopt <sprite> --env <sprites-env> --yes`.
+4. On the old controller, run `thegn env disown <sprite>` once for each handed
+   over sprite. This removes only the old controller's local Sprites ledger
+   record; it does not stop or delete the sprite.
+5. While both tokens still work, run `thegn env reap --provider sprites` on
+   both controllers and review the recorded entries for overlap.
+6. Revoke the old controller's Sprites token.
+
+After disowning, the old controller can no longer destroy that sprite through
+its ledger. Its reap listing may show the sprite as unrecorded; unrecorded
+sprites are never deleted by `env reap --apply`.
+
 Sprites do not have a lifetime reaper enabled by default. Set
 `max_lifetime_secs` and `lifetime_reap = true` in `[env.sprites.provider]` to
 opt into background destruction. It destroys only over-age `ready` records

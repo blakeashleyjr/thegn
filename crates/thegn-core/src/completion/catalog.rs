@@ -397,6 +397,11 @@ pub const CATALOG: &[Slot] = &[
         "name",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot(
+        "env disown",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // A sprite name as the Sprites API lists it: listing would be a network
     // call on <TAB>, so it stays free text.
     slot(

@@ -240,6 +240,11 @@ pub enum Action {
     },
     /// Record an existing sprite as thegn's so thegn may delete it later (asks for confirmation)
     Adopt(super::env_adopt::AdoptArgs),
+    /// Remove this controller's Sprites ledger record without contacting Sprites.
+    Disown {
+        /// The sprite name as recorded in the ledger.
+        name: String,
+    },
     /// Retry failed pull-backs of `data = "sync"` sandboxes (never destroys a sandbox).
     SyncRetry {
         #[arg(long)]
@@ -371,6 +376,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             }
         }
         Action::Adopt(args) => super::env_adopt::run(cfg, args),
+        Action::Disown { name } => super::env_disown::run(&name),
         Action::SyncRetry { json } => super::env_sync_retry::run(json),
         Action::PoolFill(args) => super::env_pool::run(cfg, args),
     }
@@ -4892,6 +4898,19 @@ mod b162_cli_tests {
     #[test]
     fn env_adopt_requires_env() {
         assert!(parse(&["thegn", "env", "adopt", "foo", "--yes"]).is_err());
+    }
+
+    #[test]
+    fn env_disown_parses_a_sprite_name() {
+        let Ok(cli) = parse(&["thegn", "env", "disown", "foo"]) else {
+            panic!("env disown must parse");
+        };
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Env {
+                action: super::Action::Disown { name }
+            }) if name == "foo"
+        ));
     }
 
     #[test]

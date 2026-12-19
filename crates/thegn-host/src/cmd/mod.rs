@@ -37,6 +37,7 @@ pub mod doctor_remote;
 pub(crate) mod doctor_share;
 pub mod env;
 pub mod env_adopt;
+pub mod env_disown;
 pub mod env_image;
 pub mod env_pool;
 pub mod env_reap;

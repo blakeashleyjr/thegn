@@ -489,6 +489,12 @@ destroys a provider worktree's proven sandbox after a successful land (the
 default keeps it). `thegn agent run --wait --keep-running` skips the stop of a
 Fly or machine0 machine after the run. See [Environments](help/environments.md).
 
+`thegn env disown <sprite>` removes the current controller's Sprites ledger
+record without contacting the provider. The sprite itself remains running and
+becomes unrecorded on this controller; its `env reap --apply` will not delete
+it. Use this when handing an existing sprite to another controller. See
+[Sprites](help/sprites.md).
+
 ## Filling the warm pool (`env pool-fill`)
 
 `thegn env pool-fill [--worktree W] [--size N] [--json]` provisions the missing

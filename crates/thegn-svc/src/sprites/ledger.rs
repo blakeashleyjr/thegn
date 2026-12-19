@@ -379,6 +379,41 @@ pub fn forget_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
     forget_where(dir, scope, name, |_| Ok(()))
 }
 
+/// Disown a sprite recorded by this controller, without contacting the provider.
+///
+/// Unlike [`forget_at`], a missing record is an error: disown is an explicit
+/// handover action, so a typo must not look like a successful transfer.
+pub fn disown(name: &str, owner: &str) -> Result<()> {
+    disown_at(&registry::dir(), name, owner)
+}
+
+/// [`disown`] against an explicit ledger directory. The provider, controller,
+/// and existence checks happen under the ledger lock; other records are left
+/// untouched.
+pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if owner.is_empty() {
+        bail!("sprites: no controller id; refusing to disown {name}");
+    }
+    let removed = registry::remove_locked_at(dir, name, |existing| {
+        if existing.provider != LEDGER_PROVIDER {
+            bail!(
+                "sprites: the ledger name {name} belongs to another provider ({}); left alone",
+                existing.provider
+            );
+        }
+        if existing.owner != owner {
+            bail!("sprites: {name} is recorded by another controller; left alone");
+        }
+        Ok(true)
+    })
+    .with_context(|| format!("sprites: cannot disown {name} in the ledger"))?;
+    if !removed {
+        bail!("sprites: no ledger record for {name}; refusing to disown an unknown sprite");
+    }
+    Ok(())
+}
+
 /// The reaper's removal: [`forget_at`], additionally refusing unless the
 /// current record exactly matches the row the pass observed and is still
 /// `creating` (`creating == true`, a stale intent) or not `creating`
@@ -736,6 +771,41 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn disown_removes_this_controllers_sprite_and_refuses_unknown_names() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-handover", 0)
+            .unwrap()
+            .preserve();
+
+        disown_at(dir.path(), "sx-handover", "ctl-a").unwrap();
+        assert!(
+            registry::read_checked_at(dir.path(), "sx-handover")
+                .unwrap()
+                .is_none()
+        );
+        let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
+    }
+
+    #[test]
+    fn disown_refuses_another_controllers_or_providers_records() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &other_owner(), "sx-foreign", 0)
+            .unwrap()
+            .preserve();
+        let error = disown_at(dir.path(), "sx-foreign", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("another controller"), "{error:#}");
+        assert!(registry::read_checked_at(dir.path(), "sx-foreign").unwrap().is_some());
+
+        let mut vercel = record(&scope(), "vx-foreign", "ready", 1);
+        vercel.provider = "vercel".into();
+        registry::write_at(dir.path(), &vercel).unwrap();
+        let error = disown_at(dir.path(), "vx-foreign", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("another provider"), "{error:#}");
+        assert!(registry::read_checked_at(dir.path(), "vx-foreign").unwrap().is_some());
     }
 
     #[test]

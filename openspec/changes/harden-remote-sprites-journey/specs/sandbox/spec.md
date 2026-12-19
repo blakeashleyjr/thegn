@@ -50,6 +50,25 @@ recorded by this host" and never deleted by thegn.
 - **WHEN** `env reap --provider sprites --apply` or `env down --all` meets a sprite with no record
 - **THEN** it is skipped and counted, not destroyed
 
+### Requirement: Disown a sprite during handover
+
+`thegn env disown <name>` SHALL remove only a Sprites ledger record owned by
+the current controller, without calling the Sprites API. It SHALL refuse an
+unknown name and leave records belonging to another provider or controller
+untouched. After disowning, the sprite SHALL no longer be treated as recorded
+by this controller; it may appear as unrecorded and SHALL never be deleted by
+this controller's reaper.
+
+#### Scenario: Disown a recorded sprite
+
+- **WHEN** the current controller disowns a sprite in its ledger
+- **THEN** the ledger record is removed and the sprite itself is unchanged
+
+#### Scenario: Unknown sprite name
+
+- **WHEN** the current controller disowns a name with no ledger record
+- **THEN** the command refuses and changes nothing
+
 ### Requirement: Headless hold with ceiling
 
 thegn SHALL keep a sprite awake only for headless work, through a task that
