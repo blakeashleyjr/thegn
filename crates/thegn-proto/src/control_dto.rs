@@ -1169,6 +1169,13 @@ pub struct NamedBindings {
 pub struct BindingsQuery {
     /// Absolute path of a registered worktree.
     pub worktree: String,
+    /// Optional provider to verify. When present, `account` is also required.
+    /// Omitting both keeps inventory reads passive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Exact configured issue account to verify on the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// What a worktree is bound to, and what it could be bound to
@@ -1179,6 +1186,32 @@ pub struct BindingsReply {
     pub accounts: Vec<AccountBindings>,
     pub bundles: NamedBindings,
     pub identities: NamedBindings,
+    /// Present only when this request explicitly asked the owner to verify a
+    /// configured issue-tracker account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AccountVerification>,
+}
+
+/// Result of a bounded owner-side check against one configured provider account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AccountVerification {
+    pub provider: String,
+    pub account: String,
+    /// Client implementation which performed the request, for example `linear`.
+    pub client: String,
+    /// Unix milliseconds when this check completed.
+    pub checked_at_ms: i64,
+    pub status: AccountVerificationStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountVerificationStatus {
+    Healthy,
+    AuthenticationFailed,
+    PermissionDenied,
+    NetworkFailure,
+    Unknown,
 }
 
 /// Which binding `bindings.set` changes.

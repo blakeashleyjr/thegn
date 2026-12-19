@@ -27,7 +27,8 @@ use thegn_core::forge::model::{DiffFile, DiffLineKind, parse_unified_diff};
 use thegn_core::models::{FolderRow, WorktreeRow};
 use thegn_core::store::{NotificationStore, WorkspaceStore, WorktreeAuxStore};
 use thegn_svc::control::{
-    AccountBindings, AccountChoice, BindingKind, BindingSetReq, BindingsQuery, BindingsReply,
+    AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus, BindingKind,
+    BindingSetReq, BindingsQuery, BindingsReply,
     ControlApi, ControlError, ControlResult, GitDiffAgainst, GitDiffFile, GitDiffFileBody,
     GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply, GitSyncOp, GitSyncReply,
     GitSyncReq, NamedBindings, NotifyMarkAllReadReq, NotifyMarkReadReq, PoolTargetReply,
@@ -489,6 +490,7 @@ fn bindings_reply(
             active: thegn_core::identity::active_name(db, worktree, slug.as_deref()),
             names: cfg.identities.keys().cloned().collect(),
         },
+        verification: None,
     })
 }
 
@@ -615,9 +617,61 @@ impl DaemonService {
     ) -> ControlResult<BindingsReply> {
         require_absolute(&query.worktree, "bindings.list")?;
         self.confine_worktree(&query.worktree).await?;
+        let (provider, account) = match (query.provider, query.account) {
+            (None, None) => (None, None),
+            (Some(provider), Some(account)) => (Some(provider), Some(account)),
+            _ => {
+                return Err(ControlError::InvalidArgument(
+                    "bindings.list verification requires both provider and account".into(),
+                ));
+            }
+        };
         let cfg = self.config.clone();
-        self.with_db(move |db| bindings_reply(&cfg, db, &query.worktree))
-            .await
+        let worktree = query.worktree;
+        let (mut reply, repo_root) = self
+            .with_db(move |db| {
+                let repo_root = db
+                    .worktrees()?
+                    .into_iter()
+                    .find(|row| row.worktree == worktree)
+                    .map(|row| row.repo_root)
+                    .ok_or_else(|| anyhow::anyhow!("worktree disappeared during bindings read"))?;
+                Ok((bindings_reply(&cfg, db, &worktree)?, repo_root))
+            })
+            .await?;
+        if let (Some(provider), Some(account)) = (provider, account) {
+            let root = PathBuf::from(&repo_root);
+            let issues = self.config.repo_issues(Some(&root));
+            let router = thegn_svc::issue::IssueRouter::from_config_at(&issues, Some(&root));
+            let result = router.verify_account(&provider, &account).await;
+            let status = match result {
+                Ok(()) => AccountVerificationStatus::Healthy,
+                Err(thegn_svc::issue::IssueError::Auth(_)) => {
+                    AccountVerificationStatus::AuthenticationFailed
+                }
+                Err(thegn_svc::issue::IssueError::PermissionDenied(_)) => {
+                    AccountVerificationStatus::PermissionDenied
+                }
+                Err(thegn_svc::issue::IssueError::Network(_)
+                | thegn_svc::issue::IssueError::Timeout(_)) => {
+                    AccountVerificationStatus::NetworkFailure
+                }
+                Err(_) => AccountVerificationStatus::Unknown,
+            };
+            let checked_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            reply.verification = Some(AccountVerification {
+                provider: provider.clone(),
+                account: account.clone(),
+                client: provider,
+                checked_at_ms,
+                status,
+            });
+        }
+        Ok(reply)
     }
 
     /// `bindings.set`: `run_pending_db::{set_account,set_bundle,set_identity}_binding`,
@@ -1949,10 +2003,15 @@ mod tests {
         };
         let before = r
             .svc
-            .bindings_list(BindingsQuery { worktree: r.root() })
+            .bindings_list(BindingsQuery {
+                worktree: r.root(),
+                provider: None,
+                account: None,
+            })
             .await
             .unwrap();
         assert_eq!(before.bundles.active, None);
+        assert_eq!(before.verification, None, "inventory reads do not verify accounts");
         assert_eq!(before.bundles.names, ["work"]);
         assert!(!before.accounts.is_empty(), "every provider is listed");
 

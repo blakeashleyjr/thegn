@@ -347,6 +347,29 @@ revision, isolated-daemon setup, screenshots, individual results, failures and
 unresolved cases in the issue handoff before this qualification is considered
 complete.
 
+### Requirement: Connections shows verified tracker account health
+
+The native Connections view SHALL show the result of an explicit, bounded
+owner-side check for the exact configured provider account and worktree. It
+MUST show the client, account, check time and one of healthy, authentication
+failure, permission denial, network failure or unknown; results older than the
+freshness window MUST be marked stale. Reading binding or account inventory
+MUST NOT contact a provider. Credentials MUST remain on the owner, and the
+owner MUST apply the selected worktree's effective account configuration.
+
+#### Scenario: Two Linear accounts have independent outcomes
+
+- **WHEN** the owner checks two configured Linear accounts and one returns HTTP
+  401 while the other returns HTTP 403
+- **THEN** the Connections view identifies the exact checked account and shows
+  authentication failure for the first and permission denial for the second
+
+#### Scenario: Inventory remains passive
+
+- **WHEN** the client reads the Connections account inventory
+- **THEN** no tracker request is made until the user explicitly checks an
+  account
+
 ### Requirement: A worktree file drawer is shared session state
 
 Each worktree group SHALL carry the drawer's visibility, selected occupant and

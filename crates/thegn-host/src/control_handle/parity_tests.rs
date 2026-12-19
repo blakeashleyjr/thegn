@@ -388,7 +388,9 @@ async fn script(h: &ControlHandle) -> Vec<String> {
         "bindings of an unregistered worktree: {}",
         refusal(
             &h.bindings_list(BindingsQuery {
-                worktree: "/not/registered".into()
+                worktree: "/not/registered".into(),
+                provider: None,
+                account: None,
             })
             .await
             .unwrap_err()

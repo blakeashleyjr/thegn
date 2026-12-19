@@ -64,7 +64,8 @@ pub mod ws_policy;
 pub mod ws_ticket;
 
 pub use thegn_core::control_dto::{
-    AccountBindings, AccountChoice, ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry,
+    AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus,
+    ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry,
     ActionRouteKind, ActionsListReply, AgentLaunch, AttachKind, AutomationOrigin, BindingKind,
     BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps,
     CiRerunReply, CiRerunReq, CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile, GitDiffFileBody,

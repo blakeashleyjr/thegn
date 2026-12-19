@@ -30,8 +30,33 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState) {
     p.name(search_id, &format!("Filter, {}", s.filter.text()));
 
     let scale = p.tokens().scale;
-    let (error_band, list) = geom::bindings_list(g.body, scale, s.error.is_some());
-    if let Some(err) = &s.error {
+    let has_verification = s
+        .data
+        .as_ref()
+        .is_some_and(|data| data.verification.is_some());
+    let (error_band, list) =
+        geom::bindings_list(g.body, scale, s.error.is_some() || has_verification);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    let verification = s.verification_detail(now_ms);
+    if let Some((detail, tone)) = &verification {
+        let ty = p.style(Type::Caption);
+        p.text_fit(
+            detail,
+            &ty,
+            error_band.x,
+            error_band.y,
+            error_band.h,
+            error_band.w,
+            match tone {
+                crate::surfaces::bindings::DetailTone::Warn => roles.warn.fg,
+                crate::surfaces::bindings::DetailTone::Quiet => roles.success.fg,
+            },
+        );
+    } else if let Some(err) = &s.error {
         let ty = p.style(Type::Caption);
         p.text_fit(
             err,

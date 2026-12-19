@@ -43,6 +43,7 @@ pub fn snapshot(worktree: String) -> BindingsReply {
             active: Some("work".into()),
             names: vec!["work".into(), "personal".into()],
         },
+        verification: None,
     }
 }
 

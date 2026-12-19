@@ -71,6 +71,37 @@ fn inputs(fx: &[Effect]) -> usize {
 }
 
 #[test]
+fn native_connections_display_the_exact_verified_account_and_result() {
+    let mut a = app();
+    let fx = act(&mut a, UiAction::SwitchAccount);
+    let (worktree, req) = nets(&fx)
+        .iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::BindingsList { worktree, req } => Some((worktree.clone(), *req)),
+            _ => None,
+        })
+        .expect("opening Connections requests account bindings");
+    let mut reply = demo::bindings::snapshot(worktree);
+    reply.verification = Some(thegn_proto::control_dto::AccountVerification {
+        provider: "linear".into(),
+        account: "work-linear".into(),
+        client: "linear".into(),
+        checked_at_ms: 1_700_000_000_000,
+        status: thegn_proto::control_dto::AccountVerificationStatus::PermissionDenied,
+    });
+    a.update(UiEvent::Net(NetEvent::BindingsList {
+        req,
+        result: Ok(reply),
+    }));
+    let Some(Overlay::Bindings(state)) = a.overlay() else {
+        panic!("Connections overlay remains open after its reply")
+    };
+    let detail = state.verification_detail(1_700_000_001_000).unwrap().0;
+    assert!(detail.contains("linear account work-linear via linear"), "{detail}");
+    assert!(detail.contains("permission denied"), "{detail}");
+}
+
+#[test]
 fn each_surface_opens_from_its_action_toggles_closed_and_only_one_is_open() {
     let mut a = app();
     for (action, want) in [

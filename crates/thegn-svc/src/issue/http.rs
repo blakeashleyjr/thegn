@@ -508,8 +508,14 @@ impl TrackerHttpOperation<'_> {
         if status.is_redirection() {
             return Err(IssueError::Policy("tracker redirect refused"));
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(IssueError::Auth(format!(
+                "{} HTTP {}",
+                self.client.provider, status
+            )));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(IssueError::PermissionDenied(format!(
                 "{} HTTP {}",
                 self.client.provider, status
             )));
@@ -914,6 +920,15 @@ mod tests {
         ));
 
         drop(auth);
+        let mut forbidden = client.operation();
+        assert!(matches!(
+            forbidden
+                .get::<serde_json::Value>("/rate-limit")
+                .await,
+            Err(IssueError::PermissionDenied(_))
+        ));
+
+        drop(forbidden);
         let mut large = client.operation();
         assert!(matches!(
             large.get::<serde_json::Value>("/large").await,

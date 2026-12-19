@@ -2614,6 +2614,7 @@ fn empty_bindings(worktree: String) -> super::BindingsReply {
         accounts: Vec::new(),
         bundles: super::NamedBindings::default(),
         identities: super::NamedBindings::default(),
+        verification: None,
     }
 }
 

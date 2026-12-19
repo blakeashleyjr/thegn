@@ -58,6 +58,7 @@ pub enum IssueError {
     EmptyPatch,
     Network(reqwest::Error),
     Auth(String),
+    PermissionDenied(String),
     Api(String),
     PartialUpdate {
         applied: Vec<&'static str>,
@@ -104,6 +105,10 @@ impl std::fmt::Debug for IssueError {
             Self::EmptyPatch => f.write_str("IssueError::EmptyPatch"),
             Self::Network(_) => f.write_str("IssueError::Network(<redacted>)"),
             Self::Auth(message) => f.debug_tuple("IssueError::Auth").field(message).finish(),
+            Self::PermissionDenied(message) => f
+                .debug_tuple("IssueError::PermissionDenied")
+                .field(message)
+                .finish(),
             Self::Api(message) => f.debug_tuple("IssueError::Api").field(message).finish(),
             Self::PartialUpdate {
                 applied,
@@ -167,6 +172,7 @@ impl std::fmt::Display for IssueError {
             // material. Keep tracker diagnostics static and redacted.
             IssueError::Network(_) => write!(f, "network: tracker request failed"),
             IssueError::Auth(s) => write!(f, "auth: {s}"),
+            IssueError::PermissionDenied(s) => write!(f, "permission denied: {s}"),
             IssueError::Api(s) => write!(f, "api: {s}"),
             IssueError::PartialUpdate {
                 applied,
@@ -250,6 +256,7 @@ impl SeamError for IssueError {
             IssueError::AmbiguousAccount { .. } => ErrorClass::Other,
             IssueError::UnknownAccount { .. } => ErrorClass::Other,
             IssueError::Auth(_) => ErrorClass::Auth,
+            IssueError::PermissionDenied(_) => ErrorClass::Auth,
             IssueError::Network(e) if e.is_connect() || e.is_timeout() => ErrorClass::Transient,
             IssueError::Timeout(_) => ErrorClass::Transient,
             IssueError::Network(_) => ErrorClass::Other,
@@ -467,6 +474,11 @@ pub trait IssueBackend: Send + Sync {
     /// without team-key lookup fail closed rather than implying absence.
     fn has_team_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
         Box::pin(async { Err(IssueError::unsupported("team key lookup")) })
+    }
+
+    /// Check credentials with a bounded, read-only provider request.
+    fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+        Box::pin(async { Err(IssueError::unsupported("credential verification")) })
     }
 
     // ---- optional project-management extras (default: unsupported) ----------
@@ -1019,6 +1031,32 @@ impl IssueRouter {
             issues: stamp_issues(page, &backend.account),
             next_cursor,
         })
+    }
+
+    /// Verify one exact configured account. Provider and account identity are
+    /// both part of the lookup so credentials can never fall through to a
+    /// sibling account.
+    pub async fn verify_account(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> Result<(), IssueError> {
+        let matches: Vec<&AccountBackend> = self
+            .inner
+            .iter()
+            .filter(|backend| backend.inner.provider_id() == provider && backend.account == account)
+            .collect();
+        match matches.as_slice() {
+            [backend] => backend.inner.verify_credentials().await,
+            [] => Err(IssueError::UnknownAccount {
+                provider: provider.to_owned(),
+                account: account.to_owned(),
+            }),
+            backends => Err(IssueError::AmbiguousAccount {
+                provider: provider.to_owned(),
+                accounts: backends.iter().map(|backend| backend.account.clone()).collect(),
+            }),
+        }
     }
 
     /// Locate the backend owning an id. Provider namespaces are matched by
@@ -1919,6 +1957,7 @@ mod tests {
         provider: String,
         issue: Issue,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        verification_status: Option<u16>,
     }
 
     impl IssueBackend for CreateBackend {
@@ -1968,6 +2007,16 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+
+        fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+            Box::pin(async move {
+                match self.verification_status {
+                    Some(401) => Err(IssueError::Auth("fixture 401".into())),
+                    Some(403) => Err(IssueError::PermissionDenied("fixture 403".into())),
+                    _ => Ok(()),
+                }
+            })
+        }
     }
 
     fn create_backend(
@@ -1990,6 +2039,7 @@ mod tests {
                 provider: provider.into(),
                 issue,
                 calls: Arc::clone(&calls),
+                verification_status: None,
             }),
             calls,
         )
@@ -2014,6 +2064,38 @@ mod tests {
             title: "follow up".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn verification_routes_to_the_exact_linear_account_and_keeps_401_403_distinct() {
+        let runtime = create_runtime();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for (account, status) in [("work-linear", 401), ("personal-linear", 403)] {
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(CreateBackend {
+                        provider: "linear".into(),
+                        issue: Issue::default(),
+                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        verification_status: Some(status),
+                    }),
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "work-linear")),
+            Err(IssueError::Auth(_))
+        ));
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "personal-linear")),
+            Err(IssueError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "unknown-linear")),
+            Err(IssueError::UnknownAccount { .. })
+        ));
     }
 
     #[test]
@@ -2211,6 +2293,7 @@ mod tests {
                     provider: "kaneo".into(),
                     issue: wrong_origin,
                     calls,
+                    verification_status: None,
                 }),
             )
             .unwrap();

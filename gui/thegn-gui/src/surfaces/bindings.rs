@@ -1,6 +1,9 @@
 //! The account, environment bundle and identity picker.
 
 use thegn_proto::control_dto::{BindingKind, BindingsReply};
+use thegn_proto::control_dto::AccountVerificationStatus;
+
+const VERIFICATION_STALE_AFTER_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerMode {
@@ -95,6 +98,13 @@ impl BindingsState {
             .put(&self.busy);
         if let Some(data) = &self.data {
             h.put(&data.worktree);
+            if let Some(check) = &data.verification {
+                h.put(&check.provider)
+                    .put(&check.account)
+                    .put(&check.client)
+                    .put(&check.checked_at_ms)
+                    .put(&format!("{:?}", check.status));
+            }
             for a in &data.accounts {
                 h.put(&a.provider).put(&a.active);
                 for c in &a.accounts {
@@ -177,6 +187,36 @@ impl BindingsState {
         rows
     }
 
+    /// The checked identity and result, including whether the cached result is
+    /// older than the UI freshness window.
+    pub fn verification_detail(&self, now_ms: i64) -> Option<(String, DetailTone)> {
+        let check = self.data.as_ref()?.verification.as_ref()?;
+        let status = match check.status {
+            AccountVerificationStatus::Healthy => "healthy",
+            AccountVerificationStatus::AuthenticationFailed => "authentication failed",
+            AccountVerificationStatus::PermissionDenied => "permission denied",
+            AccountVerificationStatus::NetworkFailure => "network failure",
+            AccountVerificationStatus::Unknown => "unknown",
+        };
+        let stale = now_ms.saturating_sub(check.checked_at_ms) > VERIFICATION_STALE_AFTER_MS;
+        Some((
+            format!(
+                "{} account {} via {} · checked {} ms{} · {}",
+                check.provider,
+                check.account,
+                check.client,
+                check.checked_at_ms,
+                if stale { " · stale" } else { "" },
+                status
+            ),
+            if check.status == AccountVerificationStatus::Healthy && !stale {
+                DetailTone::Quiet
+            } else {
+                DetailTone::Warn
+            },
+        ))
+    }
+
     /// Where the selection starts: the choice in use when it can be chosen
     /// (the row you came to change), else the first choice that can be.
     /// Choices that cannot be applied (a provider default, an account not
@@ -251,7 +291,10 @@ impl BindingsState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_proto::control_dto::{AccountBindings, AccountChoice, NamedBindings};
+    use thegn_proto::control_dto::{
+        AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus,
+        NamedBindings,
+    };
 
     fn state(mode: PickerMode) -> BindingsState {
         BindingsState {
@@ -280,6 +323,7 @@ mod tests {
                     active: None,
                     names: vec!["personal".into()],
                 },
+                verification: None,
             }),
             ..BindingsState::default()
         }
@@ -364,6 +408,7 @@ mod tests {
                 }],
                 bundles: NamedBindings::default(),
                 identities: NamedBindings::default(),
+                verification: None,
             }),
             ..BindingsState::default()
         };
@@ -389,10 +434,32 @@ mod tests {
                 accounts: Vec::new(),
                 bundles: NamedBindings::default(),
                 identities: NamedBindings::default(),
+                verification: None,
             }),
             ..BindingsState::default()
         };
         empty.move_selection(1, 2);
         assert_eq!(empty.selected, 0);
+    }
+
+    #[test]
+    fn verification_detail_identifies_account_client_status_and_staleness() {
+        let mut s = state(PickerMode::Account);
+        s.data.as_mut().unwrap().verification = Some(AccountVerification {
+            provider: "linear".into(),
+            account: "work-linear".into(),
+            client: "linear".into(),
+            checked_at_ms: 1_000,
+            status: AccountVerificationStatus::AuthenticationFailed,
+        });
+        let (detail, tone) = s.verification_detail(2_000).unwrap();
+        assert_eq!(
+            detail,
+            "linear account work-linear via linear · checked 1000 ms · authentication failed"
+        );
+        assert_eq!(tone, DetailTone::Warn);
+
+        let (stale, _) = s.verification_detail(302_001).unwrap();
+        assert!(stale.contains("· stale"), "{stale}");
     }
 }
