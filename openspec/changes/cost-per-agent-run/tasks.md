@@ -12,7 +12,9 @@ Keep the slices in separate issue worktrees when they are assigned.
 - [ ] 1.3 Add a durable idempotent cost-event ledger and run/worktree/provider
       rollups; never persist model or tool content.
 - [ ] 1.4 Cover retries, duplicate reports, unknown prices, subscription
-      equivalents, and restart recovery with regression tests.
+      equivalents, invalid or scope-incompatible run attribution, isolation
+      between runs sharing a worktree, direct-provider usage, and proxy
+      unavailability with regression tests.
 
 ## 2. Remote compute attribution
 
@@ -21,7 +23,9 @@ Keep the slices in separate issue worktrees when they are assigned.
 - [ ] 2.2 Preserve existing fleet/provider billing for idle environments and
       label partial, delayed, and estimated cost accurately.
 - [ ] 2.3 Cover paused/idle/running/stopping/failed transitions and overlapping
-      runs without double allocation.
+      runs without double allocation; cover account-wide readings shared by
+      multiple runs or hosts, unrelated usage, and measured versus estimated or
+      unknown allocation.
 
 ## 3. Budget policy and enforcement
 
@@ -34,6 +38,10 @@ Keep the slices in separate issue worktrees when they are assigned.
 - [ ] 3.4 Implement opt-in 100% `pause_run` and `refuse_remote_jobs` behavior at
       their safe control boundaries; warn-only remains the default.
 - [ ] 3.5 Cover unknown-price hard-cap behavior and scope/window isolation.
+- [ ] 3.6 Cover an active run crossing a hard cap before final settlement,
+      refusal of new remote jobs while admitted jobs continue, time-based
+      reservation bounds, warning rearming, and refusal when a harness-only
+      path cannot enforce its configured hard cap.
 
 ## 4. Reporting and user surfaces
 

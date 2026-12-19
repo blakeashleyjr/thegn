@@ -4,10 +4,21 @@
 
 An agent run is the accounting unit. The host assigns it a stable opaque
 `run_id` at launch and carries that identity to the model proxy and run
-completion path. A run belongs to one worktree and may include requests served
-by multiple model backends and compute providers. Run, worktree, provider, and
-global rollups are projections of the same immutable, metadata-only cost
-events; a retry or replay must not count one provider event twice.
+completion path. The host-authenticated run attribution is bound to the
+host-issued caller scope (agent, worktree, and workspace); a caller cannot
+select or change its run identity independently of that scope. A run belongs
+to one worktree and may include requests served by multiple model backends and
+compute providers. Run, worktree, provider, and global rollups are projections
+of the same immutable, metadata-only cost events; a retry or replay must not
+count one provider event twice.
+
+Proxy usage is accounted against the authenticated run identity. Direct-
+provider and harness-only runs use attributable harness usage when available,
+including token categories and measured or price-book-estimated model cost.
+If usage is unavailable or incomplete, the missing dimensions remain unknown;
+they are not inferred as zero. Harness records that correspond to proxy calls
+must reconcile against the authenticated proxy request identity and never
+duplicate those calls.
 
 Model accounting keeps separate dimensions:
 
@@ -23,50 +34,77 @@ Model accounting keeps separate dimensions:
   estimate of equivalent value, not provider spend. It is excluded from
   monetary spend caps; token caps may still count those tokens.
 
-Compute events use the provider's reported usage or the configured/provider
-published rate already used by fleet cost accounting. Only intervals in which
+Compute events use a run-attributable provider usage source or an explicitly
+estimated allocation based on the provider's reported usage or its configured
+or published rate already used by fleet cost accounting. Only intervals in which
 the run is actively executing in the remote environment accrue run-attributed
 compute. Paused, queued, and idle intervals show $0 run-attributed compute.
 Actual provider spend for a still-running idle environment remains in the
 existing fleet/provider report and must not be described as free provider
-usage. The event source, interval, rate, and estimate status are retained so a
-partial or delayed provider reading is visible as a lower bound or estimate.
+usage. Account-wide readings that include unrelated hosts or workloads are
+never treated as measured usage for each active run. If a source cannot
+separate unrelated usage, the run amount is unknown unless a documented
+allocation model can separate it; any such allocation is labeled estimated.
+When a separated account total covers overlapping runs but lacks per-run
+measurements, an explicit allocation model may divide it by each run's active
+compute-time and must not duplicate the same amount. The event source,
+interval, rate, and estimate status are retained so a partial or delayed
+provider reading is visible as a lower bound, estimate, or unknown.
 
 ## Budgets and enforcement
 
 Budgets are independently configurable for an agent run, worktree, and
 provider. Each configured cap names its metric (tokens, metered model USD,
 compute USD, or combined metered USD), and each applicable scope is evaluated
-before admitting work and after settling usage. Run caps cover that run's
-lifetime; worktree and provider caps use the existing rolling-window model
-proxy budget semantics. A request or job is admitted only if all applicable
-caps and kill switches allow it.
+before admitting work, as usage accrues, and after settling usage. Run caps
+cover that run's lifetime; worktree and provider caps use the existing
+rolling-window model proxy budget semantics. A request or job is admitted
+only if all applicable caps and kill switches allow it. An absent or
+incompatible authenticated run attribution is rejected before run budget
+evaluation or upstream dispatch. A direct-provider launch with a configured
+hard cap is admitted only when its harness path can provide the attribution,
+usage bounds, and control needed to enforce that cap; otherwise launch is
+refused and the reason is surfaced. Warn-only operation may proceed with
+unavailable usage marked unknown.
 
 At 80% of a cap, the host emits one notification for that scope/window/cap;
 recovery below the threshold rearms the warning. At 100%, the default remains
-warn-only. An explicit hard-cap action chooses either `pause_run` at the next
-safe run-control boundary or `refuse_remote_jobs` before new remote-job
-admission. Existing running jobs are not silently terminated by the remote-job
-refusal mode. Settlement records are committed before notifications or external
-report delivery, and delivery failure cannot change a completed run's outcome.
+warn-only. Once configured, the selected hard-cap action is mandatory:
+`pause_run` pauses the affected run at its next safe run-control boundary and
+blocks further work admission for it; `refuse_remote_jobs` refuses each new
+remote-job admission governed by the capped scope while allowing already
+admitted jobs to continue. The latter action does not terminate existing jobs
+or pause their owning runs. Model requests remain subject to their own
+applicable model budgets. Settlement records are committed before
+notifications or external report delivery, and delivery failure cannot change
+a completed run's outcome.
 
 Concurrent work must reserve a conservative amount before dispatch, then
-settle against the final receipt. Reservations are scoped and idempotent, are
-released on dispatch failure, and prevent parallel requests from crossing a
-hard cap due to a read-then-write race. Unknown prices do not satisfy a USD
-hard cap: when a hard USD cap applies, work whose maximum exposure cannot be
-bounded is refused; warn-only budgets can proceed with an unknown marker.
+settle against the final receipt. In-flight token and model usage and
+run-attributable compute are periodically accrued and evaluated so a long
+running operation can cross warning or hard thresholds before final
+settlement. Reservations are scoped and idempotent, are released on dispatch
+failure, and prevent parallel requests from crossing a hard cap due to a
+read-then-write race. A time-based remote job reserves its configured maximum
+runtime at the applicable rate, or renews a bounded reservation before its
+current reservation expires; if the maximum exposure cannot be bounded or
+renewed, it is not admitted or renewed under a hard USD cap. Unknown prices do
+not satisfy a USD hard cap: when a hard USD cap applies, work whose maximum
+exposure cannot be bounded is refused; warn-only budgets can proceed with an
+unknown marker.
 
 ## Persistence and boundaries
 
 The model-proxy request row currently has agent/worktree/workspace identity but
-no run identity. Add the run attribution through a versioned host-to-proxy
-launch/request contract and a new run-cost ledger; do not infer a run from a
-worktree path or merge multiple runs sharing a worktree. Keep the ledger and
-budget adapter synchronous and substrate-free in core, with SQLite work off
-the UI event loop. Provider polling, proxy reads, rollups, and forge writes run
-on existing background/service paths and wake the UI only when a visible
-notification or snapshot changes.
+no run identity. Add the run attribution through a versioned, host-authenticated
+host-to-proxy launch/request contract bound to the caller scope, and a new
+run-cost ledger; do not infer a run from a worktree path or merge multiple runs
+sharing a worktree. Reject absent or incompatible run attribution before
+budget evaluation or provider dispatch on run-accounted proxy requests. Keep
+the ledger and budget adapter synchronous and substrate-free in core, with
+SQLite work off the UI event loop. Provider polling, proxy reads, rollups, and
+forge writes run on existing background/service paths and wake the UI only
+when a visible notification or snapshot changes.
 
 Compute attribution consumes the provider's active interval and existing
 Sprites/Vercel pricing or usage seams. It does not alter the provider's own
