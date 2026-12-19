@@ -421,6 +421,12 @@ the printed direct address. Transfer the file securely. On the receiving peer,
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
+On the same LAN, use an address reachable by the receiving machine. Across
+different networks, the advertised UDP address must be directly reachable,
+for example through compatible NAT or firewall rules and any required port
+forwarding. If both peers are behind incompatible NAT or firewalls, direct
+pairing fails with a connection diagnostic; this mode does not use a relay or
+hosted service to bridge the networks.
 
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses

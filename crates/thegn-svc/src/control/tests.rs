@@ -4259,7 +4259,7 @@ async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
-    use super::client::{ControlAddr, ControlClient};
+    use super::client::{ControlAddr, ControlClient, ControlRequestError};
     use thegn_core::store::ControlStore;
 
     let r = rig(true); // direct serve must override this local-only admin setting.
@@ -4272,6 +4272,15 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         1_000,
     );
     r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let expired = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "expired direct invitation",
+        None,
+        Some(1),
+        1,
+    );
+    r.db.lock().unwrap().put_pairing(&expired.row).unwrap();
 
     let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
     let address = super::iroh::direct_address(&endpoint).unwrap();
@@ -4281,11 +4290,27 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     let wrong_peer = ControlClient::new(ControlAddr::Iroh {
         endpoint: iroh::EndpointAddr::from_parts(impostor.id(), address.addrs.clone()),
         relay: super::iroh::RelayPolicy::Disabled,
-        token: String::new(),
+        token: code.token.clone(),
     });
+    let wrong_identity = wrong_peer
+        .pair(&code.token, "wrong identity peer")
+        .await
+        .expect_err("wrong endpoint identity must fail before pairing redemption");
     assert!(
-        wrong_peer.me().await.is_err(),
-        "Iroh handshake must pin the invitation peer ID"
+        wrong_identity
+            .chain()
+            .any(|cause| cause.to_string() == "connect to direct Iroh control endpoint"),
+        "wrong endpoint identity must fail during Iroh connect: {wrong_identity:#}"
+    );
+    assert!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&code.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at
+            .is_none(),
+        "wrong identity must leave the invitation unredeemed"
     );
     impostor.close().await;
 
@@ -4298,6 +4323,17 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         anonymous.me().await.is_err(),
         "Iroh peer identity must not imply local admin"
     );
+    let expired_error = anonymous
+        .pair(&expired.token, "expired direct peer")
+        .await
+        .expect_err("expired direct invitation must be refused");
+    assert_eq!(
+        expired_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(401),
+        "expired invitation must be rejected by the control API"
+    );
 
     let pairing = anonymous
         .pair(&code.token, "direct test peer")
@@ -4307,6 +4343,17 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     let pairing_id = pairing["pairing_id"].as_str().unwrap().to_owned();
     let token = pairing["token"].as_str().unwrap().to_owned();
     assert_eq!(pairing["scopes"].as_str(), Some("read"));
+    let replay_error = anonymous
+        .pair(&code.token, "replayed direct peer")
+        .await
+        .expect_err("single-use direct invitation must reject replay");
+    assert_eq!(
+        replay_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(401),
+        "replayed invitation must be rejected by the control API"
+    );
 
     // A fresh ControlClient/QUIC connection proves the saved peer address and
     // minted bearer can reconnect through the existing scoped API.
@@ -4318,6 +4365,21 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     assert_eq!(
         reconnect.me().await.unwrap()["scopes"].as_str(),
         Some("read")
+    );
+    let shutdown_error = reconnect
+        .call_raw("POST", "/v1/daemon/shutdown", None)
+        .await
+        .expect_err("read-only direct pairing must not authorize an admin operation");
+    assert_eq!(
+        shutdown_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(403),
+        "read-only direct pairing must receive a forbidden response"
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "unauthorized direct shutdown must not reach the API"
     );
 
     let now = std::time::SystemTime::now()
