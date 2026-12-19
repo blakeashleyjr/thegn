@@ -147,8 +147,8 @@ pub(crate) fn verify_v136_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v142: persist per-pairing user-level view grants.
-pub(crate) fn migrate_v142(conn: &Connection) -> Result<()> {
+/// Schema step for `pairings.allow_topics` (numbered at [`crate::db::SCHEMA_VERSION`]): persist per-pairing user-level view grants.
+pub(crate) fn migrate_pairing_allow_topics(conn: &Connection) -> Result<()> {
     let has_allow_topics: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = 'allow_topics')",
         [],
@@ -163,13 +163,13 @@ pub(crate) fn migrate_v142(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v142_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_pairing_allow_topics_schema(conn: &Connection) -> Result<()> {
     conn.prepare("SELECT allow_topics FROM pairings LIMIT 0")?;
     Ok(())
 }
 
-/// v143: durable idempotency claims and replayable control API responses.
-pub(crate) fn migrate_v143(conn: &Connection) -> Result<()> {
+/// Schema step for `control_idempotency` (numbered at [`crate::db::SCHEMA_VERSION`]): durable idempotency claims and replayable control API responses.
+pub(crate) fn migrate_control_idempotency(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS control_idempotency (
@@ -203,7 +203,7 @@ pub(crate) fn migrate_v143(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v143_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_control_idempotency_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT principal, key, capability, fingerprint, state, status, code, body, \
                 body_truncated, epoch, created_ms, completed_ms \
@@ -980,11 +980,11 @@ mod tests {
     }
 
     #[test]
-    fn v143_creates_the_idempotency_table_idempotently() {
+    fn the_control_idempotency_migration_is_idempotent() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate_v143(&conn).unwrap();
-        migrate_v143(&conn).unwrap();
-        verify_v143_schema(&conn).unwrap();
+        migrate_control_idempotency(&conn).unwrap();
+        migrate_control_idempotency(&conn).unwrap();
+        verify_control_idempotency_schema(&conn).unwrap();
 
         const { assert!(crate::db::SCHEMA_VERSION >= 120) };
         let db = Db::open_memory().unwrap();
@@ -993,7 +993,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        verify_v143_schema(db.conn()).unwrap();
+        verify_control_idempotency_schema(db.conn()).unwrap();
     }
 
     #[test]
@@ -1566,16 +1566,16 @@ mod tests {
     }
 
     #[test]
-    fn v142_adds_an_empty_grant_to_existing_pairing_rows_idempotently() {
+    fn the_allow_topics_migration_adds_an_empty_grant_to_existing_pairing_rows_idempotently() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE pairings (pairing_id TEXT PRIMARY KEY); \
              INSERT INTO pairings(pairing_id) VALUES ('legacy');",
         )
         .unwrap();
-        migrate_v142(&conn).unwrap();
-        migrate_v142(&conn).unwrap();
-        verify_v142_schema(&conn).unwrap();
+        migrate_pairing_allow_topics(&conn).unwrap();
+        migrate_pairing_allow_topics(&conn).unwrap();
+        verify_pairing_allow_topics_schema(&conn).unwrap();
         let grant: String = conn
             .query_row(
                 "SELECT allow_topics FROM pairings WHERE pairing_id='legacy'",
