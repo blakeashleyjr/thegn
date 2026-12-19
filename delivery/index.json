@@ -1712,6 +1712,18 @@
       "summary": "Harness-aware failure classification is partially implemented; trusted retry wiring, real captures, fake harness, reset parsing, and Rust verification remain open."
     },
     {
+      "change": "close-laptop-cloud-handoff",
+      "lifecycle": "active",
+      "disposition": "strategic-unstarted",
+      "owners": [
+        {
+          "issue": "THE-2723",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Design durable cloud handoff, reconnectable task status, notifications and revocable read-only sharing; implementation remains split into follow-up slices."
+    },
+    {
       "change": "compare-worktree-image",
       "lifecycle": "active",
       "disposition": "verification-gated",
