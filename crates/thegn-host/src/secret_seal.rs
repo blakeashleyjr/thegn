@@ -9,7 +9,8 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"TGSEAL01";
+const MAGIC: &[u8; 15] = b"\0THEGN-SEAL-V1\0";
+pub(crate) const MARKER_LEN: usize = MAGIC.len();
 const NONCE_LEN: usize = 12;
 const WRAPPED_KEY_LEN: usize = 32 + 16;
 const HEADER_LEN: usize = MAGIC.len() + NONCE_LEN + NONCE_LEN + WRAPPED_KEY_LEN;
@@ -36,21 +37,24 @@ impl SealKeySource for EnvSealKeySource {
         let key = key.into_string().map_err(|_| {
             anyhow::anyhow!("seal key environment variable {} is not UTF-8", self.0)
         })?;
-        if key.is_empty() {
+        if key.trim().is_empty() {
             bail!("seal key environment variable {} is empty", self.0);
         }
         Ok(key.into_bytes())
     }
 }
 
-/// Read seal key material from an owner-only file.
+/// Read seal key material from an exact-0600 file.
 pub(crate) struct FileSealKeySource(pub(crate) std::path::PathBuf);
 
 impl SealKeySource for FileSealKeySource {
     fn read_key(&self) -> Result<Vec<u8>> {
-        thegn_core::fsperm::read_owner_only_secret_file(&self.0, 64 * 1024)
-            .map(String::into_bytes)
-            .map_err(|error| anyhow::anyhow!("seal key file is unavailable or denied: {error:?}"))
+        let key = thegn_core::fsperm::read_worker_secret_file(&self.0, 64 * 1024)
+            .map_err(|error| anyhow::anyhow!("seal key file is unavailable or denied: {error:?}"))?;
+        if key.trim().is_empty() {
+            bail!("seal key file contains no key material");
+        }
+        Ok(key.into_bytes())
     }
 }
 
@@ -85,6 +89,10 @@ pub(crate) fn key_material() -> std::result::Result<&'static [u8], &'static str>
 
 pub(crate) fn enabled() -> bool {
     matches!(SEAL_KEY.get(), Some(Some(_)))
+}
+
+pub(crate) fn is_sealed_entry(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
 }
 
 /// Encrypt a value with a fresh data key, then wrap that data key with the KEK.
@@ -186,6 +194,7 @@ mod tests {
     #[test]
     fn managed_secret_envelope_round_trips() {
         let sealed = seal(b"sentinel secret", b"first-key-material").unwrap();
+        assert!(is_sealed_entry(&sealed));
         assert!(
             !sealed
                 .windows(b"sentinel secret".len())
@@ -195,6 +204,12 @@ mod tests {
             unseal(&sealed, b"first-key-material").unwrap().as_slice(),
             b"sentinel secret"
         );
+    }
+
+    #[test]
+    fn versioned_marker_does_not_misclassify_legacy_plaintext_prefixes() {
+        assert!(!is_sealed_entry(b"TGSEAL01 was a plaintext token"));
+        assert!(is_sealed_entry(b"\0THEGN-SEAL-V1\0corrupt"));
     }
 
     #[test]

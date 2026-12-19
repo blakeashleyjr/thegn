@@ -23,10 +23,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
+use thegn_core::seam::SeamError;
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
 pub(crate) const MAX_SECRET_BYTES: u64 = 64 * 1024;
+const MAX_SEALED_OVERHEAD: u64 = 128;
 const MAX_ACCOUNT_BYTES: usize = 1024;
 const MAX_INDEX_BYTES: u64 = 64 * 1024;
 const MAX_INDEX_ENTRIES: usize = 4096;
@@ -80,8 +82,12 @@ pub fn resolve_stored(account: &str) -> Option<String> {
 }
 
 pub(crate) fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
-    let path = resolve_token_path_in(dir, account).ok()?;
-    resolve_for(&format!("file:{}", path.display()), "stored-account")
+    if secrets_dir_path().is_ok_and(|managed_dir| managed_dir.as_path() == dir) {
+        let path = resolve_token_path_in(dir, account).ok()?;
+        return resolve_for(&format!("file:{}", path.display()), "stored-account");
+    }
+    let _lock = lock_secrets_in(dir).ok()?;
+    file_get_in(dir, account).ok()
 }
 
 /// [`resolve`] with an explicit consumer tag for the audit trail
@@ -206,6 +212,21 @@ fn resolve_file_ref(
 ) -> (Option<String>, SecretOutcome) {
     let candidates = file_ref_candidates(path, account_home, env_home);
     for p in &candidates {
+        if let Some(result) = resolve_managed_file_ref(std::path::Path::new(p)) {
+            return match result {
+                Ok(value) => (Some(value), SecretOutcome::Resolved),
+                Err(error) => {
+                    let outcome = match error.class() {
+                        thegn_core::seam::ErrorClass::NotFound => SecretOutcome::Missing,
+                        thegn_core::seam::ErrorClass::NotInstalled
+                        | thegn_core::seam::ErrorClass::Transient => SecretOutcome::Unavailable,
+                        _ => SecretOutcome::Denied,
+                    };
+                    tracing::warn!(target: "thegn::secret", %error, "managed file secret could not be resolved");
+                    return (None, outcome);
+                }
+            };
+        }
         match thegn_core::fsperm::read_owner_only_secret_file(
             std::path::Path::new(p),
             MAX_SECRET_BYTES,
@@ -220,6 +241,36 @@ fn resolve_file_ref(
     }
     tracing::warn!(target: "thegn::secret", tried = ?candidates, "file secret not found");
     (None, SecretOutcome::Missing)
+}
+
+/// Resolve a path inside the managed store through its authenticated reader.
+/// `None` means the reference is an ordinary external `file:` path.
+fn resolve_managed_file_ref(
+    path: &std::path::Path,
+) -> Option<Result<String, SecretError>> {
+    let managed_dir = secrets_dir_path().ok()?;
+    if path.parent()? != managed_dir.as_path() {
+        return None;
+    }
+    let token_name = path.file_name()?.to_str()?;
+    let private = match open_secrets_in(&managed_dir) {
+        Ok(private) => private,
+        Err(error) => return Some(Err(SecretError::unavailable(error.to_string()))),
+    };
+    let sidecar = match account_name(token_name) {
+        Ok(sidecar) => sidecar,
+        Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
+    };
+    let account = match read_account_sidecar_with(&private, &sidecar) {
+        Ok(account) => account,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(Err(SecretError::denied(
+                "managed secret has no identity sidecar; run `thegn secret seal` to repair it",
+            )));
+        }
+        Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
+    };
+    Some(file_get_with(&private, token_name, &account))
 }
 
 /// The paths a `file:` ref is tried at, in order: a `~` path expands under the
@@ -290,15 +341,27 @@ fn explain_file_ref(
         .map(|p| {
             let candidate = std::path::Path::new(p);
             // The value (if any) is dropped here; only its class is kept.
-            let outcome = match thegn_core::fsperm::read_owner_only_secret_file(
-                candidate,
-                MAX_SECRET_BYTES,
-            ) {
-                Ok(value) if value.is_empty() => "empty".to_string(),
-                Ok(_) => "readable".to_string(),
-                Err(thegn_core::fsperm::SecretFileError::NotFound) => "not found".to_string(),
-                Err(thegn_core::fsperm::SecretFileError::Refused(reason)) => {
-                    format!("refused: {reason}")
+            let outcome = if let Some(result) = resolve_managed_file_ref(candidate) {
+                match result {
+                    Ok(_) => "managed entry resolves".to_string(),
+                    Err(error) if error.class() == thegn_core::seam::ErrorClass::NotInstalled => {
+                        format!("unavailable: {}; configure [secrets].key_source", error.message())
+                    }
+                    Err(error) => format!("denied: {}", error.message()),
+                }
+            } else {
+                match thegn_core::fsperm::read_owner_only_secret_file(
+                    candidate,
+                    MAX_SECRET_BYTES,
+                ) {
+                    Ok(value) if value.is_empty() => "empty".to_string(),
+                    Ok(_) => "readable".to_string(),
+                    Err(thegn_core::fsperm::SecretFileError::NotFound) => {
+                        "not found".to_string()
+                    }
+                    Err(thegn_core::fsperm::SecretFileError::Refused(reason)) => {
+                        format!("refused: {reason}")
+                    }
                 }
             };
             (p.as_str(), outcome)
@@ -1516,7 +1579,11 @@ fn write_private_with(
     validate_file_token_size(token)?;
     let value = if crate::secret_seal::enabled() {
         let key = crate::secret_seal::key_material()
-            .map_err(|error| anyhow::anyhow!("managed secret sealing is unavailable: {error}"))?;
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "managed secret sealing is unavailable ({error}); repair [secrets].key_source before storing secrets"
+                )
+            })?;
         crate::secret_seal::seal(token.trim().as_bytes(), key)?
     } else {
         token.trim().as_bytes().to_vec()
@@ -1710,13 +1777,13 @@ fn file_get_with(
         )));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SECRET_BYTES + 128)
+    file.take(MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| SecretError::denied(e.to_string()))?;
-    if bytes.len() as u64 > MAX_SECRET_BYTES + 128 {
+    if bytes.len() as u64 > MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD {
         return Err(SecretError::denied("secret file exceeds size limit"));
     }
-    if bytes.starts_with(b"TGSEAL01") {
+    if crate::secret_seal::is_sealed_entry(&bytes) {
         let key = crate::secret_seal::key_material().map_err(|error| {
             SecretError::unavailable(format!(
                 "managed secret is sealed but its key source is unavailable ({error}); configure [secrets].key_source"
@@ -1757,6 +1824,13 @@ fn file_set_with(
     value: &str,
 ) -> Result<(), SecretError> {
     validate_file_token_size(value).map_err(|e| SecretError::denied(e.to_string()))?;
+    if crate::secret_seal::enabled() {
+        crate::secret_seal::key_material().map_err(|error| {
+            SecretError::unavailable(format!(
+                "managed secret sealing is unavailable ({error}); repair [secrets].key_source before storing secrets"
+            ))
+        })?;
+    }
     let name =
         resolve_token_name(private, account).map_err(|e| SecretError::denied(e.to_string()))?;
     write_account_sidecar_with(private, &name, account)
@@ -1886,11 +1960,15 @@ pub(crate) fn seal_file_entries() -> Result<usize> {
         let name = resolve_token_name(&private, &account)?;
         let value = file_get_with(&private, &name, &account)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let mut file = private.open_regular_nofollow(&name)?;
+        let file = private.open_regular_nofollow(&name)?;
         use std::io::Read;
         let mut bytes = Vec::new();
-        file.take(MAX_SECRET_BYTES + 128).read_to_end(&mut bytes)?;
-        if bytes.starts_with(b"TGSEAL01") {
+        file.take(MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD {
+            anyhow::bail!("secret file exceeds size limit");
+        }
+        if crate::secret_seal::is_sealed_entry(&bytes) {
             continue;
         }
         write_private_with(&private, &name, &value)?;
@@ -1911,15 +1989,15 @@ pub(crate) fn unsealed_file_entries() -> Result<Vec<String>, SecretError> {
     for account in accounts {
         let name = resolve_token_name(&private, &account)
             .map_err(|error| SecretError::denied(error.to_string()))?;
-        let mut file = private
+        let file = private
             .open_regular_nofollow(&name)
             .map_err(|error| SecretError::denied(error.to_string()))?;
         use std::io::Read;
-        let mut prefix = [0_u8; 8];
+        let mut prefix = [0_u8; crate::secret_seal::MARKER_LEN];
         let read = file
             .read(&mut prefix)
             .map_err(|error| SecretError::denied(error.to_string()))?;
-        if read < prefix.len() || &prefix != b"TGSEAL01" {
+        if read < prefix.len() || !crate::secret_seal::is_sealed_entry(&prefix) {
             unsealed.push(account);
         }
     }

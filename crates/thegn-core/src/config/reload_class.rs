@@ -328,6 +328,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("mcp_proxy.*", Restart, H::None),
     ("lead.*", Restart, H::None),
     ("mcp.*", Restart, H::None),
+    // The key source is frozen into the process before threads start.
+    ("secrets.key_source", Restart, H::None),
     ("secrets.*", NextUse, H::None),
     ("credentials.*", NextUse, H::None),
     ("program_keybinds.*", Live, H::Keymap),
@@ -604,6 +606,7 @@ mod tests {
         assert_eq!(class_for("base_branch"), Some((NextUse, H::None)));
         assert_eq!(class_for("weather.location"), Some((Live, H::Weather)));
         assert_eq!(class_for("daemon.enabled"), Some((Restart, H::None)));
+        assert_eq!(class_for("secrets.key_source"), Some((Restart, H::None)));
         // The daemon arms its producers at start; rule edits re-arm live.
         assert_eq!(
             class_for("daemon.headless_producers"),

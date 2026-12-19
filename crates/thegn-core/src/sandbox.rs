@@ -3174,26 +3174,6 @@ fn resolve_placed_with(
     } else {
         Vec::new()
     };
-    if hides_credentials && placement.is_local() {
-        if let Some(raw_path) = cfg
-            .secrets
-            .key_source
-            .as_deref()
-            .and_then(|source| source.strip_prefix("file:"))
-        {
-            let key_path = PathBuf::from(crate::util::expand_tilde(raw_path.trim()));
-            if let (Ok(home_canon), Ok(key_canon)) = (
-                std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).canonicalize(),
-                key_path.canonicalize(),
-            ) && key_canon.starts_with(&home_canon)
-                && key_canon != home_canon
-                && !hidden_paths.contains(&key_canon)
-            {
-                hidden_paths.push(key_canon);
-            }
-        }
-    }
-
     let mut env_overrides = std::collections::HashMap::new();
     let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
         .iter()
