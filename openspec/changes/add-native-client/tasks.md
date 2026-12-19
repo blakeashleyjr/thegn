@@ -291,7 +291,15 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       `views tail` subscriber on sidebar and panel topics; record database
       descriptors, Git subprocesses and settled activity.
 - [ ] 5.8 GUI: sidebar tree, panel accordion and sections, masthead and
-      statusbar from view topics, virtualised rows, accesskit roles.
+      statusbar from view topics, virtualised rows, accesskit roles. The native
+      sidebar virtualization slice is implemented in
+      `gui/thegn-gui/src/view/sidebar.rs` and
+      `gui/thegn-gui/src/a11y/from_app.rs`; its acceptance coverage is
+      `long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable`
+      in `gui/thegn-gui/src/view/tests.rs` (bounded row windows across a scroll,
+      stable selection and daemon-projected data, scrolled-row context target,
+      and off-window accessibility focus/activation). Remaining GUI surfaces
+      in this task are still outstanding.
 - [ ] 5.9 B9: split the remaining zone builders under
       `add-ui-component-contract` phases 2–3; shrink `test/element-ratchet.txt`.
 
