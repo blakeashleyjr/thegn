@@ -6,20 +6,35 @@ this contract is reviewed.
 ## 1. Durable dispatch contract
 
 - [ ] 1.1 Define a versioned trigger envelope for tracker events and manual
-      selection, with canonical provider/account/item/event identity.
-- [ ] 1.2 Add an idempotent durable inbox and run journal with state transitions,
+      selection, with canonical provider/account/item/trigger-kind/event
+      identity and attributable actor evidence.
+- [ ] 1.2 Define separate opt-in assignment, label-addition, and @mention
+      triggers, targets, and eligibility rules for Linear, GitHub Issues, and
+      Jira; specify actor and stable identity acquisition per adapter.
+- [ ] 1.3 Add an idempotent durable inbox and run journal with state transitions,
       effect receipts, policy version, and restart reconciliation.
-- [ ] 1.3 Add core policy tests for duplicate/reordered events, unauthorized
-      actors, ambiguous mappings, and legal lifecycle transitions (95% core
-      line gate).
+- [ ] 1.4 Establish one atomic provider/account/issue owner shared with legacy
+      `autopilot_runs`; cover manual/webhook races, distinct events, legacy
+      claims, resume, explicit retry, and restart recovery before any intake
+      starts a worker.
+- [ ] 1.5 Add core policy tests for duplicate/reordered events, each trigger
+      kind, unauthorized actors, missing actor/event evidence, unattributed
+      polling diffs, ambiguous mappings, issue-claim races, legacy claims,
+      resume/retry, and legal lifecycle transitions (95% core line gate).
 
 ## 2. Local intake and admission
 
-- [ ] 2.1 Reuse tracker refresh completion to find eligible events without a
-      new event-loop timer; keep provider and database work off-loop.
-- [ ] 2.2 Resolve repository and configured agent policy from trusted account,
+- [ ] 2.1 Reuse tracker refresh completion to find eligible assignment and
+      label events only when provider history supplies actor and stable change
+      identity; hold unattributed snapshot diffs.
+- [ ] 2.2 Fetch provider activity/comments for configured @mention events and
+      preserve authenticated author and stable comment identity.
+- [ ] 2.3 For all three providers, cover adapter target/eligibility rules and
+      reject or hold events without actor authorization or stable identity;
+      keep provider and database work off-loop with no new event-loop timer.
+- [ ] 2.4 Resolve repository and configured agent policy from trusted account,
       team/project, and allowlisted label mappings; fail closed on ambiguity.
-- [ ] 2.3 Route confirmed Issues-view dispatch through the same policy and
+- [ ] 2.5 Route confirmed Issues-view dispatch through the same policy and
       journal and show the resolved repository and agent before launch.
 
 ## 3. Lead and lifecycle
@@ -27,10 +42,17 @@ this contract is reviewed.
 - [ ] 3.1 Give the Lead only scoped dispatch requests backed by the durable
       policy and journal; test that it cannot supply raw commands, credentials,
       unrestricted repository paths, or skip admission.
-- [ ] 3.2 Implement two-way status handling with human-change precedence,
-      loop suppression, cancellation/hold policy, and provider transition
-      capability checks.
-- [ ] 3.3 Connect human approval, PR queue outcomes, bounded retry, failure
+- [ ] 3.2 Implement conditional status writes using provider revision
+      preconditions or equivalent atomic transitions; hold/suppress writes
+      for adapters without that capability and test a human edit between read
+      and write.
+- [ ] 3.3 Poll active runs by stored issue identity, including issues omitted
+      from active-only or assignee-filtered lists, and observe assignment
+      removal and cancellation.
+- [ ] 3.4 Reconcile human cancellation/hold after queue handoff across active
+      agent, PR queue, and forge effects including auto-merge; record completed
+      merge or explicit needs-human uncertainty.
+- [ ] 3.5 Connect human approval, PR queue outcomes, bounded retry, failure
       classification, restart reconciliation, and preserved worktree recovery.
 
 ## 4. Headless trigger intake

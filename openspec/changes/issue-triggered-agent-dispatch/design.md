@@ -16,6 +16,31 @@ admission, fabricate a provider identity, or advance a stage by claiming it
 finished. Keep the existing operator-driven issue dispatch usable without the
 Lead and without automatic trigger intake.
 
+There is one issue-level ownership boundary in addition to event
+deduplication. The durable transaction first records/deduplicates the source
+event and then claims `(provider, account, issue_id)` for one active run. The
+event key prevents replay of one delivery; the issue claim prevents distinct
+eligible events and independent intakes from creating duplicate worktrees.
+Manual selection, polling, webhooks, and existing issue autopilot MUST use the
+same claim authority. Reconcile the new journal with the existing
+`autopilot_runs` unique provider/account/issue ownership and its worker claim;
+do not launch a second worker ledger. Migration/admission MUST recognize
+existing active autopilot rows as owners and MUST NOT steal or duplicate them.
+If the existing claim cannot be atomically joined by the selected state
+authority, the new intake must refuse the claim until it can.
+
+When a distinct eligible event arrives while an issue has an active owner, it
+is durably recorded and attached to that run as a coalesced trigger; it does
+not create another run or worktree. A manual selection racing a webhook follows
+the same transaction, and whichever wins creates the issue owner while the
+other receives that owner/run. After restart, reconcile the issue owner,
+autopilot state, worktree, and dispatch roster before resuming. Resume the
+existing run for recoverable active states. Retry is an explicit operation on
+a terminal retryable run, revalidates policy and eligibility, and atomically
+advances its bounded attempt under the same issue ownership; it is not a new
+event's implicit side effect. A non-retryable or uncertain owner remains held
+for reconciliation or human action.
+
 ## Trigger delivery: local polling and headless webhooks
 
 Use the existing provider polling/cache path for local interactive mode. The
@@ -36,11 +61,18 @@ webhooks. Do not create a per-agent listener or require the Lead to stay
 resident for accepted work to survive.
 
 At-least-once delivery is expected. A unique source event key plus canonical
-provider/account/item identity prevents duplicate runs; provider updates that
-are not new trigger events update the current projection. If a provider lacks
-webhooks, polling is its supported path. The UI's manual “dispatch” action
-creates an explicit user-origin event and joins the same journal after
-confirmation.
+provider/account/item identity prevents duplicate event admission, while the
+issue-level ownership claim above prevents duplicate work across distinct
+events and existing intake paths. Provider updates that are not new trigger
+events update the current projection. If a provider lacks webhooks, polling is
+its supported path. The UI's manual “dispatch” action creates an explicit
+user-origin event and joins the same journal after confirmation.
+
+The first journal slice MUST establish and test this shared issue ownership
+boundary, including adoption/reconciliation of legacy `autopilot_runs` claims,
+before local intake, webhook intake, or manual dispatch can create a worker.
+There must not be a period where the new journal and autopilot independently
+claim the same issue.
 
 ## Mapping and agent policy
 
@@ -65,17 +97,34 @@ run so later config changes do not silently change an admitted job.
 Represent source status and automation status separately. A configured
 mapping may write a tracker item to an in-progress state on accepted dispatch,
 and later to a configured review or completed state only after the associated
-PR queue reports the corresponding durable outcome. Include run identity in
-automation-authored comments or metadata where supported. Ignore matching
-automation echoes and never overwrite a newer human-authored status update.
-Status values are provider-resolved transitions; unsupported transitions are
-surfaced and do not stop code work.
+PR queue reports the corresponding durable outcome. Every write must carry a
+provider revision precondition or equivalent atomic conditional transition
+based on the version observed during reconciliation. A read followed by an
+unconditional `IssuePatch` update is racy and does not satisfy the contract.
+Adapters without conditional writes hold or suppress automated status writes;
+the run can proceed only if policy does not depend on that status effect.
+Include run identity in automation-authored comments or metadata where
+supported. Ignore matching automation echoes and never overwrite a newer
+human-authored status update. Status values are provider-resolved transitions;
+unsupported transitions are surfaced and do not stop code work unless the
+configured policy requires them.
 
-Status changes from a human are inputs to the run policy. A configured
-cancellation state requests cancellation and stops new effects; a pause or
-assignment removal can hold dispatch for review. Unrecognized or conflicting
-changes put the run in `needs_human`. All writes are idempotent and journaled
-with their provider result.
+Status changes from a human are inputs to the run policy. Polling reconciles
+every active run by its stored provider/account/issue identity, including a
+direct issue fetch when the item falls out of active-only or assignee-filtered
+list results. A configured cancellation state requests cancellation and stops
+new effects; a pause or assignment removal can hold dispatch for review.
+Unrecognized or conflicting changes put the run in `needs_human`. All writes
+are idempotent and journaled with their provider result.
+
+Cancellation after PR-queue handoff is a cross-system reconciliation, not
+only a journal state change. Stop the active agent and new dispatcher effects,
+then reconcile and cancel/hold the queue entry and outstanding forge effects
+including auto-merge. The queue may directly merge or enable forge auto-merge,
+so a successful local hold alone cannot establish cancellation. If the merge
+already completed, report it as completed. If the queue or forge cannot
+confirm cancellation or merge state, park in `needs_human` and state the
+uncertain effect explicitly.
 
 Human approval is required before any configured boundary that publishes
 source or merges it. The agent cannot approve its own output. The existing PR
@@ -131,8 +180,10 @@ before dispatch.
 
 ## Delivery slices
 
-1. **Contract and journal:** normalized trigger identity, dispatch state,
-   idempotency, recovery, and offline conformance fixtures.
+1. **Contract and journal:** normalized trigger identity, event deduplication,
+   one atomic issue owner shared with legacy autopilot claims, dispatch state,
+   recovery, and offline conformance fixtures. Do not begin a worker until
+   legacy, manual, polling, webhook, and cross-intake claims share that owner.
 2. **Manual and local intake:** confirmed Issues-view dispatch and tracker
    polling, repository mapping, agent allowlists, and run visibility.
 3. **Lead dispatch:** scoped dispatcher tools consuming the same journal and
