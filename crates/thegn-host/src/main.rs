@@ -1282,15 +1282,30 @@ pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(message) = sandbox_state_error_message(error) {
+        return message;
+    }
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
         return refusal.to_string();
     }
     if crate::cmd::session::is_public_request_error(error) {
         return error.to_string();
     }
+    if is_control_endpoint_unavailable(error) {
+        return notification_endpoint_message(std::env::var_os("THEGN_SANDBOX").is_some());
+    }
     if let Some(request) = error.downcast_ref::<thegn_svc::control::client::ControlRequestError>() {
         if let Some(message) = crate::cmd::session::configured_tool_refusal(request) {
             return message;
+        }
+        match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::NoScope) => {
+                return "The daemon refused this request because the client lacks the required authorization scope.".to_string();
+            }
+            Some(thegn_svc::control::ControlErrorCode::Unauthorized) => {
+                return "The daemon rejected this request's credentials; reconnect with an authorized client.".to_string();
+            }
+            _ => {}
         }
         if request.code() == Some(thegn_svc::control::ControlErrorCode::Internal) {
             let request_id = request
@@ -1403,6 +1418,82 @@ fn user_error_message(error: &anyhow::Error) -> String {
         return error.to_string();
     }
     GENERIC_USER_ERROR.to_string()
+}
+
+/// Safe diagnostics for state and handoff failures caused by sandbox mounts.
+/// Paths and lower-level storage details are deliberately omitted.
+pub(crate) fn sandbox_state_error_message(error: &anyhow::Error) -> Option<String> {
+    let read_only_state_failure = error
+        .downcast_ref::<thegn_core::db::ReadOnlyOpenError>()
+        .is_some()
+        || error.downcast_ref::<ReadOnlyStateUnavailable>().is_some();
+    if read_only_state_failure {
+        return Some(if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The state database has a read-only failure; the sandbox cannot recover it. Retry through the allowed host or daemon path.".to_string()
+        } else {
+            "The state database has a read-only failure; check host state directory access or retry through the configured host or daemon path.".to_string()
+        });
+    }
+    if error
+        .downcast_ref::<crate::cmd::issue::HandoffUnavailable>()
+        .is_some()
+    {
+        return Some(if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The issue handoff path is unavailable inside this sandbox. Retry through the allowed host path or restore the writable handoff mount.".to_string()
+        } else {
+            "The issue handoff path is unavailable; check the configured handoff state directory and retry through the host.".to_string()
+        });
+    }
+    None
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadOnlyStateUnavailable;
+
+impl std::fmt::Display for ReadOnlyStateUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("read-only state database access failed")
+    }
+}
+
+impl std::error::Error for ReadOnlyStateUnavailable {}
+
+pub(crate) fn classify_read_only_state_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| {
+                matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly)
+            })
+    }) {
+        error.context(ReadOnlyStateUnavailable)
+    } else {
+        error
+    }
+}
+
+fn is_control_endpoint_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+        .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+}
+
+fn notification_endpoint_message(in_sandbox: bool) -> String {
+    if in_sandbox {
+        "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`.".to_string()
+    } else {
+        "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`.".to_string()
+    }
 }
 
 const GENERIC_USER_ERROR: &str = "The command could not complete. Check the command options and current daemon state, then retry.";
@@ -1817,6 +1908,69 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn sandbox_wal_failure_gets_a_safe_recovery_message() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = user_error_message(&error);
+        assert!(message.contains("sandbox cannot recover it"));
+        assert!(message.contains("allowed host or daemon path"));
+        assert!(!message.contains("/private/state"));
+    }
+
+    #[test]
+    fn missing_handoff_path_gets_a_safe_recovery_message() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(crate::cmd::issue::HandoffUnavailable);
+        let message = user_error_message(&error);
+        assert!(message.contains("issue handoff path is unavailable"));
+        assert!(message.contains("writable handoff mount"));
+    }
+
+    #[test]
+    fn unrelated_storage_error_keeps_the_generic_cli_diagnostic() {
+        let error = anyhow::anyhow!("database table is malformed");
+        assert_eq!(user_error_message(&error), GENERIC_USER_ERROR);
+    }
+
+    #[test]
+    fn read_only_io_without_a_sandbox_marker_is_not_labeled_as_sandbox_state() {
+        let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["THEGN_SANDBOX"]);
+        let error =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem));
+        assert_eq!(user_error_message(&error), GENERIC_USER_ERROR);
+
+        let state_error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = user_error_message(&state_error);
+        assert!(message.contains("check host state directory access"));
+        assert!(!message.contains("sandbox"));
+        assert!(!message.contains("/private/state"));
+    }
+
+    #[test]
+    fn notification_transport_and_authorization_keep_distinct_cli_diagnostics() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let transport = anyhow::Error::new(thegn_svc::control::client::ControlTransportError);
+        let message = user_error_message(&transport);
+        assert!(message.contains("sandbox cannot reach the daemon notification endpoint"));
+        assert!(message.contains("allowed host path") && message.contains("thegn daemon"));
+
+        let authorization = thegn_svc::control::client::ControlRequestError::with_code(
+            403,
+            "private auth detail",
+            Some(thegn_svc::control::ControlErrorCode::NoScope),
+        );
+        let message = user_error_message(&anyhow::Error::new(authorization));
+        assert!(message.contains("lacks the required authorization scope"));
+        assert!(!message.contains("sandbox cannot reach"));
+        assert!(!message.contains("private auth detail"));
     }
 
     #[test]
@@ -2585,7 +2739,28 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         );
     }
     if read_only_state {
-        let db = match thegn_core::db::Db::open_read_only_current()? {
+        if matches!(
+            &command,
+            Command::Mcp {
+                action: cmd::mcp::Action::Serve { .. }
+            }
+        ) {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(thegn_core::config::Config::path);
+            return cmd::mcp::run(
+                &cfg,
+                match command {
+                    Command::Mcp { action } => action,
+                    _ => unreachable!(),
+                },
+                config_path,
+            );
+        }
+        let db = match thegn_core::db::Db::open_read_only_current()
+            .map_err(classify_read_only_state_error)?
+        {
             Some(db) => db,
             None => thegn_core::db::Db::open_memory()?,
         };

@@ -192,6 +192,9 @@ enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
 (`title`, plus optional `body`, `urgency` and `source`; needs `--scopes
 write`). Clearing the merge queue stays off MCP.
+If a sandbox cannot reach the daemon notification endpoint, MCP returns a
+JSON-RPC unavailable error that names the sandbox restriction and directs the
+caller to retry through the allowed host path or start `thegn daemon`.
 Three reversible write tools need `--scopes write`, the same scope HTTP and
 plugin `host.call` require, with no extra flag: `sessions_resize` resizes a
 live session's PTY (`session`, `rows`, `cols`; sizes over 1000x1000 are refused, as on every other surface), and `worktrees_open` focuses a
@@ -273,6 +276,11 @@ tracking keeps its legacy id-only identity.
 `thegn issue handoff THE-123` creates and prints the current worktree's
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
+If a sandbox does not provide the writable handoff mount, rerun the command
+through the allowed host path or restore that mount. If a read-only command
+finds a non-empty WAL without its index, the sandbox cannot recover it; retry
+through the allowed host or daemon path. MCP reports an unreachable daemon as
+a JSON-RPC unavailable error and recommends the same host or daemon recovery.
 
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the

@@ -420,6 +420,28 @@ fn capture_hosts_from_store(
                         observed: *observed,
                         supported: *supported,
                     },
+                    _ if read_only_state
+                        && error.chain().any(|cause| {
+                            matches!(
+                                cause.downcast_ref::<thegn_core::db::ReadOnlyOpenError>(),
+                                Some(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex { .. })
+                            )
+                        }) =>
+                    {
+                        HostStoreFailure::ReadOnlyWalWithoutIndex
+                    }
+                    _ if read_only_state
+                        && error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<rusqlite::Error>()
+                                .is_some_and(|error| {
+                                    matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                                    if code.code == rusqlite::ErrorCode::ReadOnly)
+                                })
+                        }) =>
+                    {
+                        HostStoreFailure::ReadOnlyStateUnavailable
+                    }
                     _ => HostStoreFailure::Open(bounded_detail(&format!("{error:#}"))),
                 },
             );
@@ -454,7 +476,14 @@ fn production_admit_with_state(
 ) -> Result<CapturedConfig, CaptureFailure> {
     seed.admit_staged(
         &crate::platform::config_file_capture::startup_reader(),
-        |cfg| Ok(capture_hosts_from_store(cfg, actor, install_policy, read_only_state)),
+        |cfg| {
+            Ok(capture_hosts_from_store(
+                cfg,
+                actor,
+                install_policy,
+                read_only_state,
+            ))
+        },
     )
 }
 
@@ -480,16 +509,15 @@ pub(crate) fn admit_process(
         overrides: inputs.overrides,
     })?;
     let read_only_state = inputs.read_only_state;
-    let admit = |seed: &ConfigCaptureSeed,
-                 actor: thegn_core::db::MigrationActor,
-                 install_policy: bool| {
-        production_admit_with_state(
-            seed,
-            actor,
-            install_policy && !read_only_state,
-            read_only_state,
-        )
-    };
+    let admit =
+        |seed: &ConfigCaptureSeed, actor: thegn_core::db::MigrationActor, install_policy: bool| {
+            production_admit_with_state(
+                seed,
+                actor,
+                install_policy && !read_only_state,
+                read_only_state,
+            )
+        };
     let (process, published) = ProcessAdmission::admit_initial(seed, inputs.actor, &admit)?;
     let hosts_note = process.notes().hosts_unavailable.clone();
     if PROCESS.set(process).is_err() {
@@ -507,10 +535,24 @@ pub(crate) fn admit_process(
     for diagnostic in published.trace().diagnostics() {
         thegn_core::config::config_warn(&diagnostic.message);
     }
-    if hosts_note.is_some() {
-        thegn_core::config::config_warn(
-            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry",
-        );
+    if let Some(note) = hosts_note {
+        let recovery = match note {
+            HostStoreFailure::ReadOnlyWalWithoutIndex
+                if std::env::var_os("THEGN_SANDBOX").is_some() => Some(
+                    " The sandbox cannot recover the uncheckpointed WAL; retry through the allowed host or daemon path.",
+                ),
+            HostStoreFailure::ReadOnlyWalWithoutIndex => Some(
+                " The read-only state database cannot recover its uncheckpointed WAL; check host state access or retry through the configured host or daemon path.",
+            ),
+            HostStoreFailure::ReadOnlyStateUnavailable => Some(
+                " Read-only state access failed; check host state access or retry through the configured host or daemon path.",
+            ),
+            _ => None,
+        }
+        .unwrap_or("");
+        thegn_core::config::config_warn(&format!(
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry.{recovery}"
+        ));
     }
     Ok(published)
 }
