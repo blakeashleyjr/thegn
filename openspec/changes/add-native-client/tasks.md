@@ -374,3 +374,11 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       a GUI on a host with no repository or database shows the sidebar and
       panel. M4 — every action id has a route or a ratchet line. M5 and M6 —
       the smoke tests in 7.3 and 8.4.
+- [ ] 9.3 THE-2496 native GUI qualification — the native-host operator builds
+      and launches the GUI on Apple silicon at `ws-mac-1` against an isolated
+      native daemon. In the issue handoff, record the exact build revision,
+      host and isolated-daemon setup, screenshots, and individual pass/fail
+      results for pane opening, focus, keyboard and paste, resize, split
+      synchronization with the TUI, reconnection and resnapshot, and desktop
+      accessibility. Record failures and unresolved cases. This qualification
+      remains unverified until the evidence is recorded.

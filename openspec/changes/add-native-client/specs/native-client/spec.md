@@ -173,6 +173,14 @@ lines as text.
 - **WHEN** a screen reader moves focus into the sidebar
 - **THEN** it reads the selected worktree's name and its position in the tree
 
+### Qualification status: THE-2496
+
+The native GUI's Apple-silicon qualification on `ws-mac-1` is unverified. The
+native-host operator must complete task 9.3 in `tasks.md` and record the build
+revision, isolated-daemon setup, screenshots, individual results, failures and
+unresolved cases in the issue handoff before this qualification is considered
+complete.
+
 ### Requirement: A worktree file drawer is shared session state
 
 Each worktree group SHALL carry the drawer's visibility, selected occupant and
