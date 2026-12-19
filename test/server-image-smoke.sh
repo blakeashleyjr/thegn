@@ -5,20 +5,29 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(cd "$root" && python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
 image="thegn-server:$version"
 container="thegn-server-smoke-$$"
+failure_container="thegn-server-failure-$$"
 data="$(mktemp -d)"
 logs="$(mktemp)"
+image_loaded=false
 
 cleanup() {
-  podman rm -f "$container" >/dev/null 2>&1 || true
-  rm -rf "$data" "$logs"
+  podman rm -f "$container" "$failure_container" >/dev/null 2>&1 || true
+  if [ "$image_loaded" = true ]; then
+    podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+      --entrypoint /bin/sh --mount "type=bind,src=$data,dst=/data" "$image" \
+      -c 'chmod 0777 /data; for path in /data/* /data/.[!.]* /data/..?*; do [ -e "$path" ] || [ -L "$path" ] || continue; rm -rf -- "$path"; done'
+  fi
+  rm -rf -- "$data" "$logs"
 }
 trap cleanup EXIT
 
 cd "$root"
 nix build .#thegn-server-image
-./result | podman load
+podman load --input ./result
+image_loaded=true
 podman run --detach --name "$container" \
-  --mount "type=bind,src=$data,dst=/data" "$image" >/dev/null
+  --userns=keep-id:uid=1000,gid=1000 \
+  --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 
 ready=false
 for _ in $(seq 1 30); do
@@ -41,9 +50,62 @@ if [ "$ready" != true ]; then
   echo "server image did not print its endpoint before the timeout" >&2
   exit 1
 fi
+if grep -Eqi 'thegn://|pairing (url|credential)|pair-url' "$logs"; then
+  echo "server image printed a startup pairing credential" >&2
+  exit 1
+fi
 
 podman exec "$container" /bin/sh -c '
-  [ "$(stat -c %a /tmp/thegn-runtime)" = 700 ]
+  set -eu
+  [ "$(stat -c %a /data)" = 700 ]
   [ "$(stat -c %u /data)" = 1000 ]
+  found=false
+  for status in /proc/[0-9]*/status; do
+    pid="${status#/proc/}"
+    pid="${pid%/status}"
+    command="$(tr "\\000" " " <"/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$command" in
+      *"thegn serve"*"--bind 127.0.0.1:0"*)
+        [ "$(awk "/^Name:/{print \$2}" "$status")" = thegn ]
+        uid="$(awk "/^Uid:/{print \$2}" "$status")"
+        [ "$uid" = 1000 ]
+        environment="$(tr "\\000" "\\n" <"/proc/$pid/environ")"
+        state_home="$(printf "%s\\n" "$environment" | sed -n "s/^XDG_STATE_HOME=//p")"
+        runtime_dir="$(printf "%s\\n" "$environment" | sed -n "s/^XDG_RUNTIME_DIR=//p")"
+        bridge="$(printf "%s\\n" "$environment" | sed -n "s/^THEGN_BRIDGE_BINARY=//p")"
+        [ "$state_home" = /data ]
+        [ "$bridge" = /bin/thegn-musl ]
+        [ -n "$runtime_dir" ]
+        [ "$(stat -c %a "$runtime_dir")" = 700 ]
+        [ "$(stat -c %u "$runtime_dir")" = 1000 ]
+        found=true
+        ;;
+    esac
+  done
+  [ "$found" = true ]
+  [ -x /bin/thegn ]
+  [ -x /bin/thegn-musl ]
+  /bin/thegn-musl --version >/dev/null
 '
+
+# stop waits for the supervisor to forward SIGTERM and reap the server cleanly.
+podman stop --time 10 "$container" >/dev/null
+status="$(podman wait "$container")"
+[ "$status" = 0 ] || {
+  echo "server image returned $status after SIGTERM, expected 0" >&2
+  exit 1
+}
+
+# A bad serve option reaches the supervised server command and must retain its
+# non-zero CLI exit status through tini and the entrypoint.
+if podman run --rm --name "$failure_container" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --mount "type=bind,src=$data,dst=/data" "$image" --thegn-smoke-invalid-option; then
+  echo "server image accepted an invalid serve option" >&2
+  exit 1
+else
+  status=$?
+  [ "$status" -ne 0 ] || exit 1
+fi
+
 cat "$logs"

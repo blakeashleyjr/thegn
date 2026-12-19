@@ -758,6 +758,11 @@
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           thegn-server-image = thegnServerImage;
         }
+        // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          # The derivation is a Linux OCI archive, built by a configured remote
+          # x86_64-linux builder and loaded by native Podman on macOS.
+          thegn-server-image = self.packages.x86_64-linux.thegn-server-image;
+        }
         # Wine for `just test-windows-wine` (test/wine-runner.sh), which RUNS the
         # x86_64-pc-windows-gnu test binaries rather than only typechecking them.
         #

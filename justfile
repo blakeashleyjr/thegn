@@ -2126,20 +2126,12 @@ fly-image-publish registry tag="v1":
 server-image-smoke:
     bash test/server-image-smoke.sh
 
-# Publish the versioned server image to a registry chosen by the host recipe.
-# For a release tag, pass the same version tag used by the release, e.g.:
-#   just server-image-publish registry=registry.fly.io/thegn-server tag=v0.1.0-alpha.1
-server-image-publish registry tag:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
-    source_ref="thegn-server:$version"
-    target_ref="{{registry}}:{{tag}}"
-    nix build .#thegn-server-image
-    ./result | podman load
-    podman tag "$source_ref" "$target_ref"
-    podman push "$target_ref"
-    echo "pushed $target_ref"
+# Publish a release-train artifact selected by its admitted tag. Download the
+# `server-image-<tag>` artifact from the release run first; add `--dry-run` to
+# load and tag it without pushing.
+[positional-arguments]
+server-image-publish *args:
+    bash test/server-image-publish.sh "$@"
 
 # Live Sprites run (real spend; plan-only without `--env <name> --i-accept-spend`
 # and THEGN_CHANNEL=dev). Not part of ci/ci-local/smoke.

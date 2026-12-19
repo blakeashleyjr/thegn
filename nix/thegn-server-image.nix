@@ -12,11 +12,16 @@
   uid = "1000";
   gid = "1000";
 
+  bridgeAlias = pkgs.runCommand "thegn-server-bridge-alias" {} ''
+    mkdir -p $out/bin
+    ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
+  '';
+
   runtimeEnv = pkgs.buildEnv {
     name = "thegn-server-env";
     paths = [
       thegn
-      thegnMusl
+      bridgeAlias
       pkgs.git
       pkgs.gh
       pkgs.openssh
@@ -44,17 +49,19 @@
 
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
-    mkdir -p /data /tmp/thegn-runtime
-    chown ${uid}:${gid} /data /tmp/thegn-runtime
-    chmod 0700 /tmp/thegn-runtime
+    mkdir -p /data
+    runtime_dir="$(mktemp -d /tmp/thegn-runtime.XXXXXXXX)"
+    chown ${uid}:${gid} "$runtime_dir"
+    chmod 0700 "$runtime_dir"
     export HOME=/data
     export XDG_STATE_HOME=/data
-    export XDG_RUNTIME_DIR=/tmp/thegn-runtime
+    export XDG_RUNTIME_DIR="$runtime_dir"
+    export THEGN_BRIDGE_BINARY=/bin/thegn-musl
     exec ${pkgs.tini}/bin/tini -- ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} \
-      ${thegn}/bin/thegn serve
+      ${thegn}/bin/thegn serve --no-pair-url "$@"
   '';
 in
-  pkgs.dockerTools.streamLayeredImage {
+  pkgs.dockerTools.buildLayeredImage {
     name = "thegn-server";
     tag = version;
     contents = [
@@ -70,6 +77,7 @@ in
     '';
     config = {
       Entrypoint = ["${entrypoint}"];
+      User = "0:0";
       Env = [
         "HOME=/data"
         "USER=thegn"
