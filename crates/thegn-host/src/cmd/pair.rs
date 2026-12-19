@@ -292,7 +292,7 @@ fn read_invitation(file: Option<std::path::PathBuf>) -> Result<Invitation> {
         Some(path) => {
             let text = thegn_core::fsperm::read_owner_only_secret_file(
                 &path,
-                MAX_INVITATION_BYTES as u64 + 1,
+                MAX_INVITATION_BYTES as u64,
             )
             .map_err(|error| anyhow::anyhow!("invitation file refused: {error:?}"))?;
             parse_invitation(text.as_bytes())
@@ -324,8 +324,14 @@ fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy
     }
     let urls = urls
         .iter()
-        .map(|url| {
-            iroh::RelayUrl::from_str(url).with_context(|| format!("invalid relay URL {url:?}"))
+        .enumerate()
+        .map(|(index, url)| {
+            anyhow::ensure!(
+                thegn_core::control_invite::is_valid_relay_url(url),
+                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
+            );
+            iroh::RelayUrl::from_str(url)
+                .with_context(|| format!("invalid relay URL at index {index}"))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(RelayPolicy::Custom(urls))
@@ -337,6 +343,7 @@ fn invitation_endpoint(
 ) -> Result<(iroh::EndpointAddr, thegn_svc::control::iroh::RelayPolicy)> {
     let id = iroh::EndpointId::from_str(&invite.endpoint_id)
         .context("invalid invitation endpoint ID")?;
+    let policy = relay_policy(&invite.relay_urls)?;
     let mut addrs = Vec::with_capacity(invite.addresses.len() + invite.relay_urls.len());
     for address in &invite.addresses {
         let socket = std::net::SocketAddr::from_str(address)
@@ -347,18 +354,17 @@ fn invitation_endpoint(
         );
         addrs.push(iroh::TransportAddr::Ip(socket));
     }
-    for url in &invite.relay_urls {
+    for (index, url) in invite.relay_urls.iter().enumerate() {
         addrs.push(iroh::TransportAddr::Relay(
-            iroh::RelayUrl::from_str(url).with_context(|| format!("invalid relay URL {url:?}"))?,
+            iroh::RelayUrl::from_str(url)
+                .with_context(|| format!("invalid relay URL at index {index}"))?,
         ));
     }
-    let policy = relay_policy(&invite.relay_urls)?;
     Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
 }
 
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
-    use std::str::FromStr as _;
     use thegn_svc::control::client::{ControlAddr, ControlClient};
 
     match action {
@@ -399,8 +405,9 @@ fn run_direct(action: DirectAction) -> Result<()> {
             let invitation =
                 Invitation::new(id.to_string(), addresses, relay_urls, minted.token, label)
                     .map_err(anyhow::Error::msg)?;
+            let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
             Db::open()?.put_pairing(&minted.row)?;
-            thegn_core::fsperm::write_owner_only_new(&out, invitation.encode().as_bytes())
+            thegn_core::fsperm::write_owner_only_new(&out, encoded.as_bytes())
                 .with_context(|| {
                     format!("create owner-only direct invitation {}", out.display())
                 })?;
@@ -453,7 +460,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 token_ref,
                 pairing_id: pairing_id.to_owned(),
                 scopes: scopes.to_owned(),
-                relay_urls: invite.relay_urls.clone(),
+                relay_urls: invite.relay_urls,
             };
             let dir = profile_dir()?;
             dir.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
@@ -568,7 +575,7 @@ mod direct_tests {
         assert!(parse_invitation(&oversized).is_err());
         assert!(
             parse_invitation(
-                br#"{"endpoint_id":"peer","addresses":[],"code":"x","unexpected":true}"#
+                br#"{"endpoint_id":"peer","addresses":["192.0.2.7:4567"],"code":"x","unexpected":true}"#
             )
             .is_err()
         );
@@ -599,24 +606,90 @@ mod direct_tests {
 
     #[test]
     fn direct_redeem_uses_custom_relay_policy_for_relay_invitations() {
+        let relay_urls = vec![
+            "https://relay.example.com/".into(),
+            "https://relay2.example.com/".into(),
+        ];
         let invite = Invitation::new(
             iroh::SecretKey::from_bytes(&[7; 32]).public().to_string(),
             Vec::new(),
-            vec!["https://relay.example.com/".into()],
+            relay_urls.clone(),
             "tgc1_x".into(),
             String::new(),
         )
         .unwrap();
         let (endpoint, policy) = invitation_endpoint(&invite).unwrap();
-        let relay = iroh::RelayUrl::from_str("https://relay.example.com/").unwrap();
+        let relays = relay_urls
+            .iter()
+            .map(|url| iroh::RelayUrl::from_str(url).unwrap())
+            .collect::<Vec<_>>();
         assert!(
             endpoint
                 .addrs
-                .contains(&iroh::TransportAddr::Relay(relay.clone()))
+                .contains(&iroh::TransportAddr::Relay(relays[0].clone()))
         );
         assert_eq!(
             policy,
-            thegn_svc::control::iroh::RelayPolicy::Custom(vec![relay])
+            thegn_svc::control::iroh::RelayPolicy::Custom(relays)
+        );
+    }
+
+    #[test]
+    fn relay_url_errors_do_not_echo_credentials() {
+        let error = relay_policy(&["https://user:secret@relay.example.com/".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("index 0"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn invitation_file_and_stdin_enforce_the_exact_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact_path = dir.path().join("exact.json");
+        let base = INVITATION.as_bytes();
+        let mut exact = base.to_vec();
+        exact.resize(MAX_INVITATION_BYTES, b' ');
+        assert_eq!(exact.len(), MAX_INVITATION_BYTES);
+        thegn_core::fsperm::write_owner_only_new(&exact_path, &exact).unwrap();
+        assert!(read_invitation(Some(exact_path)).is_ok());
+        assert!(read_invitation_from(std::io::Cursor::new(exact)).is_ok());
+
+        let oversized_path = dir.path().join("oversized.json");
+        let mut oversized = base.to_vec();
+        oversized.resize(MAX_INVITATION_BYTES + 1, b' ');
+        thegn_core::fsperm::write_owner_only_new(&oversized_path, &oversized).unwrap();
+        assert!(read_invitation(Some(oversized_path)).is_err());
+        assert!(read_invitation_from(std::io::Cursor::new(oversized)).is_err());
+    }
+
+    #[test]
+    fn relay_profile_serialization_preserves_multiple_relays() {
+        let endpoint = iroh::EndpointAddr::from_parts(
+            iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            [iroh::TransportAddr::Relay(
+                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
+            )],
+        );
+        let profile = DirectProfile {
+            endpoint,
+            token_ref: "keyring:x".into(),
+            pairing_id: "p".into(),
+            scopes: "read".into(),
+            relay_urls: vec![
+                "https://relay.example.com/".into(),
+                "https://relay2.example.com/".into(),
+            ],
+        };
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        let loaded: DirectProfile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.relay_urls, profile.relay_urls);
+        assert_eq!(
+            relay_policy(&loaded.relay_urls).unwrap(),
+            thegn_svc::control::iroh::RelayPolicy::Custom(vec![
+                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
+                iroh::RelayUrl::from_str("https://relay2.example.com/").unwrap(),
+            ])
         );
     }
 }

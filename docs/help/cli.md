@@ -429,8 +429,9 @@ connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
-The repeatable `--relay-url` option puts relay URLs in the invitation; redeem dials only
-through those relays and saves them in the profile. Invitations are versioned
+The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
+may use only those relays, plus any direct IP addresses supplied in the
+invitation, and saves the relay URLs in the profile. Invitations are versioned
 JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?

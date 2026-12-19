@@ -700,9 +700,10 @@ prints the relay URL and warns that n0's relays see connection metadata, not
 content. `relay = "off"` refuses with the `serve.iroh.relay` config key.
 Startup prints the peer ID, any direct addresses and the relay URL. Relay mode
 cannot be combined with `--iroh-direct`.
-Use `--relay-url` to include relay URLs in an invitation. Redeem then dials
-only through those relays and saves them in the profile. Invitation files are
-versioned JSON (v2); older files without `v` still redeem.
+Use `--relay-url` to include relay URLs in an invitation. Redeem may use only
+the specified relays, plus any direct IP addresses supplied in the invitation,
+and saves the relay URLs in the profile. Invitation files are versioned JSON
+(v2); older files without `v` still redeem.
 
 ```sh
 thegn serve --iroh-relay --no-pair-url
@@ -713,14 +714,14 @@ invitation file with the printed direct address or relay URL. This command
 mints the existing scoped one-time code and writes it directly to an owner-only file:
 
 ```sh
-thegn pair direct new --endpoint-id <peer-id> --relay-url https://relay.example.com \\
+thegn pair direct new --endpoint-id <peer-id> --relay-url https://relay.example.com \
   --out invite.json
 ```
 
 For a direct IP invitation, use:
 
 ```sh
-thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \\
+thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
