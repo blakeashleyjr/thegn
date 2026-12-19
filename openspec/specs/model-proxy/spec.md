@@ -297,6 +297,65 @@ accounting.
   latter as disjoint, keeps separate 5-minute and 1-hour writes when supplied,
   and leaves an aggregate cache-write count unknown when its window is absent
 
+### Requirement: Model proxy charges use an idempotent request and attempt ledger
+
+The durable accounting store SHALL separate metadata-only requests, provider
+attempts, immutable cost receipts, attempt-level budget holds, append-only
+receipt adjustments, scope memberships and rebuilt scope balances. A request
+idempotency key SHALL be unique within its principal and operation namespace;
+replay with the same
+canonical body digest SHALL return the existing request, while reuse with a
+different digest SHALL conflict. Each dispatched provider attempt SHALL have
+one canonical receipt, including unsuccessful attempts, and replaying its
+settlement SHALL not create a second receipt. Scope memberships SHALL refer to
+that receipt rather than copy a caller-supplied charge. Projection balances
+SHALL derive actual and local-billed values from receipts and immutable
+adjustments, keeping unknown actual and local-billed counts separate. Tenant
+identity SHALL be part of membership and balance keys.
+Legacy request cost values and known historical scope associations SHALL be
+retained with their original source and uncertainty; a legacy zero SHALL not be
+treated as known actual spend unless the source establishes that fact. Known
+zero local billing and unknown actual cost SHALL remain distinguishable. Jobs
+compute correlation SHALL remain separate from this model proxy ledger.
+
+#### Scenario: Duplicate submission and settlement survive restart
+
+- **WHEN** a request is inserted, the process restarts, and the same
+  idempotency key, body digest and attempt receipt are replayed
+- **THEN** the original request and receipt are retained and no second
+  settlement is created
+
+#### Scenario: Idempotency key is reused with a changed body
+
+- **WHEN** an existing request key is submitted with a different body digest
+- **THEN** the submission conflicts and does not replace the original request
+
+#### Scenario: Multiple scopes project one canonical charge
+
+- **WHEN** a receipt is allocated to tenant and worktree scopes and balances
+  are rebuilt more than once
+- **THEN** each scope points to the one receipt and each rebuild returns the
+  same totals, retaining known zero separately from unknown cost
+
+#### Scenario: Receipt adjustments are immutable and idempotent
+
+- **WHEN** a signed correction is appended to a receipt and the same correction
+  key is delivered again
+- **THEN** the correction is applied once, the original receipt is unchanged,
+  and every scope projection reflects the corrected total
+
+#### Scenario: Tenant namespaces and balances remain isolated
+
+- **WHEN** two principals submit the same client idempotency key and body and
+  allocate work to identically named worktrees
+- **THEN** their requests and balances remain independent
+
+#### Scenario: Legacy cost values migrate with uncertainty intact
+
+- **WHEN** a database with legacy request cost rows is upgraded
+- **THEN** each value and source is preserved, while missing provider actual
+  and local billed values remain unknown rather than being inferred as zero
+
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
 Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty

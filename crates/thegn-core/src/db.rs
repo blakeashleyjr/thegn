@@ -277,7 +277,9 @@ mod db_open_memo;
 /// (THE-3074).
 /// v140: CI log rows are keyed by provider run attempt as well as job identity.
 /// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
-pub const SCHEMA_VERSION: i64 = 141;
+/// v142: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
+/// v143: tenant-scoped model-proxy idempotency, memberships, holds and adjustments.
+pub const SCHEMA_VERSION: i64 = 143;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2455,6 +2457,8 @@ impl Db {
                     crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     crate::db_migrate::verify_v140_schema(&conn)?;
                     crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_model_proxy::verify_v142_schema(&conn)?;
+                    crate::db_model_proxy::verify_v143_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3224,6 +3228,10 @@ impl Db {
         crate::db_migrate::migrate_v138(&conn)?;
         crate::db_migrate::migrate_v140(&conn)?;
         crate::db_migrate::migrate_v141(&conn)?;
+        if ver < 143 {
+            crate::db_model_proxy::migrate_v142(&conn)?;
+            crate::db_model_proxy::migrate_v143(&conn)?;
+        }
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3358,6 +3366,8 @@ impl Db {
             crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             crate::db_migrate::verify_v140_schema(&conn)?;
             crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_model_proxy::verify_v142_schema(&conn)?;
+            crate::db_model_proxy::verify_v143_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
