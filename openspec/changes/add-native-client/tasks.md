@@ -432,8 +432,13 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       shared crates check on wasm32. M1 — attach, type and resize in a window;
       idle and frame benches pass. M1.5 — the pane renders in a browser and an
       Android emulator. M2 — a split made in the TUI appears in the GUI. M3 —
-      a GUI on a host with no repository or database shows the sidebar and
-      panel. M4 — every action id has a route or a ratchet line. M5 and M6 —
+      `test/gui/remote-view-fixture.sh` presents the selected daemon sidebar
+      row, daemon-owned panel file and actual unavailable CI field through the
+      native client with a read-only isolated daemon, while checking the GUI's
+      disposable profile for local workspace data and databases. The fixture
+      and its receipt/profile regressions are implemented; coordinator native
+      execution is still required before this milestone is complete. M4 —
+      every action id has a route or a ratchet line. M5 and M6 —
       the smoke tests in 7.3 and 8.4.
 - [ ] 9.3 THE-2496 native GUI qualification — the native-host operator builds
       and launches the GUI on Apple silicon at `ws-mac-1` against an isolated

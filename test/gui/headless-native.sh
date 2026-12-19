@@ -21,10 +21,19 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$root"
 
 bin="${1:-}"
 out="${2:-target/gui-shots/native}"
+if [ -n "$bin" ]; then
+  case "$bin" in
+    /*) ;;
+    *) bin="$root/$bin" ;;
+  esac
+fi
+case "$out" in
+  /*) ;;
+  *) out="$root/$out" ;;
+esac
 shift $(($# > 2 ? 2 : $#)) || true
 [ "${1:-}" = "--" ] && shift
 gui_args=("$@")
@@ -84,8 +93,11 @@ echo "== inherited profile overrides: $inherited_profile"
 export XDG_RUNTIME_DIR="$rt"
 # Never let a caller's compositor socket redirect this private session.
 unset SWAYSOCK I3SOCK
-export HOME="$rt/home" XDG_CONFIG_HOME="$rt/config" XDG_STATE_HOME="$rt/state"
-export XDG_DATA_HOME="$rt/data" XDG_CACHE_HOME="$rt/cache"
+export HOME="${THEGN_CLIENT_HOME:-$rt/home}"
+export XDG_CONFIG_HOME="${THEGN_CLIENT_CONFIG_HOME:-$rt/config}"
+export XDG_STATE_HOME="${THEGN_CLIENT_STATE_HOME:-$rt/state}"
+export XDG_DATA_HOME="${THEGN_CLIENT_DATA_HOME:-$rt/data}"
+export XDG_CACHE_HOME="${THEGN_CLIENT_CACHE_HOME:-$rt/cache}"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 echo "== compositor: headless sway ($sway), no dbus"
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
@@ -115,7 +127,8 @@ if [ -n "${THEGN_GUI_PACKAGE_ROOT:-}" ]; then
 fi
 echo "== gui: $launch_bin ${gui_args[*]}"
 echo "== gpu: lavapipe ($icd)"
-env VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" WGPU_BACKEND=vulkan \
+env --chdir="${THEGN_CLIENT_PROFILE_ROOT:-$rt}" \
+  VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" WGPU_BACKEND=vulkan \
   THEGN_GUI_ALLOW_SOFTWARE=1 THEGN_GUI_STATS=1 RUST_LOG=info LP_NUM_THREADS=4 \
   "$launch_bin" "${gui_args[@]}" >"$out/run.log" 2>&1 &
 gui_pid=$!
@@ -123,17 +136,25 @@ gui_pid=$!
 # Check the environment of the process that owns the presented window, rather
 # than inferring isolation from the launcher's environment. Inherited XDG
 # overrides are deliberately replaced by this private profile.
-python3 - "$gui_pid" "$rt" "${THEGN_GUI_PACKAGE_ROOT:-}" <<'PY'
+python3 - "$gui_pid" "$rt" "${THEGN_GUI_PACKAGE_ROOT:-}" "${THEGN_CLIENT_PROFILE_ROOT:-}" <<'PY'
 import pathlib, sys
-pid, root, package_root = sys.argv[1:]
+import os
+pid, root, package_root, profile_root = sys.argv[1:]
+# The launcher exports a private profile (default under the runtime root, or the
+# fixture's client profile); the presented process must carry exactly that one,
+# and it must stay inside one of those two private roots.
 expected = {
-    "HOME": f"{root}/home",
-    "XDG_CONFIG_HOME": f"{root}/config",
-    "XDG_STATE_HOME": f"{root}/state",
-    "XDG_DATA_HOME": f"{root}/data",
-    "XDG_CACHE_HOME": f"{root}/cache",
+    "HOME": os.environ["HOME"],
+    "XDG_CONFIG_HOME": os.environ["XDG_CONFIG_HOME"],
+    "XDG_STATE_HOME": os.environ["XDG_STATE_HOME"],
+    "XDG_DATA_HOME": os.environ["XDG_DATA_HOME"],
+    "XDG_CACHE_HOME": os.environ["XDG_CACHE_HOME"],
     "XDG_RUNTIME_DIR": root,
 }
+private_roots = tuple(r.rstrip("/") + "/" for r in (root, profile_root) if r)
+for key, value in expected.items():
+    if key != "XDG_RUNTIME_DIR" and not value.startswith(private_roots):
+        raise SystemExit(f"{key}={value!r} is outside the private profile roots {private_roots}")
 entries = pathlib.Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
 actual = {}
 for entry in entries:
@@ -152,9 +173,16 @@ if package_root:
 print("== process profile: " + ", ".join(f"{k}={v}" for k, v in expected.items()))
 PY
 
-# Wait for the first presented frame to be visible (the window exists and has
-# content), then give animations a moment to settle.
-sleep 8
+# Wait for a presented receipt that proves the remote sidebar, panel and
+# unavailable CI state arrived, with a bounded 30-second deadline.
+if [ -n "${THEGN_GUI_RENDER_RECEIPT:-}" ]; then
+  python3 "$root/test/gui/remote_view_receipt.py" wait "$THEGN_GUI_RENDER_RECEIPT" 30 || {
+    echo "native GUI never presented complete remote view evidence; see $out/run.log" >&2
+    exit 1
+  }
+else
+  sleep 8
+fi
 kill -0 "$gui_pid" 2>/dev/null || {
   echo "thegn-gui exited early:" >&2
   tail -n 30 "$out/run.log" >&2

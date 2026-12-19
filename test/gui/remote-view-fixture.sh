@@ -157,6 +157,7 @@ printf 'daemon-only note\n' >"$wt/REMOTE-NOTE.md"
 client="$fixture/client"
 mkdir -p "$client/home" "$client/state" "$client/config" "$client/data" "$client/cache" "$client/run"
 chmod 700 "$client/run"
+printf 'setup_complete = true\n' >"$client/config/gui.toml"
 if find "$client/state" -mindepth 1 -print -quit | grep -q .; then
   echo 'client state must be empty before launch' >&2
   exit 1
@@ -210,11 +211,17 @@ if [ -n "$package_root" ]; then
   export PATH="$package_root/bin:$PATH"
 fi
 receipt="$THEGN_GUI_RENDER_RECEIPT"
+export THEGN_CLIENT_PROFILE_ROOT="$client"
+export THEGN_CLIENT_HOME="$client/home"
+export THEGN_CLIENT_CONFIG_HOME="$client/config"
+export THEGN_CLIENT_STATE_HOME="$client/state"
+export THEGN_CLIENT_DATA_HOME="$client/data"
+export THEGN_CLIENT_CACHE_HOME="$client/cache"
 mkdir -p "$out"
 : >"$receipt"
 rm -f "$out/native-demo.png"
 if [ "$(uname -s)" = Darwin ]; then
-  "$gui" --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml" >"$out/run.log" 2>&1 &
+  (cd "$client/run" && "$gui" --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml") >"$out/run.log" 2>&1 &
   gui_pid=$!
   cleanup_gui() {
     kill "$gui_pid" 2>/dev/null || true
@@ -222,16 +229,8 @@ if [ "$(uname -s)" = Darwin ]; then
     gui_pid=""
   }
   trap 'cleanup_gui; cleanup' EXIT INT TERM
-  for _ in $(seq 1 300); do
-    [ -s "$receipt" ] && break
-    kill -0 "$gui_pid" 2>/dev/null || {
-      echo 'native GUI exited before its first presented-frame receipt; see private run log' >&2
-      exit 1
-    }
-    sleep 0.1
-  done
-  if [ ! -s "$receipt" ]; then
-    echo 'native renderer receipt unavailable: no presented frame within 30 seconds' >&2
+  if ! python3 "$root/test/gui/remote_view_receipt.py" wait "$receipt" 30; then
+    echo 'native renderer receipt never contained all remote view evidence within 30 seconds' >&2
     exit 1
   fi
   if window_id="$(/usr/bin/swift "$root/test/gui/capture-pid-window.swift" "$gui_pid" 2>"$fixture/window-query.log")" && [[ $window_id =~ ^[0-9]+$ ]] && /usr/sbin/screencapture -x -l "$window_id" "$out/native-demo.png" 2>"$fixture/screencapture.log"; then
@@ -282,11 +281,16 @@ if find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite
   exit 1
 fi
 for profile_dir in "$client/config" "$client/data" "$client/cache" "$client/run"; do
-  if find "$profile_dir" -type f -print -quit | grep -q .; then
+  # The fixture seeds gui.toml (setup_complete) itself; anything else is unexpected.
+  if find "$profile_dir" -type f ! -path "$client/config/gui.toml" -print -quit | grep -q .; then
     echo "client wrote unexpected data outside its state profile: $profile_dir" >&2
-    find "$profile_dir" -type f -maxdepth 3 -print >&2
+    find "$profile_dir" -maxdepth 3 -type f ! -path "$client/config/gui.toml" -print >&2
     exit 1
   fi
 done
 echo 'client state after launch: empty'
 echo 'client config/data/cache/runtime after launch: empty; daemon databases remain daemon-owned'
+python3 "$root/test/gui/remote_view_receipt.py" complete "$receipt"
+python3 "$root/test/gui/remote_view_receipt.py" clean-profile "$client"
+echo 'rendered receipt: selected daemon worktree, daemon-owned panel file, CI not-configured state'
+echo 'client profile after launch: no worktrees or databases'

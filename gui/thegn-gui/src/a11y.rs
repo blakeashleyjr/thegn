@@ -1032,6 +1032,41 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_panel_field_is_projected_into_the_presented_frame_receipt() {
+        use crate::ui::painter::TextRun;
+
+        let mut map = HitMap::new();
+        map.set_zone(
+            16,
+            ZoneHits {
+                text: [
+                    ("CI", 10.0),
+                    ("not configured", 20.0),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (text, y))| TextRun {
+                    text: text.to_string(),
+                    x: 0.0,
+                    y,
+                    color: thegn_gfx::Rgba::TRANSPARENT,
+                    fit: None,
+                    w: 1.0,
+                    band_h: 1.0,
+                    line_h: 1.0,
+                })
+                .collect(),
+                ..ZoneHits::default()
+            },
+        );
+
+        let dump = Tree::from_hit_map(&map, FocusTarget::default()).dump();
+        assert!(dump.contains("group \"Details panel\""));
+        assert!(dump.contains("text \"CI\""));
+        assert!(dump.contains("text \"not configured\""));
+    }
+
+    #[test]
     fn named_zones_cover_the_current_view_modules() {
         use std::collections::BTreeSet;
         let zones = [

@@ -4,11 +4,12 @@
 loopback TCP using the normal `--connect` client path. It mints and redeems a
 two-minute `read` pairing, stores the resulting bearer token in a mode-0600
 temporary file, and revokes it when the fixture exits. The daemon owns a
-disposable repository and a dirty worktree. The client gets a separate,
-initially empty XDG profile and has no worktree or database of its own. The
-script scrubs inherited `THEGN_*`, Git, SSH-agent, and GPG-agent settings, and
-uses no user credentials. Pairing codes and tokens are never printed or saved
-in the output directory.
+disposable repository and a dirty worktree. The client gets a disposable XDG
+profile whose initial GUI config only marks setup complete, preventing the
+first-run walkthrough from hiding remote views. The GUI launches from a
+disposable non-repository directory. The script scrubs inherited `THEGN_*`,
+Git, SSH-agent, and GPG-agent settings and uses no user credentials. Pairing
+codes and tokens are never printed or saved in the output directory.
 
 Build on the Mac builder, then run from the repository root:
 
@@ -40,18 +41,19 @@ renderer receipt; it never captures the full desktop. On Linux it delegates to
 the fixture GUI. The optional screenshot path is `native-demo.png`; the
 independent `render-receipt.txt` is required. The receipt is written only after
 a native frame is presented and comes from the app-backed accessibility tree
-built from that frame's painted hit map. The script requires the selected
-`gui-remote` sidebar row, the daemon-owned `REMOTE-NOTE.md` in the Details
-panel, and the explicit “Git and review badges: not available on this daemon”
-field. It polls for that post-present receipt for up to 30 seconds on macOS
-instead of treating a fixed sleep as readiness. The separate client state
-directory and whole client profile are checked for database files after
-launch.
+built from that frame's painted hit map. Both native paths wait up to 30 seconds
+for one receipt containing the selected `gui-remote` sidebar row, the
+daemon-owned `REMOTE-NOTE.md` in the Details panel, and the actual CI
+“not configured” state rendered by the scoped daemon. Incomplete connecting
+frames cannot satisfy the wait. The Linux helper receives the same client
+profile roots as the GUI and leaves them available for the parent to inspect
+before fixture cleanup. The full profile is checked for local workspace data
+and database files; GUI config and geometry/session preferences are permitted.
 
 The GUI receives only the exact supported live-view flags
 `--connect <loopback-origin> --token-file <private-read-token> --config
-<empty-client-config>`. The redemption response must contain a nonempty string
-token and the exact `read` scope. The token is created mode `0600`, never
+<disposable-client-config>`. The redemption response must contain a nonempty
+string token and the exact `read` scope. The token is created mode `0600`, never
 written to the output directory or logs, removed during cleanup, and its
 pairing is revoked before the daemon stops. The fixture uses temporary HOME and
 XDG profiles, scrubs inherited provider credential/config variables, and
