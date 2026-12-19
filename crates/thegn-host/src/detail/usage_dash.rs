@@ -265,6 +265,7 @@ pub fn apply_usage(
     if let Some(ov) = slot.as_mut()
         && ov.title == TITLE
     {
+        let history_anchor = history_viewport_anchor(ov);
         let refreshed = usage_overlay(
             accounts,
             history,
@@ -279,8 +280,37 @@ pub fn apply_usage(
             ov.set_sections(sections);
         }
         ov.rows = refreshed.rows;
-        // Keep the reading position across a poll. If the refreshed content is
-        // shorter, clamp only as far as needed to keep the final section visible.
+        if let Some((key, relative_row)) = history_anchor
+            && let DetailContent::Sections(detail) = &ov.content
+            && let Some(start) = detail
+                .sections
+                .iter()
+                .scan(0usize, |offset, section| {
+                    let start = *offset;
+                    *offset += section.height();
+                    Some((start, section))
+                })
+                .scan(String::new(), |account, (start, section)| {
+                    if let Section::HeadingToned { label, .. } = section
+                        && label.starts_with("› ")
+                    {
+                        account.clone_from(label);
+                    }
+                    Some((start, section, account.clone()))
+                })
+                .find_map(|(start, section, account)| {
+                    sparkrow_key(section)
+                        .map(|label| format!("{account}\0{label}"))
+                        .filter(|candidate| candidate == &key)
+                        .map(|_| start)
+                })
+        {
+            // Keep the same history graph at the same screen row when content
+            // above it changes height during a poll.
+            ov.scroll = start.saturating_sub(relative_row);
+        }
+        // If the anchored graph disappeared, retain the old reading position;
+        // either way, clamp only as far as needed for the refreshed content.
         ov.scroll = ov.scroll.min(ov.scroll_max());
         return true;
     }
@@ -670,6 +700,39 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
         Cell::Text(r.resets.clone(), Tok::Slot(S::Dim)),
         Cell::Text(r.forecast.clone(), Tok::Slot(S::Ghost)),
     ]
+}
+
+/// Identify a history graph by its account heading and window label, and keep
+/// the first one visible at the same row through an async refresh.
+fn history_viewport_anchor(overlay: &DetailOverlay) -> Option<(String, usize)> {
+    let DetailContent::Sections(detail) = &overlay.content else {
+        return None;
+    };
+    let mut account = String::new();
+    let mut offset = 0usize;
+    for section in &detail.sections {
+        let height = section.height();
+        if let Section::HeadingToned { label, .. } = section
+            && label.starts_with("› ")
+        {
+            account.clone_from(label);
+        }
+        if let Some(key) = sparkrow_key(section)
+            && offset >= overlay.scroll
+            && offset < overlay.scroll.saturating_add(overlay.rows)
+        {
+            return Some((format!("{account}\0{key}"), offset - overlay.scroll));
+        }
+        offset += height;
+    }
+    None
+}
+
+fn sparkrow_key(section: &Section) -> Option<String> {
+    match section {
+        Section::Sparkrow { label, .. } => Some(label.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1358,9 +1421,13 @@ mod usage_actions_regressions {
         };
         assert!(render(overlay).contains("runs out in"));
 
+        let mut refreshed_accounts = accounts.clone();
+        refreshed_accounts[0]
+            .windows
+            .push(UsageWindow::new("weekly", 10.0, None));
         assert!(apply_usage(
             &mut slot,
-            &accounts,
+            &refreshed_accounts,
             &history,
             None,
             None,
@@ -1370,7 +1437,22 @@ mod usage_actions_regressions {
             8,
         ));
         let refreshed = slot.as_ref().unwrap();
-        assert_eq!(refreshed.scroll, graph_offset);
+        let DetailContent::Sections(refreshed_sections) = &refreshed.content else {
+            panic!("expected sections");
+        };
+        let refreshed_graph_offset = refreshed_sections.sections[..]
+            .iter()
+            .scan(0usize, |offset, section| {
+                let start = *offset;
+                *offset += section.height();
+                Some((start, section))
+            })
+            .find_map(|(start, section)| {
+                matches!(section, Section::Sparkrow { .. }).then_some(start)
+            })
+            .expect("refreshed history graph should remain");
+        assert_eq!(refreshed.scroll, refreshed_graph_offset);
+        assert!(refreshed_graph_offset > graph_offset);
         assert!(render(refreshed).contains("runs out in"));
     }
 
