@@ -6,13 +6,14 @@ Published package SHA-256:
 `4676b37242ccbd1aabf56edb093a4827dc49086c0ffd764a5705899e0f35f8f7`.
 The upstream MIT license is retained in `LICENSE.md`.
 
-Only `src/terminal/unix.rs` and `src/terminal/windows.rs` production code differs:
-destructor cleanup ignores individual I/O/mode errors and continues attempting
-all restoration and signal cleanup. `src/terminal/unix_drop_tests.rs` adds real
-PTY tests; the Unix module includes it only in test builds. This fixes the
-observed Unix `write.flush().unwrap()` EIO panic and the equivalent unchecked
-Windows destructor operations. Windows runtime behavior requires Windows CI;
-Linux PTY evidence is not a Windows compatibility claim.
+`src/terminal/unix.rs` and `src/terminal/windows.rs` production code differ for
+destructor cleanup: individual I/O/mode errors are ignored while restoration and
+signal cleanup continue. `src/terminal/unix_drop_tests.rs` adds real PTY tests;
+the Unix module includes it only in test builds. This fixes the observed Unix
+`write.flush().unwrap()` EIO panic and the equivalent unchecked Windows
+destructor operations. Windows runtime behavior requires Windows CI; Linux PTY
+evidence is not a Windows compatibility claim. Other local production edits are
+listed in the changelog below.
 
 `Cargo.toml` additionally carries a `[lints.rust]` table allowing
 `mismatched_lifetime_syntaxes`. Cargo applies `--cap-lints allow` to registry
@@ -77,3 +78,6 @@ Alternatives considered:
   the buffer length). It now advances by the raw index. Tests:
   `bracketed_paste_with_invalid_utf8_keeps_following_input`,
   `bracketed_paste_markers_split_across_reads`.
+- THE-3702: `src/input.rs` keeps opted-in incomplete CSI sequences buffered on full
+  reads as well as short reads, so a read boundary inside an SGR mouse report does
+  not resolve `ESC [` as Alt+`[`. Test: `split_sgr_wheel_report_across_100ms_gap_yields_one_mouse_event`.

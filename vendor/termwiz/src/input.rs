@@ -648,7 +648,7 @@ pub struct InputParser {
     buf: ReadBuffer,
     state: InputState,
     /// THE-2753b: when set, an incomplete CSI (`ESC [` plus parameter bytes and
-    /// no final byte) stays buffered even when `maybe_more` is false, until more
+    /// no final byte) stays buffered regardless of read fullness, until more
     /// bytes arrive or `flush_pending` is called. Off by default (upstream behaviour).
     hold_partial_csi: bool,
     /// Set by `flush_pending` to let a held partial CSI resolve once.
@@ -1382,7 +1382,7 @@ impl InputParser {
 
     fn process_bytes<F: FnMut(InputEvent)>(&mut self, mut callback: F, maybe_more: bool) {
         while !self.buf.is_empty() {
-            if !maybe_more && !self.force_flush && self.has_pending_csi() {
+            if !self.force_flush && self.has_pending_csi() {
                 return;
             }
             match self.state {
@@ -2077,6 +2077,19 @@ mod test {
             );
             assert_eq!(evs.len(), 1, "cut {cut}: {evs:?}");
         }
+    }
+
+    #[test]
+    fn split_sgr_wheel_report_across_100ms_gap_yields_one_mouse_event() {
+        let mut parser = InputParser::new();
+        parser.set_hold_partial_csi(true);
+        assert!(parser.parse_as_vec(b"\x1b[<65;40;", true).is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let events = parser.parse_as_vec(b"12M", false);
+        assert_eq!(events.len(), 1, "unexpected key or paste event: {events:?}");
+        assert!(matches!(events.first(), Some(InputEvent::Mouse(_))), "{events:?}");
     }
 
     #[test]

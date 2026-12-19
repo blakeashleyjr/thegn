@@ -9330,6 +9330,7 @@ async fn event_loop<T: Terminal>(
     // Alt+[ is ambiguous with a split CSI introducer. Give a following marker
     // a brief chance to arrive, then replay the standalone chord to dispatch.
     let mut residue_deadline: Option<std::time::Instant> = None;
+    let mut residue_deadline_duration: Option<std::time::Duration> = None;
     // THE-2753b: when the last mouse report arrived (guards bracket-family
     // chords against torn SGR reports, including motion and button reports).
     let mut last_mouse_at: Option<std::time::Instant> = None;
@@ -20517,6 +20518,7 @@ async fn event_loop<T: Terminal>(
         }
         if residue_expired {
             residue_deadline = None;
+            residue_deadline_duration = None;
             if residue.has_pending_deadline()
                 && let Ok(event) = &mut polled
             {
@@ -22753,11 +22755,13 @@ async fn event_loop<T: Terminal>(
                 // keymap can turn their suffix into pane text; mouse residue
                 // continues to be discarded here as before.
                 let verdict = residue.feed(&k.key, k.modifiers);
-                if residue.has_pending_deadline() {
-                    residue_deadline.get_or_insert_with(|| {
-                        std::time::Instant::now() + std::time::Duration::from_millis(40)
-                    });
-                } else {
+                let next_deadline_duration = residue.pending_deadline_duration();
+                if next_deadline_duration != residue_deadline_duration {
+                    residue_deadline_duration = next_deadline_duration;
+                    residue_deadline = next_deadline_duration
+                        .map(|duration| std::time::Instant::now() + duration);
+                }
+                if next_deadline_duration.is_none() {
                     residue_deadline = None;
                 }
                 let k = match verdict {

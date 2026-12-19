@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 const CSI_KEY_BUFFER_LIMIT: usize = 8;
+const INTRODUCER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(40);
+const MOUSE_SAFETY_CAP: std::time::Duration = std::time::Duration::from_secs(5);
 /// An SGR mouse body is `b;x;y`, with two field separators.
 const SGR_MAX_SEPARATORS: u8 = 2;
 
@@ -24,7 +26,8 @@ enum State {
     Idle,
     /// Saw `Alt+[` (or `ESC` then `[`): the CSI introducer of a fragment.
     SawCsi,
-    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m` or expiry.
+    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m`, a
+    /// disallowed byte, or the long safety cap.
     InMouse { separators: u8 },
     /// Buffering the body of a possible xterm `CSI n[;m]~` key.
     InKeyCsi(Vec<KeyEvent>),
@@ -111,9 +114,18 @@ impl MouseResidueFilter {
         matches!(&self.state, State::SawCsi)
     }
 
-    /// Whether the event loop should keep the short residue deadline armed.
+    /// The deadline duration for the current ambiguous or recognized prefix.
+    pub fn pending_deadline_duration(&self) -> Option<std::time::Duration> {
+        match &self.state {
+            State::SawCsi => Some(INTRODUCER_DEADLINE),
+            State::InMouse { .. } => Some(MOUSE_SAFETY_CAP),
+            State::Idle | State::InKeyCsi(_) => None,
+        }
+    }
+
+    /// Whether the event loop should keep a residue deadline armed.
     pub fn has_pending_deadline(&self) -> bool {
-        matches!(&self.state, State::SawCsi | State::InMouse { .. })
+        self.pending_deadline_duration().is_some()
     }
 
     /// Flush a standalone Alt+[ after the event loop's bounded wait expires.
@@ -417,6 +429,38 @@ mod tests {
             Verdict::Pass
         );
         assert!(!filter.has_pending_deadline());
+    }
+
+    #[test]
+    fn partial_sgr_mouse_report_survives_a_100ms_gap() {
+        let mut filter = MouseResidueFilter::default();
+        for (key, modifiers) in [
+            (KeyCode::Char('['), Modifiers::ALT),
+            (KeyCode::Char('<'), Modifiers::NONE),
+            (KeyCode::Char('6'), Modifiers::NONE),
+            (KeyCode::Char('5'), Modifiers::NONE),
+            (KeyCode::Char(';'), Modifiers::NONE),
+            (KeyCode::Char('4'), Modifiers::NONE),
+            (KeyCode::Char('0'), Modifiers::NONE),
+            (KeyCode::Char(';'), Modifiers::NONE),
+        ] {
+            assert_eq!(filter.feed(&key, modifiers), Verdict::Swallow);
+        }
+        assert_eq!(filter.pending_deadline_duration(), Some(MOUSE_SAFETY_CAP));
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        for c in "12M".chars() {
+            assert_eq!(
+                filter.feed(&KeyCode::Char(c), Modifiers::NONE),
+                Verdict::Swallow
+            );
+        }
+        assert_eq!(filter.pending_deadline_duration(), None);
+        assert_eq!(
+            filter.feed(&KeyCode::Char('x'), Modifiers::NONE),
+            Verdict::Pass
+        );
     }
 
     #[test]
