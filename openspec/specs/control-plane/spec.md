@@ -361,6 +361,11 @@ remain discoverable through the catalog or generated schemas.
 Sprites environments with omitted `model_credentials`, live approved
 admin-scoped remote pairings, and a configured non-loopback `[serve].bind`.
 The pairing check SHALL ignore codes, pending, revoked, and expired rows.
+Its human-readable and JSON reports SHALL include affected environment names,
+pairing labels, and bind addresses. Missing or uninspectable credential files
+and unavailable pairing data SHALL remain unknown and make the overall posture
+incomplete unless a known finding already determines the result. An absent
+state database SHALL report an empty pairing set.
 
 #### Scenario: Headless Sprites credentials are implicit
 

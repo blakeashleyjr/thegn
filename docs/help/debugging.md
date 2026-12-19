@@ -39,8 +39,11 @@ script.
 The **Headless server posture** section checks keyring-only SecretRefs, file
 secret permissions, Sprites model-credential explicitness, live admin-scoped
 remote pairings, and the configured TCP bind. Its JSON object is
-`headless_posture`; it reports field paths, labels, and permission modes only,
-never secret contents.
+`headless_posture`; it reports field paths, labels, bind addresses, and full
+permission modes only, never secret contents. Missing or uninspectable files
+and unavailable pairing data are shown as unknown; an absent state database
+means there are no persisted pairings. Unknown checks make the posture
+incomplete unless another known finding already determines the result.
 
 The **Execution placement** row shows the current process's cgroup path,
 delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
