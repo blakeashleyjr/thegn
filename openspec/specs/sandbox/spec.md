@@ -713,6 +713,39 @@ synced-state record untouched until the transfer completes.
 - **WHEN** a retry targets another authority, destination, or source generation
 - **THEN** the incomplete staging tree and marker are retained for reconciliation
 
+### Requirement: Remote worktree promotion and cleanup reject symlinked ownership paths
+
+SSH remote worktree promotion and attempt-marker cleanup SHALL reject a
+symlinked worktree root, staging directory, Git metadata entry, or ownership
+marker. Cleanup SHALL read and remove only regular ownership files whose
+contents match the current attempt identity. Cleanup SHALL validate every
+present owner before removing any of them, require the incomplete marker to
+match the current attempt, and remove that marker only after owner cleanup
+succeeds. Refresh SHALL validate a synced-state record as a regular non-symlink
+file before fetching or changing the checkout.
+Cleanup SHALL require both owner markers for a new staging attempt while
+allowing them to be absent for a reused destination.
+
+#### Scenario: Promotion parent changes to a symlink
+
+- **WHEN** the remote worktree root or staging path is a symlink at promotion
+- **THEN** promotion fails and keeps the staged tree for reconciliation
+
+#### Scenario: Attempt marker is a symlink
+
+- **WHEN** an attempt marker or owner file is a symlink during cleanup
+- **THEN** cleanup leaves it and its target untouched
+
+#### Scenario: A later owner belongs to another attempt
+
+- **WHEN** cleanup finds a valid incomplete marker and an owner for another attempt
+- **THEN** cleanup fails without removing the incomplete marker or any owner
+
+#### Scenario: A synced-state record is a dangling symlink
+
+- **WHEN** refresh finds a dangling synced-state record
+- **THEN** refresh fails before fetching and preserves the checkout and record
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
