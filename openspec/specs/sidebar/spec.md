@@ -144,6 +144,41 @@ to its registered workspace.
   change to the shared worktree administration directory
 - **THEN** a later hydration relists it and adds its row to the sidebar
 
+### Requirement: Worktree lifecycle actions are discoverable from context
+
+The sidebar and selected-worktree action catalogs SHALL expose typed folder,
+reopen, and remove operations searchable by their task names and CLI aliases
+(`wt folder`, `wt reopen`, and `wt rm`). Folder assignment and clearing SHALL
+use the existing repo-scoped folder mutation path. Reopen SHALL be scoped to
+the selected repository and identify registered closed worktrees that are
+absent from the active worktree list. Remove SHALL preserve the existing
+destructive-choice confirmation and transaction. Every operation SHALL carry
+the exact repository and worktree identity from its selected context.
+
+#### Scenario: Folder actions assign and clear in the selected repo
+
+- **WHEN** the user invokes the folder action from a selected worktree and
+  assigns or clears a folder
+- **THEN** only that exact worktree in its owning repository is changed
+
+#### Scenario: Reopen finds a closed worktree
+
+- **WHEN** the user invokes reopen from a repository with a registered closed
+  worktree
+- **THEN** the closed worktree is offered despite being absent from the active
+  worktree list, and a successful reopen refreshes the sidebar
+
+#### Scenario: Remove cancellation preserves the checkout
+
+- **WHEN** the user cancels the remove confirmation
+- **THEN** the checkout and its registration remain intact
+
+#### Scenario: Cleanup failure preserves the row and explains the reason
+
+- **WHEN** worktree cleanup fails after the user confirms removal
+- **THEN** the exact worktree row is preserved or restored and the UI reports
+  the failure reason
+
 ### Requirement: Manual ordering independent of recency
 
 Workspace ordering in the sidebar SHALL default to an explicit persisted

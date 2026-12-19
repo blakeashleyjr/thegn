@@ -676,6 +676,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "drop worktree",
             "from disk",
             "wt rm",
+            "thegn wt rm",
         ],
     },
     ActionSpec {
@@ -909,6 +910,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "file worktree",
             "organize worktree",
             "group worktree",
+            "wt folder",
+            "thegn wt folder",
         ],
     },
     ActionSpec {
@@ -2679,6 +2682,23 @@ mod tests {
             assert!(spec.palette);
             assert!(!spec.keywords.is_empty());
         }
+    }
+
+    #[test]
+    fn worktree_lifecycle_actions_are_searchable_by_cli_alias() {
+        let remove = ACTION_SPECS
+            .iter()
+            .find(|spec| spec.id == "close-worktree")
+            .expect("close-worktree action spec");
+        assert!(remove.keywords.contains(&"wt rm"));
+        assert!(remove.keywords.contains(&"thegn wt rm"));
+
+        let folder = ACTION_SPECS
+            .iter()
+            .find(|spec| spec.id == "move-worktree-to-folder")
+            .expect("move-worktree-to-folder action spec");
+        assert!(folder.keywords.contains(&"wt folder"));
+        assert!(folder.keywords.contains(&"thegn wt folder"));
     }
 
     /// `default_chords` must be what the keymap actually binds.

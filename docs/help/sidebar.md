@@ -10,6 +10,7 @@ actions:
     move-item-up,
     move-item-down,
     move-worktree-to-folder,
+    close-worktree,
     toggle-region,
     sidebar-narrower,
     sidebar-wider,
@@ -99,6 +100,10 @@ menu, **Forget all gone worktrees** clears every such local row in that repo;
 both actions leave files and branches alone.
 
 ## Navigate
+
+The command palette finds **Move worktree to folder** with `wt folder` and
+**Remove worktree** with `wt rm`. Both actions use the selected worktree; the
+remove action keeps the existing close/delete confirmation choices.
 
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
