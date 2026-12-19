@@ -10,30 +10,30 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 
 ## 1. Config (thegn-core)
 
-- [ ] 1.1 `config_enum!` `LandStrategy` (`merge`/`squash`/`rebase|linear`) and
+- [x] 1.1 `config_enum!` `LandStrategy` (`merge`/`squash`/`rebase|linear`) and
       `StructuralDiff` (`off`/`auto`/`difft`); round-trip tests extend the
       existing config-enum table.
-- [ ] 1.2 New `[merge_queue]` keys: `land_strategy`, `land_message` (template),
+- [x] 1.2 New `[merge_queue]` keys: `land_strategy`, `land_message` (template),
       `sign_commits`, `rerere` — added to `MergeQueueConfig`, its `Default`,
       and `MergeQueueOverlay` (exhaustive destructure keeps the compiler
       honest).
-- [ ] 1.3 New `[git]` keys: `structural_diff`, `auto_fetch_colocated`
+- [x] 1.3 New `[git]` keys: `structural_diff`, `auto_fetch_colocated`
       (default false).
-- [ ] 1.4 `GitOverlay` + `[workspace.<slug>.git]` and `Config::repo_git(root)`,
+- [x] 1.4 `GitOverlay` + `[workspace.<slug>.git]` and `Config::repo_git(root)`,
       mirroring `repo_merge_queue`; unit tests for precedence.
-- [ ] 1.5 Document every key in `config/config.toml.example`, including the
+- [x] 1.5 Document every key in `config/config.toml.example`, including the
       `[[tools]] diff`-seed interaction note; `THEGN_*` env overrides via the
       existing `env_overlay` completeness test.
 
 ## 2. Land strategy (thegn-core fold + thegn-svc plumbing)
 
-- [ ] 2.1 `fold::fold` takes a strategy; squash = single-parent `commit_tree`;
+- [x] 2.1 `fold::fold` takes a strategy; squash = single-parent `commit_tree`;
       rebase = per-commit `merge-tree --merge-base` replay via a new
       `PlumbingOps` method; conflicts under any strategy defer identically.
-- [ ] 2.2 `land_message` template rendered by the `agent_task` brace-var
+- [x] 2.2 `land_message` template rendered by the `agent_task` brace-var
       engine (`{branch}`, `{target}`, `{subjects}`); validated in
       `config_validate` beside the queue prompts.
-- [ ] 2.3 Pure unit tests in core (95% gate): strategy selection, ancestor
+- [x] 2.3 Pure unit tests in core (95% gate): strategy selection, ancestor
       no-op per strategy, replay-stops-on-conflict; svc plumbing covered by
       fixture repos in svc tests.
 
@@ -57,7 +57,7 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 
 ## 4. doctor posture (thegn-host)
 
-- [ ] 4.1 Workflow posture section: git version vs the `merge-tree
+- [x] 4.1 Workflow posture section: git version vs the `merge-tree
 --write-tree` floor (≥ 2.38), jj colocation per workspace, declared
       custom merge drivers (`check-attr` sample), signing readiness (only
       probed when `sign_commits` on); `--json` parity.
@@ -66,14 +66,15 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 
 - [ ] 5.1 Fixture-audit: does `merge-tree --write-tree` run a custom
       `merge=` driver on supported git versions? Record the answer in this
-      change's design and the config docs.
-- [ ] 5.2 Conflicted-path `check-attr merge` batch (off-loop); driver-governed
-      conflicts route the branch through the throwaway-worktree real-merge
-      path (shared with `regenerate_merge`), result tree feeds the fold.
-- [ ] 5.3 `[merge_queue] rerere`: gate + driver worktrees run with
-      `-c rerere.enabled=true` (shared `rr-cache`); a rerere-resolved merge
-      still gates. Fixture: same conflict drains twice, second drain
-      auto-resolves.
+      change's design and the config docs. Execution evidence remains pending.
+- [x] 5.2 Under the 17 October 2026 THE-133 decision, batch `check-attr merge`
+      off-loop and defer driver-governed conflicts without executing the
+      driver. Isolated execution belongs to THE-226. Regression coverage:
+      `custom_merge_driver_is_refused_and_never_runs`.
+- [x] 5.3 `[merge_queue] rerere` uses a queue-private cache, imports shared
+      resolutions read-only, and still gates a resolved fold. Fixtures:
+      `fold_imports_a_shared_resolution_read_only` and
+      `shared_resolution_replaces_a_deferred_private_preimage`.
 
 ## 6. jj coexistence (thegn-host)
 
@@ -112,7 +113,7 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
       Evidence: `actions.rs` structural route and `diff_view.rs`; the toggle
       is the diff modal's local `t` key, with no global action id because it
       only has meaning inside the modal.
-- [x] 7.4 `thegn diff --structural` (flag on the existing verb; catalog row
+- [x] 7.4 `thegn wt diff --structural` (flag on the public verb; catalog row
       unchanged).
       Evidence: `cmd/diff.rs` `--structural` flag.
 - [x] 7.5 Guard test: stageable-diff call sites still pin `SANITIZED_DIFF`
@@ -120,9 +121,10 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 
 ## 8. Help + docs
 
-- [ ] 8.1 `docs/help/` page updates claim the new action id and describe the
-      new keys' behaviour (help + prose ratchets); keybindings/config
-      reference pages regenerate, never hand-edited.
+- [x] 8.1 `docs/help/` page updates describe the new keys' behaviour and the
+      modal-local `t` structural toggle (there is no global action id); help
+      and prose ratchets cover the pages. Keybindings/config reference pages
+      regenerate, never hand-edited.
 
 ## 9. Validation (once, at the end — not per-edit)
 

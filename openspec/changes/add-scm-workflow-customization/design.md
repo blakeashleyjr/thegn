@@ -88,31 +88,24 @@ change never reads or stores key material.
 
 ## 4. Merge drivers and rerere in the fold
 
-**Open question resolved by an audit task, not an assumption:** whether
-`merge-tree --write-tree` invokes custom `merge=<driver>` drivers via
-ll-merge is version-dependent and undocumented; task 5.1 pins the answer per
-supported git version with a fixture repo. The spec'd behaviour is
-implementation-order independent:
+**Standing decision (THE-133, 17 October 2026): driver-governed work that
+requires execution defers.** Isolated execution is separately owned by
+THE-226. The fold checks conflicted paths against the repo's
+`.gitattributes` declarations (`git check-attr merge -- <paths>`, batched and
+off-loop) and refuses a conflicted path governed by a configured custom
+driver. It does not invoke repository-configured drivers from the fold or its
+throwaway worktree path. Clean folds and conflicts without a configured
+custom driver continue through their existing paths. Whether
+`merge-tree --write-tree` invokes a custom `merge=<driver>` via ll-merge on
+every supported git version remains a fixture-audit follow-up; the refusal
+policy applies regardless of that result.
 
-- At fold time, conflicted paths are checked against the repo's
-  `.gitattributes` `merge=` declarations (`git check-attr merge --
-<paths>` — batched, off-loop). If a conflicted path is governed by a custom
-  driver that the object-DB fold did not honor, the branch is folded through
-  the **throwaway-worktree real-merge path** — the same machinery
-  `regenerate_merge` already uses for lockfiles — where `git merge` runs the
-  driver, and the resulting tree feeds back into the fold. Clean folds never
-  pay this cost.
-- `[merge_queue] rerere = false` (opt-in): when on, the reused gate worktree
-  (`gate_reuse_worktree`) and the driver-merge worktree run with
-  `-c rerere.enabled=true` sharing `<git-common>/rr-cache`, so a conflict
-  resolved once (by the user or the handoff agent committing the resolution)
-  auto-resolves on the next drain. This targets the observed dominant
-  conflict class — the same fix hunk conflicting drain after drain. rerere
-  never _lands_ anything by itself: an auto-resolved merge still runs the
-  gate.
-- **X 314 (weave merge driver) is explicitly not this.** That item is thegn
-  _authoring_ a semantic driver; this change only stops thegn _bypassing_
-  drivers the repo already declares.
+`[merge_queue] rerere = false` (opt-in): conflict handling uses a queue-private
+cache. Shared repository `rr-cache` entries are imported read-only; folds
+never modify that cache. A rerere-resolved merge still runs the gate before
+landing. Custom-driver conflicts remain deferred even when rerere is enabled.
+**X 314 (weave merge driver) is explicitly not this.** That item is thegn
+_authoring_ a semantic driver, which remains out of scope.
 
 ## 5. jj and Mercurial: the honest seam answer
 
@@ -161,7 +154,7 @@ change.
 - **Read-only surfaces only.** The `SANITIZED_DIFF` contract is untouched and
   restated in the spec: anything that feeds `git apply`/staging pins
   `--no-ext-diff`. Structural rendering applies to the `Alt /` DiffView
-  modal and `thegn diff --structural`; the panel's inline hunk previews keep
+  modal and `thegn wt diff --structural`; the panel's inline hunk previews keep
   the internal parser (they are hunk-addressable and feed staging entry
   points).
 - **Invocation:** `difft --color always --width <content width>

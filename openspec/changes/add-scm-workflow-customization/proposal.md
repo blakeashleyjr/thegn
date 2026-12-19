@@ -47,11 +47,12 @@ worktree` support cuts at thegn's core model — is design.md §5.
    treatment it is missing. Signing _identity_ (which key, whose GNUPGHOME)
    stays with `add-decoupled-identities` — this change only decides _whether_
    thegn's own commits sign.
-3. **Merge drivers + rerere in the fold** — paths governed by a custom
-   `.gitattributes` merge driver are folded through the existing
-   throwaway-worktree real-merge path (the `regenerate_merge` machinery)
-   instead of silently bypassing the driver; opt-in `[merge_queue] rerere`
-   shares recorded resolutions across drains via the reused gate worktree.
+3. **Driver refusal + private rerere in the fold** — conflicted paths
+   governed by a custom `.gitattributes` merge driver defer without executing
+   repository-configured code, under the 17 October 2026 THE-133 decision;
+   isolated execution is owned separately by THE-226. Opt-in
+   `[merge_queue] rerere` uses a queue-private cache and imports shared
+   resolutions read-only.
 4. **jj colocation coexistence (not parity)** — detect `.jj/` beside `.git/`,
    report it in `thegn doctor`, badge the worktree, treat detached HEAD as
    normal there, warn on staging surfaces (jj ignores the index), and exclude
@@ -59,7 +60,7 @@ worktree` support cuts at thegn's core model — is design.md §5.
    (AS 587) is explicitly **not** built here; design.md records why.
 5. **Structural diff view** — `[git] structural_diff = "off" | "auto" |
 "difft"` renders read-only diff surfaces (the `Alt /` DiffView modal and
-   `thegn diff --structural`) through difftastic's ANSI output, with `difft`
+   `thegn wt diff --structural`) through difftastic's ANSI output, with `difft`
    acquirable as a managed tool. Stageable diffs keep `SANITIZED_DIFF`
    unconditionally — structural output never feeds `git apply`.
 6. **Workflow posture in doctor** — one place that reports: git version vs the

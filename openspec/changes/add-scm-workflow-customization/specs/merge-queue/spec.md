@@ -87,34 +87,34 @@ snapshot on a passphrase prompt.
 - **THEN** the snapshot commit completes unsigned instead of waiting on a
   pinentry
 
-### Requirement: Custom merge drivers and rerere participate in conflict folds
+### Requirement: Custom merge drivers defer and rerere uses a private cache
 
-When a conflicted path in a fold is governed by a custom `.gitattributes`
-`merge=<driver>` declaration that the object-DB fold did not honor, thegn
-SHALL merge that branch through a throwaway-worktree real `git merge` (the
-same machinery as lockfile regeneration) so the driver runs, feeding the
-resulting tree back into the gated fold. When `[merge_queue] rerere = true`,
-the reused gate worktree and the driver-merge worktree SHALL run with rerere
-enabled against the repo's shared `rr-cache`, so a previously recorded
-resolution auto-resolves on later drains — and an auto-resolved merge MUST
-still pass the gate before landing. Queue-private rerere cache maintenance
-SHALL prune only cache directories, and a malformed or unremovable entry MUST
-NOT prevent pruning other entries. Clean folds MUST NOT pay any worktree or
-attribute-check cost.
+Driver-governed work that requires execution SHALL defer under the 17 October
+2026 decision recorded on THE-133; isolated execution belongs to THE-226.
+When a conflicted path is governed by a configured custom `.gitattributes`
+`merge=<driver>`, thegn SHALL identify it with `git check-attr` and defer the
+branch without executing the driver. When `[merge_queue] rerere = true`, the
+fold SHALL use a queue-private rerere cache and may import recorded shared
+repository `rr-cache` entries read-only. It MUST NOT modify the shared cache.
+A rerere-resolved merge MUST still pass the gate before landing. Queue-private
+rerere cache maintenance SHALL prune only cache directories, and a malformed
+or unremovable entry MUST NOT prevent pruning other entries. Clean folds MUST
+NOT pay any worktree or attribute-check cost.
 
-#### Scenario: Driver-governed conflict routes through a real merge
+#### Scenario: Driver-governed conflict defers without execution
 
-- **WHEN** a fold conflicts on a path whose merge is governed by a custom
-  driver
-- **THEN** the branch is merged in a throwaway worktree where git runs the
-  driver, and the result is gated and landed through the normal fold + CAS
+- **WHEN** a fold conflicts on a path whose merge is governed by a configured
+  custom driver
+- **THEN** the branch is deferred with the driver and path identified, the
+  driver is not executed, and no fold is landed
 
-#### Scenario: A recurring conflict resolves itself the second time
+#### Scenario: A shared rerere resolution is imported read-only
 
-- **WHEN** `rerere = true` and a drain hits a conflict identical to one
-  resolved in an earlier drain
-- **THEN** the recorded resolution applies, and the branch still runs the
-  gate before landing
+- **WHEN** `rerere = true` and a conflicted path has a previously recorded
+  shared rerere resolution
+- **THEN** the resolution may be imported into the private cache and used by
+  the fold, while the shared cache remains unchanged and the branch still
+  runs the gate before landing
 
 #### Scenario: A stray rerere cache file does not stop cache pruning
 

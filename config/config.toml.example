@@ -963,7 +963,7 @@ auto_fetch_notify = false           # opt in to ALSO get an inbox entry (kind
                                     # is the surface. For a transient toast on top,
                                     # see the [[notifications.rules]] example below
 structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-screen
-                         # DiffView and `thegn diff --structural`) render:
+                         # DiffView and `thegn wt diff --structural`) render:
                          #   off    internal unified view (the default)
                          #   auto   structural (difftastic) WHEN difft resolves
                          #          via [managed_tools.difft] path or PATH, else internal
