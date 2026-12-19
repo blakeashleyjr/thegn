@@ -167,7 +167,7 @@ mod tests {
 
     /// The audited count: 136 of the 170 ids (the three of the first daemon
     /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
-    /// 128 below, which are the 69-action baseline plus
+    /// 133 below, which are the 69-action baseline plus
     /// the following 21 actions verified end to end, fourteen seat-local media
     /// controls and the panel, `switch-font`, `toggle-recorder`, `setup-wizard`,
     /// sidebar and surface actions of later rounds, the five tab and

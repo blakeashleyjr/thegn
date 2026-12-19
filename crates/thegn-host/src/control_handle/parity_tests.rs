@@ -20,11 +20,11 @@ use thegn_core::control_wire::{EventFrame, FeedFilter};
 use thegn_core::control::{ScopeSet, TokenKind};
 use thegn_core::view::TopicId;
 use thegn_svc::control::{
-    ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope,
+    ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope, CiTriggerReq,
     ControlErrorCode, GitDiffQuery, GitDiscardFile, GitDiscardReq, GitStageHunk, GitStageLinesReq,
     GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, InfoQuery, LaunchOpenReq, OpenSpec,
-    PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq, SidebarReorderReq, WaitCondition,
-    WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq, WorktreeRenameReq,
+    PlacementInspectQuery, PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq, SidebarReorderReq,
+    WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq, WorktreeRenameReq,
 };
 
 use super::fixture::{CountingWaker, hosted, hosted_with_scopes};
@@ -379,6 +379,28 @@ async fn script(h: &ControlHandle) -> Vec<String> {
             &h.ci_cancel(CiCancelReq {
                 worktree: "/not/registered".into(),
                 run_id: "--bad".into(),
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "ci trigger rejects a malformed workflow selector: {}",
+        refusal(
+            &h.ci_trigger(CiTriggerReq {
+                worktree: "/not/registered".into(),
+                workflow: "--bad".into(),
+                inputs: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "placement inspect of an unregistered worktree: {}",
+        refusal(
+            &h.placement_inspect(PlacementInspectQuery {
+                worktree: "/not/registered".into(),
             })
             .await
             .unwrap_err()

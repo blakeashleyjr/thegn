@@ -56,8 +56,9 @@ named UI entry points below cover the related user workflow when one exists.
 | `api`, `events`, `session`, `views` | Capability or daemon protocol clients for scripts and integrations; interactive users use typed UI actions and views. |
 | `automations`, `autopilot`, `dispatch`, `supervise` | Rule authoring, orchestration, and pipeline operations; the UI exposes status/board views, while mutation and dry-run controls remain CLI-managed. |
 | `completions` | Installs shell completion integration outside the running UI. |
-| `db`, `doctor`, `logs`, `map` | Diagnostics, maintenance, and source-map tools; no in-app operation is intended. |
-| `debug`, `job`, `placement`, `proxy`, `release`, `sandbox`, `secret`, `fleet` | Provider, build, credential, and infrastructure administration; these are specialized or policy-sensitive CLI operations. |
+| `db`, `doctor`, `logs`, `map`, `sandbox-argv`, `scrub` | Diagnostics, maintenance, and source-map tools; no in-app operation is intended. |
+| `debug`, `job`, `placement`, `proxy`, `release`, `sandbox`, `secret`, `fleet`, `builder`, `worker`, `stop` | Provider, build, credential, and infrastructure administration; these are specialized or policy-sensitive CLI operations. |
+| `instance`, `browser` | Local installation selection and the pinned agent-browser installer; both run outside the live UI. |
 | `pair` | Manages pairing credentials; the native client owns the interactive pairing and approval screens. |
 | `kaneo` | External task-provider CLI; no native task-board surface is currently registered. |
 

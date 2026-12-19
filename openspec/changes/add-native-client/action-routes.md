@@ -21,14 +21,14 @@ with the helper or picker commit it calls. The machine-readable twin is
 
 | Route            | Actions |
 | ---------------- | ------- |
-| `Local`          | 51      |
-| `Session`        | 49      |
+| `Local`          | 59      |
+| `Session`        | 51      |
 | `Catalog`        | 27      |
-| `CatalogMissing` | 16      |
-| `HostOnly`       | 15      |
-| **Total**        | **158** |
+| `CatalogMissing` | 17      |
+| `HostOnly`       | 16      |
+| **Total**        | **170** |
 
-`ACTION_SPECS` has 158 ids, not ~300 (150 at the audit base; main added
+`ACTION_SPECS` has 170 ids, not ~300 (150 at the audit base; main added
 `move-tab-left`, `move-tab-right`, `move-pane-to-prev-tab`,
 `move-pane-to-next-tab`, `break-pane-to-tab`, `jump-lead`, `open-info` and
 `retry-pullbacks` after the native branch point, and the audit now lists them):
@@ -55,19 +55,19 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 136 of the 158 ids. The eight that closed the Local, Session
+The GUI implements 136 of the 170 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
 
 | Route            | Implemented | Total   |
 | ---------------- | ----------- | ------- |
-| `Local`          | 51          | 51      |
-| `Session`        | 49          | 49      |
+| `Local`          | 51          | 59      |
+| `Session`        | 49          | 51      |
 | `Catalog`        | 27          | 27      |
-| `CatalogMissing` | 1           | 16      |
-| `HostOnly`       | 8           | 15      |
-| **Total**        | **136**     | **158** |
+| `CatalogMissing` | 1           | 17      |
+| `HostOnly`       | 8           | 16      |
+| **Total**        | **136**     | **170** |
 
 | Kind                       | Count | Ids                                                                                 |
 | -------------------------- | ----- | ----------------------------------------------------------------------------------- |
@@ -714,14 +714,15 @@ arm and no spec, so it is missing from the palette and the help ratchet.
 `files-drawer` arm (run.rs:26016), which toggles the drawer with its last
 occupant, which may be a configured tool rather than yazi.
 
-Every other one of the 158 ids has exactly one live arm, and every id parses
+Every other one of the original 158 ids has exactly one live arm, and every id parses
 through `Action::from_key`.
 
 ### Rows added when the stack was rebased onto main (alpha.180)
 
 Main added 11 action specs after the audit base. Each now has a row in
-`test/action-routes.tsv` (170 rows in all); the tables and counts above still
-describe the original 158. All 11 are judgement calls, not yet audited arm by arm:
+`test/action-routes.tsv` (170 rows in all); the per-route counts in the summary and in the
+implemented table above include them, while the per-id tables below still describe the
+original 158. All 11 are judgement calls, not yet audited arm by arm:
 
 - `branch-from-issue`: CatalogMissing, proposed `worktrees.create_from_issue` (the
   issue link has no catalog row; `worktrees.create` alone would drop it).

@@ -41,7 +41,6 @@ fork-session	Catalog	sessions.fork
 git-fetch	Catalog	git.sync
 git-pull	Catalog	git.sync
 git-push	Catalog	git.sync
-gui-placement-inspect	Catalog	placement.inspect
 grow-strip	Local	-
 help	Local	-
 import-layout	Session	ApplyLayout
@@ -96,9 +95,6 @@ notify-dnd-toggle	HostOnly	-
 notify-mode-cycle	HostOnly	-
 open-calendar	Local	-
 open-ci	Local	-
-ci-trigger	Local	-
-ci-rerun	Local	-
-ci-cancel	Local	-
 open-in-ide	Catalog	editor.open
 open-info	Catalog	info.get
 open-keys	Local	-

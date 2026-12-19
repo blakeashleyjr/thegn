@@ -2906,7 +2906,7 @@
         "inputs": {
           "default": [],
           "items": {
-            "prefixItems": [
+            "items": [
               {
                 "type": "string"
               },
@@ -2914,6 +2914,8 @@
                 "type": "string"
               }
             ],
+            "maxItems": 2,
+            "minItems": 2,
             "type": "array"
           },
           "type": "array"

@@ -3252,9 +3252,10 @@ mod cli_ui_inventory_tests {
     ];
 
     const CLI_OR_INTEGRATION_ONLY: &[&str] = &[
-        "api", "automations", "autopilot", "completions", "db", "debug", "dispatch", "doctor",
-        "events", "fleet", "info", "job", "kaneo", "logs", "map", "pair", "placement", "proxy",
-        "release", "sandbox", "secret", "session", "supervise", "views",
+        "api", "automations", "autopilot", "browser", "builder", "completions", "db", "debug",
+        "dispatch", "doctor", "events", "fleet", "info", "instance", "job", "kaneo", "logs",
+        "map", "pair", "placement", "proxy", "release", "sandbox", "sandbox-argv", "scrub",
+        "secret", "session", "stop", "supervise", "views", "worker",
     ];
 
     #[test]

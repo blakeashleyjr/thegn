@@ -28,6 +28,7 @@ AutomationsTest	no	none:pure evaluation, writes nothing	none:read over POST	natu
 BindingsSet	yes	none:no view topic carries bindings	none:last write wins; offline replay needs an expected value (R8 P1)	naturally	no	no
 CiCancel	yes	panel:git	none:run id on the provider	naturally	no	yes
 CiRerun	yes	panel:git	none:run id only; a retry reruns again (R8 P1: needs a key)	by-key	no	yes
+CiTrigger	yes	panel:git	none:workflow selector and inputs are validated per request; a retry triggers another run	no	no	yes
 ContainersControl	yes	none:no view carries containers	none:owned container name; restart repeats	by-key	no	no
 ContainersPrune	yes	none:no view carries containers	none:estate-wide and destructive	naturally	no	yes
 Detach	yes	sessions	none:client id	naturally	no	no
@@ -70,6 +71,7 @@ OpenEditor	yes	none:queues an intent for the compositor, no view	none:validated 
 OpenSession	yes	sessions	none:a retry opens a second session (R8 P1: needs a key)	by-key	no	yes
 OpenWorktree	yes	none:focuses a worktree in the compositor, no view	none:repo and branch	naturally	no	no
 OverviewGet	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+PlacementInspect	no	none:read-only dry-run, no state change	none:read over POST	naturally	no	no
 PoolTargetAdjust	yes	none:no view carries pool targets	none:a retry steps the target twice (R8 P1: needs expected_target)	by-key	no	no
 PrQueueAdd	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:one queue row per pull request, so queueing it again refreshes that row; a worktree on another branch than the PR head is refused	by-key	no	no
 PrQueueRefresh	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:single-flight per repository; a pass already running is joined, not duplicated	naturally	no	yes
