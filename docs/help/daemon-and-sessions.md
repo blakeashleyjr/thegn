@@ -470,6 +470,9 @@ close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 
+A device token works only from the Iroh endpoint it is bound to, so a copied
+token is refused from any other connection.
+
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
 > use `[serve] topology = "tls-terminated"` with a same-host TLS proxy, or
