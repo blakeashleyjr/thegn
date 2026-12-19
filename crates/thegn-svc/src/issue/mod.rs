@@ -1541,7 +1541,8 @@ impl IssueRouter {
         }
     }
 
-    /// The first configured Kaneo backend, for board/project browsing.
+    /// The first configured Kaneo backend, retained for legacy single-account
+    /// callers. New account-aware surfaces must use the `*_for_account` methods.
     pub fn kaneo(&self) -> Option<&kaneo::KaneoBackend> {
         self.inner.iter().find_map(|b| b.inner.as_kaneo())
     }
@@ -1564,6 +1565,125 @@ impl IssueRouter {
                 accounts: matches.iter().map(|b| b.account.clone()).collect(),
             }),
         }
+    }
+
+    /// List Kaneo projects from exactly the named configured account.
+    pub async fn kaneo_projects_for_account(
+        &self,
+        account: &str,
+    ) -> Result<Vec<kaneo::KaneoProjectInfo>, IssueError> {
+        self.kaneo_for_account(account)?.list_projects().await
+    }
+
+    /// Read a board only when the selected account owns the selected project.
+    pub async fn kaneo_board_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+    ) -> Result<Vec<kaneo::KaneoColumnInfo>, IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == project_id) {
+            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+        }
+        backend.board(project_id).await
+    }
+
+    /// Create a task against an explicitly selected Kaneo account and project.
+    pub async fn kaneo_create_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        draft: &IssueDraft,
+    ) -> Result<Issue, IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == project_id) {
+            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+        }
+        let mut draft = draft.clone();
+        draft.project_id = Some(project_id.to_owned());
+        let issue = backend.create_issue(&draft).await?;
+        validate_issue_identity(&issue)?;
+        if issue.provider != "kaneo" || issue.project_ids.iter().all(|id| id != project_id) {
+            return Err(IssueError::Policy("Kaneo created a task outside the selected project"));
+        }
+        Ok(stamp_issue(issue, account))
+    }
+
+    /// Add a comment after proving the task belongs to the selected account
+    /// and project. The account-qualified issue ref prevents cross-account
+    /// fallback when task ids overlap.
+    pub async fn kaneo_comment_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+        body: &str,
+    ) -> Result<(), IssueError> {
+        self.verify_kaneo_task(account, project_id, task_id).await?;
+        let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
+            .map_err(|error| IssueError::Parse(error.to_string()))?;
+        self.add_comment_ref(&issue_ref, body).await
+    }
+
+    /// Attach or remove a label from a task in the selected account/project.
+    pub async fn kaneo_label_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+        label: &str,
+        remove: bool,
+    ) -> Result<(), IssueError> {
+        self.verify_kaneo_task(account, project_id, task_id).await?;
+        let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
+            .map_err(|error| IssueError::Parse(error.to_string()))?;
+        if remove {
+            self.detach_label_ref(&issue_ref, label).await
+        } else {
+            self.attach_label_ref(&issue_ref, label).await
+        }
+    }
+
+    async fn verify_kaneo_task(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<(), IssueError> {
+        let board = self.kaneo_board_for_account(account, project_id).await?;
+        let task_id = format!("kaneo:{task_id}");
+        if board
+            .iter()
+            .flat_map(|column| &column.issues)
+            .any(|issue| issue.id == task_id)
+        {
+            Ok(())
+        } else {
+            Err(IssueError::Policy("Kaneo task is not in the selected project"))
+        }
+    }
+
+    /// Move a task only after resolving it inside the selected account and
+    /// verifying the destination project belongs to that same account.
+    pub async fn kaneo_move_for_account(
+        &self,
+        account: &str,
+        source_project: &str,
+        task_id: &str,
+        destination_project: &str,
+        destination_status: Option<&str>,
+    ) -> Result<(), IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == source_project)
+            || !projects.iter().any(|project| project.id == destination_project)
+        {
+            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+        }
+        self.verify_kaneo_task(account, source_project, task_id).await?;
+        backend.move_task(task_id, destination_project, destination_status).await
     }
 
     /// Search across all accounts concurrently with bounded reads, then
@@ -2200,6 +2320,31 @@ mod tests {
             providers,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn kaneo_account_lookup_never_falls_back_to_the_first_account() {
+        let config = IssuesConfig {
+            issue_accounts: ["first", "second"]
+                .into_iter()
+                .map(|name| thegn_core::config::IssueAccount {
+                    name: name.into(),
+                    provider: IssueProviderKind::Kaneo,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let router = IssueRouter::from_config(&config);
+        let selected = router.kaneo_for_account("second").unwrap() as *const _;
+        let expected = router.inner[1].inner.as_kaneo().unwrap() as *const _;
+        let first = router.inner[0].inner.as_kaneo().unwrap() as *const _;
+        assert_eq!(selected, expected);
+        assert_ne!(selected, first);
+        assert!(matches!(
+            router.kaneo_for_account("missing"),
+            Err(IssueError::UnknownAccount { account, .. }) if account == "missing"
+        ));
     }
 
     #[test]
