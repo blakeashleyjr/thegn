@@ -4050,6 +4050,18 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
+      "change": "the-2425-worktree-preview-identity",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2425",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Specify worktree-bound browser file previews, scoped file grants, isolated browser origins, bounded resources and release behavior; implementation and browser/provider qualification remain open."
+    },
+    {
       "change": "the-250c-compose-runtime-attestation",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
