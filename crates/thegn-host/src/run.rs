@@ -20517,14 +20517,29 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
         if residue_expired {
+            let expired_deadline = residue_deadline;
             residue_deadline = None;
             residue_deadline_duration = None;
             if residue.has_pending_deadline()
                 && let Ok(event) = &mut polled
             {
                 let ready = event.take();
-                if residue.flush_before_ready_event(ready, &mut pending_input) {
+                if crate::mousefilter::expire_before_ready_event(
+                    &mut residue,
+                    expired_deadline,
+                    std::time::Instant::now(),
+                    ready,
+                    &mut pending_input,
+                ) {
                     polled = Ok(None);
+                    let (duration, deadline) = crate::mousefilter::reschedule_deadline(
+                        &residue,
+                        None,
+                        None,
+                        std::time::Instant::now(),
+                    );
+                    residue_deadline_duration = duration;
+                    residue_deadline = deadline;
                 }
             }
         }
@@ -20537,6 +20552,9 @@ async fn event_loop<T: Terminal>(
         };
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
+                residue.break_on_non_key_event();
+                residue_deadline = None;
+                residue_deadline_duration = None;
                 let wheel_event = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
                 plugins_state.user_input();
                 let dispatch = crate::apps::dispatch_app_tab_input(
@@ -22755,15 +22773,15 @@ async fn event_loop<T: Terminal>(
                 // keymap can turn their suffix into pane text; mouse residue
                 // continues to be discarded here as before.
                 let verdict = residue.feed(&k.key, k.modifiers);
-                let next_deadline_duration = residue.pending_deadline_duration();
-                if next_deadline_duration != residue_deadline_duration {
-                    residue_deadline_duration = next_deadline_duration;
-                    residue_deadline = next_deadline_duration
-                        .map(|duration| std::time::Instant::now() + duration);
-                }
-                if next_deadline_duration.is_none() {
-                    residue_deadline = None;
-                }
+                let (next_deadline_duration, next_deadline) =
+                    crate::mousefilter::reschedule_deadline(
+                        &residue,
+                        residue_deadline_duration,
+                        residue_deadline,
+                        std::time::Instant::now(),
+                    );
+                residue_deadline_duration = next_deadline_duration;
+                residue_deadline = next_deadline;
                 let k = match verdict {
                     crate::mousefilter::Verdict::Swallow => continue,
                     crate::mousefilter::Verdict::Pass => k,
@@ -34535,6 +34553,9 @@ async fn event_loop<T: Terminal>(
                 }
             }
             Ok(Some(InputEvent::Paste(s))) => {
+                residue.break_on_non_key_event();
+                residue_deadline = None;
+                residue_deadline_duration = None;
                 plugins_state.user_input();
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();

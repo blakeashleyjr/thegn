@@ -85,7 +85,20 @@ decimal values of any length that the terminal parser accepts.
 
 - **WHEN** an SGR mouse body is split across a gap longer than 40 ms after its
   `<` marker
-- **THEN** its remaining bytes are swallowed and do not reach the pane as text
+- **THEN** exactly one Mouse event is produced
+- **AND** no Key or Paste event from the report reaches the pane
+
+#### Scenario: A lone escape can begin a split mouse report
+
+- **WHEN** a short terminal read ends with ESC and the following read completes
+  an SGR mouse report
+- **THEN** the report produces exactly one Mouse event without leaked Key or
+  Paste events
+
+#### Scenario: A standalone escape expires after short disambiguation
+
+- **WHEN** no byte follows an ESC before the short disambiguation deadline
+- **THEN** the standalone Escape is delivered
 
 #### Scenario: The mouse body safety cap drops an incomplete report
 

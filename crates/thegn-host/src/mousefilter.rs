@@ -28,7 +28,10 @@ enum State {
     SawCsi,
     /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m`, a
     /// disallowed byte, or the long safety cap.
-    InMouse { separators: u8 },
+    InMouse {
+        separators: u8,
+        field_has_digit: bool,
+    },
     /// Buffering the body of a possible xterm `CSI n[;m]~` key.
     InKeyCsi(Vec<KeyEvent>),
 }
@@ -71,7 +74,10 @@ impl MouseResidueFilter {
             }
             State::SawCsi => match key {
                 KeyCode::Char('<') if mods.is_empty() => {
-                    self.state = State::InMouse { separators: 0 };
+                    self.state = State::InMouse {
+                        separators: 0,
+                        field_has_digit: false,
+                    };
                     Verdict::Swallow
                 }
                 KeyCode::Char(c) if mods.is_empty() && c.is_ascii_digit() => {
@@ -83,18 +89,29 @@ impl MouseResidueFilter {
                     key_event(key, mods),
                 ]),
             },
-            State::InMouse { separators } => match key {
+            State::InMouse {
+                separators,
+                field_has_digit,
+            } => match key {
                 KeyCode::Char(c) if mods.is_empty() && c.is_ascii_digit() => {
-                    self.state = State::InMouse { separators };
-                    Verdict::Swallow
-                }
-                KeyCode::Char(';') if mods.is_empty() && separators < SGR_MAX_SEPARATORS => {
                     self.state = State::InMouse {
-                        separators: separators + 1,
+                        separators,
+                        field_has_digit: true,
                     };
                     Verdict::Swallow
                 }
-                KeyCode::Char('M' | 'm') if mods.is_empty() => {
+                KeyCode::Char(';')
+                    if mods.is_empty()
+                        && separators < SGR_MAX_SEPARATORS
+                        && field_has_digit =>
+                {
+                    self.state = State::InMouse {
+                        separators: separators + 1,
+                        field_has_digit: false,
+                    };
+                    Verdict::Swallow
+                }
+                KeyCode::Char('M' | 'm') if mods.is_empty() && separators == 2 && field_has_digit => {
                     self.state = State::Idle;
                     Verdict::Swallow
                 }
@@ -149,6 +166,16 @@ impl MouseResidueFilter {
     ) -> bool {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::SawCsi => {
+                if matches!(ready.as_ref(), Some(InputEvent::Key(KeyEvent {
+                    key: KeyCode::Char('<'),
+                    modifiers,
+                })) if modifiers.is_empty()) {
+                    self.state = State::InMouse {
+                        separators: 0,
+                        field_has_digit: false,
+                    };
+                    return true;
+                }
                 let replay = self.replay(vec![key_event(&KeyCode::Char('['), Modifiers::ALT)]);
                 if let Some(event) = ready {
                     pending.push_front(event);
@@ -170,6 +197,14 @@ impl MouseResidueFilter {
                 self.state = state;
                 false
             }
+        }
+    }
+
+    /// Clear incomplete raw residue when an already-decoded event proves the
+    /// byte stream moved on to another terminal event.
+    pub fn break_on_non_key_event(&mut self) {
+        if matches!(&self.state, State::SawCsi | State::InMouse { .. }) {
+            self.state = State::Idle;
         }
     }
 
@@ -210,6 +245,37 @@ impl MouseResidueFilter {
     pub fn swallow(&mut self, key: &KeyCode, mods: Modifiers) -> bool {
         matches!(self.feed(key, mods), Verdict::Swallow | Verdict::Emit(_))
     }
+}
+
+/// Keep the current absolute deadline when the state is unchanged; arm a new
+/// one when a prefix changes phase (40 ms introducer to five-second body).
+pub(crate) fn reschedule_deadline(
+    filter: &MouseResidueFilter,
+    previous_duration: Option<std::time::Duration>,
+    previous_deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (Option<std::time::Duration>, Option<std::time::Instant>) {
+    let duration = filter.pending_deadline_duration();
+    let deadline = if duration == previous_duration {
+        previous_deadline
+    } else {
+        duration.map(|duration| now + duration)
+    };
+    (duration, deadline)
+}
+
+/// Apply an expired host deadline before dispatching its ready event.
+pub(crate) fn expire_before_ready_event(
+    filter: &mut MouseResidueFilter,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+    ready: Option<InputEvent>,
+    pending: &mut VecDeque<InputEvent>,
+) -> bool {
+    if !deadline.is_some_and(|deadline| now >= deadline) {
+        return false;
+    }
+    filter.flush_before_ready_event(ready, pending)
 }
 
 fn key_event(key: &KeyCode, modifiers: Modifiers) -> KeyEvent {
@@ -461,6 +527,92 @@ mod tests {
             filter.feed(&KeyCode::Char('x'), Modifiers::NONE),
             Verdict::Pass
         );
+    }
+
+    #[test]
+    fn host_deadline_transitions_to_mouse_cap_and_keeps_queued_marker() {
+        let start = std::time::Instant::now();
+        let mut filter = MouseResidueFilter::default();
+        let mut pending = VecDeque::new();
+        assert_eq!(filter.feed(&KeyCode::Char('['), Modifiers::ALT), Verdict::Swallow);
+        let (mut duration, mut deadline) = reschedule_deadline(&filter, None, None, start);
+        assert_eq!(duration, Some(INTRODUCER_DEADLINE));
+        assert_eq!(deadline, Some(start + INTRODUCER_DEADLINE));
+
+        // The marker was ready before 40 ms, but event-loop work delayed its
+        // dispatch until after the introducer deadline.
+        let delayed = start + INTRODUCER_DEADLINE + std::time::Duration::from_millis(1);
+        assert!(expire_before_ready_event(
+            &mut filter,
+            deadline,
+            delayed,
+            Some(InputEvent::Key(key_event(&KeyCode::Char('<'), Modifiers::NONE))),
+            &mut pending,
+        ));
+        assert!(pending.is_empty());
+        let next_deadline = reschedule_deadline(&filter, duration, deadline, delayed);
+        duration = next_deadline.0;
+        deadline = next_deadline.1;
+        assert_eq!(duration, Some(MOUSE_SAFETY_CAP));
+        assert_eq!(deadline, Some(delayed + MOUSE_SAFETY_CAP));
+
+        for c in "65;40;".chars() {
+            assert_eq!(filter.feed(&KeyCode::Char(c), Modifiers::NONE), Verdict::Swallow);
+        }
+        let at_100ms = start + std::time::Duration::from_millis(100);
+        assert!(!expire_before_ready_event(&mut filter, deadline, at_100ms, None, &mut pending));
+        for c in "12M".chars() {
+            assert_eq!(filter.feed(&KeyCode::Char(c), Modifiers::NONE), Verdict::Swallow);
+        }
+        assert_eq!(filter.pending_deadline_duration(), None);
+    }
+
+    #[test]
+    fn host_safety_cap_discards_body_then_allows_ordinary_input() {
+        let start = std::time::Instant::now();
+        let mut filter = MouseResidueFilter::default();
+        let mut pending = VecDeque::new();
+        for (key, modifiers) in [
+            (KeyCode::Char('['), Modifiers::ALT),
+            (KeyCode::Char('<'), Modifiers::NONE),
+            (KeyCode::Char('6'), Modifiers::NONE),
+        ] {
+            assert_eq!(filter.feed(&key, modifiers), Verdict::Swallow);
+        }
+        let (duration, deadline) = reschedule_deadline(&filter, None, None, start);
+        assert_eq!(duration, Some(MOUSE_SAFETY_CAP));
+        assert!(expire_before_ready_event(
+            &mut filter,
+            deadline,
+            deadline.unwrap(),
+            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))),
+            &mut pending,
+        ));
+        assert_eq!(pending.pop_front(), Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))));
+        assert_eq!(filter.feed(&KeyCode::Char('x'), Modifiers::NONE), Verdict::Pass);
+        assert_eq!(filter.pending_deadline_duration(), None);
+    }
+
+    #[test]
+    fn malformed_mouse_fields_and_decoded_events_end_residue() {
+        for malformed in ["[<;", "[<65;;"] {
+            let mut filter = MouseResidueFilter::default();
+            for c in malformed.chars() {
+                let mods = if c == '[' { Modifiers::ALT } else { Modifiers::NONE };
+                filter.feed(&KeyCode::Char(c), mods);
+            }
+            assert_eq!(filter.feed(&KeyCode::Char('7'), Modifiers::NONE), Verdict::Pass);
+            assert_eq!(filter.feed(&KeyCode::Char('M'), Modifiers::NONE), Verdict::Pass);
+        }
+
+        let mut filter = MouseResidueFilter::default();
+        for c in "[<65;40;".chars() {
+            let mods = if c == '[' { Modifiers::ALT } else { Modifiers::NONE };
+            filter.feed(&KeyCode::Char(c), mods);
+        }
+        filter.break_on_non_key_event();
+        assert_eq!(filter.feed(&KeyCode::Char('1'), Modifiers::NONE), Verdict::Pass);
+        assert_eq!(filter.feed(&KeyCode::Char('M'), Modifiers::NONE), Verdict::Pass);
     }
 
     #[test]
