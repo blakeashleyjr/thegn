@@ -4480,7 +4480,8 @@ async fn iroh_client_rejects_credentials_on_a_listed_relay_url() {
 async fn iroh_client_reports_direct_path_on_loopback() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use super::client::{ControlAddr, ControlClient, ControlPath};
-        use super::iroh::{bind_direct, direct_address, serve};
+        use super::iroh::{direct_address, serve};
+        use iroh::endpoint::presets::Minimal;
         use thegn_core::store::ControlStore;
 
         let r = rig(true);
@@ -4494,8 +4495,20 @@ async fn iroh_client_reports_direct_path_on_loopback() {
         );
         r.db.lock().unwrap().put_pairing(&code.row).unwrap();
 
-        let endpoint = bind_direct([9; 32]).await.unwrap();
+        let endpoint = iroh::Endpoint::builder(Minimal)
+            .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+            .secret_key(iroh::SecretKey::from_bytes(&[9; 32]))
+            .relay_mode(iroh::endpoint::RelayMode::Disabled)
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
         let address = direct_address(&endpoint).unwrap();
+        let expected = address.ip_addrs().next().unwrap();
+        assert!(expected.ip().is_loopback());
         let server = tokio::spawn(serve(endpoint, r.state));
         let anonymous = ControlClient::new(ControlAddr::Iroh {
             endpoint: address.clone(),
@@ -4512,10 +4525,13 @@ async fn iroh_client_reports_direct_path_on_loopback() {
         assert_eq!(reply.me["scopes"].as_str(), Some("read"));
         assert!(matches!(
             &reply.path,
-            Some(ControlPath::Direct(addr))
-                if addr.ip().is_loopback() || address.ip_addrs().any(|candidate| *candidate == *addr)
+            Some(ControlPath::Direct(addr)) if *addr == expected
         ));
         assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
+        assert_eq!(
+            serde_json::to_value(&reply.path).unwrap()["addr"],
+            serde_json::json!(expected.to_string())
+        );
         server.abort();
     })
     .await
@@ -4527,7 +4543,7 @@ async fn iroh_client_reports_direct_path_on_loopback() {
 async fn iroh_client_reports_relay_path_when_no_direct_address() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use super::client::{ControlAddr, ControlClient, ControlPath};
-        use super::iroh::{RelayPolicy, relay_mode, relay_tls, serve};
+        use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
         use thegn_core::store::ControlStore;
         use iroh::endpoint::presets::Minimal;
 
@@ -4556,10 +4572,7 @@ async fn iroh_client_reports_relay_path_when_no_direct_address() {
         .bind()
         .await
         .unwrap();
-        let relay_only = iroh::EndpointAddr::from_parts(
-            endpoint.id(),
-            [iroh::TransportAddr::Relay(relay_url.clone())],
-        );
+        let relay_only = control_address(&endpoint, &policy).await.unwrap();
         assert_eq!(relay_only.ip_addrs().count(), 0);
         let server = tokio::spawn(serve(endpoint, r.state));
         let anonymous = ControlClient::new(ControlAddr::Iroh {

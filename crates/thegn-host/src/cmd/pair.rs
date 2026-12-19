@@ -321,7 +321,7 @@ fn parse_invitation(bytes: &[u8]) -> Result<DirectInvitation> {
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use std::str::FromStr as _;
-    use thegn_svc::control::client::{ControlAddr, ControlClient, ControlPath};
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
 
     match action {
         DirectAction::New {
@@ -473,7 +473,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 .build()?
                 .block_on(client.me_with_path())?;
             if json {
-                outln!("{}", serde_json::to_string(&me_json(reply.me, reply.path.as_ref())?)?);
+                super::emit_json(&me_json(reply.me, reply.path.as_ref())?)?;
                 return Ok(());
             }
             outln!(

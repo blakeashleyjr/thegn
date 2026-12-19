@@ -955,10 +955,12 @@ impl ControlClient {
             } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
-                let (stream, _path) = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    iroh_control_stream(endpoint, relay).await
-                })
-                .await?;
+                let (stream, snapshot_tx, _path) =
+                    bounded(connect, ControlBoundError::ConnectTimeout, async {
+                        iroh_control_stream(endpoint, relay).await
+                    })
+                    .await?;
+                drop(snapshot_tx);
                 send_request(stream, method, path, self.token(), body, connect, max).await
             }
         }
@@ -1029,7 +1031,7 @@ impl ControlClient {
             self.limits.request_timeout,
             ControlBoundError::RequestTimeout,
             async {
-                let (stream, path_rx) = bounded(
+                let (stream, snapshot_tx, path_rx) = bounded(
                     connect,
                     ControlBoundError::ConnectTimeout,
                     iroh_control_stream(endpoint, relay),
@@ -1045,6 +1047,7 @@ impl ControlClient {
                     self.body_cap(false),
                 )
                 .await?;
+                drop(snapshot_tx.send(()));
                 let path = path_rx.await.ok().flatten();
                 Ok((status, value, path))
             },
@@ -2041,7 +2044,8 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, _path) = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2222,7 +2226,8 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, _path) = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2860,9 +2865,9 @@ async fn iroh_control_stream(
     policy: &RelayPolicy,
 ) -> Result<(
     tokio::io::DuplexStream,
+    tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<Option<ControlPath>>,
 )> {
-    use iroh::TransportAddr;
     use iroh::endpoint::presets::Minimal;
 
     let mut dialable = 0usize;
@@ -2944,6 +2949,7 @@ async fn iroh_control_stream(
         .await
         .context("open Iroh control stream")?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
     let (path_tx, path_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
@@ -2951,21 +2957,31 @@ async fn iroh_control_stream(
             _ = tokio::io::copy(&mut client_read, &mut send) => {}
             _ = tokio::io::copy(&mut recv, &mut client_write) => {}
         }
-        let paths = connection.paths();
-        let selected = paths
-            .iter()
-            .find(|path| path.is_selected())
-            .or_else(|| paths.iter().next());
-        let path = selected.and_then(|path| match path.remote_addr() {
-            TransportAddr::Ip(addr) => Some(ControlPath::Direct(*addr)),
-            TransportAddr::Relay(url) => Some(ControlPath::Relay(url.to_string())),
-            _ => None,
-        });
-        let _ = path_tx.send(path);
+        if snapshot_rx.await.is_ok() {
+            let paths = connection.paths();
+            let path = selected_control_path(
+                paths
+                    .iter()
+                    .map(|path| (path.is_selected(), path.remote_addr())),
+            );
+            let _ = path_tx.send(path);
+        }
         connection.close(0u32.into(), b"request complete");
         endpoint.close().await;
     });
-    Ok((client_io, path_rx))
+    Ok((client_io, snapshot_tx, path_rx))
+}
+
+#[cfg(feature = "iroh")]
+fn selected_control_path<'a>(
+    paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
+) -> Option<ControlPath> {
+    let (_, address) = paths.find(|(selected, _)| *selected)?;
+    match address {
+        iroh::TransportAddr::Ip(addr) => Some(ControlPath::Direct(*addr)),
+        iroh::TransportAddr::Relay(url) => Some(ControlPath::Relay(url.to_string())),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "iroh")]
@@ -3060,6 +3076,29 @@ mod tests {
     use thegn_core::control_wire::{LayoutDelta, MAX_WIRE_PAYLOAD};
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn selected_control_path_ignores_open_unselected_paths() {
+        let paths = [
+            (
+                false,
+                iroh::TransportAddr::Ip("192.0.2.10:4000".parse().unwrap()),
+            ),
+            (
+                true,
+                iroh::TransportAddr::Ip("192.0.2.20:5000".parse().unwrap()),
+            ),
+        ];
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(selected, addr)| (*selected, addr))),
+            Some(ControlPath::Direct("192.0.2.20:5000".parse().unwrap()))
+        );
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(_, addr)| (false, addr))),
+            None
+        );
+    }
 
     #[test]
     fn issue_list_path_preserves_linear_team_and_label_filters() {

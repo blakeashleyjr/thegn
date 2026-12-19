@@ -85,8 +85,9 @@ before they are passed to Iroh.
 
 ### Requirement: Iroh control client reports its selected path
 
-The Iroh control client SHALL expose the selected direct IP or relay URL for a
-`/v1/me` reply when a path is available. `thegn pair direct me` SHALL print
+The Iroh control client SHALL expose the selected direct IP or relay URL at
+`/v1/me` response completion when a path is selected. It SHALL NOT substitute
+an open but unselected path. `thegn pair direct me` SHALL print
 that path as `path: direct <ip:port>` or `path: relay <url>`, and `--json`
 SHALL include `"path": {"kind": "direct"|"relay", "addr": "..."}` (or
 `null` when no path is available). This is client-side reporting and SHALL NOT
@@ -101,3 +102,10 @@ require a daemon change.
 
 - **WHEN** an Iroh client requests `/v1/me` through a relay-only address
 - **THEN** the reply includes the selected relay URL
+
+#### Scenario: No selected path is reported as unavailable
+
+- **WHEN** an Iroh client completes `/v1/me` while its connection has open
+  paths but no selected path
+- **THEN** the reply reports no path, text prints `path: unknown`, and JSON
+  includes `"path": null`
