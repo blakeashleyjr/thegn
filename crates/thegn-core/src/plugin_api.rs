@@ -2615,7 +2615,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Subscribe,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Wired,
-        authority: "none",
+        authority: "accepted WorktreeField contribution with valid caps",
         modes: RESIDENT_MODE,
         owner: "event bridge",
     },
@@ -2639,8 +2639,8 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Io,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Reserved,
-        authority: "declared scheme:target capability",
-        modes: BOTH_MODES,
+        authority: "none",
+        modes: &[],
         owner: "THE-162 (no bounded I/O implementation)",
     },
     HostVerbSupport {
@@ -2680,7 +2680,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         since: ApiVersion::new(0, 2, 0),
         state: SupportState::Reserved,
         authority: "none",
-        modes: RESIDENT_MODE,
+        modes: &[],
         owner: "THE-162 (the host seeds no host values)",
     },
     HostVerbSupport {
@@ -4840,6 +4840,8 @@ timeout_secs = 5
             .expect("io has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
     }
 
@@ -4853,7 +4855,24 @@ timeout_secs = 5
             .expect("host.value has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
+    }
+
+    #[test]
+    fn subscribe_authority_requires_an_accepted_worktree_field() {
+        let row = HOST_VERB_SUPPORT
+            .iter()
+            .find(|row| row.verb == HostVerb::Subscribe)
+            .expect("subscribe has a host support row");
+
+        assert_eq!(row.state, SupportState::Wired);
+        assert_eq!(
+            row.authority,
+            "accepted WorktreeField contribution with valid caps"
+        );
+        assert_eq!(row.modes, RESIDENT_MODE);
     }
 
     #[test]
