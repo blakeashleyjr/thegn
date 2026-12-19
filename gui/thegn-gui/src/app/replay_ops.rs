@@ -1,9 +1,9 @@
 //! `enter-replay` and `export-cast` for the selected pane's retained history.
 //!
 //! Each action snapshots one pane's scrollback and screen at invocation. Replay
-//! opens that snapshot read-only; export writes an owner-only asciicast copy
-//! through the shell (`Effect::ExportCast`). This module holds replay state and
-//! owns the one deadline a playing replay arms.
+//! opens that snapshot read-only; export asks for explicit confirmation, then
+//! writes an owner-only asciicast copy through the shell (`Effect::ExportCast`).
+//! This module holds replay state and owns the one deadline a playing replay arms.
 //!
 //! Both are desktop-only because the browser build has no cast export path.
 
@@ -11,6 +11,7 @@ use thegn_gfx::pacing::Instant;
 use thegn_term::emulator::PaneEmulator;
 use thegn_term::input::{Key, Mods};
 
+use super::dialog::{Dialog, Purpose};
 use super::{App, Effect, KeyInput};
 use crate::actions::UiAction;
 use crate::surfaces::replay::{
@@ -101,7 +102,7 @@ impl App {
         });
     }
 
-    /// `export-cast`: write the open replay, or selected pane history, as a
+    /// `export-cast`: ask to write the open replay, or selected pane history, as a
     /// `.cast` file.
     pub(super) fn export_cast(&mut self, fx: &mut Vec<Effect>) {
         if cfg!(target_arch = "wasm32") {
@@ -112,6 +113,7 @@ impl App {
             Some(Overlay::Replay(state)) => Some(state.cast.clone()),
             _ => None,
         };
+        let from_replay = open.is_some();
         let cast = if let Some(cast) = open {
             cast
         } else {
@@ -123,6 +125,39 @@ impl App {
                 }
             }
         };
+        self.open_dialog(Dialog::confirm_export_cast(cast, from_replay));
+    }
+
+    /// The user confirmed the export dialog. A cast taken from an open replay is
+    /// valid only while the exact replay shown by that dialog remains on screen;
+    /// a selected-pane capture is a snapshot and needs no such check.
+    pub(super) fn confirm_cast_export(&mut self, purpose: &Purpose, fx: &mut Vec<Effect>) {
+        let Purpose::ExportCast { cast, from_replay } = purpose else {
+            return;
+        };
+        if *from_replay {
+            match &self.surfaces.overlay {
+                Some(Overlay::Replay(state)) if std::sync::Arc::ptr_eq(cast, &state.cast) => {}
+                Some(Overlay::Replay(_)) => {
+                    self.close_dialog();
+                    self.notify(
+                        Level::Warn,
+                        "Export failed: replay changed before confirmation",
+                    );
+                    return;
+                }
+                _ => {
+                    self.close_dialog();
+                    self.notify(
+                        Level::Warn,
+                        "Export failed: replay closed before confirmation",
+                    );
+                    return;
+                }
+            }
+        }
+        let cast = cast.clone();
+        self.close_dialog();
         fx.push(Effect::ExportCast(cast));
     }
 

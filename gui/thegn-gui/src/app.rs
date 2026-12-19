@@ -278,8 +278,8 @@ pub enum Effect {
         /// The selected pane's retained output, captured at invocation.
         cast: Box<crate::surfaces::replay::Cast>,
     },
-    /// Write a cast file beside the recordings and answer with
-    /// [`UiEvent::CastExported`]: the open replay's cast, else the selected
+    /// Write a cast file beside the recordings after confirmation and answer
+    /// with [`UiEvent::CastExported`]: the open replay's cast, else the selected
     /// pane captured when the action was invoked (desktop builds only).
     ExportCast(std::sync::Arc<crate::surfaces::replay::Cast>),
 }

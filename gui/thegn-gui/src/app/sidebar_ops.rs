@@ -520,6 +520,12 @@ impl App {
             }
             return;
         }
+        if let Purpose::ExportCast { .. } = &d.purpose {
+            if i == 1 {
+                self.confirm_cast_export(&d.purpose, fx);
+            }
+            return;
+        }
         if let Purpose::DiscardFiles { worktree, files } = &d.purpose {
             if i == 1 {
                 self.send_discard(worktree.clone(), files.clone(), fx);
@@ -668,6 +674,7 @@ impl App {
             | Purpose::CancelCiRun { .. } => {
                 return;
             }
+            Purpose::ExportCast { .. } => return,
             // Handled above: a register picker never builds a sidebar command.
             Purpose::PasteRegister | Purpose::YankRegister { .. } => return,
             // Handled above: the profile pick is a catalog action, not a sidebar one.

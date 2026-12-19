@@ -19,7 +19,7 @@ use crate::demo;
 use crate::net::{DaemonFeatures, ToolKind};
 use crate::surfaces::Overlay;
 use crate::surfaces::pane_search::Scope;
-use crate::surfaces::replay::{Cast, NOTHING_RECORDED};
+use crate::surfaces::replay::{Cast, NOTHING_RECORDED, ReplayState};
 use thegn_ui_core::center::Grow;
 
 fn app() -> App {
@@ -851,6 +851,16 @@ fn export_cast_captures_selected_history_and_exports_the_open_replay() {
     write_history(&mut a, "only this terminal\r\n");
     let fx = act(&mut a, UiAction::ExportCast);
     if !cfg!(target_arch = "wasm32") {
+        assert!(fx.is_empty(), "the save waits for confirmation");
+        assert!(
+            a.dialog.is_some(),
+            "the selected history is offered for export"
+        );
+        assert!(tap(&mut a, Key::Enter).is_empty(), "Enter starts on Cancel");
+        assert!(a.dialog.is_none());
+        act(&mut a, UiAction::ExportCast);
+        tap(&mut a, Key::Right);
+        let fx = tap(&mut a, Key::Enter);
         let cast = fx
             .iter()
             .find_map(|e| match e {
@@ -867,6 +877,13 @@ fn export_cast_captures_selected_history_and_exports_the_open_replay() {
     }
     load_replay(&mut a, Ok(Box::new(recording())));
     let fx = press(&mut a, Key::Char('e'), Some("e"), Mods::NONE);
+    assert!(fx.is_empty(), "the replay's `e` opens confirmation only");
+    assert_eq!(
+        a.dialog.as_ref().map(|d| d.title.as_str()),
+        Some("Export this recording?")
+    );
+    assert_eq!(tap(&mut a, Key::Right).len(), 0);
+    let fx = tap(&mut a, Key::Enter);
     assert!(
         fx.iter()
             .any(|e| matches!(e, Effect::ExportCast(c) if c.name == "gui_1.cast")),
@@ -983,6 +1000,52 @@ fn replay_scrubbing_and_exit_leave_live_output_available() {
             .iter()
             .any(|line| line.contains("live output during replay"))
     );
+}
+
+#[test]
+fn export_confirmation_cancels_without_saving_and_rejects_stale_or_closed_replays() {
+    let mut cancelled = app();
+    open_replay(&mut cancelled);
+    press(&mut cancelled, Key::Char('e'), Some("e"), Mods::NONE);
+    assert!(tap(&mut cancelled, Key::Enter).is_empty());
+    assert!(cancelled.dialog.is_none());
+    assert_eq!(replay_state(&cancelled).cast.name, "gui_1.cast");
+
+    let mut stale = app();
+    open_replay(&mut stale);
+    press(&mut stale, Key::Char('e'), Some("e"), Mods::NONE);
+    stale.open_overlay(Overlay::Replay(Box::new(ReplayState::new(
+        Cast::parse(
+            "gui_2.cast",
+            &[
+                r#"{"version":2,"width":4,"height":2}"#,
+                r#"[1.0,"o","new"]"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap(),
+    ))));
+    tap(&mut stale, Key::Right);
+    let fx = tap(&mut stale, Key::Enter);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::ExportCast(_))));
+    assert!(stale.dialog.is_none());
+    assert!(said(
+        &stale,
+        "Export failed: replay changed before confirmation"
+    ));
+
+    let mut closed = app();
+    open_replay(&mut closed);
+    press(&mut closed, Key::Char('e'), Some("e"), Mods::NONE);
+    closed.close_overlay();
+    tap(&mut closed, Key::Right);
+    let fx = tap(&mut closed, Key::Enter);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::ExportCast(_))));
+    assert!(closed.dialog.is_none());
+    assert!(said(
+        &closed,
+        "Export failed: replay closed before confirmation"
+    ));
 }
 
 #[test]

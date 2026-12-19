@@ -151,11 +151,19 @@ pub struct Options {
 /// The message the user reads.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_message(cast: std::sync::Arc<crate::surfaces::replay::Cast>) -> Result<String, String> {
+    export_message_with(cast, recorder::write_export)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_message_with(
+    cast: std::sync::Arc<crate::surfaces::replay::Cast>,
+    write: impl FnOnce(&str) -> Result<std::path::PathBuf, String>,
+) -> Result<String, String> {
     use crate::surfaces::replay::stamp;
     if cast.events.is_empty() {
         return Err(crate::surfaces::replay::NOTHING_RECORDED.to_string());
     }
-    let path = recorder::write_export(&cast.to_cast_text())?;
+    let path = write(&cast.to_cast_text())?;
     Ok(format!(
         "Exported {} of recording \u{2192} {}",
         stamp(cast.duration_ms()),
@@ -3025,5 +3033,88 @@ mod setup_marker_tests {
         assert!(take_setup_marker_after_present(&mut pending, 0, 1));
         assert!(!pending, "the first successful frame consumes the marker");
         assert!(!take_setup_marker_after_present(&mut pending, 1, 1));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cast_export_tests {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::surfaces::replay::{Cast, EventKind};
+
+    use super::{export_message_with, recorder};
+
+    #[test]
+    fn native_export_saves_a_valid_replayable_cast_and_reports_its_path() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("thegn-gui-export-{}-{nonce}", std::process::id()));
+        let source = Arc::new(
+            Cast::parse(
+                "gui_fixture.cast",
+                &[
+                    r#"{"version":2,"width":80,"height":24,"timestamp":123}"#,
+                    r#"[0.25,"o","\u001b[2J\u001b[Hfirst frame"]"#,
+                    r#"[1.5,"r","100x30"]"#,
+                    r#"[2.0,"o","\u001b[2J\u001b[Hsecond frame"]"#,
+                ]
+                .join("\n"),
+            )
+            .expect("fixture cast"),
+        );
+
+        let message =
+            export_message_with(source, |text| recorder::write_export_in(&dir, text))
+                .expect("native export handler writes the cast");
+        let entries = std::fs::read_dir(&dir)
+            .expect("export destination exists")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read export destination");
+        assert_eq!(entries.len(), 1, "one cast is written");
+        let path = entries[0].path();
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("export_")
+        );
+        assert!(message.contains(&path.display().to_string()));
+        assert!(message.starts_with("Exported 0:02 of recording → "));
+
+        let text = std::fs::read_to_string(&path).expect("read exported cast");
+        let mut lines = text.lines();
+        let header: serde_json::Value =
+            serde_json::from_str(lines.next().expect("asciicast header")).expect("header json");
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["width"], 80);
+        assert_eq!(header["height"], 24);
+        assert_eq!(header["timestamp"], 123);
+
+        let replay = Cast::parse(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .expect("export file name"),
+            &text,
+        )
+        .expect("exported cast replays");
+        assert_eq!(replay.duration_ms(), 2000);
+        assert_eq!(replay.events[0].at_ms, 250);
+        assert_eq!(replay.frame_at(250), Some(vec!["first frame".into()]));
+        assert_eq!(
+            replay.events[1].kind,
+            EventKind::Resize {
+                width: 100,
+                height: 30,
+            }
+        );
+        assert_eq!(replay.events[1].at_ms, 1500);
+        assert_eq!(replay.size_at(1500), (100, 30));
+        assert_eq!(replay.frame_at(2000), Some(vec!["second frame".into()]));
+        std::fs::remove_dir_all(dir).expect("remove isolated export destination");
     }
 }

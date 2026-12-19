@@ -330,6 +330,13 @@ pub enum Purpose {
         /// The run.
         run_id: String,
     },
+    /// Confirm exporting a replay, retaining its identity until the answer.
+    ExportCast {
+        /// The cast captured when confirmation opened.
+        cast: std::sync::Arc<crate::surfaces::replay::Cast>,
+        /// Whether it is the open replay, which must still be on screen to export.
+        from_replay: bool,
+    },
     /// Choose a register to paste into the focused pane.
     PasteRegister,
     /// Choose the register that keeps `text`, the selection as it was when the
@@ -573,6 +580,30 @@ impl Dialog {
                 worktree: worktree.into(),
                 run_id: run_id.into(),
             },
+            busy: None,
+            error: None,
+        };
+        d.sync();
+        d
+    }
+
+    /// Confirm writing a copy of a GUI recording. Cancel is focused by default.
+    pub fn confirm_export_cast(
+        cast: std::sync::Arc<crate::surfaces::replay::Cast>,
+        from_replay: bool,
+    ) -> Self {
+        let recording = cast.name.clone();
+        let mut d = Self {
+            title: "Export this recording?".into(),
+            lines: vec![
+                format!("Recording: {recording}"),
+                "A separate copy will be saved beside the recordings.".into(),
+            ],
+            fields: Vec::new(),
+            pick: None,
+            buttons: vec![cancel(), button("Export cast", Role::Primary, true)],
+            focus: Focus::Button(0),
+            purpose: Purpose::ExportCast { cast, from_replay },
             busy: None,
             error: None,
         };
@@ -1044,6 +1075,7 @@ impl Dialog {
             | Purpose::DeleteWorktree { .. }
             | Purpose::DiscardFiles { .. }
             | Purpose::CancelCiRun { .. }
+            | Purpose::ExportCast { .. }
             | Purpose::DiscardReport
             | Purpose::InfoReport
             | Purpose::SandboxProfile { .. }

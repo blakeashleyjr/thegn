@@ -66,6 +66,32 @@ laid out by the client in pixels with its own text measurement.
 - **THEN** both list the same rows in the same order, differing only in layout
   and typography
 
+### Requirement: GUI cast export confirms and retains its replay target
+
+The native graphical client SHALL ask for explicit confirmation before writing
+a cast export, with Cancel focused by default. A confirmation opened for a
+replay SHALL retain that replay's identity and write only while the same replay
+is still open when confirmed. A changed or closed replay SHALL fail cleanly
+without writing. With no replay open, confirmation SHALL export the history
+captured from the selected pane when the action was invoked. A successful export SHALL write an owner-only asciicast v2
+copy beside the GUI recordings and report its destination and duration.
+
+#### Scenario: Export a replay that is still open
+
+- **WHEN** the user confirms export while the replay shown in the confirmation
+  is still open
+- **THEN** the native writer saves a valid, replayable copy and reports its path
+
+#### Scenario: The replay changes or closes before confirmation
+
+- **WHEN** the user confirms after the target replay changed or closed
+- **THEN** export fails cleanly and writes no file
+
+#### Scenario: Cancel export
+
+- **WHEN** the user cancels the export confirmation
+- **THEN** the destination remains untouched
+
 ### Requirement: The graphical client is idle when nothing changes
 
 The graphical client's event loop SHALL block with no timeout when there is no

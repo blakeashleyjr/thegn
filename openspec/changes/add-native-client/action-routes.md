@@ -98,9 +98,11 @@ covers three different things:
   scrollback and its current screen. They do not read the composed GUI recording,
   so another pane's output is never included. Replay is a modal, read-only view;
   its existing pause, seek, speed and close controls remain, with no deadline
-  while paused or while the window is hidden. Export writes a readable asciicast
+  while paused or while the window is hidden. Export first asks for explicit
+  confirmation, with Cancel focused by default, then writes a readable asciicast
   v2 file containing only that captured pane through the sanctioned owner-only
-  writer. `export-cast` from an open replay exports that same captured cast. An
+  writer. `export-cast` from an open replay exports that same captured cast, and
+  fails without writing if that replay changed or closed before confirmation. An
   empty pane history is reported without interrupting the live pane. Both remain
   desktop-only: the browser build has no cast export path.
 - `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` (`Session`, `SetDrawer`;

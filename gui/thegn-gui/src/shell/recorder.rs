@@ -204,7 +204,11 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// with a recording (`export_<nanoseconds>.cast`). The path written.
 pub(crate) fn write_export(text: &str) -> Result<PathBuf, String> {
     let dir = recording_dir()?;
-    create_private_dir_all(&dir)
+    write_export_in(&dir, text)
+}
+
+pub(super) fn write_export_in(dir: &Path, text: &str) -> Result<PathBuf, String> {
+    create_private_dir_all(dir)
         .map_err(|e| format!("Export failed: could not create {}: {e}", dir.display()))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
