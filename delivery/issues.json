@@ -833,6 +833,13 @@
       ]
     },
     {
+      "issue": "THE-2132",
+      "project": "Sandbox & Remote 00: Shared contracts",
+      "changes": [
+        "add-agent-presets"
+      ]
+    },
+    {
       "issue": "THE-2142",
       "project": "Client API & Remote Access",
       "changes": [
