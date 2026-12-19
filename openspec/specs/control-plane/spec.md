@@ -1749,13 +1749,17 @@ transport and existing SSH/dumbpipe host behavior.
 The direct Iroh control listener SHALL accept multiple bidirectional streams
 on each authenticated connection and expose each stream as an independent
 Axum IO with the connection's authenticated peer identity. It SHALL limit each
-endpoint to 32 concurrent connections and 64 concurrent bidi streams across
-those connections. Streams beyond the limit SHALL be refused without delaying
-the acceptance of other streams. Closing an Axum IO SHALL close only its QUIC
-stream and SHALL NOT close sibling streams on the same connection.
+endpoint to 32 concurrent connections and each connection to 64 concurrent
+bidi streams. The endpoint SHALL advertise the per-connection bidi limit to
+QUIC peers, and the listener SHALL enforce the same limit before handing a
+stream to Axum. Streams beyond the limit SHALL be refused without delaying the
+acceptance of other streams or consuming capacity on another connection.
+Closing an Axum IO SHALL close only its QUIC stream and SHALL NOT close sibling
+streams on the same connection.
 The listener SHALL close a connection after 30 seconds with no active bidi
-streams, while retaining the existing five-second deadline for its first
-stream.
+streams, measuring the idle interval from the transition to zero active
+streams without extending it for refused streams, while retaining the existing
+five-second deadline for its first stream.
 
 #### Scenario: Concurrent requests share one connection
 
@@ -1764,11 +1768,11 @@ stream.
 - **THEN** the listener accepts each stream independently and preserves the
   same authenticated peer identity on each Axum IO
 
-#### Scenario: Bidi stream capacity is exhausted
+#### Scenario: One connection exhausts its bidi stream capacity
 
 - **WHEN** 64 bidi streams are active and a peer opens another bidi stream
-- **THEN** the listener refuses the excess stream and continues serving the
-  active streams
+- **THEN** QUIC refuses additional stream admission on that connection while
+  streams on another connection remain admissible
 
 #### Scenario: An unused control connection is closed
 

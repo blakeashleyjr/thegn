@@ -100,6 +100,11 @@ pub async fn bind_control(secret: [u8; 32], policy: &RelayPolicy) -> Result<iroh
         iroh::Endpoint::builder(Minimal)
             .alpns(vec![CONTROL_ALPN.to_vec()])
             .secret_key(iroh::SecretKey::from_bytes(&secret))
+            .transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams((MAX_BIDI_STREAMS as u32).into())
+                    .build(),
+            )
             .relay_mode(mode),
         policy,
     )
@@ -232,10 +237,23 @@ struct IrohControlListener {
 
 impl IrohControlListener {
     fn new(endpoint: iroh::Endpoint) -> Self {
+        Self::with_limits(
+            endpoint,
+            MAX_DIRECT_CONNECTIONS,
+            HANDSHAKE_TIMEOUT,
+            CONNECTION_IDLE_TIMEOUT,
+        )
+    }
+
+    fn with_limits(
+        endpoint: iroh::Endpoint,
+        max_connections: usize,
+        handshake_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(MAX_BIDI_STREAMS);
         let accept_task = tokio::spawn(async move {
-            let connection_permits = std::sync::Arc::new(Semaphore::new(MAX_DIRECT_CONNECTIONS));
-            let stream_permits = std::sync::Arc::new(Semaphore::new(MAX_BIDI_STREAMS));
+            let connection_permits = std::sync::Arc::new(Semaphore::new(max_connections));
             let mut pending = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -251,7 +269,14 @@ impl IrohControlListener {
                         let tx = tx.clone();
                         pending.spawn(async move {
                             let _connection_permit = permit;
-                            let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                            let stream_permits =
+                                std::sync::Arc::new(Semaphore::new(MAX_BIDI_STREAMS));
+                            let connection = match tokio::time::timeout(
+                                handshake_timeout,
+                                incoming,
+                            )
+                            .await
+                            {
                                 Ok(Ok(connection)) => connection,
                                 Ok(Err(error)) => {
                                     tracing::debug!(target: "thegn::control", %error, "Iroh control handshake failed");
@@ -266,38 +291,63 @@ impl IrohControlListener {
                             let mut first_stream = true;
                             let active_streams = std::sync::Arc::new(AtomicUsize::new(0));
                             let stream_closed = std::sync::Arc::new(tokio::sync::Notify::new());
-                            loop {
+                            let idle_since = std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let mut idle_deadline = None;
+                            'connection: loop {
                                 let accepted = if first_stream {
                                     match tokio::time::timeout(
-                                        HANDSHAKE_TIMEOUT,
+                                        handshake_timeout,
                                         connection.accept_bi(),
                                     )
                                     .await
                                     {
-                                        Ok(result) => Some(result),
+                                        Ok(result) => result,
                                         Err(_) => {
                                             tracing::debug!(target: "thegn::control", "Iroh first control stream timed out");
                                             break;
                                         }
                                     }
+                                } else if let Some(deadline) = idle_deadline {
+                                    let notified = stream_closed.notified();
+                                    tokio::pin!(notified);
+                                    tokio::select! {
+                                        result = connection.accept_bi() => result,
+                                        _ = &mut notified => {
+                                            if active_streams.load(Ordering::Acquire) == 0 {
+                                                idle_deadline = idle_since
+                                                    .lock()
+                                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                    .map(|since| since + idle_timeout);
+                                            } else {
+                                                idle_deadline = None;
+                                            }
+                                            continue 'connection;
+                                        }
+                                        _ = tokio::time::sleep_until(deadline) => {
+                                            if active_streams.load(Ordering::Acquire) == 0 {
+                                                connection.close(0u32.into(), b"idle control connection");
+                                                tracing::debug!(target: "thegn::control", "Iroh control connection idle timeout");
+                                                break;
+                                            }
+                                            idle_deadline = None;
+                                            continue 'connection;
+                                        }
+                                    }
                                 } else {
                                     let notified = stream_closed.notified();
                                     tokio::pin!(notified);
-                                    let idle_timeout = tokio::time::sleep(CONNECTION_IDLE_TIMEOUT);
-                                    tokio::pin!(idle_timeout);
                                     tokio::select! {
-                                        result = connection.accept_bi() => Some(result),
-                                        _ = &mut notified => None,
-                                        _ = &mut idle_timeout,
-                                            if active_streams.load(Ordering::Acquire) == 0 => {
-                                            connection.close(0u32.into(), b"idle control connection");
-                                            tracing::debug!(target: "thegn::control", "Iroh control connection idle timeout");
-                                            break;
+                                        result = connection.accept_bi() => result,
+                                        _ = &mut notified => {
+                                            if active_streams.load(Ordering::Acquire) == 0 {
+                                                idle_deadline = idle_since
+                                                    .lock()
+                                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                    .map(|since| since + idle_timeout);
+                                            }
+                                            continue 'connection;
                                         }
                                     }
-                                };
-                                let Some(accepted) = accepted else {
-                                    continue;
                                 };
                                 let (mut send, mut recv) = match accepted {
                                     Ok(streams) => streams,
@@ -307,36 +357,43 @@ impl IrohControlListener {
                                     }
                                 };
                                 first_stream = false;
-                                let stream_permit = match stream_permits.clone().try_acquire_owned() {
-                                    Ok(permit) => permit,
-                                    Err(_) => {
-                                        // Refuse excess streams immediately so a peer cannot
-                                        // make the listener wait behind its active requests.
-                                        if let Err(error) = send.reset(0u32.into()) {
-                                            tracing::debug!(
-                                                target: "thegn::control",
-                                                %error,
-                                                "failed to reset excess Iroh control stream"
-                                            );
+                                let stream_permit =
+                                    match stream_permits.clone().try_acquire_owned() {
+                                        Ok(permit) => permit,
+                                        Err(_) => {
+                                            // Refuse excess streams immediately so a peer cannot
+                                            // make the listener wait behind its active requests.
+                                            if let Err(error) = send.reset(0u32.into()) {
+                                                tracing::debug!(
+                                                    target: "thegn::control",
+                                                    %error,
+                                                    "failed to reset excess Iroh control stream"
+                                                );
+                                            }
+                                            if let Err(error) = recv.stop(0u32.into()) {
+                                                tracing::debug!(
+                                                    target: "thegn::control",
+                                                    %error,
+                                                    "failed to stop excess Iroh control stream"
+                                                );
+                                            }
+                                            tracing::debug!(target: "thegn::control", "Iroh control stream limit reached");
+                                            continue;
                                         }
-                                        if let Err(error) = recv.stop(0u32.into()) {
-                                            tracing::debug!(
-                                                target: "thegn::control",
-                                                %error,
-                                                "failed to stop excess Iroh control stream"
-                                            );
-                                        }
-                                        tracing::debug!(target: "thegn::control", "Iroh control stream limit reached");
-                                        continue;
-                                    }
-                                };
-                                active_streams.fetch_add(1, Ordering::AcqRel);
+                                    };
+                                if active_streams.fetch_add(1, Ordering::AcqRel) == 0 {
+                                    *idle_since
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                                    idle_deadline = None;
+                                }
                                 let io = QuicControlIo {
                                     send,
                                     recv,
                                     _connection: connection.clone(),
                                     active_streams: active_streams.clone(),
                                     stream_closed: stream_closed.clone(),
+                                    idle_since: idle_since.clone(),
                                     stream_permit: Some(stream_permit),
                                 };
                                 let info = IpcConnectInfo {
@@ -368,20 +425,27 @@ impl Drop for IrohControlListener {
 }
 
 /// Direct QUIC bidirectional stream exposed as one Tokio byte stream. The
-/// connection and stream permits live as long as this stream's Axum IO.
+/// Stream permits live as long as this stream's Axum IO; the enclosing
+/// connection task owns the endpoint connection permit.
 struct QuicControlIo {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     _connection: iroh::endpoint::Connection,
     active_streams: std::sync::Arc<AtomicUsize>,
     stream_closed: std::sync::Arc<tokio::sync::Notify>,
+    idle_since: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     stream_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for QuicControlIo {
     fn drop(&mut self) {
         self.stream_permit.take();
-        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if self.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self
+                .idle_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokio::time::Instant::now());
+        }
         self.stream_closed.notify_one();
     }
 }
@@ -451,7 +515,7 @@ mod tests {
     use super::*;
     use axum::serve::Listener;
     use std::future::Future;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
 
     /// After the accept task is gone (endpoint closed), `accept` must park
     /// rather than spin a timer: count how often the future is polled across
@@ -485,7 +549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_concurrent_streams_and_refuses_the_sixty_fifth() {
+    async fn bidi_capacity_is_per_connection_and_refuses_stream_sixty_five() {
         use iroh::endpoint::presets::Minimal;
 
         let server = bind_direct([31; 32]).await.unwrap();
@@ -496,9 +560,10 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        let connection = client.connect(address, CONTROL_ALPN).await.unwrap();
+        let connection = client.connect(address.clone(), CONTROL_ALPN).await.unwrap();
 
-        let (first_send, _first_recv) = connection.open_bi().await.unwrap();
+        let (mut first_send, first_recv) = connection.open_bi().await.unwrap();
+        first_send.write_all(b"x").await.unwrap();
         let (first_io, first_info) =
             tokio::time::timeout(Duration::from_secs(2), listener.accept())
                 .await
@@ -508,36 +573,272 @@ mod tests {
             PeerIdentity::IrohEndpointId(client.id().to_string())
         );
         let mut active_ios = vec![first_io];
-        let mut client_sends = vec![first_send];
+        let mut client_streams = vec![(first_send, first_recv)];
 
         for _ in 1..MAX_BIDI_STREAMS {
-            let (send, _recv) = connection.open_bi().await.unwrap();
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
             let (io, _) = tokio::time::timeout(Duration::from_millis(50), listener.accept())
                 .await
                 .expect("a stalled stream must not delay accepting its siblings");
             active_ios.push(io);
-            client_sends.push(send);
+            client_streams.push((send, recv));
         }
 
-        // The next stream is accepted from QUIC and reset immediately, but it
-        // must never be handed to Axum while all 64 permits are occupied.
-        let (_overflow_send, mut overflow_recv) = connection.open_bi().await.unwrap();
+        // The server advertises the per-connection cap at QUIC admission. An
+        // excess stream cannot be opened until a slot is released.
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            tokio::time::timeout(Duration::from_millis(50), connection.open_bi())
                 .await
                 .is_err(),
             "the 65th bidi stream must be refused"
         );
-        let mut byte = [0u8; 1];
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), overflow_recv.read(&mut byte))
+
+        // A second connection has independent capacity while the first is
+        // full, and both streams carry the same authenticated peer per conn.
+        let second_connection = client.connect(address, CONTROL_ALPN).await.unwrap();
+        let (mut second_send, second_recv) = second_connection.open_bi().await.unwrap();
+        second_send.write_all(b"x").await.unwrap();
+        let (second_io, second_info) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept())
                 .await
-                .unwrap()
-                .is_err()
+                .expect("a full connection must not consume its sibling's capacity");
+        assert_eq!(
+            second_info.peer,
+            PeerIdentity::IrohEndpointId(client.id().to_string())
         );
+        assert_eq!(second_io.active_streams.load(Ordering::Acquire), 1);
+        drop(second_io);
+        drop((second_send, second_recv));
+
+        // Releasing one first-connection stream restores one QUIC slot; the
+        // still-open siblings remain independently accepted.
+        drop(active_ios.remove(0));
+        drop(client_streams.remove(0));
+        let (mut replacement_send, replacement_recv) =
+            tokio::time::timeout(Duration::from_secs(2), connection.open_bi())
+                .await
+                .expect("a closed stream releases its connection's capacity")
+                .unwrap();
+        replacement_send.write_all(b"x").await.unwrap();
+        let (replacement_io, replacement_info) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap();
+        assert_eq!(
+            replacement_info.peer,
+            PeerIdentity::IrohEndpointId(client.id().to_string())
+        );
+        drop(replacement_io);
+        drop((replacement_send, replacement_recv));
         drop(active_ios);
-        drop(client_sends);
+        drop(client_streams);
+        second_connection.close(0u32.into(), b"test complete");
+        connection.close(0u32.into(), b"test complete");
         client.close().await;
         server.close().await;
+    }
+
+    #[tokio::test]
+    async fn connection_deadlines_release_slots_without_expiring_active_streams() {
+        use iroh::endpoint::presets::Minimal;
+
+        let server = bind_direct([33; 32]).await.unwrap();
+        let address = direct_address(&server).unwrap();
+        let mut listener = IrohControlListener::with_limits(
+            server.clone(),
+            1,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        );
+        let client = iroh::Endpoint::builder(Minimal)
+            .alpns(vec![CONTROL_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let first_connection = client.connect(address.clone(), CONTROL_ALPN).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            first_connection.open_bi().await.is_err(),
+            "a connection with no first stream must expire"
+        );
+
+        // The expired first connection released the sole endpoint slot.
+        let connection = client.connect(address.clone(), CONTROL_ALPN).await.unwrap();
+        let (mut first_send, first_recv) = connection.open_bi().await.unwrap();
+        first_send.write_all(b"x").await.unwrap();
+        let (first_io, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap();
+
+        // Active IO keeps the connection alive beyond several idle periods.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let (mut sibling_send, sibling_recv) = connection.open_bi().await.unwrap();
+        sibling_send.write_all(b"x").await.unwrap();
+        let (sibling_io, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("an active stream must keep its connection alive");
+        drop((first_io, first_send, first_recv));
+        drop((sibling_io, sibling_send, sibling_recv));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            connection.open_bi().await.is_err(),
+            "the connection must close after its last stream becomes idle"
+        );
+
+        // Expiry after the last active stream also releases the sole slot.
+        let replacement = client.connect(address, CONTROL_ALPN).await.unwrap();
+        let (mut send, recv) = replacement.open_bi().await.unwrap();
+        send.write_all(b"x").await.unwrap();
+        let (io, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("idle expiry must release the connection admission slot");
+        drop((io, send, recv));
+        replacement.close(0u32.into(), b"test complete");
+        client.close().await;
+        server.close().await;
+    }
+
+    async fn test_peer(info: axum::extract::ConnectInfo<IpcConnectInfo>) -> String {
+        let axum::extract::ConnectInfo(info) = info;
+        format!("{:?}", info.peer)
+    }
+
+    async fn connect_test_websocket(
+        connection: &iroh::endpoint::Connection,
+        path: &str,
+        token: &str,
+    ) -> tokio_tungstenite::WebSocketStream<
+        tokio::io::Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>,
+    > {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let mut request = format!("ws://thegn{path}").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let (websocket, response) = tokio_tungstenite::client_async(
+            request,
+            tokio::io::join(recv, send),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        websocket
+    }
+
+    #[tokio::test]
+    async fn router_serves_websockets_and_http_siblings_on_one_connection() {
+        use futures_util::{SinkExt, StreamExt};
+        use iroh::endpoint::presets::Minimal;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let rig = super::super::tests::rig(false);
+        rig.api
+            .keep_attach_open
+            .store(true, Ordering::Relaxed);
+        let token = super::super::tests::token(&rig, "admin");
+        let server = bind_direct([32; 32]).await.unwrap();
+        let address = direct_address(&server).unwrap();
+        let app = super::super::http::router(rig.state.clone()).route(
+            "/_lane/peer",
+            axum::routing::get(test_peer),
+        );
+        let listener = IrohControlListener::new(server.clone());
+        let serve_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<IpcConnectInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = iroh::Endpoint::builder(Minimal)
+            .alpns(vec![CONTROL_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let connection = client.connect(address, CONTROL_ALPN).await.unwrap();
+        let mut attach = connect_test_websocket(
+            &connection,
+            "/v1/sessions/s1/attach?client_id=iroh-attach-regression",
+            &token,
+        )
+        .await;
+        let mut events = connect_test_websocket(&connection, "/v1/events", &token).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(
+                attach.next().await.expect("attach remains open").is_ok(),
+                "attach stream sends its bootstrap"
+            );
+            assert!(
+                events.next().await.expect("events remains open").is_ok(),
+                "events stream sends its hello"
+            );
+        })
+        .await
+        .expect("both WebSockets should remain independently active");
+
+        let expected_peer = format!("IrohEndpointId(\"{}\")", client.id());
+        for request_number in 0..50 {
+            let started = tokio::time::Instant::now();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(
+                b"GET /_lane/peer HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            send.shutdown().await.unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_millis(50),
+                recv.read_to_end(4096),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("HTTP sibling request {request_number} exceeded 50 ms"))
+            .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"), "{response:?}");
+            assert!(
+                std::str::from_utf8(&response)
+                    .unwrap()
+                    .contains(&expected_peer),
+                "HTTP sibling request lost authenticated peer identity"
+            );
+            assert!(started.elapsed() <= Duration::from_millis(50));
+        }
+
+        // A completed HTTP stream closing must leave both WebSocket siblings
+        // and their shared QUIC connection usable.
+        attach.send(Message::Ping(b"attach-sibling".to_vec().into()))
+            .await
+            .unwrap();
+        events.send(Message::Ping(b"events-sibling".to_vec().into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), attach.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(_)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(_)
+        ));
+        assert_eq!(connection.remote_id(), server.id());
+        drop((attach, events));
+        connection.close(0u32.into(), b"test complete");
+        client.close().await;
+        server.close().await;
+        serve_task.abort();
     }
 }
