@@ -85,8 +85,12 @@ async fn lead_post(
         return bad_request("request body must be a JSON object");
     }
     if verb == Verb::OverviewGet && let Some(device) = &ctx.device {
+        let mut request_body = body;
+        if let Some(object) = request_body.as_object_mut() {
+            drop(object.remove("workspace"));
+        }
         let requested: thegn_core::overview::OverviewRequest =
-            serde_json::from_value(body).unwrap_or_default();
+            serde_json::from_value(request_body).unwrap_or_default();
         let limit = requested.effective_limit();
         // Fetch the full bounded set so filtering happens before the caller's limit.
         let full = serde_json::json!({ "limit": thegn_core::overview::MAX_LIMIT });

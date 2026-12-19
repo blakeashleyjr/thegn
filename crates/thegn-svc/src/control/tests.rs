@@ -2090,13 +2090,16 @@ async fn device_list_sessions_clears_pid_cwd_recording() {
 async fn device_overview_only_shows_allowed_worktrees() {
     let r = rig(false);
     *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
-    let token = device_token(&r, "phone", Some(&device_policy_json()));
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work", "/other"])
+        .to_json()
+        .expect("serialize device policy");
+    let token = device_token(&r, "phone", Some(&policy));
 
     let (status, reply) = post_json(
         &r,
         "/v1/overview",
         &token,
-        serde_json::json!({ "workspace": "/elsewhere", "limit": 1 }),
+        serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
