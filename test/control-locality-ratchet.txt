@@ -55,3 +55,4 @@ thegn-svc/src/control/grpc.rs::is_pairing_revocation::pairing_id "local" = 1  # 
 thegn-svc/src/control/grpc.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
 thegn-svc/src/control/http.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
 thegn-svc/src/control/http.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
+thegn-svc/src/control/http.rs::pairing_is_live_after_lag::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket (the lag-path twin of pairing_is_live)
