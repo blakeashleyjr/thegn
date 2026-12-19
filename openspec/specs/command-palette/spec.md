@@ -263,3 +263,20 @@ navigate to the existing in-process views and MUST NOT execute the CLI.
 
 - **WHEN** the user searches the palette for `logs tail`
 - **THEN** the System diagnostic logs action is selectable
+
+### Requirement: CLI spellings discover their equivalent UI actions
+
+Where a public CLI operation has an equivalent typed UI action, each client’s
+command palette SHALL match that action by its task name and the corresponding
+CLI command path. Selecting the match MUST dispatch through the existing typed
+action route, preserving its context checks, prompts, validation,
+authorization, confirmation, and result handling. A command without an
+equivalent UI operation MUST be documented in the CLI/UI inventory with its
+reason for exclusion or the parity owner.
+
+#### Scenario: Search by a CLI command path
+
+- **WHEN** the user searches for `thegn ci runs`, `thegn merge list`,
+  `thegn diff`, or `thegn search`
+- **THEN** the corresponding CI, merge queue, diff, or search UI action is
+  available and runs through its existing action route

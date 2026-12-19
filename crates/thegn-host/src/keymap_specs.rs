@@ -40,6 +40,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "worktree",
+            "thegn wt new",
             "branch",
             "new branch",
             "add worktree",
@@ -73,6 +74,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "search",
+            "thegn search",
             "replace",
             "find",
             "substitute",
@@ -169,6 +171,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "welcome",
+            "thegn setup",
             "tour",
             "agent",
             "theme",
@@ -1483,6 +1486,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "ci",
+            "thegn ci",
             "cicd",
             "ci/cd",
             "runs",
@@ -1529,6 +1533,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "usage",
+            "thegn usage",
             "account usage",
             "rate limit",
             "rate limits",
@@ -1548,6 +1553,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "info",
+            "thegn info",
             "details",
             "workspace info",
             "worktree info",
@@ -1688,6 +1694,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "merge queue",
+            "thegn merge list",
             "queue",
             "folds",
             "landing",
@@ -2025,6 +2032,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "diff",
+            "thegn diff",
+            "thegn wt diff",
             "git diff",
             "changes",
             "show diff",

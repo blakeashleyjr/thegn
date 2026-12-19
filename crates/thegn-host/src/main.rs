@@ -3205,3 +3205,77 @@ mod bridge_revtunnel_tests {
 }
 
 const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);
+
+#[cfg(test)]
+mod cli_ui_inventory_tests {
+    use clap::CommandFactory;
+
+    // Each visible root command is either connected to an in-app operation or
+    // explicitly retained as a CLI/integration surface. New commands must be
+    // classified here before they can silently miss the UI inventory.
+    const UI_ROUTES: &[&str] = &[
+        "agent",
+        "attach",
+        "ci",
+        "config",
+        "env",
+        "forward",
+        "host",
+        "inbox",
+        "integrate",
+        "issue",
+        "keys",
+        "land",
+        "lead",
+        "merge",
+        "mcp",
+        "notify",
+        "open",
+        "plugin",
+        "pr",
+        "program",
+        "repo",
+        "search",
+        "serve",
+        "setup",
+        "share",
+        "skills",
+        "theme",
+        "usage",
+        "voice",
+        "wt",
+        "zone",
+    ];
+
+    const CLI_OR_INTEGRATION_ONLY: &[&str] = &[
+        "api", "automations", "autopilot", "completions", "db", "debug", "dispatch", "doctor",
+        "events", "fleet", "info", "job", "kaneo", "logs", "map", "pair", "placement", "proxy",
+        "release", "sandbox", "secret", "session", "supervise", "views",
+    ];
+
+    #[test]
+    fn every_visible_public_command_has_an_inventory_decision() {
+        let mut command = <crate::Cli as CommandFactory>::command();
+        command.build();
+        let visible: std::collections::BTreeSet<&str> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+            .map(|subcommand| subcommand.get_name())
+            .collect();
+        let decisions: std::collections::BTreeSet<&str> = UI_ROUTES
+            .iter()
+            .chain(CLI_OR_INTEGRATION_ONLY)
+            .copied()
+            .collect();
+
+        for name in visible.iter().copied() {
+            assert!(
+                decisions.contains(name),
+                "public command {name} lacks a UI or CLI-only decision"
+            );
+        }
+        for name in decisions.iter().copied() {
+            assert!(visible.contains(name), "stale CLI/UI inventory entry {name}");
+        }
+    }
+}

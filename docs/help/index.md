@@ -45,6 +45,7 @@ the page for whatever has focus.
 ## Doing things
 
 - [[command-palette]] — fuzzy-run any action, open anything
+- [[cli-ui-inventory]] — CLI paths mapped to UI actions and internal entry points
 - [[theming]] — build, preview, save, and import color themes
 - [[search]] — the three search surfaces
 - [[copy-and-select]] — selections, scrollback, registers

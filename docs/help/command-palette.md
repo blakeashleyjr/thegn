@@ -27,6 +27,8 @@ selecting a setting opens that reference. Terminal output and pull requests /
 CI are empty source slots for now. Type a query to filter, `↵` runs the selected
 row, `Esc` closes, and `Tab` cycles modes. Each action row shows its effective
 chord.
+Search also accepts the CLI spelling for mapped operations, such as
+`thegn ci runs`, `thegn merge list`, `thegn diff`, and `thegn search`.
 
 ## Sections
 

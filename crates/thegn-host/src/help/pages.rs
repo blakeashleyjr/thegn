@@ -23,6 +23,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/ai-usage.md"),
     include_str!("../../../../docs/help/calendar.md"),
     include_str!("../../../../docs/help/command-palette.md"),
+    include_str!("../../../../docs/help/cli-ui-inventory.md"),
     include_str!("../../../../docs/help/quick-reference.md"),
     include_str!("../../../../docs/help/search.md"),
     include_str!("../../../../docs/help/search-replace.md"),

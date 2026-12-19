@@ -158,6 +158,7 @@ impl App {
             .into_iter()
             .map(|h| PaletteItem {
                 label: h.line.clone(),
+                search: String::new(),
                 hint: Some(h.label),
                 action: UiAction::JumpToSearchHit {
                     pane: h.pane,

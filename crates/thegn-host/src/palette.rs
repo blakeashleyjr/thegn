@@ -2144,6 +2144,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_palette_search_terms_include_cli_aliases_for_mapped_actions() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.merge_queue.enabled = true;
+        cfg.pr_queue.enabled = true;
+        let items = build_command_palette_items(&cfg);
+        for (key, alias) in [
+            ("open-ci", "thegn ci"),
+            ("open-merge-queue", "thegn merge list"),
+            ("open-pr-queue", "pr queue"),
+            ("show-diff", "thegn diff"),
+        ] {
+            let item = items
+                .iter()
+                .find(|item| item.key == key)
+                .unwrap_or_else(|| panic!("palette missing mapped action {key}"));
+            assert!(item.search.contains(alias), "{key} missing {alias}");
+        }
+        let mut palette = crate::palette::Palette::new(items);
+        palette.set_query("thegn diff");
+        assert_eq!(
+            palette.selected_item().map(|item| item.key.as_str()),
+            Some("show-diff"),
+            "a CLI path filters to the mapped action"
+        );
+    }
+
     /// Every palette row is either an `Action` (by `ACTION_SPECS` id) or a
     /// user `[[actions]]` entry — no string-keyed back door that bypasses the
     /// keymap registry, `thegn keys list`, the help ratchet and rebinding.

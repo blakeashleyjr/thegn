@@ -1734,6 +1734,10 @@ fn a_prefix_shared_with_a_read_only_action_never_ranks_pull_or_push_first() {
 #[test]
 fn natural_queries_rank_their_surface_first() {
     for (query, want) in [
+        ("thegn diff", UiAction::ShowDiff),
+        ("thegn ci runs", UiAction::OpenCi),
+        ("thegn search", UiAction::SearchReplaceOpen),
+        ("thegn setup", UiAction::SetupWizard),
         ("diff", UiAction::ShowDiff),
         ("show diff", UiAction::ShowDiff),
         ("pull request", UiAction::OpenPr),

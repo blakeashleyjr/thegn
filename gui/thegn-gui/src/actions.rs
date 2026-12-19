@@ -472,6 +472,34 @@ pub enum UiAction {
 }
 
 impl UiAction {
+    /// Hidden search terms for the command palette. Keep CLI spellings here so
+    /// the native client can discover the same typed UI routes by task name.
+    pub fn search_terms(&self) -> String {
+        let mut terms = self.tui_id().unwrap_or_default().to_string();
+        let aliases = match self {
+            Self::OpenInbox => "inbox list notify",
+            Self::OpenCi => "ci runs thegn ci runs",
+            Self::OpenPr => "pr pull request thegn pr status thegn pr open",
+            Self::OpenMergeQueue => "merge queue thegn merge list",
+            Self::OpenPrQueue => "pr queue",
+            Self::ShowDiff => "diff thegn diff wt diff",
+            Self::Rollback => "undo discard changes",
+            Self::OpenInfo => "info thegn info",
+            Self::OpenUsage => "usage thegn usage",
+            Self::SetupWizard => "setup thegn setup",
+            Self::NewWorktree => "worktree thegn wt new",
+            Self::OpenHelp => "help thegn help",
+            Self::OpenSettings => "config thegn config",
+            Self::SearchReplaceOpen => "search replace thegn search",
+            _ => "",
+        };
+        if !aliases.is_empty() {
+            terms.push(' ');
+            terms.push_str(aliases);
+        }
+        terms
+    }
+
     /// The palette label.
     pub fn label(&self) -> String {
         match self {
@@ -1177,6 +1205,24 @@ mod tests {
     fn every_action_has_a_label() {
         for (id, a) in id_table() {
             assert!(!a.label().is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn command_palette_search_terms_include_cli_aliases_for_ui_routes() {
+        for (action, alias) in [
+            (UiAction::OpenCi, "thegn ci"),
+            (UiAction::OpenPr, "thegn pr"),
+            (UiAction::ShowDiff, "thegn diff"),
+            (UiAction::SetupWizard, "thegn setup"),
+            (UiAction::SearchReplaceOpen, "thegn search"),
+        ] {
+            let terms = action.search_terms();
+            assert!(terms.contains(alias), "{alias}");
+            assert!(
+                fuzzy(alias, &format!("{} {terms}", action.label())).is_some(),
+                "{alias}"
+            );
         }
     }
 

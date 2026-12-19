@@ -419,6 +419,8 @@ pub enum Focus {
 pub struct PaletteItem {
     /// Label.
     pub label: String,
+    /// Hidden task names and CLI aliases used only for fuzzy matching.
+    pub search: String,
     /// Key hint.
     pub hint: Option<String>,
     /// What it runs.
@@ -3381,6 +3383,7 @@ impl App {
                 PaletteItem {
                     hint: hints(self.bindings(), &a, IN_BROWSER, 2),
                     label,
+                    search: a.search_terms(),
                     action: a,
                 }
             })
@@ -3417,7 +3420,7 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, it)| {
-                    fuzzy(&p.query, &it.label).map(|s| {
+                    fuzzy(&p.query, &format!("{} {}", it.label, it.search)).map(|s| {
                         let safe_default =
                             matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
                         (s - if safe_default { 10_000 } else { 0 }, i)
