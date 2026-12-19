@@ -11,6 +11,12 @@
 
 set -euo pipefail
 
+# Explicit ownership state prevents inherited values from making EXIT cleanup
+# signal a PID that belongs to another harness invocation.
+PERF_SAMPLER_JOBS=""
+PERF_OWNED_DAEMON_PID=""
+PERF_OWNED_DAEMON_PIDFILE=""
+
 # Create the throwaway root and export the isolated environment. Caller is
 # responsible for cleanup (or use perf_trap_cleanup).
 perf_make_tmp() {
@@ -246,16 +252,40 @@ perf_watch_process_group() {
 # fixture. Podman overlay layers may be owned by its user namespace, so remove
 # them through `podman unshare` before trying ordinary rm.
 perf_cleanup() {
-  local owned_job
+  local owned_job owner
   if [ -n "${PERF_SAMPLER_JOBS:-}" ]; then
     for owned_job in $PERF_SAMPLER_JOBS; do
-      kill "$owned_job" 2>/dev/null || true
-      wait "$owned_job" 2>/dev/null || true
+      owner="$(ps -o ppid= -p "$owned_job" 2>/dev/null | tr -d ' ' || true)"
+      if [ "$owner" = "$$" ]; then
+        kill "$owned_job" 2>/dev/null || true
+        wait "$owned_job" 2>/dev/null || true
+      fi
     done
   fi
   if [ -n "${PERF_OWNED_DAEMON_PID:-}" ]; then
-    kill "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
-    wait "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+    if [ -n "${PERF_OWNED_DAEMON_BIN:-}" ]; then
+      "$PERF_OWNED_DAEMON_BIN" daemon stop >/dev/null 2>&1 || true
+    fi
+    if [ -n "${PERF_OWNED_DAEMON_PIDFILE:-}" ]; then
+      local daemon_pid daemon_tick daemon_owner
+      daemon_pid="$(cat "$PERF_OWNED_DAEMON_PIDFILE" 2>/dev/null || true)"
+      if [[ "$daemon_pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$daemon_pid" ] &&
+        tr '\0' ' ' <"/proc/$daemon_pid/cmdline" 2>/dev/null | grep -Fq -- "${PERF_OWNED_DAEMON_SOCKET:-}"; then
+        kill -TERM "$daemon_pid" 2>/dev/null || true
+        for ((daemon_tick = 0; daemon_tick < 50; daemon_tick++)); do
+          kill -0 "$daemon_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        if kill -0 "$daemon_pid" 2>/dev/null; then
+          kill -KILL "$daemon_pid" 2>/dev/null || true
+        fi
+      fi
+    fi
+    owner="$(ps -o ppid= -p "$PERF_OWNED_DAEMON_PID" 2>/dev/null | tr -d ' ' || true)"
+    if [ "$owner" = "$$" ]; then
+      kill "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+      wait "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+    fi
   fi
   local pgid ppid pidfile
   if [ "${#PERF_PROCESS_GROUPS[@]}" -gt 0 ]; then
@@ -289,6 +319,10 @@ perf_cleanup() {
   # environment, so scan after both deletion attempts. `/proc/PID/comm` holds
   # `podman pause`; cmdline contains only `podman`. Read races are silent.
   perf_kill_fixture_pauses
+}
+
+perf_forget_sampler_job() {
+  PERF_SAMPLER_JOBS="${PERF_SAMPLER_JOBS// $1/}"
 }
 
 # Kill only pause processes whose environment belongs to this fixture. The

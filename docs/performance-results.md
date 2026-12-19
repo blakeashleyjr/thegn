@@ -186,7 +186,7 @@ measurements, not the two-hour THE-3013 soak. The old macOS artifacts predate
 Darwin descriptor/thread sampling and contain `resources: null`; they do not
 establish that Mac resource ceilings passed. Acceptance evidence remains
 pending: run `bash test/perf/cpu-sample.sh --scenario soak-daemon --window-ms
-7200000 --json` from the reviewed commit on Mac and Linux, then append the raw
+7200000 --rss-ceiling 210000 --json` from the reviewed commit on Mac and Linux, then append the raw
 JSON, log, machine manifest, commit, completed workload cycle count, fixed RSS
 ceiling, FD and thread readings, and exit status here. Linux also
 measures process starts with strace; macOS reports that axis as unsupported.

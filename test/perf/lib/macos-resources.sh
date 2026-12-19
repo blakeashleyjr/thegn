@@ -24,6 +24,22 @@ perf_macos_thread_count() { # $1 = pid -> live threads, including the main threa
   printf '%s' "$count"
 }
 
+perf_macos_wait_thread_count_stable() { # $1=pid, $2=equal samples, $3=max samples, $4=interval
+  local pid="$1" required="$2" limit="$3" interval="$4" previous="" value="" equal=0 i
+  for ((i = 0; i < limit; i++)); do
+    value="$(perf_macos_thread_count "$pid")" || return 1
+    if [ "$value" = "$previous" ]; then
+      equal=$((equal + 1))
+      [ "$equal" -ge "$required" ] && return 0
+    else
+      equal=1
+      previous="$value"
+    fi
+    sleep "$interval"
+  done
+  return 1
+}
+
 perf_ceiling_exceeded() { # observed ceiling -> 0 exceeded, 1 within, 2 invalid input
   local observed="${1:-}" ceiling="${2:-}"
   [[ "$observed" =~ ^-?[0-9]+$ && "$ceiling" =~ ^[0-9]+$ ]] || return 2

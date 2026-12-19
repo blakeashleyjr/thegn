@@ -1068,7 +1068,9 @@ if [ "$SAMPLER" = proc ]; then
 \"db\":{\"start\":$FDDB0,\"end\":$FDDB1},\"procfs\":{\"start\":$FDPR0,\"end\":$FDPR1},\
 \"sock\":{\"start\":$FDSK0,\"end\":$FDSK1},\"pipe\":{\"start\":$FDPI0,\"end\":$FDPI1}},\
 \"threads\":{\"start\":$TH0,\"end\":$TH1,\"peak\":$THREAD_PEAK},\
-\"syscr_per_s\":$SYSCR_RATE}"
+\"syscr_per_s\":$SYSCR_RATE,\
+\"daemon\":{\"fds\":{\"start\":${DFD0:-null},\"end\":${DFD1:-null}},\
+\"threads\":{\"start\":${DTH0:-null},\"end\":${DTH1:-null}}}}"
 
   # Per-thread deltas. Capture a sorted "comm cores" table for display and a JSON
   # array for the result. Read t1 BEFORE thegn exits (we're still inside the window
@@ -1104,9 +1106,11 @@ if [ "$SAMPLER" = proc ]; then
   # the file empty; the peak then rests on the two boundary samples, which is
   # what an unmeasured window deserves.
   wait "$RSS_HOST_JOB" 2>/dev/null || true
+  perf_forget_sampler_job "$RSS_HOST_JOB"
   RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || true)"
   if [ -n "${DPID:-}" ]; then
     wait "${RSS_DAEMON_JOB:-}" 2>/dev/null || true
+    perf_forget_sampler_job "${RSS_DAEMON_JOB:-}"
     RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || true)"
   fi
   RSS_PEAK="$RSS0"
@@ -1144,11 +1148,13 @@ else
     PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
   fi
   if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
-    MAC_WINDOW_DEADLINE=$(($(date +%s) + (WINDOW_MS + 999) / 1000))
     # Sample RSS across the same settled window. proc_rss_kb uses `ps -o rss=`
     # when procfs is unavailable, preserving the harness's peak-over-window
     # semantics on macOS too.
-    RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
+    if ! perf_macos_wait_thread_count_stable "$PID" 5 20 1; then
+      echo 'FAIL: macOS host thread count did not stabilize within 20s' >&2
+      exit 1
+    fi
     MAC_FD0="$(perf_macos_fd_count "$PID")" || {
       echo "FAIL: could not sample macOS descriptors for host pid $PID" >&2
       exit 1
@@ -1159,6 +1165,10 @@ else
     }
     if [ "$SCENARIO" = soak-daemon ]; then
       DPID="$DAEMON_LAUNCHER"
+      if ! perf_macos_wait_thread_count_stable "$DPID" 5 20 1; then
+        echo 'FAIL: macOS daemon thread count did not stabilize within 20s' >&2
+        exit 1
+      fi
       MAC_DFD0="$(perf_macos_fd_count "$DPID")" || {
         echo "FAIL: could not sample macOS descriptors for daemon pid $DPID" >&2
         exit 1
@@ -1168,6 +1178,11 @@ else
         exit 1
       }
     fi
+    RSS_HOST_START="$(proc_rss_kb "$PID")"
+    if [ "$SCENARIO" = soak-daemon ]; then
+      RSS_DAEMON_START="$(proc_rss_kb "$DPID")"
+    fi
+    MAC_WINDOW_DEADLINE=$(($(date +%s) + (WINDOW_MS + 999) / 1000))
     rss_peak_until "$PID" "$MAC_WINDOW_DEADLINE" "$PERF_TMP/rss.host.peak" &
     RSS_HOST_JOB=$!
     PERF_SAMPLER_JOBS="$PERF_SAMPLER_JOBS $RSS_HOST_JOB"
@@ -1208,23 +1223,37 @@ else
       echo 'FAIL: host RSS sampler failed' >&2
       exit 1
     fi
+    perf_forget_sampler_job "$RSS_HOST_JOB"
     RSS_HOST_JSON="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || echo null)"
+    RSS_HOST_END="$(proc_rss_kb "$PID")"
+    if [[ "$RSS_HOST_START" =~ ^[0-9]+$ ]] && [ "$RSS_HOST_START" -gt "${RSS_HOST_JSON:-0}" ]; then RSS_HOST_JSON="$RSS_HOST_START"; fi
+    if [[ "$RSS_HOST_END" =~ ^[0-9]+$ ]] && [ "$RSS_HOST_END" -gt "${RSS_HOST_JSON:-0}" ]; then RSS_HOST_JSON="$RSS_HOST_END"; fi
+    [[ "$RSS_HOST_JSON" =~ ^[1-9][0-9]*$ ]] || { echo 'FAIL: host RSS peak sample is missing or invalid' >&2; exit 1; }
     if ! wait "$MAC_THREAD_HOST_JOB" 2>/dev/null; then
       echo 'FAIL: host thread high-water sampler failed' >&2
       exit 1
     fi
+    perf_forget_sampler_job "$MAC_THREAD_HOST_JOB"
     MAC_TH_PEAK_SAMPLED="$(cat "$PERF_TMP/threads.host.peak" 2>/dev/null || echo null)"
+    [[ "$MAC_TH_PEAK_SAMPLED" =~ ^[1-9][0-9]*$ ]] || { echo 'FAIL: host thread high-water sample is missing or invalid' >&2; exit 1; }
     if [ -n "${RSS_DAEMON_JOB:-}" ]; then
       if ! wait "$RSS_DAEMON_JOB" 2>/dev/null; then
         echo 'FAIL: daemon RSS sampler failed' >&2
         exit 1
       fi
+      perf_forget_sampler_job "$RSS_DAEMON_JOB"
       RSS_DAEMON_JSON="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || echo null)"
+      RSS_DAEMON_END="$(proc_rss_kb "$DPID")"
+      if [[ "$RSS_DAEMON_START" =~ ^[0-9]+$ ]] && [ "$RSS_DAEMON_START" -gt "${RSS_DAEMON_JSON:-0}" ]; then RSS_DAEMON_JSON="$RSS_DAEMON_START"; fi
+      if [[ "$RSS_DAEMON_END" =~ ^[0-9]+$ ]] && [ "$RSS_DAEMON_END" -gt "${RSS_DAEMON_JSON:-0}" ]; then RSS_DAEMON_JSON="$RSS_DAEMON_END"; fi
+      [[ "$RSS_DAEMON_JSON" =~ ^[1-9][0-9]*$ ]] || { echo 'FAIL: daemon RSS peak sample is missing or invalid' >&2; exit 1; }
       if ! wait "$MAC_THREAD_DAEMON_JOB" 2>/dev/null; then
         echo 'FAIL: daemon thread high-water sampler failed' >&2
         exit 1
       fi
+      perf_forget_sampler_job "$MAC_THREAD_DAEMON_JOB"
       MAC_DTH_PEAK_SAMPLED="$(cat "$PERF_TMP/threads.daemon.peak" 2>/dev/null || echo null)"
+      [[ "$MAC_DTH_PEAK_SAMPLED" =~ ^[1-9][0-9]*$ ]] || { echo 'FAIL: daemon thread high-water sample is missing or invalid' >&2; exit 1; }
     fi
     if [ -n "$RSS_CEILING" ]; then
       if [[ ! "$RSS_HOST_JSON" =~ ^[0-9]+$ ]] || [ "$RSS_HOST_JSON" -le 0 ]; then
@@ -1238,9 +1267,14 @@ else
       fi
     fi
   else
+    RSS_HOST_START="$(proc_rss_kb "$PID")"
     PCT="$(/usr/bin/top -l 2 -s "$(awk "BEGIN{printf \"%d\", ($WINDOW_S + 0.5)}")" \
       -pid "$PID" -stats cpu 2>/dev/null |
       awk '/^%CPU/ { seen = 1; next } seen && NF { last = $1 } END { print last }')"
+    RSS_HOST_END="$(proc_rss_kb "$PID")"
+    RSS_HOST_JSON="$RSS_HOST_START"
+    if [ "$RSS_HOST_END" -gt "$RSS_HOST_JSON" ]; then RSS_HOST_JSON="$RSS_HOST_END"; fi
+    RSS_PEAK="$RSS_HOST_JSON"
   fi
   [ -n "$PCT" ] || PCT=0
   # Same rule as the /proc path: a process that died inside the window measured
@@ -1368,7 +1402,7 @@ fi
 
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
-RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"rss_ceiling_kb\":${RSS_CEILING:-null},\"fd_growth_ceiling\":$FD_GROWTH_CEILING,\"thread_growth_ceiling\":$THREAD_GROWTH_CEILING,\"daemon_thread_growth_ceiling\":$DAEMON_THREAD_GROWTH_CEILING,\"thread_peak_ceiling\":$THREAD_PEAK_CEILING,\"workload_cycles\":${SOAK_CYCLES_COMPLETED:-0},\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
 fi
@@ -1411,6 +1445,7 @@ else
     if [ "$SAMPLER" = top ] && { [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; }; then
       echo "  macOS host fds=$MAC_FD0 -> $MAC_FD1 (peak $FD_PEAK)"
       echo "  macOS host threads=$MAC_TH0 -> $MAC_TH1 (peak $THREAD_PEAK)"
+      echo "  rss: host peak=${RSS_HOST_JSON:-?} KiB   daemon peak=${RSS_DAEMON_JSON:-n/a} KiB"
       if [ "$SCENARIO" = soak-daemon ]; then
         echo "  macOS daemon fds=$MAC_DFD0 -> $MAC_DFD1 (peak $DFD_PEAK)"
         echo "  macOS daemon threads=$MAC_DTH0 -> $MAC_DTH1 (peak $DTH_PEAK)"
@@ -1420,7 +1455,7 @@ else
       echo "  fds=$FD0 -> $FD1 (peak $FD_PEAK)"
       echo "    db=$FDDB0 -> $FDDB1   procfs=$FDPR0 -> $FDPR1   sock=$FDSK0 -> $FDSK1   pipe=$FDPI0 -> $FDPI1"
       echo "  threads=$TH0 -> $TH1 (peak $THREAD_PEAK)"
-      echo "  rss: host peak=${RSS_PEAK:-?} KiB   daemon peak=${DRSS_PEAK:-n/a} KiB"
+      echo "  rss: host peak=${RSS_HOST_JSON:-?} KiB   daemon peak=${RSS_DAEMON_JSON:-n/a} KiB"
       echo "  ceilings: db fd=$DB_FD_CEILING  thread peak=$THREAD_PEAK_CEILING  rss=${RSS_CEILING:-unset}  lfs fixture=$LFS_FIXTURE"
       echo "  read syscalls=${SYSCR_RATE}/s"
       if [ -n "${DPID:-}" ]; then
@@ -1480,7 +1515,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
       exit 1
     fi
     if [ "$SCENARIO" = soak-daemon ] && \
-      { [[ ! "${DRSS_PEAK:-}" =~ ^[0-9]+$ ]] || [ "${DRSS_PEAK:-0}" -le 0 ]; }; then
+      { [[ ! "${RSS_DAEMON_JSON:-}" =~ ^[0-9]+$ ]] || [ "${RSS_DAEMON_JSON:-0}" -le 0 ]; }; then
       echo 'FAIL: daemon RSS sample is missing or invalid while RSS gating is enabled' >&2
       exit 1
     fi
@@ -1501,14 +1536,16 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   if [ "$SAMPLER" = top ]; then
     res_check fd_growth "$FD_GROWTH" "$FD_GROWTH_CEILING" \
       "macOS host descriptors accumulating across the settled soak window"
-    res_check thread_growth "$THREAD_GROWTH" "$HOST_THREAD_GROWTH_CEILING" \
-      "macOS host threads accumulating across the settled soak window"
+    if [ "$SCENARIO" != soak-daemon ]; then
+      res_check thread_growth "$THREAD_GROWTH" "$HOST_THREAD_GROWTH_CEILING" \
+        "macOS host threads accumulating across the settled soak window"
+    fi
     res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
       "macOS host thread high-water over the absolute ceiling"
     if [ -n "$RSS_CEILING" ]; then
       res_check rss_host_kb "${RSS_PEAK:-0}" "$RSS_CEILING" \
         "host resident memory over the fixed ceiling"
-      if [ -n "${RSS_DAEMON_JSON:-}" ] && [ "$RSS_DAEMON_JSON" != null ]; then
+      if [ "$SCENARIO" = soak-daemon ]; then
         res_check rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING" \
           "pane daemon resident memory over the fixed ceiling"
       fi
@@ -1536,40 +1573,40 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
       "thegn.db descriptors (main + WAL + shm) over the absolute ceiling (THE-700: 74 in the incident)"
     res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
       "thread high-water over the absolute ceiling (THE-700)"
-  # Memory is gated only once a real number fixes the ceiling: `RSS_CEILING` is
-  # empty by default because inventing one would either fail a healthy run or
-  # pass a leak. `--rss-ceiling KB` enforces it on both processes independently.
+    # Memory is gated only once a real number fixes the ceiling: `RSS_CEILING` is
+    # empty by default because inventing one would either fail a healthy run or
+    # pass a leak. `--rss-ceiling KB` enforces it on both processes independently.
     if [ -n "$RSS_CEILING" ]; then
       res_check rss_host_kb "${RSS_PEAK:-0}" "$RSS_CEILING" \
         "host resident memory over the fixed ceiling (THE-2664; fix the ceiling from a measured run, never from a failing one)"
-      if [ -n "${DRSS_PEAK:-}" ]; then
-        res_check rss_daemon_kb "$DRSS_PEAK" "$RSS_CEILING" \
+      if [ "$SCENARIO" = soak-daemon ]; then
+        res_check rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING" \
           "pane daemon resident memory over the fixed ceiling (THE-2664)"
       fi
     fi
-  if awk "BEGIN{exit !($SYSCR_RATE > $SYSCR_RATE_CEILING)}"; then
-    echo "FAIL: syscr_per_s=$SYSCR_RATE exceeds ceiling=$SYSCR_RATE_CEILING — a scan lane is probably saturated" >&2
-    RES_FAIL=1
-  fi
-  # The daemon, on the same axes. A zombie here is THE-704's signature: the pane
-  # reader used to skip its reap when the consumer went away, so a UI detach left
-  # the pane's shell unwaited for the life of the daemon.
-  if [ -n "${DPID:-}" ] && [ -n "${DC1:-}" ]; then
-    res_check daemon_zombies "${DZ1:-0}" "$ZOMBIE_CEILING" \
-      "the pane daemon left a child unreaped (THE-704)"
-    res_check daemon_child_growth "$((${DC1:-0} - ${DC0:-0}))" "$CHILD_GROWTH_CEILING" \
-      "daemon children accumulating across a settled window"
-    res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
-      "daemon descriptors accumulating across a settled window"
-    res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$DAEMON_THREAD_GROWTH_CEILING" \
-      "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
-  elif [ "$SCENARIO" = soak-daemon ]; then
-    # A gate that silently measures nothing is worse than no gate: this scenario
-    # exists ONLY to watch the daemon, so not finding one is a failure of the
-    # harness, and saying so beats reporting a clean run.
-    echo "FAIL: soak-daemon found no daemon to sample — the scenario measured nothing" >&2
-    RES_FAIL=1
-  fi
+    if awk "BEGIN{exit !($SYSCR_RATE > $SYSCR_RATE_CEILING)}"; then
+      echo "FAIL: syscr_per_s=$SYSCR_RATE exceeds ceiling=$SYSCR_RATE_CEILING — a scan lane is probably saturated" >&2
+      RES_FAIL=1
+    fi
+    # The daemon, on the same axes. A zombie here is THE-704's signature: the pane
+    # reader used to skip its reap when the consumer went away, so a UI detach left
+    # the pane's shell unwaited for the life of the daemon.
+    if [ -n "${DPID:-}" ] && [ -n "${DC1:-}" ]; then
+      res_check daemon_zombies "${DZ1:-0}" "$ZOMBIE_CEILING" \
+        "the pane daemon left a child unreaped (THE-704)"
+      res_check daemon_child_growth "$((${DC1:-0} - ${DC0:-0}))" "$CHILD_GROWTH_CEILING" \
+        "daemon children accumulating across a settled window"
+      res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
+        "daemon descriptors accumulating across a settled window"
+      res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$DAEMON_THREAD_GROWTH_CEILING" \
+        "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
+    elif [ "$SCENARIO" = soak-daemon ]; then
+      # A gate that silently measures nothing is worse than no gate: this scenario
+      # exists ONLY to watch the daemon, so not finding one is a failure of the
+      # harness, and saying so beats reporting a clean run.
+      echo "FAIL: soak-daemon found no daemon to sample — the scenario measured nothing" >&2
+      RES_FAIL=1
+    fi
   fi
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1

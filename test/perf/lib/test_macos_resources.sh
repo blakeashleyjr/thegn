@@ -21,6 +21,7 @@ chmod +x "$TMP/bin/lsof" "$TMP/bin/ps"
 PATH="$TMP/bin:$PATH"
 [ "$(perf_macos_fd_count 123)" = 4 ]
 [ "$(perf_macos_thread_count 123)" = 3 ]
+[ "$(perf_macos_wait_thread_count_stable 123 3 5 0 && echo stable)" = stable ]
 
 cat >"$TMP/bin/lsof" <<'SHIM'
 #!/usr/bin/env bash
@@ -81,13 +82,19 @@ if perf_macos_fd_count 123 >/dev/null 2>&1; then
 fi
 cat >"$TMP/bin/lsof" <<'SHIM'
 #!/usr/bin/env bash
-printf 'p123\nfcwd\nf0u\n'
+printf 'p123\nfcwd\nfmem\nftxt\n'
 SHIM
 chmod +x "$TMP/bin/lsof"
 if perf_macos_fd_count 123 >/dev/null 2>&1; then
   echo 'pseudo-descriptor-only output unexpectedly passed' >&2
   exit 1
 fi
+cat >"$TMP/bin/lsof" <<'SHIM'
+#!/usr/bin/env bash
+printf 'p123\nf0u\nf1w\n'
+SHIM
+chmod +x "$TMP/bin/lsof"
+[ "$(perf_macos_fd_count 123)" = 2 ]
 
 if ! perf_ceiling_exceeded 010 08; then
   echo 'decimal leading-zero ceiling comparison unexpectedly passed' >&2
