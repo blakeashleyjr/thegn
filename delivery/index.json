@@ -4122,6 +4122,18 @@
       "summary": "Design a reviewable workflow-derived job profile, durable capped CI repair loop, CI panel projection, and optional pinned agent-review gate."
     },
     {
+      "change": "the-2724-run-record-and-steering",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2724",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Specify durable, shareable agent run records, a focused-worktree timeline, and stop, steer, or fork controls."
+    },
+    {
       "change": "the-2754-builder-policy",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
