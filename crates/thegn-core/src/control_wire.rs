@@ -114,7 +114,6 @@ pub struct Hello {
 /// A semantic session snapshot. `model` contains the structural groups, tabs,
 /// and pane trees; focus and other presentation state remain client-local.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SessionModel {
     pub session_id: String,
     pub revision: u64,
@@ -123,7 +122,6 @@ pub struct SessionModel {
 
 /// An ordered semantic layout change from one model revision to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LayoutDelta {
     pub session_id: String,
     pub base_revision: u64,
@@ -148,7 +146,7 @@ pub struct ApplyLayoutRequest {
 /// carries the structural change, and `NeedsSnapshot` asks the caller to read
 /// a fresh `SessionModel` before retrying.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum LayoutApplyReply {
     Ack { operation_id: String },
     Delta { delta: LayoutDelta },
@@ -951,6 +949,51 @@ mod tests {
         assert!(
             serde_json::from_str::<ProfileEnvRequest>(r#"{"profile":"lead","env":{}}"#).is_err()
         );
+    }
+
+    #[test]
+    fn layout_replies_ignore_unknown_fields_but_requests_stay_strict() {
+        let model: SessionModel = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-1",
+            "revision": 7,
+            "model": {},
+            "future": "value",
+        }))
+        .unwrap();
+        assert_eq!(model.session_id, "sess-1");
+
+        let delta: LayoutDelta = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-1",
+            "base_revision": 7,
+            "revision": 8,
+            "operations": [],
+            "future": true,
+        }))
+        .unwrap();
+        assert_eq!(delta.revision, 8);
+
+        let reply: LayoutApplyReply = serde_json::from_value(serde_json::json!({
+            "outcome": "ack",
+            "operation_id": "op-1",
+            "future": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            reply,
+            LayoutApplyReply::Ack {
+                operation_id: "op-1".into()
+            }
+        );
+
+        let request = serde_json::json!({
+            "session_id": "sess-1",
+            "expected_epoch": "epoch-1",
+            "base_revision": 7,
+            "operation_id": "op-1",
+            "operations": [],
+            "future": true,
+        });
+        assert!(serde_json::from_value::<ApplyLayoutRequest>(request).is_err());
     }
 
     fn roundtrip(f: EventFrame) {
