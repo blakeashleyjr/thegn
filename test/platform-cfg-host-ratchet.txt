@@ -299,3 +299,8 @@ cmd/agent_spawn.rs
 # TEST-ONLY cfg (THE-3095, fint-12): the per-attempt CI log cache test fakes
 # `gh` with a /bin/sh script; production code is platform-free.
 cmd/ci.rs
+# daemon/producers/inbox.rs (THE-2214): TEST-ONLY Linux acceptance fixture
+# inspects /proc to distinguish a terminated zombie descendant from a live
+# process and to verify the command leader was reaped; producer logic is
+# platform-free.
+daemon/producers/inbox.rs

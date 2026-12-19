@@ -128,6 +128,33 @@ echo '{"method":"items","params":{"items":[{"id":"c"}]}}'
 }
 
 #[test]
+fn an_oversized_command_output_line_is_rejected() {
+    let valid = r#"{"method":"items","params":{"items":[{"id":"partial"}]}}"#;
+    let command = format!(
+        "printf '%s\\n' '{valid}'; head -c {} /dev/zero | tr '\\000' x",
+        proc::MAX_LINE_BYTES + 1
+    );
+    let why = parse_err(block_on(script(&command, &[]).fetch("", 10)));
+    assert!(why.contains("output exceeded"), "{why}");
+}
+
+#[test]
+fn cumulative_output_over_limit_discards_an_initially_valid_page() {
+    let command = r#"
+payload="$(head -c 1048400 /dev/zero | tr '\000' x)"
+printf '{"method":"items","params":{"items":[{"id":"partial"}]}}\n'
+i=0
+while [ "$i" -lt 9 ]; do
+  printf '{"method":"items","params":{"items":[{"id":"padding","title":"%s"}]}}\n' "$payload"
+  i=$((i + 1))
+done
+"#;
+    let why = parse_err(block_on(script(command, &[]).fetch("", 10)));
+    assert!(why.contains("output exceeded"), "{why}");
+    assert!(why.contains("bytes"), "{why}");
+}
+
+#[test]
 fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
     let mut s = sink(true, 10);
     assert!(!s.line(r#"{"method":"events","params":{}}"#));
@@ -384,6 +411,87 @@ fn a_timeout_kills_the_process_group() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// Unix-only: dropping a fetch is the daemon's cancellation path and must kill
+// the command's process group, just like its deadline path.
+#[cfg(unix)]
+#[test]
+fn cancelling_a_fetch_kills_the_process_group() {
+    fn process_is_live(pid: i32) -> bool {
+        if cfg!(target_os = "linux")
+            && let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        {
+            return false;
+        }
+        // SAFETY: signal 0 only checks whether this pid still exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn process_is_reaped(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks whether this pid still exists.
+        unsafe { libc::kill(pid, 0) == -1 }
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let leader_file = dir.path().join("leader.pid");
+    let backend = CommandBackend::new(&account(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "sleep 120 & echo $! > \"$1\"; echo $$ > \"$2\"; wait".into(),
+            "sh".into(),
+            pid_file.to_string_lossy().into_owned(),
+            leader_file.to_string_lossy().into_owned(),
+        ],
+        &[],
+    ));
+
+    block_on(async {
+        let fetch = tokio::spawn(async move { backend.fetch("", 5).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "command did not publish child pid");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let leader_pid: i32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&leader_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "command did not publish leader pid");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        fetch.abort();
+        assert!(fetch.await.unwrap_err().is_cancelled());
+
+        // Keep this runtime alive while cancellation is observed. Dropping it
+        // here would wait for spawn_blocking's ordinary 20-second timeout.
+        let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if !process_is_live(child_pid) && process_is_reaped(leader_pid) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < cancellation_deadline,
+                "cancellation did not terminate and reap leader {leader_pid} and child {child_pid}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
 }
 
 #[test]
