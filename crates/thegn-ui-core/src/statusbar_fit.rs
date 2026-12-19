@@ -57,15 +57,15 @@ where
     }
 
     let excess = cluster_width(&items, measure).saturating_sub(available);
-    if excess > 0 {
-        if let Some(item) = items.iter_mut().find(|item| item.clip_to_fit) {
-            let current = measure.measure(&item.content);
-            let target = current
-                .saturating_sub(excess)
-                .max(min_content_width.min(current));
-            if target < current {
-                item.content = measure.truncate(&item.content, target);
-            }
+    if excess > 0
+        && let Some(item) = items.iter_mut().find(|item| item.clip_to_fit)
+    {
+        let current = measure.measure(&item.content);
+        let target = current
+            .saturating_sub(excess)
+            .max(min_content_width.min(current));
+        if target < current {
+            item.content = measure.truncate(&item.content, target);
         }
     }
 
