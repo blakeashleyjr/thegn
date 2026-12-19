@@ -967,8 +967,12 @@ structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-scree
                          #   off    internal unified view (the default)
                          #   auto   structural (difftastic) WHEN difft resolves
                          #          via [managed_tools.difft] path or PATH, else internal
-                         #   difft  always structural; falls back to internal with
-                         #          a one-line notice on any tool failure
+                         #   difft  always structural in the modal; falls back to
+                         #          internal with a notice on modal tool failure
+                         # The CLI `thegn wt diff --structural` forces structural
+                         # mode even when this setting is `off`. If the CLI resolves
+                         # difft but it fails, the command returns an error; only a
+                         # missing/unresolved tool falls back to internal output.
                          # Structural output is NEVER fed to `git apply`: every
                          # STAGEABLE diff keeps `--no-ext-diff` regardless of this.
                          # NB: the default `[[tools]]` seed includes
@@ -977,7 +981,8 @@ structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-scree
                          # (structural) modal AHEAD of that tool — an explicit
                          # opt-in wins over the seeded default. Resolve difft via
                          # [managed_tools.difft] path or PATH; managed downloads
-                         # are disabled until reviewed pins ship. See `thegn doctor`.
+                         # are unavailable until THE-182 supplies a reviewed pin.
+                         # See `thegn doctor`.
                          # Also `THEGN_GIT_STRUCTURAL_DIFF`.
 auto_fetch_colocated = false  # also run background auto_fetch in repos colocated
                               # with jujutsu (a `.jj/` beside `.git/`). Off by

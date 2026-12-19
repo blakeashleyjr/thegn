@@ -1003,23 +1003,11 @@
       "disposition": "residual-split",
       "owners": [
         {
-          "issue": "THE-133",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-134",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-136",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-137",
+          "issue": "THE-2459",
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Background signing safety is delivered; four bounded SCM workflow capabilities remain deferred."
+      "summary": "Four implementation slices are closed and remain historical evidence; THE-2459 owns shared qualification. The change stays active pending fixture, documentation, and final-gate results."
     },
     {
       "change": "add-seatbelt-backend",

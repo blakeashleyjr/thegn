@@ -106,7 +106,8 @@ NOT pay any worktree or attribute-check cost.
 - **WHEN** a fold conflicts on a path whose merge is governed by a configured
   custom driver
 - **THEN** the branch is deferred with the driver and path identified, the
-  driver is not executed, and no fold is landed
+  driver is not executed, that branch does not land, and unrelated clean
+  candidates may still land
 
 #### Scenario: A shared rerere resolution is imported read-only
 
@@ -114,6 +115,14 @@ NOT pay any worktree or attribute-check cost.
   shared rerere resolution
 - **THEN** the resolution may be imported into the private cache and used by
   the fold, while the shared cache remains unchanged and the branch still
+  runs the gate before landing
+
+#### Scenario: A private trained resolution is replayed on a later drain
+
+- **WHEN** `rerere = true` and a previous drain trained a resolution in the
+  queue-private cache for the same conflict
+- **THEN** a later drain may replay that private resolution without writing to
+  or depending on the shared repository cache, and the resolved fold still
   runs the gate before landing
 
 #### Scenario: A stray rerere cache file does not stop cache pruning

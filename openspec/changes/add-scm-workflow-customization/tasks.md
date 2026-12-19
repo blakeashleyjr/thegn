@@ -19,11 +19,13 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
       honest).
 - [x] 1.3 New `[git]` keys: `structural_diff`, `auto_fetch_colocated`
       (default false).
-- [x] 1.4 `GitOverlay` + `[workspace.<slug>.git]` and `Config::repo_git(root)`,
-      mirroring `repo_merge_queue`; unit tests for precedence.
+- [x] 1.4 `GitOverlay` + `[project.<slug>.git]` and `Config::repo_git(root)`,
+      mirroring `repo_merge_queue`; `workspace` is a serde alias. Unit tests
+      cover precedence.
 - [x] 1.5 Document every key in `config/config.toml.example`, including the
-      `[[tools]] diff`-seed interaction note; `THEGN_*` env overrides via the
-      existing `env_overlay` completeness test.
+      `[[tools]] diff`-seed interaction note. The structural-diff key has an
+      env knob; other new workflow keys are pinned in
+      `test/env-overlay-ratchet.txt` rather than each having a knob.
 
 ## 2. Land strategy (thegn-core fold + thegn-svc plumbing)
 
@@ -33,9 +35,16 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 - [x] 2.2 `land_message` template rendered by the `agent_task` brace-var
       engine (`{branch}`, `{target}`, `{subjects}`); validated in
       `config_validate` beside the queue prompts.
-- [x] 2.3 Pure unit tests in core (95% gate): strategy selection, ancestor
-      no-op per strategy, replay-stops-on-conflict; svc plumbing covered by
-      fixture repos in svc tests.
+- [ ] 2.3 Core tests cover strategy selection and replay-stops-on-conflict;
+      `fold.rs` creates merge/squash commits. The already-merged ancestor skip
+      is in host integration (`integrate.rs`), and
+      `attempt_land_is_uptodate_for_an_already_merged_branch` covers only the
+      default strategy. Follow-up: add host fixture coverage for ancestor
+      no-op under each landing strategy. Candidate-history evidence includes
+      `squash_strategy_lands_one_single_parent_commit` and
+      `rebase_strategy_replays_commits_linearly_preserving_author` in addition
+      to `land_message_template_renders_vars`; all are source-inspected, with
+      execution pending.
 
 ## 3. Signing (thegn-svc / thegn-host)
 
@@ -50,17 +59,25 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 - [x] 3.3 Signing failure classifies as infrastructure error in
       `attempt_land` — drain stops with reason, branch never blamed, agent
       never woken; table-test the classification.
-- [x] 3.4 A real loopback-pinentry GPG fixture proves a signed fold has a
-      `gpgsig` header and passes `git verify-commit`; it skips only when the
-      `gpg` executable is absent. Disabled-signing fixtures stay the default
-      everywhere else.
+- [ ] 3.4 The loopback-pinentry GPG fixture asserts a signed fold has a
+      `gpgsig` header and passes `git verify-commit`, but qualification is
+      pending until those assertions run. It can return early when GPG is
+      absent or when `history_supported_or_refused` declines on Windows.
+      Follow-up: execute in the permitted qualification lane on a host with
+      GPG and supported Git history fixtures, and record that the assertions
+      were reached. Disabled-signing fixtures stay the default elsewhere.
 
 ## 4. doctor posture (thegn-host)
 
-- [x] 4.1 Workflow posture section: git version vs the `merge-tree
+- [ ] 4.1 Workflow posture section: git version vs the `merge-tree
 --write-tree` floor (≥ 2.38), jj colocation per workspace, declared
-      custom merge drivers (`check-attr` sample), signing readiness (only
-      probed when `sign_commits` on); `--json` parity.
+      `merge.<name>.driver` definitions, signing readiness (only probed when
+      `sign_commits` on); current repo only. This differs from the accepted
+      scope, which requires a `.gitattributes` `check-attr` sample and jj
+      colocation for every workspace. `source_control_posture_reports_without_panicking`
+      checks JSON shape and invokes the human report without asserting its
+      output. Follow-up: reconcile the probe scope and add scoped human-text
+      and JSON posture assertions; runtime results pending.
 
 ## 5. Merge drivers + rerere (thegn-host integrate)
 
@@ -72,9 +89,14 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
       driver. Isolated execution belongs to THE-226. Regression coverage:
       `custom_merge_driver_is_refused_and_never_runs`.
 - [x] 5.3 `[merge_queue] rerere` uses a queue-private cache, imports shared
-      resolutions read-only, and still gates a resolved fold. Fixtures:
-      `fold_imports_a_shared_resolution_read_only` and
-      `shared_resolution_replaces_a_deferred_private_preimage`.
+      resolutions read-only, replays private training across drains, and gates
+      a resolved fold. Fixtures include `private_rerere_replays_a_trained_resolution`,
+      `fold_imports_a_shared_resolution_read_only`, and
+      `shared_resolution_replaces_a_deferred_private_preimage`. Follow-up:
+      add and qualify a fixture proving a rerere-resolved fold passes its gate
+      before landing (no such fixture was found in the current tests), and run
+      `gc_continues_after_oldest_removal_failure_and_ignores_stray_files`;
+      results pending.
 
 ## 6. jj coexistence (thegn-host)
 
@@ -99,20 +121,15 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
       output; unknown escapes stripped). 95% gate applies.
       Evidence: `thegn_core::ansi_cells` (`crates/thegn-core/src/ansi_cells.rs`
       and its tests).
-- [x] 7.2 `difft` as a managed tool (`Source::GithubRelease`, pinned,
-      `path_fallbacks: ["difft"]`) registered in host `known()`; Probe in
-      doctor.
-      Evidence: `difft` is registered in host `known()` (`managed_tool.rs`)
-      and resolves from `[managed_tools.difft] path` then PATH; managed
-      downloads are dropped until reviewed SHA-256 pins exist (THE-182 owner
-      default).
+- [x] 7.2 `difft` is registered as a resolvable tool in host `known()`; Probe
+      in doctor. It resolves from `[managed_tools.difft] path` then PATH.
+      Managed acquisition is unavailable until the reviewed release pin is
+      supplied; THE-182 owns that restriction. Follow-up: add a reviewed pin
+      and qualify managed acquisition if that remains an acceptance.
 - [x] 7.3 DiffView modal structural route: off-loop subprocess with width /
       `--color always` / `--background` from theme / byte+graph limits /
-      timeout; fallback to internal unified with a notice on any failure.
-      Toggle key + new action id.
-      Evidence: `actions.rs` structural route and `diff_view.rs`; the toggle
-      is the diff modal's local `t` key, with no global action id because it
-      only has meaning inside the modal.
+      timeout; fallback to internal unified with a notice on tool failure.
+      Toggle is the modal-local `t` key, with no global action id.
 - [x] 7.4 `thegn wt diff --structural` (flag on the public verb; catalog row
       unchanged).
       Evidence: `cmd/diff.rs` `--structural` flag.
@@ -131,3 +148,7 @@ Run tests with `cargo nextest run -p <crate> <filter>`, never bare
 - [ ] 9.1 Re-record any muse snapshot a changed frame invalidates (expected:
       none — no default-config frame changes; verify `panel_git__branches`).
 - [ ] 9.2 Run `just ci` (includes `openspec validate --all --strict`).
+      Qualification lane follow-up: run the Rust help/prose and config/env
+      completeness ratchets, including `action_docs_ratchet`,
+      `claimed_actions_are_mentioned_in_the_page_body`, and
+      `every_shallow_key_has_an_env_knob_or_is_pinned`.
