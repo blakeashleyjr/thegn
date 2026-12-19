@@ -1340,7 +1340,7 @@ fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
                 max_load: 6.0,
                 ..Default::default()
             },
-            "load average 6.00 is at or above",
+            "one-minute load 6.000 is at or above the 6.000 limit",
         ),
     ] {
         let rig = Rig::new("#!/bin/sh\ntouch \"$HOME/recipe-started\"\n");
