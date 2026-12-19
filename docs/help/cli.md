@@ -1114,9 +1114,14 @@ thegn agent result --row <dispatch-row>
 thegn agent result --session <session-id> --json
 ```
 
-The result reports `running`, `exited` or `unknown` and an output tail; it
-does not wait. A still-running session exits with status 3. `--json` emits
-`row`, `session`, `status`, `exit_code`, `output_tail` and `tail_note`.
+The result retries a missing roster entry briefly, then reports `running`,
+`exited` or `unknown` and an output tail; it does not wait. A still-running
+session exits with status 3. When a matching dispatch row is available, JSON
+also includes `dispatch_evidence` with its issue, session, run generation and
+recorded exit evidence. A terminal dispatch stamp can resolve a missing daemon
+tombstone only while the row still names that exact session and generation.
+`--json` emits `row`, `session`, `status`, `exit_code`, `output_tail` and
+`tail_note`.
 
 ## Cloud workers
 
