@@ -56,14 +56,23 @@ storage is a manifest column: private-copy admission refuses ephemeral storage.
 A "secure policy" is any untrusted class or a `sealed` profile. A backend satisfies it only when its enforced
 controls include a private filesystem scope, a hidden or denied home, own-namespace or VM network isolation
 (or verified Seatbelt or WFP deny), and durable private storage for private-copy, and its verification is
-`Verified` or `Attested` on that OS. The table below is the requirement; each row has a no-host-spawn test
-(WS02-P5-09).
+`Verified` or `Attested` on that OS. The table below is the required refusal matrix. The core regression
+exercises every modeled pair and checks handle minting; production no-host-spawn tests remain open under
+WS02-P5-09 because launch routes do not yet consume this handle.
 
-| OS      | Qualifies (when)                                                                                                  | Refused for secure policies (until)                                                                             |
-| ------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Linux   | bwrap with the confinement helper; OCI rootless or rootful, fresh or attested; microVM backends after attestation | systemd (permanently, no filesystem boundary without a user namespace); Landlock only (no private `/tmp`); host |
-| macOS   | OCI in a VM engine after per-engine evidence; Seatbelt only after verification                                    | Seatbelt before verification; Apple `container` until evidence; host                                            |
-| Windows | WSL with an inner Linux backend after seal evidence; MXC after device evidence (offline only)                     | native Job Object (always); MXC and WSL before their evidence; host                                             |
+| OS      | Qualified runtime pairs                                                                                  | All other pairs refused for secure policies                                                                 |
+| ------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Linux   | bwrap with a host-observed confinement result; OCI only when fresh or carrying a current attestation     | macOS/Windows/Other bwrap; stale or unverified OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host |
+| macOS   | OCI only when fresh or carrying a current per-engine attestation                                          | bwrap; Linux/Windows/Other OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host |
+| Windows | None in this qualification seam                                                                          | bwrap, OCI, OpenShell pending host-observed conformance, systemd, WSL, native Windows, host                |
+| Other   | None                                                                                                      | bwrap, OCI, OpenShell, systemd, WSL, native Windows, host                                                    |
+
+For every OS, unverified OCI and OpenShell evidence is refused as `Unverified`; the OpenShell boolean in the
+core vocabulary is only a declaration and is not credited as locally observed conformance. No host evidence
+collector currently feeds this seam, so neither adapter is enabled through a production admission path here.
+Offline requests require filesystem scope, hidden home, network isolation, durable storage and no host
+fallback. Endpoint-capable requests additionally require enforced egress evidence. Secure profiles use the
+same qualification even for `InteractiveOwner` launches.
 
 ## Fail closed
 
