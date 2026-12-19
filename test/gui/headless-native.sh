@@ -21,6 +21,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$root"
 
 bin="${1:-}"
 out="${2:-target/gui-shots/native}"
@@ -139,6 +140,7 @@ gui_pid=$!
 python3 - "$gui_pid" "$rt" "${THEGN_GUI_PACKAGE_ROOT:-}" "${THEGN_CLIENT_PROFILE_ROOT:-}" <<'PY'
 import pathlib, sys
 import os
+import time
 pid, root, package_root, profile_root = sys.argv[1:]
 # The launcher exports a private profile (default under the runtime root, or the
 # fixture's client profile); the presented process must carry exactly that one,
@@ -165,8 +167,13 @@ for key, value in expected.items():
     if actual.get(key) != value:
         raise SystemExit(f"GUI process {key}={actual.get(key)!r}; expected {value!r}")
 if package_root:
-    executable = pathlib.Path(f"/proc/{pid}/exe").resolve()
     expected_executable = pathlib.Path(package_root, "bin/thegn-gui").resolve()
+    # `env --chdir` execs the GUI asynchronously; give it a moment to replace `env`.
+    for _ in range(20):
+        executable = pathlib.Path(f"/proc/{pid}/exe").resolve()
+        if executable == expected_executable:
+            break
+        time.sleep(0.1)
     if executable != expected_executable:
         raise SystemExit(f"GUI process executable {executable}; expected {expected_executable}")
     print(f"== installed executable: {executable}")

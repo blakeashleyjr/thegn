@@ -243,36 +243,18 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   echo "private daemon route: $origin"
   echo "client inherited XDG profile: HOME=$HOME CONFIG=$XDG_CONFIG_HOME STATE=$XDG_STATE_HOME DATA=$XDG_DATA_HOME CACHE=$XDG_CACHE_HOME RUNTIME=$XDG_RUNTIME_DIR"
-  "$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file"
+  "$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml"
 fi
 [ -s "$receipt" ] || {
   echo 'native renderer receipt missing or empty after GUI launch' >&2
   exit 1
 }
-python3 - "$receipt" <<'PY'
-import sys
-lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
-row = next((line for line in lines if '"Worktree gui-remote,' in line), None)
-if row is None or "selected" not in row:
-    raise SystemExit("renderer receipt does not show gui-remote selected in the sidebar")
-if not any("Git and review badges: not available on this daemon" in line for line in lines):
-    raise SystemExit("renderer receipt omits the explicit unavailable Git/review field")
-start = next((i for i, line in enumerate(lines) if 'group "Details panel"' in line), None)
-if start is None:
-    raise SystemExit("renderer receipt has no Details panel group")
-indent = len(lines[start]) - len(lines[start].lstrip())
-panel = []
-for line in lines[start + 1:]:
-    if line.strip() and len(line) - len(line.lstrip()) <= indent:
-        break
-    panel.append(line)
-if not any("REMOTE-NOTE.md" in line for line in panel):
-    raise SystemExit("Details panel receipt omits daemon-owned REMOTE-NOTE.md")
-PY
-echo 'rendered receipt: daemon sidebar selection, selected-worktree panel data, unavailable Git/review field observed'
-if find "$client/state" -mindepth 1 -print -quit | grep -q .; then
+python3 "$root/test/gui/remote_view_receipt.py" complete "$receipt"
+# The GUI persists its window geometry under its state home on close
+# (headless-native.sh requires it); anything else there is unexpected.
+if find "$client/state" -type f ! -path "$client/state/thegn/gui-window.json" -print -quit | grep -q .; then
   echo 'client created unexpected state/database files:' >&2
-  find "$client/state" -mindepth 1 -maxdepth 3 -print >&2
+  find "$client/state" -type f ! -path "$client/state/thegn/gui-window.json" -print >&2
   exit 1
 fi
 if find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print -quit | grep -q .; then
@@ -288,9 +270,8 @@ for profile_dir in "$client/config" "$client/data" "$client/cache" "$client/run"
     exit 1
   fi
 done
-echo 'client state after launch: empty'
-echo 'client config/data/cache/runtime after launch: empty; daemon databases remain daemon-owned'
-python3 "$root/test/gui/remote_view_receipt.py" complete "$receipt"
+echo 'client state after launch: window geometry only'
+echo 'client config/data/cache/runtime after launch: only the seeded gui.toml; daemon databases remain daemon-owned'
 python3 "$root/test/gui/remote_view_receipt.py" clean-profile "$client"
 echo 'rendered receipt: selected daemon worktree, daemon-owned panel file, CI not-configured state'
 echo 'client profile after launch: no worktrees or databases'
