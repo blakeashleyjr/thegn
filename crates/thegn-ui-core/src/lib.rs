@@ -16,6 +16,7 @@ pub mod idle_poll;
 pub mod prefs;
 pub mod render_plan;
 pub mod session;
+pub mod statusbar_fit;
 pub mod waker;
 
 pub use center::PaneId;

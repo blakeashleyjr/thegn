@@ -16,6 +16,7 @@
 
 use crate::chrome::{BarBadge, BarItemId};
 use crate::seg::{Seg, seg_width};
+use thegn_ui_core::statusbar_fit::{Item, ItemKind, TextMeasure};
 
 /// Cells the `status` widget may keep when the cluster overflows (it is the
 /// one free-text item; everything else is a fixed-width chip).
@@ -89,48 +90,58 @@ fn cluster_width(items: &[(BarItemId, Vec<Seg>)]) -> usize {
     w
 }
 
+/// Terminal cell measurement and clipping stay at the renderer boundary.
+struct TerminalTextMeasure;
+
+impl TextMeasure<Vec<Seg>> for TerminalTextMeasure {
+    fn measure(&self, content: &Vec<Seg>) -> usize {
+        seg_width(content)
+    }
+
+    fn truncate(&self, content: &Vec<Seg>, max: usize) -> Vec<Seg> {
+        let mut clipped = crate::seg::cut(content, max);
+        // A space at the cutoff belongs to the discarded continuation,
+        // not to the ellipsis that replaces it.
+        let ellipsis = crate::caps::active_glyphs().ellipsis;
+        if let Some(ellipsis_idx) = clipped.len().checked_sub(1)
+            && clipped[ellipsis_idx].text == ellipsis
+            && ellipsis_idx > 0
+        {
+            let body = &mut clipped[ellipsis_idx - 1].text;
+            body.truncate(body.trim_end_matches(' ').len());
+        }
+        clipped
+    }
+}
+
 /// Fit `items` into `avail` cells. Returns the surviving items in their
 /// original order — the list the painter, the hit-tester and the keyboard
 /// cursor all share.
-pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemId, Vec<Seg>)> {
-    if cluster_width(&items) <= avail {
-        return items;
-    }
-    // 1. Clip the free-text status widget.
-    let excess = cluster_width(&items).saturating_sub(avail);
-    if excess > 0
-        && let Some(pos) = items
-            .iter()
-            .position(|(id, _)| matches!(id, BarItemId::Widget(w) if w == "status"))
-    {
-        let cur = seg_width(&items[pos].1);
-        let target = cur.saturating_sub(excess).max(STATUS_MIN_COLS.min(cur));
-        if target < cur {
-            items[pos].1 = crate::seg::cut(&items[pos].1, target);
-            // A space at the cutoff belongs to the discarded continuation,
-            // not to the ellipsis that replaces it.
-            let ellipsis = crate::caps::active_glyphs().ellipsis;
-            if let Some(ellipsis_idx) = items[pos].1.len().checked_sub(1)
-                && items[pos].1[ellipsis_idx].text == ellipsis
-                && ellipsis_idx > 0
-            {
-                let body = &mut items[pos].1[ellipsis_idx - 1].text;
-                body.truncate(body.trim_end_matches(' ').len());
+pub fn fit(items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemId, Vec<Seg>)> {
+    let semantic = items
+        .into_iter()
+        .map(|(id, content)| {
+            let is_widget = matches!(&id, BarItemId::Widget(_));
+            let clip_to_fit = matches!(&id, BarItemId::Widget(widget) if widget == "status");
+            let rank = priority(&id);
+            Item {
+                id,
+                content,
+                kind: if is_widget { ItemKind::Widget } else { ItemKind::Badge },
+                shed_priority: (rank != KEEP).then_some(rank),
+                clip_to_fit,
             }
-        }
-    }
-    // 2. Shed whole items, lowest priority first, until the cluster fits.
-    while cluster_width(&items) > avail {
-        let Some((pos, _)) = items
-            .iter()
-            .enumerate()
-            .filter(|(_, (id, _))| priority(id) != KEEP)
-            .min_by_key(|(_, (id, _))| priority(id))
-        else {
-            break;
-        };
-        items.remove(pos);
-    }
+        })
+        .collect();
+    let mut items: Vec<(BarItemId, Vec<Seg>)> = thegn_ui_core::statusbar_fit::fit(
+        semantic,
+        avail,
+        STATUS_MIN_COLS,
+        &TerminalTextMeasure,
+    )
+    .into_iter()
+    .map(|item| (item.id, item.content))
+    .collect();
     // At the smallest useful widths keep both persistent affordances visible:
     // shorten LOCKED to its lock glyph while retaining its padded chip.
     if cluster_width(&items) > avail

@@ -299,6 +299,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 - [ ] 5.4 `TextMeasure` and the build/fit/paint split for the statusbar and one
       panel section, with a test that the cell measure reproduces today's rows
       byte for byte.
+  - [x] Statusbar build/fit/paint boundary and terminal row parity.
+  - [ ] One panel section build/fit/paint boundary.
 - [ ] 5.5 Hydration scope: replace the `panel/scope.rs` statics on the
       hydration path with an explicit scope value; hydration takes `Waker`.
       THE-2553 implements scoped TUI panel hydration and the Waker adapter for
