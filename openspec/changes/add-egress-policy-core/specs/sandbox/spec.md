@@ -1,6 +1,6 @@
 # Sandbox
 
-## Modified Requirements
+## MODIFIED Requirements
 
 ### Requirement: A repo `.thegn.*` overlay is a clamped request, not an override
 
@@ -36,7 +36,8 @@ SHALL accept `allowlist` as a network mode (with aliases `filtered` and
 `egress-proxy`). Until a datapath exists, it SHALL resolve to `none` while
 recording that egress was requested, and MUST NOT select `nat` or `host`. The
 repo layer SHALL apply the network mode floor
-`host < nat < allowlist < none`. `preset`, `allow`, and `ports` use
+`host < nat < allowlist < none`; clamp comparison uses the configured mode,
+not the effective `none` fallback. `preset`, `allow`, and `ports` use
 `CeilingIntersect`; `presets` uses `CeilingIntersect` with removals only;
 `agent_groups` is a floor with removals only; `deny` and `tls_ports`
 accumulate. `require_sni` is a floor that may only become true;
@@ -49,12 +50,35 @@ dropped with a `ClampEvent`; strict validation SHALL report an error. `[egress]`
 `[egress_preset.*]`, and `[egress_external.*]` are not representable in a repo
 file.
 
-#### Scenario: Network mode is clamped by its floor
+#### Scenario: Trusted and repo network aliases are accepted and lowered fail-closed
 
-- **WHEN** the trusted network mode is `nat` and a repo overlay requests
-  `allowlist`, or the trusted mode is `allowlist` and a repo requests `nat`
-- **THEN** the effective mode is the stricter of the trusted and repo values
-  under `host < nat < allowlist < none`
+- **WHEN** trusted or repo `[sandbox] network` uses `allowlist`, `filtered`, or
+  `egress-proxy` while no packet-enforced datapath exists
+- **THEN** the configured mode remains available for clamp comparison, the
+  effective mode is `none`, and the resolved spec records the egress request
+
+#### Scenario: Repo network mode is clamped before lowering
+
+- **WHEN** trusted network is `nat` and repo requests `allowlist`, or trusted
+  network is `allowlist` and repo requests `nat`
+- **THEN** the configured request is clamped under `host < nat < allowlist < none`
+  before no-datapath lowering applies
+
+#### Scenario: A repo may tighten a constraint
+
+- **WHEN** trusted network is `nat` and the repo requests `none`
+- **THEN** the effective configured network becomes `none`
+
+#### Scenario: Repo egress ceiling intersects covered entries
+
+- **WHEN** trusted allow is `["*.github.com"]` and repo requests
+  `["api.github.com", "evil.com"]`
+- **THEN** only the covered entry remains and the uncovered entry is denied
+
+#### Scenario: Empty repo allow list denies all egress
+
+- **WHEN** repo sets `allow = []`
+- **THEN** the effective policy denies all egress
 
 #### Scenario: A repo cannot disable the sandbox or choose a backend
 
@@ -62,40 +86,75 @@ file.
 - **THEN** the request is denied, the effective sandbox keeps the trusted
   values, and a denial is surfaced
 
-#### Scenario: Preset and allow entries intersect the trusted ceiling
+#### Scenario: Preset, allow, and port ceilings intersect
 
-- **WHEN** a repo overlay requests presets, allow entries, or ports outside
-  the trusted ceiling
-- **THEN** only entries within the trusted ceiling remain effective
+- **WHEN** trusted presets are `["agent@1"]`, allow is `["*.github.com"]`,
+  and ports are `[443]`, while repo requests `development@1`, `evil.com`, and
+  port `22`
+- **THEN** only trusted-ceiling entries remain effective, and uncovered
+  requests are denied
 
-#### Scenario: Preset list and agent groups can only be narrowed
+#### Scenario: Preset and agent-group removals are accepted
 
-- **WHEN** a repo overlay adds a preset or agent group that is absent from the
-  trusted configuration
-- **THEN** the addition is denied and trusted entries remain effective
+- **WHEN** trusted presets are `["agent@1", "development@1"]` and agent
+  groups are `["node", "python"]`, and repo removes `development@1` and
+  `python`
+- **THEN** both removals are accepted
+
+#### Scenario: Preset and agent-group additions are denied
+
+- **WHEN** trusted presets are `["agent@1"]` and agent groups are `["node"]`,
+  and repo adds `development@1` and `python`
+- **THEN** both additions are denied and trusted entries remain effective
 
 #### Scenario: Deny rules and TLS ports accumulate
 
-- **WHEN** a repo overlay adds a deny rule or TLS port
-- **THEN** the restriction is added to the effective policy
+- **WHEN** trusted deny is `["evil.com"]` and TLS ports are `[443]`, and repo
+  adds `bad.example` and port `8443`
+- **THEN** both new restrictions are accepted and accumulated
 
-#### Scenario: SNI and port-pin controls only tighten
+#### Scenario: SNI and port-pin controls accept tightening
 
-- **WHEN** a repo overlay sets `require_sni = false` or
-  `accept_port_pin = true`
+- **WHEN** trusted `require_sni = false` and repo sets it to `true`, or trusted
+  `accept_port_pin = true` and repo sets it to `false`
+- **THEN** the tightening is accepted
+
+#### Scenario: SNI and port-pin controls reject weakening
+
+- **WHEN** trusted `require_sni = true` and repo sets it to `false`, or trusted
+  `accept_port_pin = false` and repo sets it to `true`
 - **THEN** the request is denied and the trusted value is retained
 
-#### Scenario: Approval, audit, and limits are floors
+#### Scenario: Approval, timeout, audit, and limit floors accept tightening
 
-- **WHEN** a repo overlay requests weaker approvals, a shorter approval
-  timeout, weaker audit, or looser `limits.*`
-- **THEN** the trusted floor is retained and the weakening is denied
+- **WHEN** trusted approvals are `prompt`, timeout is `30`, audit is `off`, and
+  CPU limit is `2`, while repo requests `off`, `60`, `decisions`, and CPU `1`
+- **THEN** all four tighter values are accepted
+
+#### Scenario: Approval, timeout, audit, and limit floors reject weakening
+
+- **WHEN** trusted approvals are `off`, timeout is `60`, audit is `decisions`,
+  and CPU limit is `2`, while repo requests `prompt`, `30`, `denied`, and CPU `4`
+- **THEN** the trusted values are retained and all four weakenings are denied
 
 #### Scenario: An uncomparable trusted resource ceiling is retained
 
 - **WHEN** a trusted CPU or memory ceiling cannot be compared with a repo
   request, including a percentage memory request against an absolute ceiling
 - **THEN** the trusted value remains effective and the repo request is denied
+
+#### Scenario: Granted resource values are normalized for enforcement
+
+- **WHEN** trusted CPU and memory limits are `2` and `4g`, and repo requests
+  `500m` and `32b`
+- **THEN** the granted values normalize to `0.5` cores and `32` bytes for the
+  systemd backend
+
+#### Scenario: Environment passthrough, nested Git policy, and placement selectors are classified
+
+- **WHEN** an overlay adds a key for environment passthrough, nested Git policy,
+  or placement selectors
+- **THEN** the key has an explicit repo-layer classification or the audit fails
 
 #### Scenario: Forbidden egress keys produce clamp events
 

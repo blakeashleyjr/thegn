@@ -1,5 +1,10 @@
 # Add the pure egress policy core contract
 
+## Why
+
+The WS04 P1 implementation needs an accepted contract for egress decisions,
+configuration, and repo-layer clamps before runtime behavior is added.
+
 ## Summary
 
 Specify the policy contract for the pure egress core before the WS04 P1
@@ -30,7 +35,12 @@ the only egress configuration schema.
 - **Roadmap:** `tasks.md` acceptance criteria 363 (per-container firewall),
   364 (egress presets), 366 (single auditable egress point), 372 (block/allow
   lists), and AJ 434 (egress consolidation and audit).
-- **Programme items:** WS04-P1-01 through WS04-P1-09 implement this contract.
+- **Programme items:** WS04-P1-01 authors the grammar; WS04-P1-02 implements
+  the destination guard; WS04-P1-03 implements policy evaluation; WS04-P1-04
+  owns config enums and allowlist lowering; WS04-P1-05 resolves presets;
+  WS04-P1-06 applies clamps; WS04-P1-07 owns wire/data shapes; WS04-P1-08
+  preserves resolved policy identity; WS04-P1-09 owns the feature gate and
+  contract coverage.
 - **Preset vocabulary:** the built-in versioned identifiers are `agent@1`,
   `development@1`, and `unrestricted@1`. User-facing names are `offline`
   (`network = "none"`), `agent`, `development`, `custom:<name>`,

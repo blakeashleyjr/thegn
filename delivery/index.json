@@ -268,7 +268,7 @@
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
-      "untracked_rationale": "Linear THE-2112 (Sandbox & Remote 04) owns the one host-pattern grammar requirement, but that project is outside the checked-in delivery inventory, so it is not mapped here.",
+      "untracked_rationale": "Sandbox & Remote 04 is now a listed delivery project; Linear THE-2112 owns delivery of the one host-pattern grammar requirement.",
       "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered.",
       "archive_path": "openspec/changes/archive/2026-12-01-add-egress-host-pattern-grammar/"
     },

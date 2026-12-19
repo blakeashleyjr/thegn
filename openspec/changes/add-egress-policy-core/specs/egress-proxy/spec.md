@@ -1,6 +1,6 @@
 # Egress proxy
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Host patterns have one grammar
 
@@ -8,8 +8,12 @@ Egress host rules SHALL use one grammar. A bare `x.com` matches `x.com` and
 every subdomain; `*.x.com` matches strict subdomains but not the apex; `=x.com`
 matches exactly that host; and `*` matches any host and is valid only alone.
 An entry MAY have a port suffix of `:443`, `:8000-8100`, or `:*`; without a
-suffix, the policy's `ports` apply. Names SHALL be trimmed, lowercased, have
-one trailing dot removed, and be converted to IDNA A-labels. Empty labels,
+suffix, the policy's `ports` apply. A block entry without a port suffix blocks
+every port for that host, regardless of the policy's default ports. Names
+SHALL be trimmed, lowercased, have one trailing dot removed, and be converted
+to IDNA A-labels. Canonical strings SHALL preserve their meaning when parsed
+again, and normalized names SHALL be validated after percent-decoding and IDNA
+mapping. Empty labels,
 names longer than 253 bytes, and IP literals in any spelling, including
 inet_aton forms such as `2852039166`, `0x7f.1`, and `127.1`, MUST be rejected
 with guidance to use `allow_ip` for an IP destination.
@@ -27,6 +31,19 @@ with guidance to use `allow_ip` for an IP destination.
   literal such as `2852039166`, `0x7f.1`, or `127.1`
 - **THEN** parsing rejects it and IP-literal guidance points to `allow_ip`
 
+#### Scenario: Canonical patterns round-trip and encoded markers are refused
+
+- **WHEN** a canonical pattern is parsed and serialized again, or an entry
+  uses percent-encoded or IDNA-mapped markers such as `%2a.example.com`
+- **THEN** canonical patterns preserve their meaning, and encoded or mapped
+  markers are rejected
+
+#### Scenario: Portless deny rules block every port
+
+- **WHEN** the allow list includes `x.com:8080` and the deny list includes
+  portless `x.com`
+- **THEN** a request to `x.com` on port 8080 is denied
+
 #### Scenario: Names are normalized before matching
 
 - **WHEN** a pattern contains surrounding whitespace, uppercase letters, a
@@ -39,7 +56,8 @@ with guidance to use `allow_ip` for an IP destination.
 After resolving a destination, the policy SHALL check every returned address.
 RFC1918, loopback, link-local, CGNAT, and the host's own interface addresses
 are denied by default. An exact `local` rule or a `guard_allow` class MAY waive
-those denials. Cloud metadata addresses MUST remain denied and SHALL NOT be
+RFC1918, loopback, CGNAT, and host-interface denials. Link-local addresses are
+not waivable. Cloud metadata addresses MUST remain denied and SHALL NOT be
 waivable.
 
 #### Scenario: Every resolved address is guarded
@@ -48,17 +66,23 @@ waivable.
 - **THEN** the destination is denied because every resolved address is
   checked
 
-#### Scenario: Explicit local guard exceptions apply
+#### Scenario: Exact local rules and guard classes waive permitted classes
 
-- **WHEN** a guarded local address matches an exact `local` rule or an allowed
-  `guard_allow` class
-- **THEN** that address may pass the guard
+- **WHEN** a guarded RFC1918, loopback, CGNAT, or host-interface address
+  matches an exact `local` rule or an allowed `guard_allow` class
+- **THEN** that address may pass the guard, but link-local addresses remain
+  denied
 
 #### Scenario: Cloud metadata remains denied
 
 - **WHEN** a destination resolves to a cloud metadata address and a policy has
   a matching allow rule or guard exception
 - **THEN** the destination remains denied
+
+#### Scenario: Metadata cannot use the exact-local exception
+
+- **WHEN** a cloud metadata address matches an exact `local` rule
+- **THEN** the destination remains denied unconditionally
 
 ### Requirement: Policy precedence
 

@@ -18,8 +18,9 @@ Policy evaluation applies these checks in order:
 
 After name resolution, every returned address is checked. RFC1918, loopback,
 link-local, CGNAT, and the host's own interface addresses are denied by default.
-An exact `local` rule or a `guard_allow` class can waive those denials. Cloud
-metadata addresses remain denied in every case.
+Exact `local` rules or `guard_allow` classes may waive RFC1918, loopback,
+CGNAT, and host-interface denials. Link-local addresses cannot be waived,
+consistent with B16. Cloud metadata addresses remain denied in every case.
 
 ## Presets and network modes
 
