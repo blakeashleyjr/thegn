@@ -4199,7 +4199,7 @@ async fn device_me_reports_expiry_fields() {
     let mut r = rig(false);
     r.state.device_token_idle_secs = 30 * 86_400;
     r.state.device_token_max_secs = 90 * 86_400;
-    let created_at = super::http::now_ms();
+    let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
     let expires_at = created_at + 30 * 86_400_000;
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
     let mut minted = auth::mint(
@@ -4216,8 +4216,78 @@ async fn device_me_reports_expiry_fields() {
 
     let (status, body) = get_json(&r, "/v1/me", &minted.token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["expires_at"], expires_at);
+    let stored_expiry = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at
+        .unwrap();
+    assert!(stored_expiry > expires_at);
+    assert_eq!(body["expires_at"], stored_expiry);
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+}
+
+#[tokio::test]
+async fn legacy_device_at_hard_cap_is_unauthorized() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let created_at = super::http::now_ms() - 90_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        None,
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db
+            .lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        None
+    );
+}
+
+#[tokio::test]
+async fn device_deadline_above_new_cap_is_unauthorized_at_cap() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let created_at = super::http::now_ms() - 90_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(created_at + 7 * 86_400_000),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

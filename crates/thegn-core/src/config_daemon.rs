@@ -931,8 +931,10 @@ mod tests {
 
     #[test]
     fn device_token_idle_cannot_exceed_max() {
-        let mut serve = ServeConfig::default();
-        serve.device_token_idle_days = 91;
+        let mut serve = ServeConfig {
+            device_token_idle_days: 91,
+            ..ServeConfig::default()
+        };
         assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
         serve.device_token_idle_days = 0;
         assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));

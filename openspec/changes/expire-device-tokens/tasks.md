@@ -8,6 +8,9 @@
       ordinary reply shape.
 - [x] Add auth, HTTP, and config regression coverage.
 - [x] Update the control API route reference and the config example.
-- [x] B10 Ratchets: pin both file-only keys in `test/env-overlay-ratchet.txt`;
-      Home Manager omission is recorded because `[serve]` is not rendered.
+- [x] B10 Ratchets: config-reference/help ratchets and the `config_example`
+      gate cover `serve.device_token_idle_days` and
+      `serve.device_token_max_days`; pin both file-only keys in
+      `test/env-overlay-ratchet.txt`. Record `hm_module_drift` as `OMITTED`
+      because `[serve]` is not rendered in Home Manager.
 - [ ] Run the remote config, service, and host gates.

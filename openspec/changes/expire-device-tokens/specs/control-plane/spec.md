@@ -38,6 +38,13 @@ their existing shape.
 - **THEN** the request receives the usual HTTP 401 response and its expiry is
   not changed
 
+#### Scenario: A legacy device token is rejected at its hard cap
+
+- **WHEN** a legacy device token has no stored idle expiry and its creation-based
+  hard cap has been reached
+- **THEN** the request receives the usual HTTP 401 response without backfilling
+  an expiry
+
 #### Scenario: `/v1/me` reports expiry only for device credentials
 
 - **WHEN** a device token requests `/v1/me`

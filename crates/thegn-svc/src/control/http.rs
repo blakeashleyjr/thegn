@@ -642,10 +642,20 @@ async fn authed_with(
         let verified = tokio::task::spawn_blocking(move || -> Result<Option<AuthCtx>, ()> {
             let store = store.lock().map_err(|_| ())?;
             let now = now_ms();
-            Ok(auth::verify(&*store, &token, now).map(|ctx| {
+            Ok(auth::verify(&*store, &token, now).and_then(|ctx| {
                 let ctx = ctx.on_listener(lead_listener);
                 if ctx.lead_confined && lead_token_ttl_secs > 0 {
                     auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
+                }
+                if ctx.device.is_some()
+                    && !auth::device_token_within_hard_cap(
+                        &*store,
+                        &ctx,
+                        now,
+                        device_token_max_secs,
+                    )
+                {
+                    return None;
                 }
                 if ctx.device.is_some() && device_token_idle_secs > 0 && device_token_max_secs > 0 {
                     auth::slide_device_expiry(
@@ -1159,14 +1169,32 @@ async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
     }
     let store = state.store.clone();
     let pairing_id = ctx.pairing_id.clone();
+    let device_max_secs = state.device_token_max_secs;
+    let is_device = ctx.device.is_some();
     tokio::time::timeout(
         std::time::Duration::from_millis(250),
         tokio::task::spawn_blocking(move || {
             store
                 .try_lock()
                 .ok()
-                .and_then(|store| store.pairing_for_auth(&pairing_id, now_ms()).ok())
-                .is_some_and(|row| row.is_some())
+                .and_then(|store| {
+                    let now = now_ms();
+                    store
+                        .pairing_for_auth(&pairing_id, now)
+                        .ok()
+                        .flatten()
+                        .map(|row| {
+                            !is_device
+                                || device_max_secs == 0
+                                || i64::try_from(device_max_secs)
+                                    .ok()
+                                    .and_then(|secs| secs.checked_mul(1000))
+                                    .is_some_and(|max_ms| {
+                                        now < row.created_at.saturating_add(max_ms)
+                                    })
+                        })
+                })
+                .unwrap_or(false)
         }),
     )
     .await

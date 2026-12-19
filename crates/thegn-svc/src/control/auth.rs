@@ -328,7 +328,9 @@ pub fn slide_device_expiry(
     else {
         return;
     };
+    let cap = row.created_at.saturating_add(max_ms);
     let next = match row.expires_at {
+        Some(expires_at) if expires_at > cap => Some(cap),
         Some(expires_at) => {
             slid_expiry_capped(row.created_at, Some(expires_at), now_ms, idle_secs, max_ms)
         }
@@ -356,6 +358,33 @@ pub fn slide_device_expiry(
             tracing::debug!(pairing_id = %ctx.pairing_id, %error, "device token slide: write failed")
         }
     }
+}
+
+/// Whether a device credential is still before its creation-based hard cap.
+/// The store lookup also confirms that the pairing remains live and approved.
+pub fn device_token_within_hard_cap(
+    store: &dyn ControlStore,
+    ctx: &AuthCtx,
+    now_ms: i64,
+    max_secs: u64,
+) -> bool {
+    if ctx.device.is_none() || max_secs == 0 {
+        return true;
+    }
+    let Some(row) = store
+        .pairing_for_auth(&ctx.pairing_id, now_ms)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(max_ms) = i64::try_from(max_secs)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1000))
+    else {
+        return false;
+    };
+    now_ms < row.created_at.saturating_add(max_ms)
 }
 
 /// The hard ceiling on a Lead token's lifetime, however active it is.
@@ -480,13 +509,12 @@ pub fn redeem(
         minted.row.device_kind = code_row.device_kind;
         minted.row.device_policy = code_row.device_policy;
         minted.row.bound_peer = phone_peer;
-        if device_idle_secs > 0 {
-            if let Some(idle_ms) = i64::try_from(device_idle_secs)
+        if device_idle_secs > 0
+            && let Some(idle_ms) = i64::try_from(device_idle_secs)
                 .ok()
                 .and_then(|secs| secs.checked_mul(1000))
-            {
-                minted.row.expires_at = Some(now_ms.saturating_add(idle_ms));
-            }
+        {
+            minted.row.expires_at = Some(now_ms.saturating_add(idle_ms));
         }
         minted.row.approved_at = None;
         minted.device_policy = device_policy;
