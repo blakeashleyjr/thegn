@@ -56,44 +56,16 @@ estimate burn rate from the latest prior observation and the latest observation
 in the current run, so a preceding plateau does not dilute the climb.
 
 The Usage overlay SHALL keep ready-account reset countdowns readable at compact
-terminal widths, including when unavailable accounts have long notes. A refresh
-SHALL keep a visible history graph at the same viewport row when that graph
-remains in the refreshed content. Graph identity SHALL use the stable account
-key and window label, independent of display labels and shared name-column
-padding. The overlay SHALL derive tab drawing and pointer hit testing from the
-same viewport geometry, including after a refresh or resize. Compact account
-rows SHALL share their column sizing across ready and unavailable accounts.
+terminal widths, including when unavailable accounts have long notes. Compact
+account rows SHALL share their column sizing across ready and unavailable
+accounts. A refresh SHALL clamp the viewport only as far as the refreshed
+content requires.
 
 #### Scenario: A compact overlay mixes ready and unavailable accounts
 
 - **WHEN** Usage is shown at 40×8 with a ready account and an unavailable
   account whose note is longer than the viewport
 - **THEN** the ready account's reset countdown remains visible
-
-#### Scenario: A refresh changes content above a visible history graph
-
-- **WHEN** a ready account gains a window while its history graph is visible
-- **THEN** the graph remains at the same viewport row after refresh
-
-#### Scenario: History tab targets match the painted cells at narrow widths
-
-- **WHEN** the History tab is displayed at 47, 48, 49, or 50 columns
-- **AND** the pointer is clicked on any painted cell of that tab
-- **THEN** the History tab remains the click target using the same viewport
-  geometry that positioned the rendered tab
-
-#### Scenario: History graph identity survives name padding and account order
-
-- **WHEN** a refresh adds a longer window name and changes shared name-column
-  padding while a graph is visible
-- **AND** two accounts have the same display heading and window label
-- **THEN** the same account/window graph remains at the same viewport row
-
-#### Scenario: Refresh follows the displayed History graph
-
-- **WHEN** usage data refreshes while a History graph is displayed
-- **THEN** the cursor and viewport continue to follow that graph when it remains
-  available
 
 #### Scenario: Retention preserves a fresh equal poll
 

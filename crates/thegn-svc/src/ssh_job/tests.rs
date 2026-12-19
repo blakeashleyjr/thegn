@@ -626,7 +626,7 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
     assert_eq!(result.completion, SelectedCompletion::Exited(0));
     assert_eq!(result.source, digest);
     assert_eq!(result.log_tail, "committed bytes\n");
-    let readback = crate::selected_job::selected_job_readback("agent-run-1", Ok(result));
+    let readback = thegn_job_spec::selected_job_readback("agent-run-1", Ok(result));
     assert!(matches!(
         readback.status,
         thegn_job_spec::JobStatus::Succeeded

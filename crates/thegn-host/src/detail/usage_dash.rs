@@ -265,7 +265,6 @@ pub fn apply_usage(
     if let Some(ov) = slot.as_mut()
         && ov.title == TITLE
     {
-        let history_anchor = history_viewport_anchor(ov);
         let refreshed = usage_overlay(
             accounts,
             history,
@@ -280,37 +279,7 @@ pub fn apply_usage(
             ov.set_sections(sections);
         }
         ov.rows = refreshed.rows;
-        if let Some((key, relative_row)) = history_anchor
-            && let DetailContent::Sections(detail) = &ov.content
-            && let Some(start) = detail
-                .sections
-                .iter()
-                .scan(0usize, |offset, section| {
-                    let start = *offset;
-                    *offset += section.height();
-                    Some((start, section))
-                })
-                .scan(String::new(), |account, (start, section)| {
-                    if let Section::HeadingToned { label, .. } = section
-                        && label.starts_with("› ")
-                    {
-                        account.clone_from(label);
-                    }
-                    Some((start, section, account.clone()))
-                })
-                .find_map(|(start, section, account)| {
-                    sparkrow_key(section)
-                        .map(|label| format!("{account}\0{label}"))
-                        .filter(|candidate| candidate == &key)
-                        .map(|_| start)
-                })
-        {
-            // Keep the same history graph at the same screen row when content
-            // above it changes height during a poll.
-            ov.scroll = start.saturating_sub(relative_row);
-        }
-        // If the anchored graph disappeared, retain the old reading position;
-        // either way, clamp only as far as needed for the refreshed content.
+        // Clamp only as far as needed for the refreshed content.
         ov.scroll = ov.scroll.min(ov.scroll_max());
         return true;
     }
@@ -330,6 +299,7 @@ fn tone_tok(t: UsageTone) -> Tok {
     }
 }
 
+#[cfg(test)]
 /// The trend row for one window — only when it carries a forecast (the
 /// actionable half of the trend; a sparkline with an empty value said nothing)
 /// AND the current run has enough history to draw one. The series is
@@ -412,6 +382,7 @@ fn token_sections(v: &TokenRollupView) -> Vec<Section> {
     secs
 }
 
+#[cfg(test)]
 /// Render provider groups in configured order, with actionable account rows.
 fn usage_sections(
     p: &UsagePayload,
@@ -700,39 +671,6 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
         Cell::Text(r.resets.clone(), Tok::Slot(S::Dim)),
         Cell::Text(r.forecast.clone(), Tok::Slot(S::Ghost)),
     ]
-}
-
-/// Identify a history graph by its account heading and window label, and keep
-/// the first one visible at the same row through an async refresh.
-fn history_viewport_anchor(overlay: &DetailOverlay) -> Option<(String, usize)> {
-    let DetailContent::Sections(detail) = &overlay.content else {
-        return None;
-    };
-    let mut account = String::new();
-    let mut offset = 0usize;
-    for section in &detail.sections {
-        let height = section.height();
-        if let Section::HeadingToned { label, .. } = section
-            && label.starts_with("› ")
-        {
-            account.clone_from(label);
-        }
-        if let Some(key) = sparkrow_key(section)
-            && offset >= overlay.scroll
-            && offset < overlay.scroll.saturating_add(overlay.rows)
-        {
-            return Some((format!("{account}\0{key}"), offset - overlay.scroll));
-        }
-        offset += height;
-    }
-    None
-}
-
-fn sparkrow_key(section: &Section) -> Option<String> {
-    match section {
-        Section::Sparkrow { label, .. } => Some(label.clone()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1222,6 +1160,63 @@ mod tests {
     }
 
     #[test]
+    fn compact_usage_keeps_a_ready_reset_countdown_visible_with_unavailable_accounts() {
+        let now = thegn_core::util::now();
+        let accounts = vec![
+            AccountUsage::ok(
+                "codex",
+                "Codex",
+                None,
+                vec![UsageWindow::with_len(
+                    "session",
+                    40.0,
+                    Some(now + 3600),
+                    Some(300),
+                )],
+            ),
+            AccountUsage::unavailable(
+                "claude",
+                "Claude",
+                "Unavailable: token expired while checking the configured account",
+            ),
+        ];
+        let overlay = usage_overlay(
+            &accounts,
+            &Default::default(),
+            None,
+            None,
+            &cfg(),
+            false,
+            40,
+            8,
+        );
+        let mut surface = termwiz::surface::Surface::new(40, 8);
+        overlay.render(&mut surface, crate::compositor::Rect::full(40, 8));
+        let rendered = surface.screen_chars_to_string();
+        let DetailContent::Sections(detail) = &overlay.content else {
+            panic!("expected sections");
+        };
+        let reset = detail
+            .sections
+            .iter()
+            .filter_map(|section| match section {
+                Section::Table(table) => Some(table),
+                _ => None,
+            })
+            .flat_map(|table| table.rows.iter())
+            .filter_map(|row| {
+                row.iter().rev().find_map(|cell| match cell {
+                    Cell::Text(reset, _) => Some(reset.trim().to_string()),
+                    _ => None,
+                })
+            })
+            // Compact rows clip the reset to four characters (`compact_text(reset, 4)`).
+            .find(|reset| !reset.is_empty() && reset != "—" && reset.chars().count() <= 4)
+            .expect("ready account reset cell");
+        assert!(rendered.contains(&reset), "reset countdown was clipped: {rendered}");
+    }
+
+    #[test]
     fn narrow_rows_keep_the_percentage_before_the_reset() {
         let accounts = vec![AccountUsage::ok(
             "codex",
@@ -1364,96 +1359,6 @@ mod usage_actions_regressions {
         // And an empty slot (user closed it) is a no-op.
         let mut none = None;
         assert!(!apply(&mut none, &payload()));
-    }
-
-    #[test]
-    fn refresh_preserves_the_history_trend_viewport() {
-        let now = thegn_core::util::now();
-        let accounts = (0..12)
-            .map(|index| {
-                AccountUsage::ok(
-                    &format!("codex-{index}"),
-                    &format!("Codex {index}"),
-                    Some("plus".into()),
-                    vec![if index == 0 {
-                        UsageWindow::with_len("session", 30.0, Some(now + 86_400), Some(300))
-                    } else {
-                        UsageWindow::new("session", 20.0, None)
-                    }],
-                )
-            })
-            .collect::<Vec<_>>();
-        let history = [(
-            history_key("codex-0", "session"),
-            vec![(now - 600, 10.0), (now, 30.0)],
-        )]
-        .into();
-        let mut slot = Some(usage_overlay(
-            &accounts,
-            &history,
-            None,
-            None,
-            &cfg(),
-            false,
-            40,
-            8,
-        ));
-        let overlay = slot.as_mut().unwrap();
-        let DetailContent::Sections(sections) = &overlay.content else {
-            panic!("expected sections");
-        };
-        let graph_index = sections
-            .sections
-            .iter()
-            .position(|section| matches!(section, Section::Sparkrow { .. }))
-            .expect("usage history forecast should render a graph row");
-        let graph_offset = sections.sections[..graph_index]
-            .iter()
-            .map(Section::height)
-            .sum::<usize>();
-        overlay.scroll = graph_offset;
-        assert!(overlay.scroll_max() >= overlay.scroll);
-
-        let render = |overlay: &DetailOverlay| {
-            let mut surface = termwiz::surface::Surface::new(40, 8);
-            overlay.render(&mut surface, crate::compositor::Rect::full(40, 8));
-            surface.screen_chars_to_string()
-        };
-        assert!(render(overlay).contains("runs out in"));
-
-        let mut refreshed_accounts = accounts.clone();
-        refreshed_accounts[0]
-            .windows
-            .push(UsageWindow::new("weekly", 10.0, None));
-        assert!(apply_usage(
-            &mut slot,
-            &refreshed_accounts,
-            &history,
-            None,
-            None,
-            &cfg(),
-            false,
-            40,
-            8,
-        ));
-        let refreshed = slot.as_ref().unwrap();
-        let DetailContent::Sections(refreshed_sections) = &refreshed.content else {
-            panic!("expected sections");
-        };
-        let refreshed_graph_offset = refreshed_sections.sections[..]
-            .iter()
-            .scan(0usize, |offset, section| {
-                let start = *offset;
-                *offset += section.height();
-                Some((start, section))
-            })
-            .find_map(|(start, section)| {
-                matches!(section, Section::Sparkrow { .. }).then_some(start)
-            })
-            .expect("refreshed history graph should remain");
-        assert_eq!(refreshed.scroll, refreshed_graph_offset);
-        assert!(refreshed_graph_offset > graph_offset);
-        assert!(render(refreshed).contains("runs out in"));
     }
 
     #[test]

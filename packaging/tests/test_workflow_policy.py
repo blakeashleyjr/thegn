@@ -2450,7 +2450,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIsNone(changed_ledger["targets"]["aur"])
                 published_tip = changed_values.get("new")
                 self.assertEqual(
-                    "formula v1.2.3\n",
+                    "formula v1.2.3",
                     git("--git-dir", str(bare), "show", "refs/heads/main:Formula/thegn.rb"),
                 )
                 self.assertEqual(

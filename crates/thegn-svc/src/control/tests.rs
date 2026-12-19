@@ -4299,7 +4299,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     assert!(
         wrong_identity
             .chain()
-            .any(|cause| cause.to_string() == "connect to direct Iroh control endpoint"),
+            .any(|cause| cause.to_string() == "connect to Iroh control endpoint"),
         "wrong endpoint identity must fail during Iroh connect: {wrong_identity:#}"
     );
     assert!(

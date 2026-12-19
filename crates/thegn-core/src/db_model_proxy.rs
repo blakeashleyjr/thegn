@@ -159,7 +159,7 @@ pub(crate) fn migrate_v142(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v143 adds tenant-scoped identity and projections while preserving the v138
+/// v143 adds tenant-scoped identity and projections while preserving the legacy v138
 /// tables for compatibility readers. Membership rows contain no caller amount;
 /// all numeric projections are derived from canonical receipts and adjustments.
 pub(crate) fn migrate_v143(conn: &Connection) -> Result<()> {
