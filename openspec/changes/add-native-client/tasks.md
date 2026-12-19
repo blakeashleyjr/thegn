@@ -301,6 +301,15 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       rows and segment ranges.
 - [ ] 5.3 B8: view-model DTOs in `thegn-proto` and `vm_project.rs` in the host,
       with a test that every projected field round-trips through serde.
+      THE-2563's serialization contract coverage is present in
+      `crates/thegn-proto/src/view.rs`:
+      `sidebar_and_status_projection_fixtures_round_trip_every_field` covers
+      every sidebar and status DTO field,
+      `sidebar_and_status_fixtures_ignore_unknown_and_absent_optional_fields`
+      covers unknown fields and absent optional fields, and
+      `status_accepting_false_round_trips_as_an_explicit_boolean` covers the
+      explicit `false` status value. The remaining host `vm_project.rs`
+      projection work keeps this OpenSpec task open.
 - [ ] 5.4 `TextMeasure` and the build/fit/paint split for the statusbar and one
       panel section, with a test that the cell measure reproduces today's rows
       byte for byte.
