@@ -42,6 +42,8 @@ pub(crate) enum PrqMsg {
     ActionResult(String),
     /// A refused or failed sidebar remove/clear result that belongs in both outputs.
     ActionFailed(String),
+    /// A review task remains queued because its headless capability is unavailable.
+    ReviewTaskHeld { task_id: i64, detail: String },
     /// One create/revision event whose roster upsert and inbox audit are already
     /// durable. The loop publishes it without dispatching an agent.
     ReviewTask {
@@ -575,10 +577,22 @@ pub(crate) fn spawn_handle(
             line: task.line,
         };
         let message = crate::review_task_handoff::handle(&cfg, &context);
-        if tx.send(PrqMsg::Note(message)).is_ok() {
+        let msg = review_task_outcome(task.id, message);
+        if tx.send(msg).is_ok() {
             let _ = waker.wake(); // best-effort: completed blocking work must nudge the idle loop
         }
     });
+}
+
+pub(crate) fn review_task_outcome(task_id: i64, message: String) -> PrqMsg {
+    if thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&message).is_some() {
+        PrqMsg::ReviewTaskHeld {
+            task_id,
+            detail: message,
+        }
+    } else {
+        PrqMsg::Note(message)
+    }
 }
 
 /// A one-shot queue mutation.
@@ -775,6 +789,20 @@ pub(crate) fn drain_msgs(
                 ctx.toasts
                     .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ReviewTaskHeld { task_id, detail } => {
+                ctx.model.status = detail.clone();
+                if let Some(task) = ctx
+                    .model
+                    .panel
+                    .review_tasks
+                    .iter_mut()
+                    .find(|task| task.id == task_id)
+                {
+                    task.hold_detail = Some(detail.clone());
+                }
+                ctx.toasts
+                    .info_ttl(detail, now, std::time::Duration::from_secs(8));
             }
             PrqMsg::ReviewTask { event, revised } => {
                 // Publish the typed automation event only after the worker has
@@ -1835,6 +1863,7 @@ mod tests {
                 status: thegn_core::issue::AgentDispatchStatus::Queued,
                 source_revision: "revision".into(),
                 worktree_path: "/w".into(),
+                hold_detail: None,
             }],
             ..Default::default()
         };
@@ -1859,6 +1888,7 @@ mod tests {
                     status: thegn_core::issue::AgentDispatchStatus::Queued,
                     source_revision: "revision-1".into(),
                     worktree_path: "/w".into(),
+                    hold_detail: None,
                 },
                 crate::panel::ReviewTaskRow {
                     id: 10,
@@ -1871,6 +1901,7 @@ mod tests {
                     status: thegn_core::issue::AgentDispatchStatus::Queued,
                     source_revision: "revision-2".into(),
                     worktree_path: "/w".into(),
+                    hold_detail: None,
                 },
             ],
             ..Default::default()

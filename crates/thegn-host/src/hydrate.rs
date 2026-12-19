@@ -5064,6 +5064,7 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
             status: task.status,
             source_revision: task.source_revision,
             worktree_path: task.worktree_path,
+            hold_detail: None,
         });
     }
 }

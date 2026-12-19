@@ -372,10 +372,47 @@ async fn process_event(
             .validate_required_facts()
             .map_err(anyhow::Error::msg)?;
         let mut rules = with_lead_rules(&db, rules);
-        if let Some(rule) = synthesized_autopilot_rule(&cfg_for_budget, &event) {
-            rules.push(rule);
-        }
         let now = thegn_core::util::now();
+        let mut held_autopilot = None;
+        if let Some(rule) = synthesized_autopilot_rule(&cfg_for_budget, &event) {
+            if let Some(reason) = crate::autopilot_driver::autopilot_pickup_hold() {
+                let state = db
+                    .automation_state(&rule.id)?
+                    .map(|row| {
+                        let mut state_map = thegn_core::automation::EvaluationState::new();
+                        state_map.insert(
+                            rule.id.clone(),
+                            thegn_core::automation::RuleState {
+                                enabled_override: row.enabled_override,
+                                last_fired_at: row.last_fired_at,
+                                recent_fires: row.recent_fires,
+                                action_fires: row.action_fires,
+                                once_keys: row.once_keys,
+                            },
+                        );
+                        state_map
+                    })
+                    .unwrap_or_default();
+                let eligible = thegn_core::automation::evaluate(
+                    std::slice::from_ref(&rule),
+                    &event,
+                    &state,
+                    now,
+                )
+                .iter()
+                .any(|decision| {
+                    matches!(
+                        decision,
+                        thegn_core::automation::EvaluationDecision::Planned(_)
+                    )
+                });
+                if eligible {
+                    held_autopilot = Some((rule.id.clone(), reason));
+                }
+            } else {
+                rules.push(rule);
+            }
+        }
         // One budget check per event, BEFORE admission, under a process-wide
         // lock held through admission: admission writes each planned run's
         // `started` row, which the next event's usage read counts, so two
@@ -385,6 +422,21 @@ async fn process_event(
             crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
         })?;
         let admissions = admit_and_prune(&db, &rules, &event, now, audit_retention_per_rule)?;
+        if let Some((rule_id, reason)) = held_autopilot {
+            let run_id = db.start_automation_run(&NewAutomationRun {
+                rule_id,
+                event_id: event.id.clone(),
+                event_key: event.key.0.clone(),
+                trigger_kind: event.kind.as_str().into(),
+                event_summary: bounded(event.message.as_deref().unwrap_or_default()),
+                action_cap: "autopilot.run".into(),
+                action_summary: "headless capability hold".into(),
+                started_at: now,
+                autonomy: Some("review".into()),
+            })?;
+            db.finish_automation_run(run_id, "skipped", Some(&reason), None, now)?;
+            db.prune_automation_runs(audit_retention_per_rule)?;
+        }
         Ok((event, admissions))
     })
     .await??;
@@ -1504,6 +1556,62 @@ mod tests {
             .unwrap(),
             thegn_core::store::ClaimOutcome::AlreadyClaimed
         ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_autopilot_rule_is_audited_before_admission_without_spending_state() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.autopilot.enabled = true;
+        let mut event = autopilot_fixture();
+        event.repo = Some(dir.path().to_string_lossy().into_owned());
+        let rule_id = crate::autopilot_driver::autopilot_rule_id(dir.path());
+        let db = thegn_core::db::Db::open().unwrap();
+        let before_state = db.automation_state(&rule_id).unwrap();
+        let before_claims = db
+            .list_autopilot_runs(&event.repo.clone().unwrap(), 20)
+            .unwrap();
+        let before_budget = db
+            .automation_budget_usage(thegn_core::util::now_ms())
+            .unwrap();
+        drop(db);
+
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        process_event(
+            Arc::new(cfg),
+            Vec::new(),
+            thegn_core::config_automations::AutomationsConfig::default(),
+            event.clone(),
+        )
+        .await
+        .unwrap();
+
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(db.automation_state(&rule_id).unwrap(), before_state);
+        assert_eq!(
+            db.list_autopilot_runs(&event.repo.clone().unwrap(), 20)
+                .unwrap(),
+            before_claims
+        );
+        assert_eq!(
+            db.automation_budget_usage(thegn_core::util::now_ms())
+                .unwrap(),
+            before_budget
+        );
+        let audit = db.automation_runs(Some(&rule_id), 1).unwrap();
+        assert_eq!(audit[0].outcome, "skipped");
+        assert_eq!(
+            audit[0].headless_capability_code,
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        );
+        assert!(
+            audit[0]
+                .skip_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("autopilot pickup held")
+        );
     }
 
     #[test]

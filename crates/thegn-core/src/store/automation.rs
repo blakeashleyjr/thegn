@@ -52,6 +52,8 @@ pub struct AutomationRunRow {
     /// Effective autonomy recorded at admission (schema v112); NULL on rows
     /// written before v112 and on skips.
     pub autonomy: Option<String>,
+    /// Typed headless capability refusal, recovered from the audit detail.
+    pub headless_capability_code: Option<crate::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

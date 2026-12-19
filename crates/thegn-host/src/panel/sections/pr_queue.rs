@@ -115,21 +115,28 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 | thegn_core::issue::AgentDispatchStatus::Failed => Hue::Red,
                 _ => Hue::Green,
             };
-            let left = vec![
+            let mut left = vec![
                 seg(g(), "   "),
                 seg(hue(task_hue), crate::caps::active_glyphs().diamond_hollow),
                 seg(d(), format!(" #{} / {} ", task.pr_number, task.thread_id)),
                 seg(g2(), display_cell(&location)),
                 seg(g(), format!("  role {}", display_cell(role))),
             ];
-            let right = vec![seg(
-                g2(),
-                format!(
-                    "{} · rev {}",
-                    display_cell(task.status.as_str()),
-                    task.source_revision
-                ),
-            )];
+            let state = task
+                .hold_detail
+                .as_deref()
+                .and_then(|detail| {
+                    thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(detail)
+                        .map(|code| format!("held ({})", code.as_str()))
+                })
+                .unwrap_or_else(|| display_cell(task.status.as_str()));
+            let right = vec![seg(g2(), format!("{state} · rev {}", task.source_revision))];
+            if let Some(detail) = task.hold_detail.as_deref() {
+                left.push(seg(
+                    hue(Hue::Amber),
+                    display_cell(detail.lines().next().unwrap_or(detail)),
+                ));
+            }
             out.push(
                 PanelRow::plain(Line::split(left, right))
                     .with_hit(PanelHit::Row(Section::PrQueue, display_index)),

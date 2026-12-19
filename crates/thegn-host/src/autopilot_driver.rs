@@ -31,6 +31,9 @@ pub(crate) fn run_from_rule(
     cfg: &Config,
     event: &thegn_core::automation::AutomationEvent,
 ) -> anyhow::Result<String> {
+    if let Some(reason) = autopilot_pickup_hold() {
+        anyhow::bail!("{reason}");
+    }
     let (facts, repo) = rule_target(event)?;
     let cwd = std::path::PathBuf::from(repo);
     let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
@@ -530,9 +533,11 @@ fn claim_lost_reason(outcome: &thegn_core::store::ClaimOutcome) -> &'static str 
     }
 }
 
-fn autopilot_pickup_hold() -> Option<String> {
-    crate::agent_run::headless_unsupported()
-        .map(|reason| format!("autopilot pickup held: {reason}"))
+pub(crate) fn autopilot_pickup_hold() -> Option<String> {
+    crate::agent_run::headless_unsupported().map(|reason| {
+        thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+            .hold_detail(&format!("autopilot pickup held: {reason}"))
+    })
 }
 
 #[expect(
@@ -1646,6 +1651,10 @@ mod tests {
             let _unsupported = crate::agent_run::force_headless_unsupported();
             let reason = autopilot_pickup_hold().expect("forced unsupported handoff");
             assert!(reason.contains("THE-235"));
+            assert_eq!(
+                thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&reason),
+                Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+            );
         }
         assert_eq!(autopilot_pickup_hold(), baseline);
     }
