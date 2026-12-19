@@ -39,7 +39,10 @@ pub(crate) async fn open_for_tui(
     waker: Arc<dyn Waker>,
     connect_flag: Option<&str>,
 ) -> HandleResult<ControlHandle> {
-    let connect_env = std::env::var("THEGN_CONNECT").ok();
+    // An unset or blank variable is no origin; `Err` is simply absent.
+    let connect_env = std::env::var("THEGN_CONNECT")
+        .ok()
+        .filter(|origin| !origin.trim().is_empty());
     let needs_token = connect_flag
         .into_iter()
         .chain(connect_env.as_deref())

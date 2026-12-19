@@ -23,7 +23,7 @@ use thegn_client::{CallOptions, Client, ClientError};
 
 use super::Ctx;
 use crate::net::fault::{Fault, MAX_READ_RETRIES, is_outcome_unknown};
-use crate::net::{Affects, NetEvent};
+use crate::net::{Affects, NetEvent, routes};
 use crate::platform::sleep;
 
 /// The kinds of call, by how long each may take.
@@ -121,11 +121,8 @@ pub(super) async fn once(
 /// Dynamic catalog dispatch is excluded because its target determines whether
 /// a specific action supports keys.
 fn keyed_route(method: &str, path: &str) -> bool {
-    method == "POST"
-        && matches!(
-            path.split('?').next().unwrap_or(path),
-            "/v1/launch/open" | "/v1/ci/rerun" | "/v1/git/sync"
-        )
+    let route = path.split('?').next().unwrap_or(path);
+    method == "POST" && [routes::LAUNCH_OPEN, routes::CI_RERUN, routes::GIT_SYNC].contains(&route)
 }
 
 /// Tell the app a mutation's reply was lost, if `e` says so. Sent BEFORE the
@@ -232,8 +229,8 @@ mod tests {
         let o = Budget::Search.options(None);
         assert_eq!(o.timeout, Some(Duration::from_secs(25)));
         assert_eq!(o.idempotency_key, None);
-        assert!(keyed_route("POST", "/v1/launch/open"));
-        assert!(!keyed_route("POST", "/v1/sessions/kill"));
-        assert!(!keyed_route("GET", "/v1/launch/open"));
+        assert!(keyed_route("POST", routes::LAUNCH_OPEN));
+        assert!(!keyed_route("POST", routes::SESSIONS));
+        assert!(!keyed_route("GET", routes::LAUNCH_OPEN));
     }
 }

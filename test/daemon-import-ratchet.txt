@@ -60,7 +60,6 @@ crates/thegn-host/src/gate_sandbox.rs
 crates/thegn-host/src/handlers/daemon_lifecycle.rs
 crates/thegn-host/src/handlers/session_fork.rs
 crates/thegn-host/src/handlers/startup.rs
-crates/thegn-host/src/handlers/status.rs
 crates/thegn-host/src/handlers/worktree_attach.rs
 crates/thegn-host/src/handlers/worktree_launch.rs
 crates/thegn-host/src/hydrate_feed.rs

@@ -134,7 +134,12 @@ impl Zone for SurfaceBox {
                 h.put(&a.daemon_features.ci_control_v1);
             }
             Overlay::Queues(s) => s.hash_into(h),
-            Overlay::Bindings(s) => s.hash_into(h),
+            Overlay::Bindings(s) => {
+                s.hash_into(h);
+                // The verification staleness flag flips with the injected wall
+                // clock, so the minute is part of the identity.
+                h.put(&(a.wall_now_ms() / 60_000));
+            }
             Overlay::Search(s) => {
                 s.hash_into(h);
                 h.put(&a.daemon_features.search_v1)
@@ -248,7 +253,7 @@ impl Zone for SurfaceBox {
             ),
             Overlay::Checks(s) => super::checks::paint(p, &g, s, a.daemon_features.ci_control_v1),
             Overlay::Queues(s) => super::queues::paint(p, &g, s),
-            Overlay::Bindings(s) => super::bindings::paint(p, &g, s),
+            Overlay::Bindings(s) => super::bindings::paint(p, &g, s, a.wall_now_ms()),
             Overlay::Search(s) => {
                 super::search_global::paint(p, &g, s, a.daemon_features.search_v1)
             }

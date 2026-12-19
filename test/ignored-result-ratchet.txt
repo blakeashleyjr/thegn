@@ -215,7 +215,6 @@ crates/thegn-host/src/handlers/sidebar_mouse.rs
 # refresh.
 crates/thegn-host/src/handlers/session_fork.rs
 crates/thegn-host/src/handlers/startup.rs
-crates/thegn-host/src/handlers/status.rs
 crates/thegn-host/src/handlers/switch_cache.rs
 crates/thegn-host/src/handlers/terminal.rs
 crates/thegn-host/src/handlers/tracker.rs

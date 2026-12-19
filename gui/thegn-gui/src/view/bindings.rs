@@ -15,7 +15,8 @@ use crate::ui::painter::Painter;
 use crate::ui::tokens::{Type, space};
 use crate::ui::widgets::Control;
 
-pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState) {
+/// `wall_ms` is the app's injected wall clock; the view never reads one.
+pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u64) {
     let Some(mode) = s.mode else { return };
     let roles = p.roles();
     frame(
@@ -36,11 +37,7 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState) {
         .is_some_and(|data| data.verification.is_some());
     let (error_band, list) =
         geom::bindings_list(g.body, scale, s.error.is_some() || has_verification);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
+    let now_ms = i64::try_from(wall_ms).unwrap_or(i64::MAX);
     let verification = s.verification_detail(now_ms);
     if let Some((detail, tone)) = &verification {
         let ty = p.style(Type::Caption);
