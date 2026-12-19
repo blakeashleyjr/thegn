@@ -49,10 +49,22 @@ pub struct CleanupRetry {
     /// Stable host-side cleanup refusal class, when the refusing sweep knows it.
     /// Older v1 markers leave this unset and remain fully readable.
     pub class_id: Option<String>,
+    /// Intended immediate post-land action (`remove` or `detach`), if any.
+    /// Expiry cleanup leaves this unset.
+    pub action_id: Option<String>,
 }
 
 impl CleanupRetry {
     pub fn marker(&self) -> String {
+        if let Some(action) = self.action_id.as_deref() {
+            return format!(
+                "thegn-cleanup-retry:v3:{}:{}:{}:{}",
+                self.attempts,
+                self.next_at,
+                self.class_id.as_deref().unwrap_or("unknown"),
+                action
+            );
+        }
         match self.class_id.as_deref() {
             Some(class) => format!(
                 "thegn-cleanup-retry:v2:{}:{}:{}",
@@ -68,6 +80,8 @@ impl CleanupRetry {
         let (version, fields) = if let Some(fields) = detail.strip_prefix("thegn-cleanup-retry:v1:")
         {
             (1, fields)
+        } else if let Some(fields) = detail.strip_prefix("thegn-cleanup-retry:v3:") {
+            (3, fields)
         } else {
             (2, detail.strip_prefix("thegn-cleanup-retry:v2:")?)
         };
@@ -83,10 +97,10 @@ impl CleanupRetry {
         }
         let attempts = attempts.parse::<u32>().ok()?;
         let next_at = next_at.parse::<i64>().ok()?;
-        let class_id = if version == 2 {
+        let class_id = if version >= 2 {
             let class = fields.next()?;
             if class.is_empty()
-                || fields.next().is_some()
+                || (version == 2 && fields.next().is_some())
                 || !class
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
@@ -100,10 +114,20 @@ impl CleanupRetry {
             }
             None
         };
+        let action_id = if version == 3 {
+            let action = fields.next()?;
+            if !matches!(action, "remove" | "detach") || fields.next().is_some() {
+                return None;
+            }
+            Some(action.to_owned())
+        } else {
+            None
+        };
         (attempts >= 1 && next_at >= 0).then_some(Self {
             attempts,
             next_at,
             class_id,
+            action_id,
         })
     }
 
@@ -112,6 +136,7 @@ impl CleanupRetry {
             .as_ref()
             .map_or(1, |retry| retry.attempts.saturating_add(1));
         let class_id = previous.as_ref().and_then(|retry| retry.class_id.clone());
+        let action_id = previous.as_ref().and_then(|retry| retry.action_id.clone());
         let shift = attempts.saturating_sub(1);
         let delay = if shift >= 9 {
             CLEANUP_RETRY_MAX_SECS
@@ -122,6 +147,7 @@ impl CleanupRetry {
             attempts,
             next_at: now.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
             class_id,
+            action_id,
         }
     }
 
@@ -144,8 +170,18 @@ pub fn describe_reserved_detail(detail: &str, now: i64) -> Option<String> {
             humanize_remaining(retry.next_at.saturating_sub(now) as u64)
         )
     };
+    let class = retry
+        .class_id
+        .as_deref()
+        .map(|class| format!(" ({class})"))
+        .unwrap_or_default();
+    let action = retry
+        .action_id
+        .as_deref()
+        .map(|action| format!(" for {action}"))
+        .unwrap_or_default();
     Some(format!(
-        "cleanup refused {} time(s); {next}",
+        "cleanup refused{class}{action} {} time(s); {next}",
         retry.attempts
     ))
 }
@@ -300,6 +336,7 @@ mod tests {
             attempts: 3,
             next_at: 1_234_567,
             class_id: None,
+            action_id: None,
         };
         assert_eq!(retry.marker(), "thegn-cleanup-retry:v1:3:1234567");
         assert_eq!(
@@ -324,6 +361,7 @@ mod tests {
                 attempts: 2,
                 next_at: 1_234_567,
                 class_id: Some(class_id.into()),
+                action_id: None,
             };
             assert_eq!(
                 CleanupRetry::from_detail(Some(&retry.marker())),
@@ -336,9 +374,24 @@ mod tests {
                 attempts: 2,
                 next_at: 1_234_567,
                 class_id: Some("claim_busy".into()),
+                action_id: None,
             }
             .marker(),
             "thegn-cleanup-retry:v2:2:1234567:claim_busy"
+        );
+        let immediate = CleanupRetry {
+            attempts: 1,
+            next_at: 42,
+            class_id: Some("removal".into()),
+            action_id: Some("detach".into()),
+        };
+        assert_eq!(
+            CleanupRetry::from_detail(Some(&immediate.marker())),
+            Some(immediate)
+        );
+        assert_eq!(
+            CleanupRetry::from_detail(Some("thegn-cleanup-retry:v3:1:42:removal:unknown")),
+            None
         );
         assert_eq!(
             CleanupRetry::from_detail(Some("thegn-cleanup-retry:v1:2:1234567"))
@@ -397,6 +450,7 @@ mod tests {
                 attempts: u32::MAX,
                 next_at: 0,
                 class_id: None,
+                action_id: None,
             }),
             0,
         );
@@ -411,6 +465,7 @@ mod tests {
                     attempts: attempts - 1,
                     next_at: 0,
                     class_id: None,
+                    action_id: None,
                 }),
                 10_000,
             );
@@ -428,6 +483,7 @@ mod tests {
             attempts: 1,
             next_at: 123,
             class_id: None,
+            action_id: None,
         };
         assert!(!retry.is_due(122));
         assert!(retry.is_due(123));
@@ -445,6 +501,7 @@ mod tests {
             attempts: 2,
             next_at: 1_060,
             class_id: None,
+            action_id: None,
         };
         assert_eq!(
             describe_reserved_detail(&retry.marker(), 1_000).as_deref(),
@@ -453,6 +510,22 @@ mod tests {
         assert_eq!(
             describe_reserved_detail(&retry.marker(), 1_060).as_deref(),
             Some("cleanup refused 2 time(s); next retry due now")
+        );
+        let retry = CleanupRetry {
+            class_id: Some("claim_busy".into()),
+            ..retry
+        };
+        assert_eq!(
+            describe_reserved_detail(&retry.marker(), 1_000).as_deref(),
+            Some("cleanup refused (claim_busy) 2 time(s); next retry in 1m")
+        );
+        let immediate = CleanupRetry {
+            action_id: Some("detach".into()),
+            ..retry
+        };
+        assert_eq!(
+            describe_reserved_detail(&immediate.marker(), 1_000).as_deref(),
+            Some("cleanup refused (claim_busy) for detach 2 time(s); next retry in 1m")
         );
         assert_eq!(describe_reserved_detail("ordinary detail", 0), None);
     }

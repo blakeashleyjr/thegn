@@ -215,6 +215,7 @@ fn cleanup_retry_defer_writes_marker_without_touching_updated_at() {
         attempts: 1,
         next_at: 987_654,
         class_id: None,
+        action_id: None,
     };
     assert!(db.defer_merge_cleanup(&selected, retry.clone()).unwrap());
     let mut expected = selected.clone();
@@ -235,6 +236,7 @@ fn cleanup_retry_defer_refuses_changed_held_or_unlanded_rows() {
         attempts: 2,
         next_at: 999,
         class_id: None,
+        action_id: None,
     };
     db.conn()
         .execute("UPDATE merge_queue SET updated_at=23", [])
@@ -259,6 +261,7 @@ fn cleanup_retry_defer_refuses_changed_held_or_unlanded_rows() {
         attempts: 3,
         next_at: 1_999,
         class_id: None,
+        action_id: None,
     };
     assert!(db.defer_merge_cleanup(&marked, next.clone()).unwrap());
     let next_marker = next.marker();
@@ -301,6 +304,7 @@ fn cleanup_retry_defer_allows_missing_result_only_for_identity_repair() {
         attempts: 1,
         next_at: 987_654,
         class_id: None,
+        action_id: None,
     };
     assert!(!db.defer_merge_cleanup(&selected, ordinary_retry).unwrap());
 
@@ -308,6 +312,7 @@ fn cleanup_retry_defer_allows_missing_result_only_for_identity_repair() {
         attempts: 1,
         next_at: 987_654,
         class_id: Some("identity".into()),
+        action_id: None,
     };
     assert!(
         db.defer_merge_cleanup(&selected, identity_retry.clone())

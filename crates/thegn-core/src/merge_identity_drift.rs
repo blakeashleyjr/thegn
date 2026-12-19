@@ -148,6 +148,7 @@ mod tests {
             attempts: 2,
             next_at: 99,
             class_id: Some("removal".into()),
+            action_id: None,
         }
         .marker();
         let value = serde_json::to_value(row(Some(v2))).unwrap();
