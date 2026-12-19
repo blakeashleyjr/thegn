@@ -143,6 +143,37 @@ method SHALL be delivered as committed text.
 - **THEN** the client sends one paste message and the daemon wraps the text in
   the bracketed-paste markers
 
+### Requirement: The graphical client supports editor input modes
+
+The graphical client SHALL support Normal, Vim normal, Vim insert and Emacs
+input modes through its desktop keyboard path. Mode selectors and mode-local
+bindings SHALL update the active mode without forwarding their keys to the
+focused PTY. The visible accessibility status SHALL announce the current mode
+as a live status. Escape SHALL cancel a pending mode sequence without
+triggering a standalone mode binding; a standalone Escape in Vim normal SHALL
+switch to Normal, and in Vim insert SHALL switch to Vim normal. Committed IME
+text SHALL continue to reach the focused PTY as text while an editor mode is
+active.
+
+#### Scenario: Switching editor modes from the desktop keyboard
+
+- **WHEN** the user selects Vim normal, Vim insert, Normal or Emacs through a
+  desktop key binding
+- **THEN** the active mode and live accessibility status show the selected
+  mode
+- **AND** the selector key is not sent to the PTY
+
+#### Scenario: Cancelling a Vim normal prefix
+
+- **WHEN** the user presses `g` and then Escape in Vim normal mode
+- **THEN** the pending prefix is cleared, Vim normal remains active and neither
+  key is sent to the PTY
+
+#### Scenario: Committing IME text in an editor mode
+
+- **WHEN** the user commits composed text while an editor mode is active
+- **THEN** the committed text is sent to the focused PTY as text
+
 ### Requirement: The graphical client survives disconnection and skew
 
 The graphical client SHALL treat a lost connection, an expired token, a denied

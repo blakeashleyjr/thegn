@@ -410,11 +410,11 @@ pub fn defaults() -> Vec<Binding> {
     for (key, action) in [
         ('p', UiAction::TogglePanel),
         ('s', UiAction::ToggleSidebar),
-        ('f', UiAction::FocusSidebar),
+        ('f', UiAction::ToggleFilesDrawer),
         ('w', UiAction::NewWorktree),
         ('W', UiAction::NewProject),
         ('T', UiAction::NewTerminal),
-        ('t', UiAction::NewTerminal),
+        ('t', UiAction::NewSession),
         ('x', UiAction::ClosePane),
         ('X', UiAction::CloseWorktree),
         ('q', UiAction::Quit),
@@ -1085,6 +1085,9 @@ impl Keymap {
                         .all(|(s, c)| self.step_chord(*s) == *c)
             });
             st.clear();
+            if mode_prefix && key == Key::Escape {
+                return Feed::Aborted;
+            }
             if mode_prefix && key != Key::Escape {
                 Feed::Pass
             } else {

@@ -6,9 +6,11 @@ use std::path::PathBuf;
 
 use common::{Rig, scenes, surface_scenes};
 use thegn_gui::a11y::{NodeId, Tree, is_backdrop};
-use thegn_gui::actions::UiAction;
-use thegn_gui::app::{PointerButton, UiEvent};
+use thegn_gui::actions::{InputMode, UiAction};
+use thegn_gui::app::{KeyInput, PointerButton, UiEvent};
 use thegn_gui::hit::Hit;
+use thegn_gui::net::NetCmd;
+use thegn_term::input::{Key, Mods};
 
 /// The scene's tree, after the checks every scene must pass: every painted
 /// control has a node with a name (unless a modal layer hides it), nothing is
@@ -83,6 +85,72 @@ fn keyboard_mode_is_exposed_as_a_live_status() {
     assert_eq!(mode.value.as_deref(), Some("Emacs"));
     assert_eq!(mode.role, thegn_gui::a11y::Role::Status);
     assert!(mode.states.live);
+}
+
+#[test]
+fn desktop_mode_transitions_update_live_status_and_keep_keys_out_of_the_pty() {
+    let mut rig = Rig::new(1280, 800, 1.0);
+    rig.open_demo_shell(UiAction::NewSession);
+    rig.settle(80);
+    assert!(
+        rig.app.focused().is_some_and(|pane| pane.interactive),
+        "the desktop keyboard test needs a focused interactive pane"
+    );
+
+    let key = |key, mods| {
+        UiEvent::Key(KeyInput {
+            key: Some(key),
+            text: None,
+            mods,
+        })
+    };
+    let mut transition = |event, expected, label| {
+        let effects = rig.update(event);
+        assert!(
+            effects.iter().all(|effect| !matches!(
+                effect,
+                thegn_gui::app::Effect::Net(NetCmd::Input { bytes, .. }) if !bytes.is_empty()
+            )),
+            "mode action must not forward its key to a PTY"
+        );
+        assert_eq!(rig.app.input_mode(), expected);
+        rig.frame();
+        let map = rig.view.hit_map().lock().clone();
+        let tree = Tree::from_app(&rig.app, &map);
+        let status = tree
+            .nodes()
+            .find(|node| node.name == "Keyboard mode")
+            .expect("keyboard mode status remains visible");
+        assert_eq!(status.role, thegn_gui::a11y::Role::Status);
+        assert!(status.states.live);
+        assert_eq!(status.value.as_deref(), Some(label));
+    };
+
+    transition(
+        key(Key::Char('v'), Mods::CTRL | Mods::ALT),
+        InputMode::VimNormal,
+        "Vim normal",
+    );
+    transition(
+        key(Key::Char('i'), Mods::NONE),
+        InputMode::VimInsert,
+        "Vim insert",
+    );
+    transition(
+        key(Key::Escape, Mods::NONE),
+        InputMode::VimNormal,
+        "Vim normal",
+    );
+    transition(
+        key(Key::Escape, Mods::NONE),
+        InputMode::Normal,
+        "Normal",
+    );
+    transition(
+        key(Key::Char('e'), Mods::CTRL | Mods::ALT),
+        InputMode::Emacs,
+        "Emacs",
+    );
 }
 
 fn record_or_compare(name: &str, actual: &str) {

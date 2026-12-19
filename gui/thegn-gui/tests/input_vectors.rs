@@ -560,6 +560,7 @@ fn editor_mode_prefixes_preserve_unmatched_input_and_allow_global_selectors() {
         Vec::<u8>::new()
     );
     assert_eq!(vim.input_mode(), thegn_gui::actions::InputMode::VimNormal);
+    assert_eq!(vim.pending_keys(), None, "Escape clears the Vim prefix");
 
     // An unmatched global selector aborts a pending keymap sequence and is
     // retried as a fresh key rather than disappearing as its suffix.
@@ -576,6 +577,41 @@ fn editor_mode_prefixes_preserve_unmatched_input_and_allow_global_selectors() {
         Vec::<u8>::new()
     );
     assert_eq!(vim.input_mode(), thegn_gui::actions::InputMode::Emacs);
+}
+
+#[test]
+fn vim_space_file_and_tab_bindings_use_gui_actions_without_pty_input() {
+    use thegn_gui::actions::InputMode;
+
+    let key = |c| {
+        UiEvent::Key(KeyInput {
+            key: Some(Key::Char(c)),
+            text: Some(c.to_string()),
+            mods: Mods::NONE,
+        })
+    };
+
+    let (mut files, _) = app_in_mode("normal");
+    files.update(UiEvent::Action(UiAction::SetInputMode(InputMode::VimNormal)));
+    assert_eq!(sent(&mut files, key(' ')), Vec::<u8>::new());
+    assert_eq!(sent(&mut files, key('f')), Vec::<u8>::new());
+    assert!(files.drawer.focused, "Space f toggles the files drawer");
+
+    let (mut tab, _) = app_in_mode("normal");
+    tab.update(UiEvent::Action(UiAction::SetInputMode(InputMode::VimNormal)));
+    assert_eq!(sent(&mut tab, key(' ')), Vec::<u8>::new());
+    let effects = tab.update(key('t'));
+    let opened_session = effects.iter().any(|effect| {
+        matches!(effect, Effect::Net(NetCmd::Open { worktree: Some(_), .. }))
+    });
+    assert!(opened_session, "Space t opens a new session in the worktree");
+    assert!(
+        effects.iter().all(|effect| !matches!(
+            effect,
+            Effect::Net(NetCmd::Input { bytes, .. }) if !bytes.is_empty()
+        )),
+        "Space t must not send its keys to the PTY"
+    );
 }
 
 #[test]

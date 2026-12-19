@@ -142,7 +142,8 @@ values do not yet share this lock.
   anything; the [[keybindings]] page always shows the _effective_ result.
 - **Keymap modes**: Normal (default), VimNormal (with a `Space` leader
   layer, plus a vim-insert passthrough mode), and Emacs. Switch live with
-  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
+  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`. The native GUI announces the
+  active mode, and Escape cancels a pending mode sequence; `keymap_preset =
 "vscode"|"jetbrains"` overlays familiar IDE chords.
 - `[[actions]]` — custom shell or composite actions, surfaced in the
   [[command-palette]] and bindable.
