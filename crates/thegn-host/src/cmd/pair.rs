@@ -93,7 +93,12 @@ pub enum DirectAction {
         invitation_file: Option<std::path::PathBuf>,
     },
     /// Make an authenticated read-scoped control request to the saved peer.
-    Me { name: String },
+    Me {
+        name: String,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[cfg(feature = "iroh")]
@@ -470,7 +475,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 profile.scopes
             );
         }
-        DirectAction::Me { name } => {
+        DirectAction::Me { name, json } => {
             let name = profile_name(&name)?;
             let dir = profile_dir()?;
             let bytes = dir
@@ -489,20 +494,45 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 relay: relay_policy(&profile.relay_urls)?,
                 token,
             });
-            let me = tokio::runtime::Builder::new_current_thread()
+            let reply = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(client.me())?;
+                .block_on(client.me_with_path())?;
+            if json {
+                super::emit_json(&me_json(reply.me, reply.path.as_ref())?)?;
+                return Ok(());
+            }
             outln!(
                 "peer {} · pairing {} · scopes [{}]",
                 profile.endpoint.id,
                 profile.pairing_id,
                 profile.scopes
             );
-            outln!("{}", serde_json::to_string(&me)?);
+            outln!("{}", path_line(reply.path.as_ref()));
+            outln!("{}", serde_json::to_string(&reply.me)?);
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "iroh")]
+fn path_line(path: Option<&thegn_svc::control::client::ControlPath>) -> String {
+    match path {
+        Some(path) => format!("path: {path}"),
+        None => "path: unknown".to_owned(),
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn me_json(
+    mut me: serde_json::Value,
+    path: Option<&thegn_svc::control::client::ControlPath>,
+) -> Result<serde_json::Value> {
+    let object = me
+        .as_object_mut()
+        .context("/v1/me response must be a JSON object")?;
+    object.insert("path".to_owned(), serde_json::to_value(path)?);
+    Ok(me)
 }
 
 /// The `device` cell of `thegn pair list`: the device kind, or `-` for an
@@ -540,8 +570,35 @@ fn pairing_json(p: &PairingRow) -> serde_json::Value {
 #[cfg(all(test, feature = "iroh"))]
 mod direct_tests {
     use super::*;
+    use thegn_svc::control::client::ControlPath;
 
     const INVITATION: &str = r#"{"endpoint_id":"peer-id","addresses":["192.0.2.7:4567"],"code":"tgc1_single-use-code","label":"laptop"}"#;
+
+    #[test]
+    fn direct_me_path_line_names_direct_relay_and_unknown() {
+        assert_eq!(
+            path_line(Some(&ControlPath::Direct("1.2.3.4:5".parse().unwrap()))),
+            "path: direct 1.2.3.4:5"
+        );
+        assert_eq!(
+            path_line(Some(&ControlPath::Relay("https://r.example/".into()))),
+            "path: relay https://r.example/"
+        );
+        assert_eq!(path_line(None), "path: unknown");
+    }
+
+    #[test]
+    fn direct_me_json_adds_path_object() {
+        let relay = ControlPath::Relay("https://r.example/".into());
+        let value = me_json(serde_json::json!({"scopes":"read"}), Some(&relay)).unwrap();
+        assert_eq!(value["path"]["kind"], "relay");
+        assert_eq!(value["path"]["addr"], "https://r.example/");
+        assert_eq!(value["scopes"], "read");
+
+        let value = me_json(serde_json::json!({"scopes":"read"}), None).unwrap();
+        assert!(value["path"].is_null());
+        assert!(me_json(serde_json::json!([]), None).is_err());
+    }
 
     #[test]
     fn direct_redeem_reads_json_from_stdin_without_putting_code_in_argv() {

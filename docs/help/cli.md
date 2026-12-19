@@ -435,6 +435,9 @@ for example through compatible NAT or firewall rules and any required port
 forwarding. If both peers are behind incompatible NAT or firewalls, direct
 pairing fails with a connection diagnostic; this mode does not use a relay or
 hosted service to bridge the networks.
+The `me` command reports its selected direct or relay path, and `--json` adds
+that path as a `kind` and `addr` object. If Iroh has no selected path when the
+reply completes, text reports `path: unknown` and JSON reports `"path": null`.
 
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses
