@@ -507,6 +507,169 @@ mod tests {
     }
 
     #[test]
+    fn repeated_ids_keep_read_state_account_scoped_across_failed_refresh_and_reopen() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work", "personal", "empty"]);
+        let empty = InboxPage::default();
+        tick_with(
+            &TickCtx {
+                cfg: cfg.clone(),
+                now_ms: 1_000_000,
+            },
+            &|account| {
+                let page = if account.name == "empty" {
+                    empty.clone()
+                } else {
+                    page([0])
+                };
+                Ok(Box::new(Fake(Ok(page))) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+
+        let db = Db::open().unwrap();
+        let mut first_panel = crate::panel::PanelData::default();
+        crate::hydrate_feed::populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &Config::default(),
+            &mut first_panel,
+        );
+        assert_eq!(first_panel.notifications.len(), 2);
+        assert!(
+            !first_panel
+                .notifications
+                .iter()
+                .any(|row| row.source_ref.starts_with("inbox:empty:"))
+        );
+        let mut ui = crate::panel::PanelUi {
+            open: crate::panel::Section::Notifications,
+            ..Default::default()
+        };
+        let visible = crate::panel::sections::notifications::visible_indices(&first_panel, &ui);
+        let work_cursor = visible
+            .iter()
+            .position(|&index| {
+                first_panel.notifications[index].source_ref == "inbox:work:m0"
+            })
+            .unwrap();
+        ui.notifications_cursor = work_cursor;
+        let selected = crate::panel::sections::notifications::selected_notification(
+            &first_panel,
+            &ui,
+        )
+        .unwrap();
+        assert_eq!(selected.source_ref, "inbox:work:m0");
+        assert_eq!(db.mark_notification_read(selected.id).unwrap(), 1);
+
+        tick_with(
+            &TickCtx {
+                cfg,
+                now_ms: 1_300_000,
+            },
+            &|account| {
+                let result = match account.name.as_str() {
+                    "personal" => Err(InboxError::Auth("expired token".into())),
+                    "work" => Ok(page([0])),
+                    _ => Ok(empty.clone()),
+                };
+                Ok(Box::new(Fake(result)) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+        drop(db);
+
+        let reopened = Db::open().unwrap();
+        let work_state = reopened.inbox_state("work").unwrap().unwrap();
+        let personal_state = reopened.inbox_state("personal").unwrap().unwrap();
+        let empty_state = reopened.inbox_state("empty").unwrap().unwrap();
+        assert_eq!(work_state.last_ok_ms, 1_300_000);
+        assert_eq!(empty_state.last_ok_ms, 1_300_000);
+        assert_eq!(personal_state.last_ok_ms, 1_000_000);
+        assert_eq!(personal_state.last_error, "authentication failed: expired token");
+
+        let mut model = crate::chrome::FrameModel::default();
+        crate::hydrate_feed::populate_notifications(
+            &reopened,
+            std::path::Path::new("/repo"),
+            &Config::default(),
+            &mut model.panel,
+        );
+        let mut ui = crate::panel::PanelUi {
+            open: crate::panel::Section::Notifications,
+            ..Default::default()
+        };
+        let rendered = crate::panel::sections::notifications::content(
+            &crate::panel::sections::SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        let rendered_text = rendered
+            .iter()
+            .filter_map(|row| match &row.line {
+                crate::seg::Line::Segs(segs) => Some(
+                    segs.iter().map(|part| part.text.as_str()).collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_text
+            .contains("[personal] inbox refresh failed: authentication failed"));
+        assert!(rendered_text.contains("[work]"));
+        assert!(rendered_text.contains("item 0"));
+        assert!(!rendered_text.contains("[empty]"));
+
+        let mut rows = rows(&reopened);
+        rows.sort_by(|a, b| a.source_ref.cmp(&b.source_ref));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["inbox:personal:m0", "inbox:work:m0"]
+        );
+        assert!(rows[0].read, "work's read state survives refresh and reopen");
+        assert!(!rows[1].read, "the failed account's row stays unread");
+        assert!(empty_state.seen.is_empty());
+
+        let unread = crate::panel::sections::notifications::visible_indices(&model.panel, &ui);
+        assert_eq!(unread.len(), 1, "read rows stay hidden by default");
+        assert_eq!(
+            model.panel.notifications[unread[0]].source_ref,
+            "inbox:personal:m0"
+        );
+        ui.notifications_show_read = true;
+        let visible = crate::panel::sections::notifications::visible_indices(&model.panel, &ui);
+        assert_eq!(visible.len(), 2, "show-read restores both account rows");
+        let mut selected_refs = Vec::new();
+        for cursor in 0..visible.len() {
+            ui.notifications_cursor = cursor;
+            let selected = crate::panel::sections::notifications::selected_notification(
+                &model.panel,
+                &ui,
+            )
+            .unwrap();
+            selected_refs.push(selected.source_ref.clone());
+            assert_eq!(
+                thegn_core::inbox::parse_source_ref(&selected.source_ref),
+                Some(if selected.read { ("work", "m0") } else { ("personal", "m0") }),
+                "selection resolves to the selected account's provider item"
+            );
+        }
+        selected_refs.sort();
+        assert_eq!(
+            selected_refs,
+            ["inbox:personal:m0".to_owned(), "inbox:work:m0".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_replayed_new_item_is_not_inserted_or_fired_twice() {
         let _serial = SERIAL
             .lock()
