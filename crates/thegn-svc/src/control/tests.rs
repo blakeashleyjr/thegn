@@ -1080,6 +1080,8 @@ pub(super) fn rig(local_admin: bool) -> Rig {
         input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
     Rig { api, state, db }
 }
@@ -4191,6 +4193,50 @@ async fn me_reflects_the_presented_token_scope_switch() {
 }
 
 #[tokio::test]
+async fn device_me_reports_expiry_fields() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    let created_at = super::http::now_ms();
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, body) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["expires_at"], expires_at);
+    assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+}
+
+#[tokio::test]
+async fn ordinary_me_reply_is_unchanged() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/me", &bearer).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut keys = body
+        .as_object()
+        .expect("me response is an object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["label", "pairing_id", "scopes"]);
+}
+
+#[tokio::test]
 async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
     let r = rig(false);
     // Issue a code directly (the serve-startup path).
@@ -4990,6 +5036,8 @@ async fn pairing_lifecycle_publishes_feed_frames() {
         input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
     let code = auth::mint(
         TokenKind::PairingCode,
@@ -8316,6 +8364,8 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
         input_idempotency: Default::default(),
     };
     let bearer = auth::mint(

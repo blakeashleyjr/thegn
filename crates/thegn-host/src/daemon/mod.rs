@@ -1523,6 +1523,13 @@ fn lead_token_ttl_secs(cfg: &Config) -> u64 {
     cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs)
 }
 
+fn device_token_secs(cfg: &Config) -> (u64, u64) {
+    (
+        u64::from(cfg.serve.device_token_idle_days) * 86_400,
+        u64::from(cfg.serve.device_token_max_days) * 86_400,
+    )
+}
+
 fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
     if configured.trim().is_empty() {
         return Ok(None);
@@ -2119,6 +2126,8 @@ async fn run(
             input_idempotency: input_idempotency.clone(),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+            device_token_idle_secs: device_token_secs(cfg).0,
+            device_token_max_secs: device_token_secs(cfg).1,
         };
         let local_grpc = thegn_svc::control::grpc::GrpcControl {
             api: svc.clone(),
@@ -2188,6 +2197,8 @@ async fn run(
                 input_idempotency: input_idempotency.clone(),
                 lead_listener: false,
                 lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+                device_token_idle_secs: device_token_secs(cfg).0,
+                device_token_max_secs: device_token_secs(cfg).1,
             };
             #[cfg(feature = "iroh")]
             let direct_state = tcp_state.clone();
@@ -2337,6 +2348,8 @@ async fn run(
             input_idempotency: input_idempotency.clone(),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+            device_token_idle_secs: device_token_secs(cfg).0,
+            device_token_max_secs: device_token_secs(cfg).1,
         };
         lead_caps::listener::spawn(cfg, lead_state);
 

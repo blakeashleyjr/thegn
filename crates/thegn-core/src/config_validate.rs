@@ -1964,6 +1964,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
 /// errors (custom without valid https URLs, n0 with explicit URLs) land here;
 /// its warnings come from `serve_iroh_warnings`.
 fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
+    errs.extend(cfg.serve.device_token_errors());
     if let Err(error) = cfg.serve.resolve_transport(None, false) {
         errs.push(format!("serve transport: {error}"));
     }

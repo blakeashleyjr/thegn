@@ -210,8 +210,8 @@ pub trait ControlStore {
     /// Revoke a pairing. `Ok(false)` when nothing matched (missing id or
     /// already revoked); revocation stays idempotent for callers that ignore it.
     fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
-    /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
-    /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
+    /// Move a live pairing's `expires_at` (the Lead or device token's sliding
+    /// refresh). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;
 
     // --- route credential publication ---

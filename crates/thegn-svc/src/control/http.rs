@@ -88,6 +88,12 @@ pub struct ControlState {
     /// `[lead] token_ttl_secs`: a Lead-confined token in use slides its
     /// expiry forward ([`auth::slide_lead_expiry`]). `0` = no slide.
     pub lead_token_ttl_secs: u64,
+    /// `[serve] device_token_idle_days` converted to seconds. `0` disables
+    /// device-token expiry and sliding.
+    pub device_token_idle_secs: u64,
+    /// `[serve] device_token_max_days` converted to seconds. `0` disables
+    /// device-token expiry and sliding.
+    pub device_token_max_secs: u64,
 }
 
 /// Test-visible lifecycle counters shared by clones of one control listener.
@@ -626,11 +632,13 @@ async fn authed_with(
                 "missing bearer token",
             ));
         };
-        // SQLite reads (and the Lead slide's write) under the std Mutex: run
+        // SQLite reads (and token expiry-slide writes) under the std Mutex: run
         // them off the async worker so a slow disk never stalls tokio.
         let store = Arc::clone(&state.store);
         let lead_listener = state.lead_listener;
         let lead_token_ttl_secs = state.lead_token_ttl_secs;
+        let device_token_idle_secs = state.device_token_idle_secs;
+        let device_token_max_secs = state.device_token_max_secs;
         let verified = tokio::task::spawn_blocking(move || -> Result<Option<AuthCtx>, ()> {
             let store = store.lock().map_err(|_| ())?;
             let now = now_ms();
@@ -638,6 +646,15 @@ async fn authed_with(
                 let ctx = ctx.on_listener(lead_listener);
                 if ctx.lead_confined && lead_token_ttl_secs > 0 {
                     auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
+                }
+                if ctx.device.is_some() && device_token_idle_secs > 0 && device_token_max_secs > 0 {
+                    auth::slide_device_expiry(
+                        &*store,
+                        &ctx,
+                        now,
+                        device_token_idle_secs,
+                        device_token_max_secs,
+                    );
                 }
                 ctx
             }))
@@ -968,6 +985,7 @@ pub(super) async fn pair(
     let store = Arc::clone(&state.store);
     let api = Arc::clone(&state.api);
     let require_approval = state.require_approval;
+    let device_token_idle_secs = state.device_token_idle_secs;
     let peer = headers.peer;
     let axum::Json(PairBody { code, label }) = body;
     let minted = match tokio::task::spawn_blocking(move || {
@@ -977,6 +995,7 @@ pub(super) async fn pair(
             &code,
             &label,
             require_approval,
+            device_token_idle_secs,
             peer.as_ref(),
             now_ms(),
         );
@@ -1283,6 +1302,46 @@ pub(super) async fn approve_pairing(
 
 pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     match authed(&state, &headers, Verb::Me).await {
+        Ok(ctx) if ctx.device.is_some() => {
+            let store = Arc::clone(&state.store);
+            let pairing_id = ctx.pairing_id.clone();
+            let row = tokio::task::spawn_blocking(move || {
+                let store = store.lock().map_err(|_| ())?;
+                store.pairing_by_id(&pairing_id).map_err(|_| ())
+            })
+            .await;
+            let row = match row {
+                Ok(Ok(Some(row))) => row,
+                Ok(Ok(None)) | Ok(Err(())) => {
+                    return correlated_internal_response(
+                        anyhow::anyhow!("device pairing row unavailable after authentication"),
+                        "control store is unavailable",
+                    );
+                }
+                Err(join) => {
+                    return correlated_internal_response(
+                        anyhow::Error::new(join).context("device pairing lookup task failed"),
+                        "control store is unavailable",
+                    );
+                }
+            };
+            let hard_expires_at = if state.device_token_max_secs == 0 {
+                None
+            } else {
+                i64::try_from(state.device_token_max_secs)
+                    .ok()
+                    .and_then(|secs| secs.checked_mul(1000))
+                    .map(|max_ms| row.created_at.saturating_add(max_ms))
+            };
+            axum::Json(json!({
+                "pairing_id": ctx.pairing_id,
+                "label": ctx.label,
+                "scopes": ctx.scopes.to_csv(),
+                "expires_at": row.expires_at,
+                "hard_expires_at": hard_expires_at,
+            }))
+            .into_response()
+        }
         Ok(ctx) => axum::Json(json!({
             "pairing_id": ctx.pairing_id,
             "label": ctx.label,

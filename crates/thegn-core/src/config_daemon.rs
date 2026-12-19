@@ -487,6 +487,11 @@ pub struct ServeConfig {
     /// by `thegn serve`. Empty disables public asset serving. Invalid paths
     /// refuse startup rather than silently leaving the browser client broken.
     pub browser_bundle_dir: String,
+    /// Sliding idle window in days for paired-device (phone) tokens.
+    pub device_token_idle_days: u32,
+    /// Hard lifetime in days for paired-device (phone) tokens, measured from
+    /// creation.
+    pub device_token_max_days: u32,
     /// `[serve.iroh]` — Iroh relay policy: `off` is the default, while `custom`
     /// selects self-hosted relays and `n0` opts into n0's public relays.
     pub iroh: ServeIrohConfig,
@@ -504,12 +509,34 @@ impl Default for ServeConfig {
             local_admin: true,
             cors_origins: Vec::new(),
             browser_bundle_dir: String::new(),
+            device_token_idle_days: 30,
+            device_token_max_days: 90,
             iroh: ServeIrohConfig::default(),
         }
     }
 }
 
 impl ServeConfig {
+    /// Validate the idle window and hard lifetime for paired-device tokens.
+    pub fn device_token_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !(1..=365).contains(&self.device_token_max_days) {
+            errors.push(format!(
+                "serve.device_token_max_days must be between 1 and 365 (got {})",
+                self.device_token_max_days
+            ));
+        }
+        if self.device_token_idle_days == 0
+            || self.device_token_idle_days > self.device_token_max_days
+        {
+            errors.push(format!(
+                "serve.device_token_idle_days must be between 1 and device_token_max_days ({}) (got {})",
+                self.device_token_max_days, self.device_token_idle_days
+            ));
+        }
+        errors
+    }
+
     /// Resolve the common confidentiality policy. `unsafe_cli` is the
     /// dedicated trusted command-line opt-in; a bind override alone cannot
     /// widen plaintext exposure.
@@ -892,6 +919,37 @@ mod tests {
         assert_eq!(policy.http_scheme(), "http");
         assert!(!s.require_approval);
         assert!(s.local_admin);
+    }
+
+    #[test]
+    fn device_token_days_default_30_and_90() {
+        let serve = ServeConfig::default();
+        assert_eq!(serve.device_token_idle_days, 30);
+        assert_eq!(serve.device_token_max_days, 90);
+        assert!(serve.device_token_errors().is_empty());
+    }
+
+    #[test]
+    fn device_token_idle_cannot_exceed_max() {
+        let mut serve = ServeConfig::default();
+        serve.device_token_idle_days = 91;
+        assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
+        serve.device_token_idle_days = 0;
+        assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
+        serve.device_token_idle_days = 30;
+        serve.device_token_max_days = 0;
+        assert!(serve
+            .device_token_errors()
+            .iter()
+            .any(|error| error.contains("max_days")));
+        serve.device_token_max_days = 366;
+        assert!(serve
+            .device_token_errors()
+            .iter()
+            .any(|error| error.contains("max_days")));
+        serve.device_token_idle_days = 365;
+        serve.device_token_max_days = 365;
+        assert!(serve.device_token_errors().is_empty());
     }
 
     #[test]

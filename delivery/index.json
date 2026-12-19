@@ -1944,6 +1944,18 @@
       "summary": "The stale overlay and cava draft must be rewritten around the accepted docked media panel."
     },
     {
+      "change": "expire-device-tokens",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3150",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Expire paired-device tokens after a 30-day idle window and a 90-day hard cap."
+    },
+    {
       "change": "expose-repo-map-ui",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

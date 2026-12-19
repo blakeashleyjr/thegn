@@ -12410,6 +12410,8 @@ esac
                 input_idempotency: Default::default(),
                 lead_listener: false,
                 lead_token_ttl_secs: 0,
+                device_token_idle_secs: 0,
+                device_token_max_secs: 0,
             };
             let app = thegn_svc::control::http::router(state);
             let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -14765,6 +14767,8 @@ esac
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         }
     }
 
@@ -15872,6 +15876,8 @@ esac
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         };
         let app = thegn_svc::control::http::router(state);
         let server = tokio::spawn(async move {
@@ -16011,6 +16017,8 @@ esac
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         };
         let app = thegn_svc::control::http::router(state);
         let server = tokio::spawn(
