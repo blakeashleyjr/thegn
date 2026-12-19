@@ -54,6 +54,17 @@ fn job_run_parses_the_runner_and_deadline_flags() {
 }
 
 #[test]
+fn job_run_parses_clippy_and_nextest_recipes() {
+    for (recipe, expected) in [
+        ("cargo-clippy", Recipe::CargoClippy),
+        ("cargo-nextest", Recipe::CargoNextest),
+    ] {
+        let args = run_args(&["job", "run", recipe]);
+        assert_eq!(args.recipe.recipe(), expected);
+    }
+}
+
+#[test]
 fn job_run_accepts_only_the_closed_recipe_set() {
     for argv in [
         &["job", "run"][..],
@@ -90,7 +101,7 @@ fn job_route_reports_valid_and_invalid_ssh_bindings_without_building_a_runner() 
 
 #[test]
 fn job_is_a_stable_channel_verb() {
-    // Selected runners are Sprites and Vercel only, both stable-channel.
+    // Sprites, Vercel and SSH selected runners are stable-channel.
     let cli = parse(&["job", "run", "cargo-build"]).unwrap();
     assert_eq!(
         crate::experimental_command(cli.command.as_ref().unwrap()),

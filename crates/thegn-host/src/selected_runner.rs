@@ -1,4 +1,4 @@
-//! The explicitly selected build/test runner, built from an env's provider
+//! The explicitly selected build/test/lint runner, built from an env's provider
 //! config (`[jobs] runner = "<env>"` or `thegn job run --runner <env>`).
 //!
 //! The Sprites and Vercel executors (`thegn_svc::{sprites,vercel}::job`) take a
@@ -7,7 +7,7 @@
 //! uses (`provider_factory`): the token is resolved here through the one audited
 //! secret chokepoint and moves straight into the provider's client, so it never
 //! reaches the recipe's environment. Every missing piece is a typed
-//! [`RunnerError`] naming what to configure. SSH placements use a host-side
+//! `RunnerError` naming what to configure. SSH placements use a host-side
 //! runner directly.
 //!
 //! It also owns the daemon's startup reconcile of attempts a crash left behind.
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind};
 use thegn_core::remote::SshTarget;
 use thegn_svc::provider::Provider;
-use thegn_svc::selected_job::{SelectedJobResult, SelectedRunner};
+use thegn_svc::selected_job::{ExactCommitSource, SelectedJobResult, SelectedRunner};
 use thegn_svc::sprites::job as sprites_job;
 use thegn_svc::sprites::job::Reconciled;
 use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
@@ -307,12 +307,37 @@ pub(crate) fn build(
     root: &Path,
     handle: tokio::runtime::Handle,
 ) -> Result<Runner, RunnerError> {
+    build_inner(cfg, env_name, project, root, handle, None)
+}
+
+/// Build an executor for a submission bound to one committed tree. Only SSH
+/// needs this source binding; provider runners already receive a captured CAS
+/// snapshot through their normal submission path.
+pub(crate) fn build_for_commit(
+    cfg: &Config,
+    env_name: &str,
+    project: &str,
+    root: &Path,
+    handle: tokio::runtime::Handle,
+    exact_source: ExactCommitSource,
+) -> Result<Runner, RunnerError> {
+    build_inner(cfg, env_name, project, root, handle, Some(exact_source))
+}
+
+fn build_inner(
+    cfg: &Config,
+    env_name: &str,
+    project: &str,
+    root: &Path,
+    handle: tokio::runtime::Handle,
+    exact_source: Option<ExactCommitSource>,
+) -> Result<Runner, RunnerError> {
     let env = cfg
         .env
         .get(env_name)
         .ok_or_else(|| RunnerError::UnknownEnv(env_name.to_owned()))?;
     if env.placement == thegn_core::config::PlacementMode::Ssh {
-        return build_ssh(cfg, env_name, env, project, root);
+        return build_ssh(cfg, env_name, env, project, root, exact_source);
     }
     build_from(env_name, &env.provider, project, root, handle)
 }
@@ -323,6 +348,7 @@ fn build_ssh(
     env: &EnvConfig,
     project: &str,
     root: &Path,
+    exact_source: Option<ExactCommitSource>,
 ) -> Result<Runner, RunnerError> {
     let target = effective_ssh_target(cfg, env_name, env, project).map_err(|detail| {
         RunnerError::InvalidBinding {
@@ -342,6 +368,7 @@ fn build_ssh(
         detail,
     })?
     .with_builder_config(env.builder.clone().unwrap_or_default());
+    let runner = exact_source.map_or(runner, |source| runner.with_exact_commit_source(source));
     Ok(Runner::Ssh(Box::new(runner)))
 }
 
@@ -383,7 +410,7 @@ pub(crate) fn effective_ssh_target(
     Ok(target)
 }
 
-/// [`build`] from the env's provider table.
+/// `build` from the env's provider table.
 pub(crate) fn build_from(
     env_name: &str,
     pc: &EnvProviderConfig,

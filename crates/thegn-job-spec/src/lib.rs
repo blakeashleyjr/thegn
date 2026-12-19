@@ -67,13 +67,15 @@ pub struct JobSpec {
     pub timeout: String,
 }
 
-/// Build/test commands admitted for explicit project-runner dispatch. These
-/// values never contain command text or shell fragments.
+/// Build, test and lint commands admitted for explicit project-runner dispatch.
+/// These values never contain command text or shell fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Recipe {
     CargoBuild,
     CargoTest,
+    CargoClippy,
+    CargoNextest,
 }
 
 impl Recipe {
@@ -82,6 +84,8 @@ impl Recipe {
         match self {
             Self::CargoBuild => &["cargo", "build"],
             Self::CargoTest => &["cargo", "test"],
+            Self::CargoClippy => &["cargo", "clippy"],
+            Self::CargoNextest => &["cargo", "nextest", "run"],
         }
     }
 }

@@ -416,7 +416,8 @@ pub const CATALOG: &[Slot] = &[
         "deadline",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`).
+    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`,
+    // `cargo-clippy`, `cargo-nextest`).
     slot("job run", "recipe", SourceKind::Structural),
     // A shell line to classify: free text, nothing to enumerate.
     slot(

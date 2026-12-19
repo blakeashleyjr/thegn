@@ -893,17 +893,18 @@ verify fleet budget" when the read fails or is incomplete. `fleet list --env`
 reads one env only, so its JSON `cost.budget` is always empty.
 
 On both channels, `thegn job run [--runner <env>] [--deadline <secs>]
-<cargo-build|cargo-test>` runs a typed recipe on one explicitly selected
-runner and exits with the job's exit code. The runner is `--runner`, else
+<cargo-build|cargo-test|cargo-clippy|cargo-nextest>` runs a typed recipe on one
+explicitly selected runner and exits with the job's exit code. The runner is
+`--runner`, else
 `[jobs] runner`: an `[env.<name>]` whose provider is `sprites` (its `id` names
 the one bound Sprite), `vercel` (its `team_id` and `project_id`), or whose
-placement is `ssh`. SSH jobs use a pinned commit checked out on the builder and
+placement is `ssh`. SSH jobs use the worktree's immutable `HEAD` commit and
 refuse to start when an enabled `[env.<name>.builder]` resource floor is not
-met or cannot be measured. It snapshots
-the current worktree (tracked and non-ignored files, honouring your global
-gitignore, minus key, certificate and credential files; a symlink or non-UTF-8
-path name refuses), pins the snapshot's digest, and the runner verifies the
-files it received against that digest before running anything. There is no
+met or cannot be measured. Sprites and Vercel jobs snapshot the current
+worktree (tracked and non-ignored files, honouring your global gitignore, minus
+key, certificate and credential files; a symlink or non-UTF-8 path name
+refuses), pin the snapshot's digest, and the runner verifies the files it
+received against that digest before running anything. There is no
 free-form command and no fallback to another runner. Sprites runs the recipe
 with a scrubbed environment and private home. SSH runs under the builder's SSH
 login environment and home, with `THEGN_SELECTED_JOB=1`; the SSH host's login
