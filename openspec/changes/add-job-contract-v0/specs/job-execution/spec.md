@@ -28,6 +28,53 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 - **WHEN** two encoders receive the same files, executable bits, child directory references and symlinks in different orders
 - **THEN** they produce identical bytes and the same root digest
 
+### Requirement: Coherent local workspace capture
+
+Local workspace capture SHALL establish one coherent workspace view across
+the complete inventory, including file contents, file kinds, executable
+modes, symlink identities, absent tracked inputs and directory membership.
+The supported protected view is a Unix descriptor rooted at the canonical
+worktree, with no-follow component traversal; capture validates file and
+directory identities and repeats the Git inventory and directory view before
+accepting the root. Platforms without this protected view SHALL fail closed.
+Capture SHALL reject symlinked or otherwise unknown ancestry before reading
+payload bytes, and SHALL return an error when the complete view cannot be
+proven so callers can retry. Capture exclusions SHALL be applied to the
+workspace-relative inventory before opening inputs. Tracked paths hidden by a
+stable file/directory transition SHALL be represented as deletions, except
+gitlinks and other unsupported index kinds, which SHALL be validation errors.
+
+#### Scenario: An ancestor is replaced by an external symlink
+
+- **WHEN** a tracked input's directory ancestor is replaced by a symlink
+  before capture reads the input
+- **THEN** capture rejects the input without following the symlink
+
+#### Scenario: An editor replaces an input during capture
+
+- **WHEN** an editor atomically replaces an input while capture is reading
+- **THEN** capture returns an error for a changed input or captures a complete
+  version of that input
+
+#### Scenario: Multiple inputs change during capture
+
+- **WHEN** tracked files, directory membership, or an absent tracked path
+  changes while capture is reading the workspace
+- **THEN** capture returns an error or the root represents one complete
+  validated workspace view, including every input and deletion
+
+#### Scenario: A tracked directory becomes a file
+
+- **WHEN** a tracked directory is replaced by a regular file
+- **THEN** hidden tracked descendants are treated as deleted and the file is
+  captured at the directory path
+
+#### Scenario: A tracked file becomes a directory
+
+- **WHEN** a tracked file is replaced by a directory containing new inputs
+- **THEN** the old file is treated as deleted and the new descendants are
+  captured
+
 ### Requirement: Verified CAS object storage
 
 The CAS library SHALL publish each object only after its full content is written,

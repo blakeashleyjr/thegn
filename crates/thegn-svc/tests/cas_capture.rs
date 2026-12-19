@@ -56,6 +56,7 @@ fn captures_current_edits_deletions_modes_untracked_and_safe_symlinks() {
     fs::write(worktree.path().join("new.txt"), b"untracked").unwrap();
     fs::write(worktree.path().join(".env.local"), b"secret too").unwrap();
     fs::write(worktree.path().join("run"), b"#!/bin/sh\n").unwrap();
+    git(worktree.path(), &["add", "run"]);
     let before_mode = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
     fs::set_permissions(
         worktree.path().join("run"),
@@ -176,6 +177,58 @@ fn captures_file_replacing_tracked_directory_as_a_deletion_and_addition() {
     );
 }
 
+#[test]
+fn captures_directory_replacing_a_tracked_file_as_a_deletion() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::write(worktree.path().join("node"), b"old file").unwrap();
+    git(worktree.path(), &["add", "node"]);
+
+    fs::remove_file(worktree.path().join("node")).unwrap();
+    fs::create_dir(worktree.path().join("node")).unwrap();
+    fs::write(worktree.path().join("node/child"), b"new descendant").unwrap();
+
+    let captured = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
+    assert!(
+        captured
+            .objects()
+            .contains_key(Digest::of(b"new descendant").hash())
+    );
+    assert!(
+        !captured
+            .objects()
+            .contains_key(Digest::of(b"old file").hash())
+    );
+}
+
+#[test]
+fn rejects_a_checked_out_gitlink_instead_of_classifying_it_as_a_deletion() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("module")).unwrap();
+    fs::write(
+        worktree.path().join("module/placeholder"),
+        b"submodule checkout",
+    )
+    .unwrap();
+    git(
+        worktree.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            "0000000000000000000000000000000000000000",
+            "module",
+        ],
+    );
+
+    assert!(
+        capture_worktree(worktree.path(), &CapturePolicy::default()).is_err(),
+        "gitlinks remain unsupported inputs even when checked out as directories"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn accepts_directory_link_targets_and_exposes_file_directory_suffix_bug() {
@@ -210,6 +263,24 @@ fn refuses_symlinks_that_escape_or_target_protected_inputs() {
     fs::write(worktree.path().join(".env"), b"secret").unwrap();
     symlink(".env", worktree.path().join("secret-link")).unwrap();
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[test]
+fn refuses_replaced_ancestor_symlink_before_reading_tracked_payload() {
+    let worktree = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("inputs")).unwrap();
+    fs::write(worktree.path().join("inputs/payload"), b"workspace input").unwrap();
+    fs::write(outside.path().join("payload"), b"outside secret").unwrap();
+    git(worktree.path(), &["add", "inputs/payload"]);
+
+    fs::remove_file(worktree.path().join("inputs/payload")).unwrap();
+    fs::remove_dir(worktree.path().join("inputs")).unwrap();
+    symlink(outside.path(), worktree.path().join("inputs")).unwrap();
+
+    let result = capture_worktree(worktree.path(), &CapturePolicy::default());
+    assert!(result.is_err(), "capture must reject unknown path ancestry");
 }
 
 #[test]
@@ -261,10 +332,12 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
     let input = worktree.path().join("editor-buffer");
     let scratch = tempdir().unwrap();
     let replacement = scratch.path().join("replacement");
+    let companion = worktree.path().join("companion-input");
     const SIZE: usize = 256 * 1024;
     let old = vec![b'a'; SIZE];
     let new = vec![b'b'; SIZE];
     fs::write(&input, &old).unwrap();
+    fs::write(&companion, b"stable companion").unwrap();
 
     let running = Arc::new(AtomicBool::new(true));
     let writes = Arc::new(AtomicUsize::new(0));
@@ -287,8 +360,10 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
         editor_running.store(false, Ordering::Release);
     });
 
+    let mut successful_captures = 0;
     while running.load(Ordering::Acquire) {
         if let Ok(root) = capture_worktree(worktree.path(), &CapturePolicy::default()) {
+            successful_captures += 1;
             assert!(
                 root.objects()
                     .values()
@@ -296,10 +371,25 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
                         || bytes.as_slice() == new.as_slice()),
                 "successful capture contains a partial editor write"
             );
+            assert!(
+                root.objects()
+                    .contains_key(Digest::of(b"stable companion").hash())
+            );
         }
     }
     editor.join().unwrap();
     assert_eq!(writes.load(Ordering::Relaxed), 100);
+    assert!(successful_captures > 0, "capture and writer must overlap");
+    let settled = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
+    assert!(
+        settled
+            .objects()
+            .contains_key(Digest::of(b"stable companion").hash())
+    );
+    assert!(
+        settled.objects().contains_key(Digest::of(&old).hash())
+            || settled.objects().contains_key(Digest::of(&new).hash())
+    );
 }
 
 #[test]
