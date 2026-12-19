@@ -301,6 +301,9 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       byte for byte.
 - [ ] 5.5 Hydration scope: replace the `panel/scope.rs` statics on the
       hydration path with an explicit scope value; hydration takes `Waker`.
+      THE-2553 implements scoped TUI panel hydration and the Waker adapter for
+      model/prefetch workers; path-scoped daemon panel integration and separate
+      subscription wake-count coverage remain outstanding.
 - [ ] 5.6 The view stream: `ViewSnapshot`/`ViewDelta`/`ViewGone`, the
       subscriber-gated publisher in the daemon, `views.subscribe`, `views.get`
       and `views.fetch` catalog rows, `thegn views tail`.

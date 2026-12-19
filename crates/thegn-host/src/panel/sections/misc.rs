@@ -1095,7 +1095,7 @@ fn timeline_age(ts_ms: i64) -> String {
 }
 
 pub(super) fn sandbox(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let show_all = crate::panel::scope::system_all();
+    let show_all = ctx.model.panel.scope.system_all;
     sandbox_with(ctx, show_all)
 }
 

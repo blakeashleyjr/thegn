@@ -2,11 +2,18 @@
 //! [`thegn_ui_core::Waker`] seam, so producers that take the trait can wake the
 //! TUI loop and a graphical client's loop alike.
 
+use std::sync::Arc;
+
 use termwiz::terminal::TerminalWaker;
 
 /// The TUI's loop waker as a [`thegn_ui_core::Waker`].
 #[derive(Clone)]
 pub struct TermWaker(pub TerminalWaker);
+
+/// Share the TUI adapter through the frontend-neutral producer boundary.
+pub(crate) fn shared(waker: TerminalWaker) -> Arc<dyn thegn_ui_core::Waker> {
+    Arc::new(TermWaker(waker))
+}
 
 impl thegn_ui_core::Waker for TermWaker {
     fn wake(&self) {

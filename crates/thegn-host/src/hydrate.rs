@@ -6,10 +6,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task;
-
-use termwiz::terminal::TerminalWaker;
 
 use crate::chrome::{FrameModel, LoadStep, StateDbAvailability, ZoneCatalog};
 use crate::glyph_types::GlyphRow;
@@ -2822,10 +2821,11 @@ pub(crate) fn build_initial_model(
 
 /// What the open panel needs from this hydration pass — lets `build_model`
 /// skip work for closed sections (the git log, the file count).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct HydrateHints {
     pub open: crate::panel::Section,
     pub expanded: bool,
+    pub scope: crate::panel::scope::PanelScope,
     /// Active profile slug for per-profile container naming (empty = default).
     pub profile: String,
     /// Pre-warm the active worktree's `git log` commit cache on a switch even
@@ -2840,6 +2840,20 @@ pub(crate) struct HydrateHints {
     pub warm_git_summaries: bool,
     /// Marks cache-seeding hydration that does not publish to the active panel.
     pub background_prefetch: bool,
+}
+
+impl Default for HydrateHints {
+    fn default() -> Self {
+        Self {
+            open: crate::panel::Section::default(),
+            expanded: false,
+            scope: crate::panel::scope::PanelScope::current(String::new()),
+            profile: String::new(),
+            warm_commits: false,
+            warm_git_summaries: false,
+            background_prefetch: false,
+        }
+    }
 }
 
 impl HydrateHints {
@@ -2858,6 +2872,7 @@ impl HydrateHints {
             open: ui.open,
             expanded: ui.width.is_expanded(),
             profile: cfg.profile.clone(),
+            scope: crate::panel::scope::PanelScope::current(String::new()),
             ..Default::default()
         }
     }
@@ -3417,9 +3432,10 @@ pub(crate) fn build_model(
     let t0 = std::time::Instant::now();
     let cwd = active_tab_path(session);
     let loc = git_loc_from_hydration_db(db, &cwd);
-    // Record the active worktree's log tag so the Logs section can filter the
-    // shared thegn.log tail to this worktree's + host-global lines by default.
-    crate::panel::scope::set_active_wt_tag(&thegn_core::log_trace::wt_slug(&cwd));
+    // Keep the worktree tag with this model instead of publishing it through a
+    // process-wide value that another pane's hydration could overwrite.
+    let mut hints = hints;
+    hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
 
     // Single layered-config load reused for notification priority + tasks below
     // (CLI overrides + DB-defined hosts included — see `load_hydration_config`).
@@ -4328,6 +4344,7 @@ fn build_panel_with_loc(
     let lists = crate::panel_header_cache::merge_lists(&cache_key, status, log, incoming);
     let mut panel = crate::panel::PanelData {
         branch,
+        scope: hints.scope.clone(),
         ..Default::default()
     };
 
@@ -4764,7 +4781,8 @@ fn build_panel_with_loc(
     // Unified "My Work" feed. Default: the active repo's scoped cache row (keyed
     // by repo root); under the Mine "all repos" toggle: the cross-repo
     // `ALL_SCOPE` row.
-    let my_work_scope = if crate::panel::scope::mine_all() {
+    let mine_all = hints.scope.mine_all;
+    let my_work_scope = if mine_all {
         thegn_core::work::ALL_SCOPE.to_string()
     } else {
         repo_root.to_string_lossy().into_owned()
@@ -4772,11 +4790,17 @@ fn build_panel_with_loc(
     if let Ok(Some((json, _))) = db.get_my_work_cache(&my_work_scope)
         && let Some(feed) = thegn_core::work::MyWorkFeed::from_cache_json(&json)
     {
-        let feed = feed.for_scope(origin_repo.as_ref(), crate::panel::scope::mine_all());
+        let feed = feed.for_scope(origin_repo.as_ref(), mine_all);
         panel.my_work = feed.rows;
         panel.my_work_note = feed.note;
     }
-    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &mut panel);
+    crate::hydrate_feed::populate_notifications(
+        db,
+        &repo_root,
+        app_cfg,
+        &hints.scope,
+        &mut panel,
+    );
     populate_review_tasks(db, &mut panel);
     // Tasks section: populate task specs from config + auto-discovery (reusing the
     // single layered-config load above). Configured tasks win by name; discovered
@@ -5268,10 +5292,13 @@ pub(crate) fn spawn_model_hydration(
     tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
     generation: u64,
     session: crate::session::Session,
-    waker: Option<TerminalWaker>,
-    hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
+    mut hints: HydrateHints,
     heal_gate: Option<std::sync::Arc<crate::startup_heal::HealGate>>,
 ) {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&active_tab_path(&session));
+    }
     task::spawn_blocking(move || {
         // `Utility`, not `Background`: the user WILL notice this land (it is the
         // sidebar/panel content) but is never blocked on it — the first-frame
@@ -5318,7 +5345,7 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, first)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
 
             // `git log` can be expensive; run it only after the cache-backed model
@@ -5336,7 +5363,7 @@ pub(crate) fn spawn_model_hydration(
                         .is_ok()
                     && let Some(w) = &waker
                 {
-                    let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    w.wake();
                 }
             }
             Some(())
@@ -5360,7 +5387,7 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, fallback)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     });
@@ -5418,9 +5445,12 @@ pub(crate) fn spawn_panel_prefetch(
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     cwd: std::path::PathBuf,
     generation: u64,
-    hints: HydrateHints,
-    waker: Option<TerminalWaker>,
+    mut hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
 ) -> crate::sched::Admission {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
+    }
     // Prefetch is background warming — ride the background lane so it never
     // starves the active worktree's (ungated) interactive hydration.
     crate::sched::spawn_bg(move || {
@@ -5462,7 +5492,7 @@ pub(crate) fn spawn_panel_prefetch(
         {
             completion.sent = true;
             if let Some(w) = &waker {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     })
@@ -5474,7 +5504,7 @@ struct PanelPrefetchCompletion {
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     path: std::path::PathBuf,
     generation: u64,
-    waker: Option<TerminalWaker>,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
     sent: bool,
 }
 
@@ -5497,7 +5527,7 @@ impl Drop for PanelPrefetchCompletion {
             .is_ok()
             && let Some(waker) = &self.waker
         {
-            let _ = waker.wake(); // best-effort: the loop may already be shutting down
+            waker.wake();
         }
     }
 }
@@ -7218,7 +7248,7 @@ pub(crate) fn toggle_system_scope(
         tx.clone(),
         generation,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -7258,7 +7288,7 @@ pub(crate) fn toggle_across_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -7288,7 +7318,7 @@ pub(crate) fn toggle_merge_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,

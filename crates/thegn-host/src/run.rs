@@ -1203,7 +1203,7 @@ pub async fn main(
         model_tx.clone(),
         0,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         // The panel is shown by default at launch, so warm the git-family
         // summaries on the first hydration — they populate on first paint
         // instead of reading `—` until the user opens each section.
@@ -3336,7 +3336,7 @@ fn open_panel_section(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -3405,7 +3405,7 @@ fn cycle_panel_width(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -10246,7 +10246,7 @@ async fn event_loop<T: Terminal>(
                             path.clone(),
                             prefetch_generation,
                             hints,
-                            Some(waker.clone()),
+                            Some(crate::ui_waker::shared(waker.clone())),
                         );
                         prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
                     }
@@ -10895,7 +10895,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -10922,7 +10922,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -11756,7 +11756,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -11784,7 +11784,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -16657,7 +16657,7 @@ async fn event_loop<T: Terminal>(
                         model_tx.clone(),
                         hydration_gen,
                         session.clone_for_hydrate(),
-                        Some(waker.clone()),
+                        Some(crate::ui_waker::shared(waker.clone())),
                         crate::hydrate::HydrateHints {
                             open: panel_ui.open,
                             expanded: panel_ui.width.is_expanded(),
@@ -17936,7 +17936,7 @@ async fn event_loop<T: Terminal>(
                 model_tx.clone(),
                 hydration_gen,
                 session.clone_for_hydrate(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
                 crate::hydrate::HydrateHints {
                     open: panel_ui.open,
                     expanded: panel_ui.width.is_expanded(),
@@ -24796,7 +24796,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -24825,7 +24825,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -26526,7 +26526,7 @@ async fn event_loop<T: Terminal>(
                                         model_tx.clone(),
                                         hydration_gen,
                                         session.clone_for_hydrate(),
-                                        Some(waker.clone()),
+                                        Some(crate::ui_waker::shared(waker.clone())),
                                         crate::hydrate::HydrateHints {
                                             open: panel_ui.open,
                                             expanded: panel_ui.width.is_expanded(),
@@ -27856,7 +27856,7 @@ async fn event_loop<T: Terminal>(
                                                         model_tx.clone(),
                                                         hydration_gen,
                                                         session.clone_for_hydrate(),
-                                                        Some(waker.clone()),
+                                                        Some(crate::ui_waker::shared(waker.clone())),
                                                         crate::hydrate::HydrateHints {
                                                             open: panel_ui.open,
                                                             expanded: panel_ui.width.is_expanded(),

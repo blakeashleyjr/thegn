@@ -310,7 +310,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             crate::handlers::sandbox_panel::visible_containers(
                 &ctx.model.containers,
                 &ctx.model.active_container_name,
-                crate::panel::scope::system_all(),
+                ctx.model.panel.scope.system_all,
             )
             .len(),
         ),
@@ -889,8 +889,8 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
         Section::Logs => {
             let (n, errors) = logs::scoped_counts(
                 &model.panel.log_lines_structured,
-                crate::panel::scope::system_all(),
-                &crate::panel::scope::active_wt_tag(),
+                model.panel.scope.system_all,
+                &model.panel.scope.active_wt_tag,
             );
             if model.panel.log_lines_structured.is_empty() {
                 vec![seg(g2(), "off")]

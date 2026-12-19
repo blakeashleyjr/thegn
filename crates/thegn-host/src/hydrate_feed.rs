@@ -131,6 +131,7 @@ pub(crate) fn populate_notifications(
     db: &Db,
     repo_root: &std::path::Path,
     app_cfg: &thegn_core::config::Config,
+    scope: &crate::panel::scope::PanelScope,
     panel: &mut crate::panel::PanelData,
 ) {
     panel.notifications_epoch = committed_notification_epoch();
@@ -147,7 +148,7 @@ pub(crate) fn populate_notifications(
     match db.get_inbox_notifications(FETCH_CAP) {
         Ok(mut notifications) => {
             use thegn_core::notification::Priority;
-            if !crate::panel::scope::system_all() {
+            if !scope.system_all {
                 let repo_paths = crate::hydrate::repo_worktree_paths(db, repo_root);
                 // The scope rule (and why it is fail-open) lives in
                 // `thegn_core::notification_scope`; "clear all" projects the same
@@ -321,7 +322,13 @@ mod tests {
 
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
 
         assert_eq!(
             panel.notifications.iter().filter(|row| !row.read).count(),
@@ -347,7 +354,13 @@ mod tests {
 
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
 
         assert_eq!(
             panel.inbox_errors,
@@ -379,7 +392,13 @@ mod tests {
         }
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
         assert!(
             !panel
                 .notifications
@@ -420,7 +439,13 @@ mod tests {
 
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
         assert!(panel.notifications.iter().any(|n| {
             n.source_ref == "log:thegn" && n.message.starts_with("2 errors") && !n.read
         }));
@@ -444,6 +469,61 @@ mod tests {
             1,
             "an unchanged count stays suppressed past 2,000 rows"
         );
+    }
+
+    #[test]
+    fn notification_scope_is_per_hydrated_panel() {
+        use thegn_core::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("pane-a", "/repo-a", "/repo-a/wt", "main", None, None)
+            .unwrap();
+        db.put_worktree("pane-b", "/repo-b", "/repo-b/wt", "main", None, None)
+            .unwrap();
+        db.put_notification("assigned", "A-1", "repo a", "/repo-a/wt")
+            .unwrap();
+        db.put_notification("assigned", "B-1", "repo b", "/repo-b/wt")
+            .unwrap();
+
+        let config = thegn_core::config::Config::default();
+        let mut pane_a = crate::panel::PanelData::default();
+        let mut pane_b = crate::panel::PanelData::default();
+        let scope_a = crate::panel::scope::PanelScope::default();
+        let scope_b = crate::panel::scope::PanelScope::default();
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo-a"),
+            &config,
+            &scope_a,
+            &mut pane_a,
+        );
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo-b"),
+            &config,
+            &scope_b,
+            &mut pane_b,
+        );
+        assert_eq!(pane_a.notifications.len(), 1);
+        assert_eq!(pane_a.notifications[0].source_ref, "A-1");
+        assert_eq!(pane_b.notifications.len(), 1);
+        assert_eq!(pane_b.notifications[0].source_ref, "B-1");
+
+        let mut widened_a = crate::panel::PanelData::default();
+        let widened_scope = crate::panel::scope::PanelScope {
+            system_all: true,
+            ..Default::default()
+        };
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo-a"),
+            &config,
+            &widened_scope,
+            &mut widened_a,
+        );
+        assert_eq!(widened_a.notifications.len(), 2);
+        assert_eq!(pane_b.notifications.len(), 1);
+        assert_eq!(pane_b.notifications[0].source_ref, "B-1");
     }
 
     #[test]
