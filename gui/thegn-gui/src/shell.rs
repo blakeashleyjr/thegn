@@ -629,47 +629,9 @@ impl Shell {
         gesture: crate::platform_touch::Gesture,
         event_loop: &ActiveEventLoop,
     ) {
-        use crate::platform_touch::Gesture;
-        let (x, y, button, activate_ime) = match gesture {
-            Gesture::Tap { x, y } => (x, y, Some(crate::app::PointerButton::Left), true),
-            Gesture::ContextMenu { x, y } => (x, y, Some(crate::app::PointerButton::Right), false),
-            Gesture::Scroll { dx, dy } => {
-                self.update(
-                    UiEvent::Wheel {
-                        dx: -dx,
-                        dy: -dy,
-                        pixels: true,
-                    },
-                    event_loop,
-                );
-                return;
-            }
-            Gesture::Pinch { delta } => {
-                let action = if delta > 0.0 {
-                    crate::actions::UiAction::ZoomIn
-                } else {
-                    crate::actions::UiAction::ZoomOut
-                };
-                self.update(UiEvent::Action(action), event_loop);
-                return;
-            }
-        };
-        self.update(UiEvent::PointerMoved { x, y }, event_loop);
-        if let Some(button) = button {
-            self.update(
-                UiEvent::Button {
-                    button,
-                    pressed: true,
-                },
-                event_loop,
-            );
-            self.update(
-                UiEvent::Button {
-                    button,
-                    pressed: false,
-                },
-                event_loop,
-            );
+        let (events, activate_ime) = crate::platform_touch::gesture_events(gesture);
+        for event in events {
+            self.update(event, event_loop);
         }
         #[cfg(target_arch = "wasm32")]
         if activate_ime && let Some(input) = &self.web_ime {

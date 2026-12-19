@@ -12,8 +12,9 @@ pub enum Gesture {
     Tap { x: f32, y: f32 },
     /// A stationary one-finger contact held long enough for a context menu.
     ContextMenu { x: f32, y: f32 },
-    /// Two-finger pan delta since the previous sample.
-    Scroll { dx: f32, dy: f32 },
+    /// Two-finger pan delta since the previous recognized gesture, anchored
+    /// at the current contact centroid.
+    Scroll { x: f32, y: f32, dx: f32, dy: f32 },
     /// Change in distance between two contacts; positive means zoom in.
     Pinch { delta: f32 },
 }
@@ -37,6 +38,52 @@ pub enum TouchEvent {
     End { id: u64, x: f32, y: f32, at_ms: u64 },
     /// A contact was cancelled by the platform.
     Cancel { id: u64 },
+}
+
+/// Translate a recognized gesture through the frontend-neutral app input
+/// boundary. The boolean tells browser shells whether a tap should activate
+/// the hidden IME input.
+pub(crate) fn gesture_events(gesture: Gesture) -> (Vec<crate::app::UiEvent>, bool) {
+    use crate::actions::UiAction;
+    use crate::app::{PointerButton, UiEvent};
+
+    let events = match gesture {
+        Gesture::Tap { x, y } => vec![
+            UiEvent::PointerMoved { x, y },
+            UiEvent::Button {
+                button: PointerButton::Left,
+                pressed: true,
+            },
+            UiEvent::Button {
+                button: PointerButton::Left,
+                pressed: false,
+            },
+        ],
+        Gesture::ContextMenu { x, y } => vec![
+            UiEvent::PointerMoved { x, y },
+            UiEvent::Button {
+                button: PointerButton::Right,
+                pressed: true,
+            },
+            UiEvent::Button {
+                button: PointerButton::Right,
+                pressed: false,
+            },
+        ],
+        Gesture::Scroll { x, y, dx, dy } => vec![UiEvent::WheelAt {
+            x,
+            y,
+            dx: -dx,
+            dy: -dy,
+            pixels: true,
+        }],
+        Gesture::Pinch { delta } => vec![UiEvent::Action(if delta > 0.0 {
+            UiAction::ZoomIn
+        } else {
+            UiAction::ZoomOut
+        })],
+    };
+    (events, matches!(gesture, Gesture::Tap { .. }))
 }
 
 /// Small, deterministic touch recogniser. Times are monotonic milliseconds.
@@ -74,20 +121,30 @@ impl TouchRecognizer {
                 c.moved_beyond_slop |=
                     distance(c.start, c.current) > crate::ui::tokens::touch::TAP_SLOP;
                 let pair = self.pair()?;
-                let old = self.previous_pair.replace(pair)?;
+                let old = *self.previous_pair.get_or_insert(pair);
                 let before = distance(old.0, old.1);
                 let after = distance(pair.0, pair.1);
                 let delta = after - before;
-                if delta.abs() >= crate::ui::tokens::touch::PINCH_MIN_DELTA {
+                let dx = ((pair.0.0 + pair.1.0) - (old.0.0 + old.1.0)) / 2.0;
+                let dy = ((pair.0.1 + pair.1.1) - (old.0.1 + old.1.1)) / 2.0;
+                let centroid_delta = dx.hypot(dy);
+                if delta.abs() >= crate::ui::tokens::touch::PINCH_MIN_DELTA
+                    && centroid_delta < crate::ui::tokens::touch::MOVE_MIN_DELTA * 0.5
+                {
+                    self.previous_pair = Some(pair);
                     Some(Gesture::Pinch { delta })
+                } else if delta.abs() < crate::ui::tokens::touch::PINCH_MIN_DELTA
+                    && dx.abs() + dy.abs() >= crate::ui::tokens::touch::MOVE_MIN_DELTA
+                {
+                    self.previous_pair = Some(pair);
+                    Some(Gesture::Scroll {
+                        x: (pair.0.0 + pair.1.0) / 2.0,
+                        y: (pair.0.1 + pair.1.1) / 2.0,
+                        dx,
+                        dy,
+                    })
                 } else {
-                    let dx = ((pair.0.0 + pair.1.0) - (old.0.0 + old.1.0)) / 2.0;
-                    let dy = ((pair.0.1 + pair.1.1) - (old.0.1 + old.1.1)) / 2.0;
-                    if dx.abs() + dy.abs() >= crate::ui::tokens::touch::MOVE_MIN_DELTA {
-                        Some(Gesture::Scroll { dx, dy })
-                    } else {
-                        None
-                    }
+                    None
                 }
             }
             TouchEvent::End { id, x, y, at_ms } => {
@@ -232,9 +289,163 @@ mod tests {
         assert!(
             matches!(g.feed(TouchEvent::Move { id: 1, x: 0.0, y: 12.0, at_ms: 1 }), Some(Gesture::Scroll { dy, .. }) if dy > 0.0)
         );
-        assert!(
-            matches!(g.feed(TouchEvent::Move { id: 2, x: 45.0, y: 12.0, at_ms: 2 }), Some(Gesture::Pinch { delta }) if delta > 0.0)
+        assert_eq!(
+            g.feed(TouchEvent::Move {
+                id: 2,
+                x: 30.0,
+                y: -6.0,
+                at_ms: 2
+            }),
+            None
         );
+        assert!(matches!(
+            g.feed(TouchEvent::Move { id: 1, x: -10.0, y: 18.0, at_ms: 3 }),
+            Some(Gesture::Pinch { delta }) if delta > 0.0
+        ));
+    }
+
+    #[test]
+    fn sequential_parallel_pan_accumulates_without_spurious_pinches() {
+        let mut recognizer = TouchRecognizer::default();
+        recognizer.feed(TouchEvent::Start {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        recognizer.feed(TouchEvent::Start {
+            id: 2,
+            x: 0.0,
+            y: 20.0,
+            at_ms: 0,
+        });
+
+        assert_eq!(
+            recognizer.feed(TouchEvent::Move {
+                id: 1,
+                x: 0.0,
+                y: 10.0,
+                at_ms: 1
+            }),
+            None
+        );
+        assert_eq!(
+            recognizer.feed(TouchEvent::Move {
+                id: 2,
+                x: 0.0,
+                y: 30.0,
+                at_ms: 2
+            }),
+            Some(Gesture::Scroll {
+                x: 0.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 10.0
+            })
+        );
+    }
+
+    #[test]
+    fn subthreshold_parallel_motion_is_preserved_until_scroll_threshold() {
+        let mut recognizer = TouchRecognizer::default();
+        recognizer.feed(TouchEvent::Start {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        recognizer.feed(TouchEvent::Start {
+            id: 2,
+            x: 20.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        for step in 1..=3 {
+            let delta = step as f32 * 2.0;
+            assert_eq!(
+                recognizer.feed(TouchEvent::Move {
+                    id: 1,
+                    x: delta,
+                    y: 0.0,
+                    at_ms: step
+                }),
+                None
+            );
+            let gesture = recognizer.feed(TouchEvent::Move {
+                id: 2,
+                x: 20.0 + delta,
+                y: 0.0,
+                at_ms: step,
+            });
+            if step == 2 {
+                assert!(matches!(gesture, Some(Gesture::Scroll { dx, dy: 0.0, .. }) if dx >= 4.0));
+            } else {
+                assert_eq!(gesture, None);
+            }
+        }
+    }
+
+    #[test]
+    fn inward_and_outward_pinches_accumulate_distance_without_scroll() {
+        for (second_x, expected_sign) in [(15.0, -1.0), (25.0, 1.0)] {
+            let mut recognizer = TouchRecognizer::default();
+            recognizer.feed(TouchEvent::Start {
+                id: 1,
+                x: 0.0,
+                y: 0.0,
+                at_ms: 0,
+            });
+            recognizer.feed(TouchEvent::Start {
+                id: 2,
+                x: 20.0,
+                y: 0.0,
+                at_ms: 0,
+            });
+            let first_x = if expected_sign < 0.0 { 5.0 } else { -5.0 };
+            assert_eq!(
+                recognizer.feed(TouchEvent::Move {
+                    id: 1,
+                    x: first_x,
+                    y: 0.0,
+                    at_ms: 1
+                }),
+                None
+            );
+            assert!(
+                matches!(recognizer.feed(TouchEvent::Move { id: 2, x: second_x, y: 0.0, at_ms: 2 }),
+                Some(Gesture::Pinch { delta }) if delta.signum() == expected_sign)
+            );
+        }
+    }
+
+    #[test]
+    fn slow_pinch_keeps_subthreshold_distance_changes() {
+        let mut recognizer = TouchRecognizer::default();
+        recognizer.feed(TouchEvent::Start {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        recognizer.feed(TouchEvent::Start {
+            id: 2,
+            x: 20.0,
+            y: 0.0,
+            at_ms: 0,
+        });
+        assert_eq!(
+            recognizer.feed(TouchEvent::Move {
+                id: 1,
+                x: 2.0,
+                y: 0.0,
+                at_ms: 1
+            }),
+            None
+        );
+        assert!(matches!(
+            recognizer.feed(TouchEvent::Move { id: 2, x: 18.0, y: 0.0, at_ms: 2 }),
+            Some(Gesture::Pinch { delta }) if delta == -4.0
+        ));
     }
 
     #[test]

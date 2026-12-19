@@ -1737,6 +1737,255 @@ fn click_rect(r: &mut Rig, rect: thegn_gfx::Rect) {
     r.frame();
 }
 
+fn feed_touch(
+    r: &mut Rig,
+    recognizer: &mut crate::platform_touch::TouchRecognizer,
+    event: crate::platform_touch::TouchEvent,
+) {
+    if let Some(gesture) = recognizer.feed(event) {
+        let (events, _) = crate::platform_touch::gesture_events(gesture);
+        for event in events {
+            r.app.update(event);
+        }
+    }
+}
+
+#[test]
+fn touch_events_drive_tap_hold_cancellation_multitouch_and_pinch_actions() {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer};
+
+    let mut r = Rig::new();
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    r.frame();
+    let mut touch = TouchRecognizer::default();
+    let layout = r.app.layout();
+    let before = r.app.mono_px;
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 1,
+            x: layout.mast_sidebar.x + 10.0,
+            y: layout.mast_sidebar.y + 10.0,
+            at_ms: 0,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::End {
+            id: 1,
+            x: layout.mast_sidebar.x + 10.0,
+            y: layout.mast_sidebar.y + 10.0,
+            at_ms: 20,
+        },
+    );
+    assert!(r.app.layout().sidebar.is_none(), "tap toggles the sidebar");
+
+    let mast = r.app.layout().mast_sidebar;
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 1,
+            x: mast.x + 10.0,
+            y: mast.y + 10.0,
+            at_ms: 30,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::End {
+            id: 1,
+            x: mast.x + 10.0,
+            y: mast.y + 10.0,
+            at_ms: 50,
+        },
+    );
+    r.frame();
+    let sidebar = r.app.layout().sidebar.expect("sidebar shown by touch");
+    let (rows, _) = crate::layout::sidebar_rows(&r.app.rows, sidebar, r.app.scale);
+    let row = rows[0];
+    let point = (row.x + row.w / 2.0, row.y + row.h / 2.0);
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 2,
+            x: point.0,
+            y: point.1,
+            at_ms: 100,
+        },
+    );
+    let (events, _) = crate::platform_touch::gesture_events(
+        touch
+            .tick(100 + crate::ui::tokens::touch::LONG_PRESS_MS)
+            .expect("long press deadline"),
+    );
+    for event in events {
+        r.app.update(event);
+    }
+    assert!(
+        r.app.menu.is_some(),
+        "long press reaches the app context menu"
+    );
+    assert_eq!(
+        touch.tick(100 + crate::ui::tokens::touch::LONG_PRESS_MS + 1),
+        None
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::End {
+            id: 2,
+            x: point.0,
+            y: point.1,
+            at_ms: 100 + crate::ui::tokens::touch::LONG_PRESS_MS,
+        },
+    );
+    assert!(r.app.menu.is_some(), "release does not synthesize a tap");
+
+    r.app.menu = None;
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 3,
+            x: point.0,
+            y: point.1,
+            at_ms: 700,
+        },
+    );
+    feed_touch(&mut r, &mut touch, TouchEvent::Cancel { id: 3 });
+    assert!(r.app.menu.is_none(), "cancel has no activation side effect");
+
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 4,
+            x: point.0,
+            y: point.1,
+            at_ms: 800,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 5,
+            x: point.0 + 20.0,
+            y: point.1,
+            at_ms: 800,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::End {
+            id: 4,
+            x: point.0,
+            y: point.1,
+            at_ms: 820,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut touch,
+        TouchEvent::End {
+            id: 5,
+            x: point.0 + 20.0,
+            y: point.1,
+            at_ms: 820,
+        },
+    );
+    assert!(
+        r.app.menu.is_none(),
+        "multi-contact sequence suppresses tap"
+    );
+
+    let mut pinch = TouchRecognizer::default();
+    feed_touch(
+        &mut r,
+        &mut pinch,
+        TouchEvent::Start {
+            id: 6,
+            x: 100.0,
+            y: 100.0,
+            at_ms: 900,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut pinch,
+        TouchEvent::Start {
+            id: 7,
+            x: 120.0,
+            y: 100.0,
+            at_ms: 900,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut pinch,
+        TouchEvent::Move {
+            id: 6,
+            x: 105.0,
+            y: 100.0,
+            at_ms: 910,
+        },
+    );
+    feed_touch(
+        &mut r,
+        &mut pinch,
+        TouchEvent::Move {
+            id: 7,
+            x: 115.0,
+            y: 100.0,
+            at_ms: 920,
+        },
+    );
+    assert_ne!(r.app.mono_px, before, "pinch changes terminal text size");
+}
+
+#[test]
+fn narrow_layout_touch_navigation_shows_terminal_sidebar_and_panel_one_at_a_time() {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer};
+    let mut r = Rig::sized(1280, 800, 2.65);
+    r.act(UiAction::AttachSession("build-7f3a".into()));
+    r.frame();
+    let mut touch = TouchRecognizer::default();
+    let tap = |r: &mut Rig, touch: &mut TouchRecognizer, rect: thegn_gfx::Rect, at_ms| {
+        let x = rect.x + rect.w / 2.0;
+        let y = rect.y + rect.h / 2.0;
+        feed_touch(r, touch, TouchEvent::Start { id: 1, x, y, at_ms });
+        feed_touch(
+            r,
+            touch,
+            TouchEvent::End {
+                id: 1,
+                x,
+                y,
+                at_ms: at_ms + 10,
+            },
+        );
+    };
+    let l = r.app.layout();
+    tap(&mut r, &mut touch, l.mast_sidebar, 0);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_some() && l.center.w == 0.0 && l.panel.is_none());
+    tap(&mut r, &mut touch, l.mast_panel, 20);
+    let l = r.app.layout();
+    assert!(l.panel.is_some() && l.sidebar.is_none() && l.center.w == 0.0);
+    tap(&mut r, &mut touch, l.mast_sidebar, 40);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_some() && l.panel.is_none() && l.center.w == 0.0);
+    tap(&mut r, &mut touch, l.mast_sidebar, 60);
+    let l = r.app.layout();
+    assert!(l.sidebar.is_none() && l.panel.is_none() && l.center.w > 0.0);
+}
+
 fn mast_expanded(r: &Rig, hit: crate::hit::Hit) -> Option<bool> {
     let tree = crate::a11y::Tree::from_app(&r.app, &r.app.hit_map().lock().clone());
     tree.nodes()

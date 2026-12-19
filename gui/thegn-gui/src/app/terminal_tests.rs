@@ -483,6 +483,144 @@ fn smooth_scrolling_keeps_a_remainder_that_settles_to_a_row() {
 }
 
 #[test]
+fn two_finger_touch_scroll_hits_the_contact_pane_and_scrolls_both_directions() {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer, gesture_events};
+
+    fn touch(app: &mut App, recognizer: &mut TouchRecognizer, event: TouchEvent) {
+        if let Some(gesture) = recognizer.feed(event) {
+            let (events, _) = gesture_events(gesture);
+            for event in events {
+                app.update(event);
+            }
+        }
+    }
+
+    let (mut a, id) = shell();
+    for i in 0..120 {
+        out(&mut a, id, format!("line {i}\r\n").as_bytes());
+    }
+    let content = a.content_of(id).expect("pane content");
+    let x = content.x + 40.0;
+    let y = content.y + 100.0;
+    let sidebar = a.layout().sidebar.expect("sidebar visible");
+    a.update(UiEvent::PointerMoved {
+        x: sidebar.x + 4.0,
+        y: sidebar.y + 4.0,
+    });
+    let mut recognizer = TouchRecognizer::default();
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Start {
+            id: 1,
+            x,
+            y,
+            at_ms: 0,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Start {
+            id: 2,
+            x,
+            y: y + 20.0,
+            at_ms: 0,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Move {
+            id: 1,
+            x,
+            y: y - 40.0,
+            at_ms: 1,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Move {
+            id: 2,
+            x,
+            y: y - 20.0,
+            at_ms: 2,
+        },
+    );
+    assert!(
+        a.panes[&id].scrolled > 0,
+        "touch location scrolls its pane despite stale sidebar pointer"
+    );
+    let up = a.panes[&id].scrolled;
+
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::End {
+            id: 1,
+            x,
+            y: y - 40.0,
+            at_ms: 3,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::End {
+            id: 2,
+            x,
+            y: y - 20.0,
+            at_ms: 3,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Start {
+            id: 1,
+            x,
+            y: y - 40.0,
+            at_ms: 4,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Start {
+            id: 2,
+            x,
+            y: y - 20.0,
+            at_ms: 4,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Move {
+            id: 1,
+            x,
+            y,
+            at_ms: 5,
+        },
+    );
+    touch(
+        &mut a,
+        &mut recognizer,
+        TouchEvent::Move {
+            id: 2,
+            x,
+            y: y + 20.0,
+            at_ms: 6,
+        },
+    );
+    assert!(
+        a.panes[&id].scrolled < up,
+        "opposite touch direction returns toward live output"
+    );
+}
+
+#[test]
 fn a_program_title_wins_over_the_session_label() {
     let (mut a, id) = shell();
     assert_eq!(a.panes[&id].display_title(), "s");

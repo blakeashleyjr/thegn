@@ -141,6 +141,19 @@ pub enum UiEvent {
         /// Pixel delta (true) or line delta.
         pixels: bool,
     },
+    /// Wheel / touch scroll anchored at a physical window location.
+    WheelAt {
+        /// X coordinate used for hit testing.
+        x: f32,
+        /// Y coordinate used for hit testing.
+        y: f32,
+        /// Horizontal delta.
+        dx: f32,
+        /// Vertical delta.
+        dy: f32,
+        /// Pixel delta (true) or lines.
+        pixels: bool,
+    },
     /// A driver result.
     Net(NetEvent),
     /// Seat-local media snapshot returned by the native media worker (the
@@ -1635,6 +1648,13 @@ impl App {
             }
             UiEvent::Button { button, pressed } => self.on_button(button, pressed, &mut fx),
             UiEvent::Wheel { dx, dy, pixels } => self.on_wheel(dx, dy, pixels, &mut fx),
+            UiEvent::WheelAt {
+                x,
+                y,
+                dx,
+                dy,
+                pixels,
+            } => self.on_wheel_at(Some((x, y)), dx, dy, pixels, &mut fx),
             UiEvent::Net(ev) => self.on_net(ev, &mut fx),
             UiEvent::PaneOutput { now } => self.collect_output(now),
             UiEvent::Deadline { now } => self.fire_deadlines(now, &mut fx),
@@ -4031,6 +4051,17 @@ impl App {
     }
 
     fn on_wheel(&mut self, _dx: f32, dy: f32, pixels: bool, fx: &mut Vec<Effect>) {
+        self.on_wheel_at(None, _dx, dy, pixels, fx);
+    }
+
+    fn on_wheel_at(
+        &mut self,
+        location: Option<(f32, f32)>,
+        _dx: f32,
+        dy: f32,
+        pixels: bool,
+        fx: &mut Vec<Effect>,
+    ) {
         if self.pair.is_some() {
             // The pairing text scrolls above its pinned buttons in a short window.
             self.pair_scroll(
@@ -4048,7 +4079,7 @@ impl App {
         if self.surface_wheel(dy, pixels, fx) {
             return;
         }
-        let (x, y) = self.pointer;
+        let (x, y) = location.unwrap_or(self.pointer);
         let (h, _) = self.hit(x, y);
         let lines = if pixels {
             dy / self.cell.1.max(1.0)

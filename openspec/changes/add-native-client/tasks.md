@@ -345,7 +345,13 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 - [ ] 8.1 iOS and Android shells and packaging under `gui/platform/`.
 - [ ] 8.2 Soft keyboard with an accessory key row; tap, long-press, two-finger
       scrollback, pinch to resize text; safe-area insets.
+      THE-2544 verifies the frontend-neutral tap, timeout long-press,
+      two-finger scrollback and pinch input path with deterministic fixtures.
+      Packaging, device qualification, soft-keyboard accessory keys and
+      safe-area insets remain under THE-2494.
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.
+      THE-2544 verifies touch navigation between the terminal, sidebar and
+      panel when the narrow layout shows one zone at a time.
 - [ ] 8.4 Emulator and simulator smoke test: pair, type, background, resume and
       resnapshot.
 
