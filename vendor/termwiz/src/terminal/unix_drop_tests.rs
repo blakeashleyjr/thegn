@@ -194,9 +194,9 @@ fn wheel_burst_split_at_the_read_boundary_stays_mouse_input() {
     std::io::Write::write_all(&mut input, &burst).unwrap();
 
     let mut events = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while events.len() < 20 && std::time::Instant::now() < deadline {
-        if let Some(event) = terminal.poll_input(Some(Duration::from_millis(200))).unwrap() {
+        if let Some(event) = terminal.poll_input(Some(std::time::Duration::from_millis(200))).unwrap() {
             events.push(event);
         }
     }
