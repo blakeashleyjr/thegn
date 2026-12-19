@@ -529,10 +529,6 @@ pub(crate) enum RefreshKind {
     /// outside the host. The loop only prunes the already-identified groups;
     /// probing and cache/session persistence stay off-loop.
     VanishedTabs(Box<crate::merge_lifecycle::VanishedTabs>),
-    /// The pane daemon's live session list, fetched over the control socket when
-    /// the status modal opens (`crate::handlers::status::probe_sessions`) and
-    /// delivered into it by `detail::status_modal::refresh_open`.
-    DaemonSessions(Box<crate::detail::DaemonSessions>),
     /// A finished Lead-setup background job (the Lead checks, or the daemon's
     /// live-session count before a restart): the loop reopens the flow's menu.
     LeadSetup(Box<crate::lead::setup::Async>),

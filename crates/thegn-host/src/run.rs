@@ -6602,9 +6602,6 @@ fn drain_drag_events(
     }
 }
 
-/// How often the open status modal re-probes the daemon's session list.
-const SESSION_REPROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Run the detected test command off-thread; results (parsed indicator
 /// lines + summary) ride the channel back to the loop with a waker pulse.
 /// Run a test task off the loop, capped + single-flight (see `crate::task`),
@@ -15904,28 +15901,6 @@ async fn event_loop<T: Terminal>(
         if status_data_moved
             && (crate::detail::status_modal::is_open(bar_detail.as_ref()) || monitor.is_some())
         {
-            // Re-run the session probe on the stats cadence while the modal is
-            // open, so the table tracks sessions opening/closing instead of
-            // freezing at the one-shot taken on open. Monitor-only opens keep
-            // whatever the cache holds — this probe is the modal's contract.
-            if crate::detail::status_modal::is_open(bar_detail.as_ref())
-                && panel_ui
-                    .docs
-                    .daemon_sessions_at
-                    .is_none_or(|t| t.elapsed() >= SESSION_REPROBE_EVERY)
-                && !matches!(
-                    panel_ui.docs.daemon_sessions,
-                    crate::detail::DaemonSessions::Probing
-                )
-            {
-                crate::handlers::status::probe_sessions(
-                    &BarItemId::Badge(BarBadge::Persist),
-                    &current_config.daemon,
-                    &mut panel_ui.docs.daemon_sessions,
-                    &refresh_tx,
-                    &waker,
-                );
-            }
             // Built once and shared: both refreshers want the same context, and
             // constructing it twice would re-read the clock mid-frame.
             let sctx = crate::detail::StatusCtx::new(
@@ -16069,6 +16044,20 @@ async fn event_loop<T: Terminal>(
                         show_hidden_usage,
                         cols,
                         rows,
+                    );
+                }
+                if let Some(sessions) = applied.sessions {
+                    panel_ui.docs.daemon_sessions = sessions;
+                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
+                    dirty |= crate::detail::status_modal::refresh_open(
+                        &mut bar_detail,
+                        &model,
+                        &crate::detail::StatusCtx::new(
+                            &panel_ui.docs,
+                            start.elapsed().as_secs(),
+                            Rect::full(cols, rows),
+                            &current_config.daemon,
+                        ),
                     );
                 }
             }
@@ -17689,31 +17678,6 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                     dirty = true;
-                }
-                // The daemon's answer to the status modal's session probe.
-                RefreshKind::DaemonSessions(p) => {
-                    // The live probe is the truth: a registry row whose
-                    // daemon no longer answers is dropped here rather than
-                    // showing "healthy · heartbeat 45s ago" beside "no
-                    // daemon" for the rest of the heartbeat TTL.
-                    if matches!(*p, crate::detail::DaemonSessions::NoDaemon)
-                        && panel_ui.docs.daemon.present
-                    {
-                        panel_ui.docs.daemon = crate::chrome::DaemonStatus::default();
-                        bars_dirty = true;
-                    }
-                    panel_ui.docs.daemon_sessions = *p;
-                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
-                    dirty |= crate::detail::status_modal::refresh_open(
-                        &mut bar_detail,
-                        &model,
-                        &crate::detail::StatusCtx::new(
-                            &panel_ui.docs,
-                            start.elapsed().as_secs(),
-                            Rect::full(cols, rows),
-                            &current_config.daemon,
-                        ),
-                    );
                 }
                 // Branch ref moved: heal the checkout off-loop + drop the cache.
                 RefreshKind::MainRefMoved => crate::branch_cache::ref_moved_unless_unchanged(
@@ -21598,13 +21562,6 @@ async fn event_loop<T: Terminal>(
                                     ),
                                 ));
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -21712,13 +21669,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -26863,13 +26813,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -31307,13 +31250,6 @@ async fn event_loop<T: Terminal>(
                                         cols: 0,
                                         rows: 0,
                                     });
-                                    crate::handlers::status::probe_sessions(
-                                        &id,
-                                        &current_config.daemon,
-                                        &mut panel_ui.docs.daemon_sessions,
-                                        &refresh_tx,
-                                        &waker,
-                                    );
                                     bar_detail = crate::detail::open_detail_for(
                                         &id,
                                         rect,

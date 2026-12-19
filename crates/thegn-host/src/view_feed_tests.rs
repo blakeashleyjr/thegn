@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use thegn_core::control_wire::EventFrame;
 use thegn_core::config::Config;
 use thegn_core::config::MetricsTarget;
 use thegn_core::store::WorkspaceStore;
 use thegn_core::view::{
-    MetricHealthView, MetricSampleView, MetricTargetView, MetricsView, SidebarFolderView,
-    SidebarView, SidebarWorktreeView, TopicId, WeatherReading, WeatherView,
+    MetricHealthView, MetricSampleView, MetricTargetView, MetricsView, SessionsView,
+    SidebarFolderView, SidebarView, SidebarWorktreeView, TopicId, ViewOutcome, WeatherReading,
+    WeatherView,
 };
 use thegn_core::weather::{Sky, Units, WeatherSnapshot};
 use thegn_ui_core::Waker;
@@ -79,13 +81,13 @@ fn weather_cfg() -> Config {
 
 #[test]
 fn nothing_is_wanted_until_a_widget_needs_a_topic() {
-    let sidebar = [TopicId::Sidebar, TopicId::Worktrees];
+    let sidebar = [TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
     assert_eq!(wanted_topics(&bare_cfg()), sidebar);
     // Usage is opt-in on main, so a default config does not want it.
     assert_eq!(wanted_topics(&Config::default()), sidebar);
     assert_eq!(
         wanted_topics(&weather_cfg()),
-        [TopicId::Sidebar, TopicId::Worktrees, TopicId::Weather]
+        [TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions, TopicId::Weather]
     );
     let mut off = weather_cfg();
     off.weather.enabled = false;
@@ -99,6 +101,7 @@ fn nothing_is_wanted_until_a_widget_needs_a_topic() {
         [
             TopicId::Sidebar,
             TopicId::Worktrees,
+            TopicId::Sessions,
             TopicId::Weather,
             TopicId::Metrics
         ]
@@ -109,6 +112,7 @@ fn nothing_is_wanted_until_a_widget_needs_a_topic() {
         [
             TopicId::Sidebar,
             TopicId::Worktrees,
+            TopicId::Sessions,
             TopicId::Weather,
             TopicId::Metrics,
             TopicId::Usage
@@ -216,10 +220,97 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
 }
 
 #[test]
-fn sidebar_topics_raise_sidebar_damage() {
+fn sidebar_and_sessions_topics_route_to_their_rendering_channels() {
     assert_eq!(channel(&TopicId::Sidebar), Channel::Sidebar);
     assert_eq!(channel(&TopicId::Worktrees), Channel::Sidebar);
-    assert_eq!(channel(&TopicId::Sessions), Channel::Sidebar);
+    assert_eq!(channel(&TopicId::Sessions), Channel::Chrome);
+}
+
+#[test]
+fn session_snapshots_and_deltas_replace_the_modal_roster_and_reconnect_resnapshots() {
+    use thegn_svc::control::SessionInfo;
+
+    fn row(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+    fn body(ids: &[&str]) -> String {
+        serde_json::to_string(&SessionsView {
+            sessions: ids.iter().map(|id| row(id)).collect(),
+            truncated: false,
+        })
+        .expect("session view serializes")
+    }
+    fn snapshot(epoch: u64, rev: u64, ids: &[&str]) -> EventFrame {
+        EventFrame::ViewSnapshot {
+            topic: "sessions".into(),
+            epoch,
+            incarnation: 1,
+            rev,
+            schema: thegn_core::view::VIEW_SCHEMA,
+            stale: false,
+            stale_since_ms: None,
+            body: body(ids).into(),
+        }
+    }
+    fn delta(epoch: u64, base_rev: u64, rev: u64, ids: &[&str]) -> EventFrame {
+        EventFrame::ViewDelta {
+            topic: "sessions".into(),
+            epoch,
+            incarnation: 1,
+            base_rev,
+            rev,
+            body: body(ids).into(),
+        }
+    }
+    fn roster(cache: &thegn_core::view::ViewCache) -> Vec<String> {
+        let mut modal = crate::detail::DaemonSessions::Unknown;
+        assert!(apply_sessions(&mut modal, cache.sessions()));
+        let crate::detail::DaemonSessions::Live(sessions) = modal else {
+            panic!("sessions snapshot was not projected to the modal");
+        };
+        sessions.into_iter().map(|session| session.id).collect()
+    }
+
+    let mut cache = thegn_core::view::ViewCache::new();
+    assert!(matches!(
+        cache.apply(&snapshot(1, 1, &["one", "two"])),
+        ViewOutcome::Updated(TopicId::Sessions)
+    ));
+    assert_eq!(roster(&cache), vec!["one".to_owned(), "two".to_owned()]);
+    assert!(matches!(
+        cache.apply(&delta(1, 1, 2, &["one", "two", "three"])),
+        ViewOutcome::Updated(TopicId::Sessions)
+    ));
+    assert_eq!(
+        roster(&cache),
+        vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]
+    );
+    assert!(matches!(
+        cache.apply(&delta(1, 2, 3, &["three", "one", "two"])),
+        ViewOutcome::Updated(TopicId::Sessions)
+    ));
+    assert_eq!(
+        roster(&cache),
+        vec!["three".to_owned(), "one".to_owned(), "two".to_owned()]
+    );
+    assert!(matches!(
+        cache.apply(&delta(1, 3, 4, &["three", "two"])),
+        ViewOutcome::Updated(TopicId::Sessions)
+    ));
+    assert_eq!(roster(&cache), vec!["three".to_owned(), "two".to_owned()]);
+
+    cache.clear();
+    assert!(matches!(
+        cache.apply(&snapshot(2, 1, &["reconnected", "two"])),
+        ViewOutcome::Updated(TopicId::Sessions)
+    ));
+    assert_eq!(
+        roster(&cache),
+        vec!["reconnected".to_owned(), "two".to_owned()]
+    );
 }
 
 fn metrics_target(url: &str) -> MetricsTarget {
@@ -331,7 +422,10 @@ async fn a_bare_config_wants_only_the_sidebar_inputs_and_a_settled_feed_never_wa
     let cfg = bare_cfg();
     // The sidebar tree's daemon-owned inputs are always wanted; no widget
     // topic is subscribed unless its config draws it.
-    assert_eq!(wanted_topics(&cfg), [TopicId::Sidebar, TopicId::Worktrees]);
+    assert_eq!(
+        wanted_topics(&cfg),
+        [TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions]
+    );
     let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current(), None);
     // The initial snapshots wake the loop; wait for the first one (a loaded
     // machine can take seconds), then until that burst has settled.
@@ -417,6 +511,9 @@ async fn pump(
             all.statusbar |= applied.statusbar;
             all.chrome |= applied.chrome;
             all.weather |= applied.weather;
+            if applied.sessions.is_some() {
+                all.sessions = applied.sessions;
+            }
             if done(model) {
                 return all;
             }

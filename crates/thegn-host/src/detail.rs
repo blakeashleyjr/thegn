@@ -38,7 +38,7 @@ pub struct StatusCtx<'a> {
     pub hist: &'a TelemetryHistory,
     pub loop_perf: &'a crate::telemetry::LoopPerfHistory,
     pub daemon: &'a crate::chrome::DaemonStatus,
-    /// The daemon's live session list (probe state included).
+    /// The daemon's live session list from the shared sessions view topic.
     pub sessions: &'a DaemonSessions,
     /// Seconds since the session list landed (`None` until a probe answers).
     pub sessions_age_secs: Option<u64>,

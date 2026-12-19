@@ -48,8 +48,8 @@ use std::time::Duration;
 
 use thegn_core::config::Config;
 use thegn_core::view::{
-    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SidebarView, TopicId,
-    UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
+    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SessionsView,
+    SidebarView, TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
 };
 use thegn_core::weather::WeatherSnapshot;
 use thegn_ui_core::Waker;
@@ -89,7 +89,9 @@ pub(crate) fn channel(topic: &TopicId) -> Channel {
         TopicId::Weather => Channel::Bars,
         // The metrics section of the sidebar.
         TopicId::Metrics => Channel::Sidebar,
-        TopicId::Sidebar | TopicId::Worktrees | TopicId::Sessions => Channel::Sidebar,
+        TopicId::Sidebar | TopicId::Worktrees => Channel::Sidebar,
+        // The daemon's session registry is shown by the status modal.
+        TopicId::Sessions => Channel::Chrome,
         // The badge is a bars widget, but the usage panel section and the
         // overlay read the same data and no narrower channel covers the panel.
         // The topic changes once per poll interval, so the cost is nil.
@@ -98,13 +100,14 @@ pub(crate) fn channel(topic: &TopicId) -> Channel {
     }
 }
 
-/// Sidebar topics are required by the TUI tree; the remaining topics are
+/// Sidebar and sessions topics feed required TUI surfaces; other topics are
 /// subscribed only when the configuration draws their widgets. A topic that
 /// is not wanted is never subscribed, so the service builds nothing for it.
 pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
-    // These are the daemon-owned inputs to the tree. Seat state (selection,
-    // scroll, filters, collapse marks and pins) remains in the TUI.
-    let mut wanted = vec![TopicId::Sidebar, TopicId::Worktrees];
+    // Sidebar rows and the status modal's session roster are daemon-owned.
+    // Sidebar interaction state (selection, scroll, filters, collapse marks
+    // and pins) remains in the TUI.
+    let mut wanted = vec![TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
     if cfg.weather.is_active() {
         wanted.push(TopicId::Weather);
     }
@@ -134,6 +137,26 @@ pub(crate) struct Applied {
     pub usage_polled: bool,
     /// The usage numbers in the model changed.
     pub usage: bool,
+    /// A session registry snapshot or delta landed for the open status modal.
+    pub sessions: Option<crate::detail::DaemonSessions>,
+}
+
+/// Replace the modal's roster from the latest complete topic body. Session
+/// view deltas carry complete replacement bodies, so the cache remains the
+/// only place that folds revisions.
+fn apply_sessions(
+    slot: &mut crate::detail::DaemonSessions,
+    view: Option<&SessionsView>,
+) -> bool {
+    let next = view.map_or(
+        crate::detail::DaemonSessions::Unknown,
+        |view| crate::detail::DaemonSessions::Live(view.sessions.clone()),
+    );
+    if *slot == next {
+        return false;
+    }
+    *slot = next;
+    true
 }
 
 impl Applied {
@@ -467,6 +490,11 @@ impl ViewFeed {
                             applied.usage = true;
                         }
                     }
+                }
+                TopicId::Sessions => {
+                    let mut sessions = crate::detail::DaemonSessions::Unknown;
+                    apply_sessions(&mut sessions, self.cache.sessions());
+                    applied.sessions = Some(sessions);
                 }
                 TopicId::Sidebar => {
                     if let Some(view) = self.cache.sidebar() {

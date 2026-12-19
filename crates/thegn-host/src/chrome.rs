@@ -364,8 +364,7 @@ pub enum DaemonChipState {
     Client,
     /// The daemon this instance expects is registered but its heartbeat has gone
     /// stale (crashed or wedged) — an error, not an unremarkable stale value.
-    /// Activating the chip runs the on-demand probe, which distinguishes an
-    /// unreachable socket from an alive-but-stale daemon.
+    /// The sessions view distinguishes an unreachable daemon from a live one.
     Error,
 }
 
@@ -377,8 +376,8 @@ pub enum DaemonChipState {
 /// This is the **registry row**, and nothing more. Session counts deliberately
 /// do NOT live here: they were once derived from the lease table, which only
 /// records *detached* sessions, so an actively-served daemon reported zero. The
-/// daemon's in-memory registry is the source of truth and is fetched over the
-/// control socket on demand — see `detail::status_modal::DaemonSessions`.
+/// daemon's in-memory registry is the source of truth and arrives over the
+/// shared sessions view stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonStatus {
     /// True once a daemon row has been resolved (else the modal shows a hint).

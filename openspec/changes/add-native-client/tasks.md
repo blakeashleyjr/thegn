@@ -382,8 +382,11 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       `test/ratchet.sh` / `just lint` / `just ratchet-update`. (done on parity `cf3435a3d2`; lands in C1).
 - [ ] 8b.2 Host the daemon service in-process behind `ControlApi` for
       `[daemon] enabled = false`, so the disabled mode uses the same interface.
-- [ ] 8b.3 The TUI draws sessions and worktrees from the view stream; delete
-      their in-process hydration and ratchet lines.
+- [x] 8b.3a The TUI draws the status modal's session roster from the sessions
+      view stream, preserves selection by session id, and removes its direct
+      session-list hydration and periodic re-probe.
+- [ ] 8b.3b The TUI draws worktrees from the view stream; delete their
+      in-process hydration and ratchet lines.
 - [ ] 8b.4 Panel sections, bars and remaining zones move to view topics, one
       zone per change, each deleting its ratchet lines.
 - [ ] 8b.5 The TUI's layout goes through the daemon-owned session model
