@@ -58,7 +58,7 @@ run() {
 # 1. the gate runs in a synced snapshot and its exit status comes back.
 set +e
 # shellcheck disable=SC2016 # expanded by the remote shell, not here
-THEGN_REMOTE_CMD='test -f Cargo.toml && test ! -e target && git log --oneline -1 | grep -q "test-remote snapshot" && echo "TARGET=$CARGO_TARGET_DIR" && exit 7' \
+THEGN_REMOTE_CMD='test -f Cargo.toml && test ! -e target && git log --oneline -1 | grep -q "test-remote snapshot" && echo "TARGET=$CARGO_TARGET_DIR" && echo "SOURCE_COMMIT=$THEGN_SOURCE_COMMIT" && echo "SOURCE_MODIFIED=$THEGN_SOURCE_MODIFIED" && exit 7' \
   run >"$tmp/out1" 2>&1
 rc=$?
 set -e
@@ -67,6 +67,11 @@ set -e
   fail "expected the remote gate's exit 7, got $rc"
 }
 grep -q "TARGET=$fakehome/rt/target" "$tmp/out1" || fail "CARGO_TARGET_DIR was not <remote-dir>/target"
+expected_source_commit=$(git -C "$repo" rev-parse HEAD)
+expected_source_modified=false
+if [ -n "$(git -C "$repo" status --porcelain --untracked-files=all)" ]; then expected_source_modified=true; fi
+grep -q "SOURCE_COMMIT=$expected_source_commit" "$tmp/out1" || fail "original source revision was lost in the snapshot"
+grep -q "SOURCE_MODIFIED=$expected_source_modified" "$tmp/out1" || fail "source modification marker was lost"
 control_path=$(head -n 1 "$tmp/control-paths")
 [ "${control_path#/tmp/tgr.}" != "$control_path" ] || fail "control socket did not use the short /tmp directory"
 [ "${#control_path}" -lt 104 ] || fail "control socket path exceeds the Unix socket path limit"
@@ -87,6 +92,30 @@ FAKE_HOME=$fakehome SSH_DEST_LOG="$tmp/ssh-destinations" THEGN_REMOTE_SSH="$tmp/
 rc=$?
 set -e
 [ "$rc" -eq 2 ] && [ ! -s "$tmp/ssh-destinations" ] || fail "option-shaped host reached SSH"
+
+# Exercise the just wrapper through the same ssh shim. Command substitution in
+# a supplied host must remain literal all the way to ssh, and option-shaped
+# hosts must still be declined by test-remote.sh.
+host_literal='fake$(touch '
+host_literal+="$tmp/host-expanded)"
+set +e
+FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh-destinations" \
+  THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_OS=unix THEGN_REMOTE_DIR=rt \
+  just --justfile "$repo/justfile" macos-ondevice-remote "host=$host_literal" >"$tmp/out-wrapper" 2>&1
+rc=$?
+set -e
+[ ! -e "$tmp/host-expanded" ] || fail "remote recipe expanded command substitution in its host"
+grep -Fqx "$host_literal" "$tmp/ssh-destinations" || fail "remote recipe did not pass the host as one literal argument"
+
+: >"$tmp/ssh-destinations"
+set +e
+FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh-destinations" \
+  THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_OS=unix THEGN_REMOTE_DIR=rt \
+  just --justfile "$repo/justfile" macos-ondevice-remote 'host=-oProxyCommand=touch' >"$tmp/out-wrapper-option" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] && [ ! -s "$tmp/ssh-destinations" ] || \
+  fail "option-shaped host passed through the remote recipe"
 
 # 3. THEGN_REMOTE_CLEAN=1 removes the whole remote dir, target/ included.
 mkdir -p "$fakehome/rt/target"
