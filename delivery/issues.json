@@ -1046,6 +1046,14 @@
       ]
     },
     {
+      "issue": "THE-2367",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-lead-headless-producers",
+        "add-sandboxed-merge-gate"
+      ]
+    },
+    {
       "issue": "THE-2379",
       "project": "Workspace Product & Observability",
       "changes": [
