@@ -84,6 +84,22 @@ async fn lead_post(
     if !body.is_object() {
         return bad_request("request body must be a JSON object");
     }
+    if verb == Verb::OverviewGet && let Some(device) = &ctx.device {
+        let requested: thegn_core::overview::OverviewRequest =
+            serde_json::from_value(body).unwrap_or_default();
+        let limit = requested.effective_limit();
+        // Fetch the full bounded set so filtering happens before the caller's limit.
+        let full = serde_json::json!({ "limit": thegn_core::overview::MAX_LIMIT });
+        return match state.api.overview_get(full).await {
+            Ok(reply) => axum::Json(thegn_core::overview::filter_for_device(
+                &reply,
+                &device.policy,
+                limit,
+            ))
+            .into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
     match call(state.api.as_ref(), body).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),

@@ -338,8 +338,8 @@ pub fn check(
 
 /// Check resolved facts for a session-targeted request.
 ///
-/// Call this only for session-targeted verbs; the daemon handles worktree
-/// filtering for list requests and does not call this for identity or overview.
+/// Call this only for session-targeted verbs; the HTTP adapter filters list
+/// replies (THE-3147) and does not call this for identity or overview.
 pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<(), DeviceRefusal> {
     let verb = facts.verb;
     let device_rule = rule(verb);
