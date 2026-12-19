@@ -4783,13 +4783,15 @@ enabled = true
 socket = ""
 # The daemon exits after this long with no live sessions. 0 = never exit on
 # idle. Ignored by `thegn serve`: a serving daemon keeps its TCP listener up for
-# thin clients that haven't attached yet, so it never idle-exits.
+# thin clients that haven't attached yet, so it never idle-exits. Server mode
+# also keeps relay sessions indefinitely regardless of lease_grace_secs.
 idle_exit_secs = 1800
 # When the last client detaches from a session, keep its PTY warm this long
 # (the relay lease). Reconnect within the grace resumes the same live screen;
 # expiry reaps the process. 0 (the default) = never reap: a detached session
 # lives until you close its pane, kill it (`thegn session list`), or the
-# machine restarts — that's what makes "come back tomorrow" work.
+# machine restarts — that's what makes "come back tomorrow" work. `thegn serve`
+# always uses this untimed policy, even when a nonzero grace is configured.
 # (Env kill-switch: THEGN_NO_DAEMON=1 force-disables daemon routing for one
 # run — test/bench harnesses that kill the compositor without a quit use it.)
 lease_grace_secs = 0

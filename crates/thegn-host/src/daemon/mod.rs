@@ -1929,7 +1929,10 @@ async fn run(
         launches: std::sync::Mutex::new(stage_launch::LaunchRegistry::default()),
         events: events.clone(),
         db: db.clone(),
-        grace_ms: thegn_core::time_policy::duration_millis(cfg.daemon.lease_grace_secs),
+        grace_ms: thegn_core::time_policy::duration_millis(effective_lease_grace_secs(
+            cfg.daemon.lease_grace_secs,
+            serve.is_some(),
+        )),
         idle_tx,
         shutdown: shutdown.clone(),
         seatbelt_log,
@@ -2038,8 +2041,9 @@ async fn run(
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
         }
+        tokio::spawn(server_maintenance(cfg.clone(), shutdown.clone()));
         if serve.is_some() {
-            tokio::spawn(server_provider_reapers(cfg.clone(), shutdown.clone()));
+            tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
 
         // The push command inbox (off by default): a phone-initiated command
@@ -2610,32 +2614,131 @@ fn idle_exit_window(idle_exit_secs: u64, serve_mode: bool) -> Option<std::time::
     (!serve_mode && idle_exit_secs > 0).then(|| std::time::Duration::from_secs(idle_exit_secs))
 }
 
-/// A serving daemon has no compositor owning UI-triggered session expiry. Keep
-/// relay sessions for the lifetime of the server process instead.
+/// A daemon service owns relay-session expiry when running in server mode.
 fn lease_reaper_enabled(serve_mode: bool) -> bool {
     !serve_mode
 }
 
+fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
+    if serve_mode { 0 } else { configured_secs }
+}
+
 /// Provider maintenance normally starts from UI hydration. A server has no UI,
 /// so it owns the same self-throttled passes while its listener is running.
-async fn server_provider_reapers(
+async fn server_maintenance(
     cfg: Config,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    const CADENCE: std::time::Duration = std::time::Duration::from_secs(300);
-    let mut tick = tokio::time::interval(CADENCE);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
+        cfg.disk.scan_interval_secs.max(1),
+    ));
+    let mut loc_tick = tokio::time::interval(std::time::Duration::from_secs(
+        cfg.loc.scan_interval_secs.max(1),
+    ));
+    disk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
-                crate::vps_reaper::tick(&cfg);
-                crate::fly_reaper::tick(&cfg);
-                crate::vercel_reaper::tick(&cfg);
-                crate::sprites_reaper::tick(&cfg);
-                crate::worker_reaper::tick(&cfg);
-                crate::remote_health_sampler::tick(&cfg);
-                crate::placement_flow::maintain_tick(&cfg);
+                let pass_cfg = cfg.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    crate::vps_reaper::tick(&pass_cfg);
+                    crate::fly_reaper::tick(&pass_cfg);
+                    crate::vercel_reaper::tick(&pass_cfg);
+                    crate::sprites_reaper::tick(&pass_cfg);
+                    crate::worker_reaper::tick(&pass_cfg);
+                }).await;
+                if let Err(error) = pass {
+                    tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
+                }
+            }
+            _ = disk_tick.tick() => {
+                crate::measure::disk::spawn_scan(
+                    cfg.disk.clone(),
+                    thegn_core::disk_reclaim::Policy {
+                        idle_days: cfg.disk.idle_clean_days,
+                        on_low_disk: cfg.disk.reclaim_on_low_disk,
+                        free_warn_pct: cfg.stats.disk_free_warn,
+                        free_critical_pct: cfg.stats.disk_free_critical,
+                    },
+                    None,
+                    None,
+                );
+            }
+            _ = loc_tick.tick() => {
+                crate::measure::loc::spawn_scan(
+                    cfg.loc.clone(),
+                    None,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+async fn server_calendar_reminders(
+    cfg: Config,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_checked_ms = chrono::Utc::now().timestamp_millis();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                if !cfg.calendar.reminders_enabled || cfg.calendar.active_accounts().is_empty() {
+                    last_checked_ms = chrono::Utc::now().timestamp_millis();
+                    continue;
+                }
+                let to_ms = chrono::Utc::now().timestamp_millis();
+                let window = crate::hydrate_calendar::ReminderWindow {
+                    generation: 0,
+                    from_ms: last_checked_ms,
+                    to_ms,
+                };
+                let calendar = cfg.calendar.clone();
+                let pass_shutdown = shutdown.clone();
+                let passed = tokio::task::spawn_blocking(move || {
+                    if pass_shutdown.is_cancelled() {
+                        return false;
+                    }
+                    let db = match thegn_core::db::Db::open() {
+                        Ok(db) => db,
+                        Err(error) => {
+                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder database open failed");
+                            return false;
+                        }
+                    };
+                    let due = match crate::hydrate_calendar::due_reminders(&db, &calendar, window) {
+                        Ok(due) => due,
+                        Err(error) => {
+                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder evaluation failed");
+                            return false;
+                        }
+                    };
+                    for reminder in &due.reminders {
+                        if pass_shutdown.is_cancelled() {
+                            return false;
+                        }
+                        crate::handlers::calendar::raise_reminder_headless_on(
+                            &db,
+                            reminder,
+                            to_ms,
+                        );
+                    }
+                    true
+                }).await.unwrap_or_else(|error| {
+                    tracing::warn!(target: "thegn::calendar", %error, "headless reminder worker failed");
+                    false
+                });
+                if passed {
+                    last_checked_ms = to_ms;
+                }
             }
         }
     }
@@ -4202,6 +4305,12 @@ mod tests {
     fn serving_daemon_does_not_reap_relay_leases() {
         assert!(lease_reaper_enabled(false));
         assert!(!lease_reaper_enabled(true));
+    }
+
+    #[test]
+    fn server_lease_policy_is_untimed_but_local_grace_is_preserved() {
+        assert_eq!(effective_lease_grace_secs(900, true), 0);
+        assert_eq!(effective_lease_grace_secs(900, false), 900);
     }
 
     #[test]

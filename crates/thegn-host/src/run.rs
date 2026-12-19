@@ -18203,7 +18203,9 @@ async fn event_loop<T: Terminal>(
         // Both measurement scans carry their own inflight guard and background
         // permit (`measure::begin` / `measure::permit`), so the loop just fires
         // and forgets — no `*_inflight` bookkeeping here.
-        if want_disk_refresh {
+        let daemon_owns_measurements = current_config.daemon.enabled
+            && crate::daemon::daemon_socket_usable(&current_config.daemon);
+        if want_disk_refresh && !daemon_owns_measurements {
             crate::measure::disk::spawn_scan(
                 current_config.disk.clone(),
                 thegn_core::disk_reclaim::Policy {
@@ -18216,7 +18218,7 @@ async fn event_loop<T: Terminal>(
                 Some(waker.clone()),
             );
         }
-        if want_loc_refresh {
+        if want_loc_refresh && !daemon_owns_measurements {
             crate::measure::loc::spawn_scan_with_generation(
                 current_config.loc.clone(),
                 Some(active_tab_path(&session)),

@@ -1440,6 +1440,14 @@ impl SpritesProvider {
         }
     }
 
+    /// Renew the creation-marker lease only after the local ownership ledger
+    /// still proves this listed sprite belongs to this controller and account.
+    pub async fn renew_owned_marker(&self, name: &str) -> Result<()> {
+        self.prove_listed_sprite(name).await?;
+        self.write_marker(name).await;
+        Ok(())
+    }
+
     /// A listed sprite is used only when this instance's ledger proves it
     /// created it: provisioning uploads login files into it. Refuses with the
     /// `thegn env adopt` hint otherwise. Never sends a mutating request.
