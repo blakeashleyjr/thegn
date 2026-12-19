@@ -111,6 +111,9 @@ pub fn is_surface_action(a: &UiAction) -> bool {
             | UiAction::OpenInbox
             | UiAction::ShowDiff
             | UiAction::OpenCi
+            | UiAction::CiTrigger
+            | UiAction::CiRerun
+            | UiAction::CiCancel
             | UiAction::OpenPr
             | UiAction::OpenMergeQueue
             | UiAction::OpenPrQueue

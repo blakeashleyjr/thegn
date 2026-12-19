@@ -70,7 +70,11 @@ impl App {
                 })),
                 ReviewSurface::PullRequest,
             ),
-            UiAction::OpenCi => (Overlay::Checks(Box::default()), ReviewSurface::Checks),
+            UiAction::OpenCi => {
+                let mut checks = crate::surfaces::checks::ChecksState::default();
+                checks.worktree = worktree.clone();
+                (Overlay::Checks(Box::new(checks)), ReviewSurface::Checks)
+            }
             UiAction::OpenMergeQueue | UiAction::OpenPrQueue => {
                 (Overlay::Queues(Box::default()), ReviewSurface::Queues)
             }
@@ -105,7 +109,10 @@ impl App {
         if !self.surfaces.reqs.accepts(kind, req) {
             return;
         }
-        let worktree = self.panel_worktree().unwrap_or_default();
+        let worktree = match &self.surfaces.overlay {
+            Some(Overlay::Checks(state)) => state.worktree.clone(),
+            _ => self.panel_worktree().unwrap_or_default(),
+        };
         let value = match result {
             Ok(v) => v,
             Err(e) => {
@@ -184,7 +191,16 @@ impl App {
                         .checks
                         .get(state.selected)
                         .map(|c| (c.run_id.clone(), c.job_id.clone()));
-                    state.checks = checks;
+                    if let Some(run_id) = state.refresh_run_id.take() {
+                        let mut refreshed = checks
+                            .into_iter()
+                            .filter(|check| check.run_id.as_deref() == Some(run_id.as_str()))
+                            .collect::<Vec<_>>();
+                        state.checks.retain(|check| check.run_id.as_deref() != Some(run_id.as_str()));
+                        state.checks.append(&mut refreshed);
+                    } else {
+                        state.checks = checks;
+                    }
                     state.selected = was
                         .and_then(|(run, job)| {
                             state

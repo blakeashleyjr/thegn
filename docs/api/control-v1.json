@@ -428,6 +428,11 @@
       "path": "/v1/ci/cancel"
     },
     {
+      "cap": "ci.trigger",
+      "method": "POST",
+      "path": "/v1/ci/trigger"
+    },
+    {
       "cap": "agent.sessions",
       "method": "GET",
       "path": "/v1/agent/sessions"
@@ -768,6 +773,12 @@
     },
     "CiCancelReply": {
       "$ref": "#/definitions/CiCancelReply"
+    },
+    "CiTriggerReply": {
+      "$ref": "#/definitions/CiTriggerReply"
+    },
+    "CiTriggerReq": {
+      "$ref": "#/definitions/CiTriggerReq"
     },
     "SearchQueryReq": {
       "$ref": "#/definitions/SearchQueryReq"
@@ -2827,6 +2838,10 @@
     "CiControlCaps": {
       "type": "object",
       "properties": {
+        "trigger": {
+          "default": false,
+          "type": "boolean"
+        },
         "rerun_all": {
           "type": "boolean",
           "default": false
@@ -2845,6 +2860,56 @@
         }
       },
       "description": "Provider operations advertised to a CI view consumer."
+    },
+    "CiTriggerReply": {
+      "description": "Result of asking the provider to trigger a workflow.",
+      "properties": {
+        "note": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow"
+      ],
+      "type": "object"
+    },
+    "CiTriggerReq": {
+      "description": "Trigger a provider workflow (`ci.trigger`, Exec scope).",
+      "properties": {
+        "inputs": {
+          "default": [],
+          "items": {
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "workflow": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "workflow"
+      ],
+      "type": "object"
     },
     "CiLogsReply": {
       "type": "object",

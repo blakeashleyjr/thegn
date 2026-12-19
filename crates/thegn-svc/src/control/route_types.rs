@@ -152,6 +152,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
     ("ci.rerun", "CiRerunReq", "CiRerunReply"),
     ("ci.cancel", "CiCancelReq", "CiCancelReply"),
+    ("ci.trigger", "CiTriggerReq", "CiTriggerReply"),
     (
         "agent.sessions",
         "AgentSessionsQuery",

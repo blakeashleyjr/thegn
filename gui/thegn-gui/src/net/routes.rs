@@ -42,6 +42,8 @@ pub const GIT_SYNC: &str = "/v1/git/sync";
 pub const CI_RERUN: &str = "/v1/ci/rerun";
 /// `POST /v1/ci/cancel`.
 pub const CI_CANCEL: &str = "/v1/ci/cancel";
+/// `POST /v1/ci/trigger`.
+pub const CI_TRIGGER: &str = "/v1/ci/trigger";
 /// `GET /v1/pr/status`.
 pub const PR_STATUS: &str = "/v1/pr/status";
 /// `GET /v1/issues`.

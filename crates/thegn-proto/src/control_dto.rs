@@ -49,12 +49,31 @@ pub struct CiCancelReply {
     pub canceled: bool,
 }
 
+/// Trigger a provider workflow (`ci.trigger`, Exec scope).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiTriggerReq {
+    pub worktree: String,
+    pub workflow: String,
+    #[serde(default)]
+    pub inputs: Vec<(String, String)>,
+}
+
+/// Result of asking the provider to trigger a workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiTriggerReply {
+    pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Provider operations advertised to a CI view consumer.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
 pub struct CiControlCaps {
+    pub trigger: bool,
     pub rerun_all: bool,
     pub rerun_failed: bool,
     pub rerun_failed_or_canceled: bool,

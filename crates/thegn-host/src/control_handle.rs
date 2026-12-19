@@ -74,7 +74,7 @@ use thegn_proto::attach_stream::StreamState;
 use thegn_svc::control::client::{ControlAddr, ControlClient, ControlRequestError};
 use thegn_svc::control::{
     AttachKind, BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq,
-    CiRerunReply, CiRerunReq, ControlError, ControlErrorCode, GitDiffQuery, GitDiffReply,
+    CiRerunReply, CiRerunReq, CiTriggerReply, CiTriggerReq, ControlError, ControlErrorCode, GitDiffQuery, GitDiffReply,
     GitDiscardReply, GitDiscardReq, GitStageLinesReply, GitStageLinesReq, GitSyncReply, GitSyncReq,
     GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogReply, LaunchOpenReply,
     LaunchOpenReq, NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PoolTargetReply,
@@ -801,6 +801,19 @@ impl ControlHandle {
                 host.authorize_verb(Verb::CiCancel, &req.worktree)?;
                 host.api()
                     .ci_cancel(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    pub(crate) async fn ci_trigger(&self, req: CiTriggerReq) -> HandleResult<CiTriggerReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "ci.trigger", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::CiTrigger, &req.worktree)?;
+                host.api()
+                    .ci_trigger(req)
                     .await
                     .map_err(HandleError::from_control)
             }

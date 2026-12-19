@@ -299,6 +299,44 @@ pub(super) async fn ci_cancel(ctx: Rc<Ctx>, worktree: String, run_id: String, re
     });
 }
 
+pub(super) async fn ci_trigger(
+    ctx: Rc<Ctx>,
+    worktree: String,
+    workflow: String,
+    inputs: Vec<(String, String)>,
+    req: u64,
+) {
+    let body = serde_json::to_value(thegn_proto::control_dto::CiTriggerReq {
+        worktree,
+        workflow: workflow.clone(),
+        inputs,
+    })
+    .unwrap_or_default();
+    let result = once(
+        &ctx,
+        "POST",
+        routes::CI_TRIGGER.into(),
+        Some(&body),
+        Budget::Slow,
+    )
+    .await
+    .and_then(|v| {
+        serde_json::from_value::<thegn_proto::control_dto::CiTriggerReply>(v)
+            .map_err(|e| ClientError::InvalidResponse(format!("ci trigger reply: {e}")))
+    })
+    .map(|reply| reply.note.unwrap_or_else(|| "requested".into()))
+    .map_err(|e| MutationError::from_client(&e));
+    if result.is_ok() {
+        ctx.chrome.refresh(&ctx);
+    }
+    ctx.sink.send(NetEvent::CiResult {
+        req,
+        op: CiOp::Trigger,
+        run_id: workflow,
+        result,
+    });
+}
+
 pub(super) async fn stage(
     ctx: Rc<Ctx>,
     worktree: String,

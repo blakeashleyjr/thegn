@@ -1297,6 +1297,7 @@ impl App {
                 Some(Key::Char('r')) => Some(crate::surfaces::checks::CiButton::RerunAll),
                 Some(Key::Char('f')) => Some(crate::surfaces::checks::CiButton::RerunFailed),
                 Some(Key::Char('x')) => Some(crate::surfaces::checks::CiButton::Cancel),
+                Some(Key::Char('t')) => Some(crate::surfaces::checks::CiButton::Trigger),
                 _ => None,
             }
         {

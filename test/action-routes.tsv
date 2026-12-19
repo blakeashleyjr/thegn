@@ -94,6 +94,9 @@ notify-dnd-toggle	HostOnly	-
 notify-mode-cycle	HostOnly	-
 open-calendar	Local	-
 open-ci	Local	-
+ci-trigger	Local	-
+ci-rerun	Local	-
+ci-cancel	Local	-
 open-in-ide	Catalog	editor.open
 open-info	Catalog	info.get
 open-keys	Local	-

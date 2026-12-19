@@ -72,6 +72,27 @@ failing; a duplicate id within one page is a malformed response.
 - **THEN** the incomplete reason names the shorter budget with its available
   fractional-second precision
 
+### Requirement: CI mutations from the checks surface
+
+The checks surface and searchable command palette SHALL offer workflow trigger,
+run rerun and run cancellation. Every operation MUST remain bound to the
+displayed worktree and selected workflow or run, show its target before sending,
+use the `ci-control.v1` permission and provider capability checks, validate
+workflow inputs through the shared CI validator, and refresh only rows for the
+affected run.
+
+#### Scenario: A provider cannot trigger workflows
+
+- **WHEN** the selected provider does not advertise trigger capability
+- **THEN** trigger is unavailable with a reason and no mutation is sent
+
+#### Scenario: The displayed target becomes stale
+
+- **WHEN** the sidebar selection or selected run changes while a mutation is
+  pending
+- **THEN** its result remains bound to the original worktree and run, and a
+  refresh cannot replace unrelated rows
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.

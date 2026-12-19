@@ -1,6 +1,6 @@
 //! The checks overlay: the search field, the checks grouped by workflow on
-//! the left, the selected check's log on the right, and a bar of rerun and
-//! cancel buttons (with the reason when the daemon cannot do them) below.
+//! the left, the selected check's log on the right, and a bar of
+//! trigger/rerun/cancel buttons below.
 
 use thegn_gfx::Rect;
 
@@ -16,7 +16,7 @@ use crate::ui::tokens::{Roles, Tone, Type, size, space};
 use crate::ui::widgets::{ButtonKind, Control};
 
 const HINT: &str =
-    "↑/↓ select · type to search the log · Alt+R rerun · Alt+F failed · Alt+X cancel · Esc";
+    "↑/↓ select · type to search the log · Alt+T trigger · Alt+R rerun · Alt+F failed · Alt+X cancel · Esc";
 
 /// The tone of a check state word, or `None` for one without a verdict.
 fn state_tone(state: &str, roles: &Roles) -> Option<Tone> {
@@ -30,7 +30,8 @@ fn state_tone(state: &str, roles: &Roles) -> Option<Tone> {
 
 pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &ChecksState, control_v1: bool) {
     let roles = p.roles();
-    frame(p, g, "Checks and CI logs", None, HINT);
+    let title = format!("Checks · {}", s.worktree);
+    frame(p, g, &title, None, HINT);
     field(p, g, &s.search, "Search the log");
 
     let gap = p.sp(space::SM);
@@ -228,7 +229,7 @@ fn log(p: &mut Painter<'_>, area: Rect, s: &ChecksState) {
     }
 }
 
-/// Rerun all, rerun failed and cancel for the selected check's run; each is
+/// Trigger, rerun and cancel for the selected check's run; each is
 /// enabled exactly when [`checks::availability`] allows it, and the first
 /// reason one is off is the caption beside them.
 fn action_bar(p: &mut Painter<'_>, bar: Rect, s: &ChecksState, control_v1: bool) {
@@ -243,7 +244,7 @@ fn action_bar(p: &mut Painter<'_>, bar: Rect, s: &ChecksState, control_v1: bool)
     };
     let mut x = bar.x;
     let mut reason: Option<String> = None;
-    for button in [CiButton::RerunAll, CiButton::RerunFailed, CiButton::Cancel] {
+    for button in [CiButton::Trigger, CiButton::RerunAll, CiButton::RerunFailed, CiButton::Cancel] {
         let name = button.label();
         let w = p.measure(name, &label) + 2.0 * pad;
         if x + w > bar.x + bar.w {

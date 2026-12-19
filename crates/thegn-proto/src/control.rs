@@ -428,6 +428,8 @@ pub enum Verb {
     CiRerun,
     /// Cancel a provider CI run.
     CiCancel,
+    /// Trigger a provider workflow.
+    CiTrigger,
     /// Push a notification into the tray (`thegn notify push` over the API).
     NotifyPush,
     /// Produce a redacted debug support bundle (`thegn doctor bundle`). A
@@ -737,6 +739,7 @@ impl Verb {
         Verb::CiLogs,
         Verb::CiRerun,
         Verb::CiCancel,
+        Verb::CiTrigger,
         Verb::NotifyPush,
         Verb::DoctorBundle,
         Verb::SecretSet,
@@ -1029,6 +1032,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ToolsRun
         | Verb::CiRerun
         | Verb::CiCancel
+        | Verb::CiTrigger
         // Fetching daemon-host loopback URLs can expose services outside the
         // caller's read-only view, so it requires the explicit exec grant.
         | Verb::PreviewFetch => Scope::Exec,
@@ -1560,6 +1564,7 @@ mod tests {
             ToolsRun,
             CiRerun,
             CiCancel,
+            CiTrigger,
             PreviewFetch,
         ];
         let admin = [

@@ -413,6 +413,12 @@ pub enum UiAction {
     ShowDiff,
     /// Open checks and CI logs.
     OpenCi,
+    /// Trigger the selected CI workflow.
+    CiTrigger,
+    /// Rerun the selected CI run.
+    CiRerun,
+    /// Cancel the selected CI run.
+    CiCancel,
     /// Open the merge queue and issues.
     OpenMergeQueue,
     /// Open the PR queue.
@@ -688,6 +694,9 @@ impl UiAction {
             Self::CopyWorktreePath => "Copy worktree path".into(),
             Self::ShowDiff => "Show worktree diff".into(),
             Self::OpenCi => "Open checks and CI logs".into(),
+            Self::CiTrigger => "CI: trigger selected workflow".into(),
+            Self::CiRerun => "CI: rerun selected run".into(),
+            Self::CiCancel => "CI: cancel selected run".into(),
             Self::OpenMergeQueue => "Queues and issues".into(),
             Self::OpenPrQueue => "Open pull request queue".into(),
             Self::OpenUsage => "Usage: accounts and spending windows".into(),
@@ -958,6 +967,9 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("gui-copy-worktree-path", A::CopyWorktreePath),
         ("show-diff", A::ShowDiff),
         ("open-ci", A::OpenCi),
+        ("ci-trigger", A::CiTrigger),
+        ("ci-rerun", A::CiRerun),
+        ("ci-cancel", A::CiCancel),
         ("open-merge-queue", A::OpenMergeQueue),
         ("open-pr-queue", A::OpenPrQueue),
         ("open-usage", A::OpenUsage),

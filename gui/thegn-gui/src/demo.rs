@@ -1179,6 +1179,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                 result: Ok("demo".into()),
             }),
             NetCmd::CiCancel { req, run_id, .. } => sink.send(NetEvent::CiResult { req, op: crate::net::CiOp::Cancel, run_id, result: Ok("cancelled".into()) }),
+            NetCmd::CiTrigger { req, workflow, .. } => sink.send(NetEvent::CiResult { req, op: crate::net::CiOp::Trigger, run_id: workflow, result: Ok("demo".into()) }),
             NetCmd::GitStage { worktree, paths, staged, req } => {
                 let n = if staged {
                     demo.git.borrow_mut().stage(&worktree, &paths, true)

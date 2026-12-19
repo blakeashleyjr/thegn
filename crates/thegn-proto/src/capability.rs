@@ -487,6 +487,12 @@ pub const CATALOG: &[HostCapability] = &[
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Cancel a CI run",
     ),
+    cap(
+        "ci.trigger",
+        Verb::CiTrigger,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Trigger a CI workflow",
+    ),
     // --- calendar / notifications -------------------------------------------
     cap(
         "calendar.events",

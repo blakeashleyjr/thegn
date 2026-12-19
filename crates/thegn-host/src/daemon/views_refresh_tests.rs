@@ -260,6 +260,7 @@ fn ci_view_publishes_job_ids_and_provider_control_flags() {
         fetched_at: 1,
         stale_reason: None,
         caps: thegn_svc::control::CiControlCaps {
+            trigger: false,
             rerun_all: true,
             rerun_failed: true,
             rerun_failed_or_canceled: false,

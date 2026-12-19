@@ -389,6 +389,16 @@ and attempt budget off-loop, and fails closed if any check no longer holds.
 In the section and in its popup, **r** reruns failed jobs, **R** reruns all
 jobs, and **c** cancels after a second press. On GitLab, **r** retries failed
 and canceled jobs together, while **R** is refused because GitLab has no full rerun.
+The checks surface also offers trigger, rerun and cancel actions, and the
+searchable palette has matching trigger, rerun and cancel commands. The
+selected worktree is shown in the surface title and mutation notices name the
+run or workflow before dispatch. Trigger uses the selected row's workflow and
+currently sends no workflow inputs; the control API applies the shared
+workflow/input validation and provider capability check.
+The checks surface also offers a trigger action for the selected workflow and
+searchable palette actions for trigger, rerun and cancel. Trigger currently
+sends the workflow with no inputs; the control API applies the same workflow,
+input and provider capability validation as the CLI.
 
 The daemon serves a cached CI run list only while it is younger than
 `[ci] ttl_secs` and recorded for the worktree's current branch; otherwise it

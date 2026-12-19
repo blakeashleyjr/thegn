@@ -5310,6 +5310,7 @@ impl ControlApi for DaemonService {
                 let caps = thegn_svc::ci::provider_for(&loc, &branch_cfg)
                     .map(|provider| provider.caps())
                     .map(|caps| thegn_svc::control::CiControlCaps {
+                        trigger: caps.trigger,
                         rerun_all: caps.rerun_all,
                         rerun_failed: caps.rerun_failed,
                         rerun_failed_or_canceled: caps.rerun_failed_or_canceled,
@@ -5690,6 +5691,13 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::CiCancelReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiCancelReply>> {
         Box::pin(self.native_ci_cancel(req))
+    }
+
+    fn ci_trigger(
+        &self,
+        req: thegn_svc::control::CiTriggerReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiTriggerReply>> {
+        Box::pin(self.native_ci_trigger(req))
     }
 
     /// `calendar.events`: the recurrence-expanded occurrences in `[from, to]`

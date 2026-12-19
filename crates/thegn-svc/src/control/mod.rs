@@ -67,7 +67,7 @@ pub use thegn_core::control_dto::{
     AccountBindings, AccountChoice, ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry,
     ActionRouteKind, ActionsListReply, AgentLaunch, AttachKind, AutomationOrigin, BindingKind,
     BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps,
-    CiRerunReply, CiRerunReq, CiRerunScope, ForkSpec, GitDiffAgainst, GitDiffFile, GitDiffFileBody,
+    CiRerunReply, CiRerunReq, CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile, GitDiffFileBody,
     GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply, GitDiscardFile,
     GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk, GitStageLinesReply,
     GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq, GitUnstageReply,
@@ -1735,6 +1735,11 @@ pub trait ControlApi: Send + Sync + 'static {
     /// Cancel an in-flight CI run using the configured provider (`ci.cancel`).
     fn ci_cancel(&self, _req: CiCancelReq) -> BoxFuture<'_, ControlResult<CiCancelReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("CI cancel is not available")) })
+    }
+
+    /// Trigger a workflow with validated provider inputs (`ci.trigger`).
+    fn ci_trigger(&self, _req: CiTriggerReq) -> BoxFuture<'_, ControlResult<CiTriggerReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("CI trigger is not available")) })
     }
 
     /// Push a notification into the tray (the `notify.push` verb). Returns

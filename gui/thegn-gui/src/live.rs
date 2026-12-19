@@ -687,6 +687,14 @@ pub async fn run(
                 run_id,
                 req,
             } => spawn(Box::pin(git::ci_cancel(ctx.clone(), worktree, run_id, req))),
+            NetCmd::CiTrigger {
+                worktree,
+                workflow,
+                inputs,
+                req,
+            } => spawn(Box::pin(git::ci_trigger(
+                ctx.clone(), worktree, workflow, inputs, req,
+            ))),
             NetCmd::GitCommit {
                 worktree,
                 message,

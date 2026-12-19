@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use thegn_svc::control::{
-    CiCancelReply, CiCancelReq, CiRerunReply, CiRerunReq, CiRerunScope, ControlError, ControlResult,
+    CiCancelReply, CiCancelReq, CiRerunReply, CiRerunReq, CiRerunScope, CiTriggerReply,
+    CiTriggerReq, ControlError, ControlResult,
 };
 
 use super::service::DaemonService;
@@ -53,6 +54,32 @@ fn require_cancel(caps: &thegn_core::ci::CiCaps) -> ControlResult<()> {
     }
 }
 
+fn require_trigger(caps: &thegn_core::ci::CiCaps) -> ControlResult<()> {
+    if caps.trigger {
+        Ok(())
+    } else {
+        Err(ControlError::Unimplemented(
+            "the configured CI provider does not support trigger",
+        ))
+    }
+}
+
+fn perform_trigger(
+    provider: &dyn thegn_svc::ci::CiProvider,
+    loc: &thegn_core::remote::GitLoc,
+    workflow: &str,
+    inputs: &[(String, String)],
+) -> ControlResult<()> {
+    thegn_svc::ci::validate_workflow_selector(workflow)
+        .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+    thegn_svc::ci::validate_trigger_inputs(inputs)
+        .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+    require_trigger(&provider.caps())?;
+    provider
+        .trigger(loc, workflow, inputs)
+        .map_err(provider_error)
+}
+
 fn perform_rerun(
     provider: &dyn thegn_svc::ci::CiProvider,
     loc: &thegn_core::remote::GitLoc,
@@ -85,6 +112,37 @@ fn provider_error(error: thegn_core::ci::CiError) -> ControlError {
 }
 
 impl DaemonService {
+    pub(crate) async fn native_ci_trigger(&self, req: CiTriggerReq) -> ControlResult<CiTriggerReply> {
+        thegn_svc::ci::validate_workflow_selector(&req.workflow)
+            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+        thegn_svc::ci::validate_trigger_inputs(&req.inputs)
+            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+        self.confine_worktree(&req.worktree).await?;
+        let worktree = req.worktree.clone();
+        let workflow = req.workflow.clone();
+        let inputs = req.inputs.clone();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || -> ControlResult<()> {
+            let path = PathBuf::from(&worktree);
+            let loc = thegn_core::remote::GitLoc::for_worktree_op(&path, "ci.trigger")
+                .map_err(ControlError::FailedPrecondition)?;
+            let Some(provider) = thegn_svc::ci::provider_for(&loc, &config.ci) else {
+                return Err(ControlError::Unimplemented(
+                    "no CI provider is configured for this worktree",
+                ));
+            };
+            perform_trigger(provider.as_ref(), &loc, &workflow, &inputs)
+        })
+        .await
+        .map_err(|error| ControlError::Internal(anyhow::anyhow!("ci.trigger task join: {error}")))??;
+        self.views
+            .poke(&thegn_core::view::TopicId::Panel(req.worktree));
+        Ok(CiTriggerReply {
+            workflow: req.workflow,
+            note: None,
+        })
+    }
+
     pub(crate) async fn native_ci_rerun(&self, req: CiRerunReq) -> ControlResult<CiRerunReply> {
         if !run_id_is_safe(&req.run_id) {
             return Err(ControlError::InvalidArgument(
@@ -158,7 +216,10 @@ impl DaemonService {
 
 #[cfg(test)]
 mod tests {
-    use super::{perform_cancel, perform_rerun, require_cancel, require_rerun, run_id_is_safe};
+    use super::{
+        perform_cancel, perform_rerun, perform_trigger, require_cancel, require_rerun,
+        require_trigger, run_id_is_safe,
+    };
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::ci::{CiCaps, CiError, CiLog, CiRun, CiState, CiWorkflow, RerunScope};
@@ -205,7 +266,8 @@ mod tests {
             Ok(vec![])
         }
         fn trigger(&self, _: &GitLoc, _: &str, _: &[(String, String)]) -> Result<(), CiError> {
-            Err(CiError::Unsupported("not needed".into()))
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
         fn rerun(&self, _: &GitLoc, _: &str, _: RerunScope) -> Result<(), CiError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -252,6 +314,11 @@ mod tests {
         ));
         assert!(require_cancel(&github).is_ok());
         assert!(matches!(
+            require_trigger(&CiCaps::default()),
+            Err(ControlError::Unimplemented(_))
+        ));
+        assert!(require_trigger(&CiCaps { trigger: true, ..CiCaps::default() }).is_ok());
+        assert!(matches!(
             require_cancel(&CiCaps::default()),
             Err(ControlError::Unimplemented(_))
         ));
@@ -285,10 +352,28 @@ mod tests {
         assert!(perform_rerun(&provider, &loc, "7", CiRerunScope::All).is_ok());
         assert!(perform_cancel(&provider, &loc, "7").is_ok());
         assert!(matches!(
+            perform_trigger(&provider, &loc, "build.yml", &[]),
+            Err(ControlError::Unimplemented(_))
+        ));
+        assert!(matches!(
             perform_rerun(&provider, &loc, "7", CiRerunScope::Failed),
             Err(ControlError::InvalidArgument(_))
         ));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+        let trigger_provider = FakeCi {
+            caps: CiCaps {
+                trigger: true,
+                ..CiCaps::default()
+            },
+            calls: AtomicUsize::new(0),
+        };
+        assert!(perform_trigger(&trigger_provider, &loc, "build.yml", &[]).is_ok());
+        assert!(matches!(
+            perform_trigger(&trigger_provider, &loc, "../outside.yml", &[]),
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert_eq!(trigger_provider.calls.load(Ordering::SeqCst), 1);
 
         let absent = FakeCi {
             caps: CiCaps::default(),

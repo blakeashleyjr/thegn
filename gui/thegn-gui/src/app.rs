@@ -2736,6 +2736,9 @@ impl App {
             | UiAction::OpenKeymap
             | UiAction::OpenInbox
             | UiAction::OpenCi
+            | UiAction::CiTrigger
+            | UiAction::CiRerun
+            | UiAction::CiCancel
             | UiAction::OpenPr
             | UiAction::OpenMergeQueue
             | UiAction::OpenPrQueue
@@ -2772,6 +2775,14 @@ impl App {
                         | UiAction::OpenPrQueue
                 ) {
                     self.dispatch_review_action(&action, fx);
+                } else if matches!(action, UiAction::CiTrigger | UiAction::CiRerun | UiAction::CiCancel) {
+                    let code = match &action {
+                        UiAction::CiTrigger => crate::surfaces::checks::CiButton::Trigger.code(),
+                        UiAction::CiRerun => crate::surfaces::checks::CiButton::RerunAll.code(),
+                        UiAction::CiCancel => crate::surfaces::checks::CiButton::Cancel.code(),
+                        _ => crate::surfaces::checks::CiButton::RerunAll.code(),
+                    };
+                    self.checks_action(code, fx);
                 } else {
                     self.dispatch_surface(&action, fx);
                 }
@@ -3212,6 +3223,9 @@ impl App {
             UiAction::OpenKeymap,
             UiAction::OpenInbox,
             UiAction::OpenCi,
+            UiAction::CiTrigger,
+            UiAction::CiRerun,
+            UiAction::CiCancel,
             UiAction::OpenPr,
             UiAction::OpenMergeQueue,
             UiAction::OpenPrQueue,

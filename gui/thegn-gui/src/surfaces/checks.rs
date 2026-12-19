@@ -43,7 +43,10 @@ pub enum FailedScope {
 /// What the provider lets the user do to one run, from the `caps` the daemon
 /// published and the run's state (and the run's own flags when it sent them).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RunControls {
+    /// Trigger the selected workflow.
+    pub trigger: bool,
     /// Rerun every job.
     pub rerun_all: bool,
     /// Rerun the failed jobs, with the scope the provider supports.
@@ -89,6 +92,7 @@ impl Phase {
 /// rerun only the failed jobs never gets the button.
 pub fn run_controls(phase: Phase, caps: &thegn_proto::control_dto::CiControlCaps) -> RunControls {
     RunControls {
+        trigger: caps.trigger,
         rerun_all: caps.rerun_all && phase != Phase::Running,
         rerun_failed: if phase == Phase::Failed && caps.rerun_failed {
             Some(FailedScope::Failed)
@@ -102,9 +106,11 @@ pub fn run_controls(phase: Phase, caps: &thegn_proto::control_dto::CiControlCaps
     }
 }
 
-/// The three CI buttons.
+/// The CI action buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CiButton {
+    /// Trigger the selected workflow with its validated inputs.
+    Trigger,
     /// Rerun every job of the run.
     RerunAll,
     /// Rerun only the failed jobs.
@@ -117,6 +123,7 @@ impl CiButton {
     /// The hit code of the button (`SurfaceHit::Action`).
     pub fn code(self) -> u8 {
         match self {
+            Self::Trigger => 3,
             Self::RerunAll => 0,
             Self::Cancel => 1,
             Self::RerunFailed => 2,
@@ -125,7 +132,7 @@ impl CiButton {
 
     /// The button a hit code names.
     pub fn from_code(code: u8) -> Option<Self> {
-        [Self::RerunAll, Self::Cancel, Self::RerunFailed]
+        [Self::RerunAll, Self::Cancel, Self::RerunFailed, Self::Trigger]
             .into_iter()
             .find(|b| b.code() == code)
     }
@@ -133,6 +140,7 @@ impl CiButton {
     /// What it says.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Trigger => "Trigger workflow",
             Self::RerunAll => "Rerun all",
             Self::RerunFailed => "Rerun failed",
             Self::Cancel => "Cancel run",
@@ -163,7 +171,11 @@ pub fn availability(check: Option<&Check>, button: CiButton, env: CiEnv) -> Resu
     if check.run_id.is_none() {
         return Err("the daemon sent no run id for this check".into());
     }
+    if button == CiButton::Trigger && check.workflow.trim().is_empty() {
+        return Err("select a workflow before triggering CI".into());
+    }
     let ok = match button {
+        CiButton::Trigger => check.controls.trigger,
         CiButton::RerunAll => check.controls.rerun_all,
         CiButton::RerunFailed => check.controls.rerun_failed.is_some(),
         CiButton::Cancel => check.controls.cancel,
@@ -173,6 +185,7 @@ pub fn availability(check: Option<&Check>, button: CiButton, env: CiEnv) -> Resu
     }
     let phase = Phase::of(&check.run_state);
     Err(match (button, phase) {
+        (CiButton::Trigger, _) => "this provider cannot trigger workflows".into(),
         (CiButton::Cancel, Phase::Pending | Phase::Running) => {
             "this provider cannot cancel runs".into()
         }
@@ -195,6 +208,7 @@ pub fn rerun_scope(
 ) -> Option<thegn_proto::control_dto::CiRerunScope> {
     use thegn_proto::control_dto::CiRerunScope as S;
     match button {
+        CiButton::Trigger => None,
         CiButton::RerunAll => Some(S::All),
         CiButton::RerunFailed => check.controls.rerun_failed.map(|s| match s {
             FailedScope::Failed => S::Failed,
@@ -322,6 +336,9 @@ type MatchCache = (u64, usize, String, Vec<usize>);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChecksState {
+    /// Repository whose CI list is displayed; mutations stay bound to it even
+    /// if the sidebar selection changes while the surface is open.
+    pub worktree: String,
     pub checks: Vec<Check>,
     pub unavailable: Option<String>,
     pub selected: usize,
@@ -330,6 +347,10 @@ pub struct ChecksState {
     pub revision: u64,
     /// A rerun or cancel is in flight (nothing else may be sent meanwhile).
     pub busy: Option<crate::net::CiOp>,
+    /// Exact target of the in-flight mutation, used to reject stale results.
+    pub pending_target: Option<(String, String)>,
+    /// Run whose rows a post-mutation fetch is allowed to replace.
+    pub refresh_run_id: Option<String>,
     matches: RefCell<Option<MatchCache>>,
 }
 
@@ -401,7 +422,8 @@ impl ChecksState {
                 .put(&c.duration_seconds)
                 .put(&c.log)
                 .put(&c.can_rerun)
-                .put(&c.can_cancel);
+                .put(&c.can_cancel)
+                .put(&c.controls.trigger);
         }
     }
 }
@@ -528,6 +550,7 @@ mod tests {
 
     fn caps(all: bool, failed: bool, either: bool, cancel: bool) -> CiControlCaps {
         CiControlCaps {
+            trigger: false,
             rerun_all: all,
             rerun_failed: failed,
             rerun_failed_or_canceled: either,

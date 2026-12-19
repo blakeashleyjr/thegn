@@ -916,6 +916,7 @@ fn ci_cmds(fx: &[Effect]) -> Vec<(String, Option<CiRerunScope>, u64)> {
 
 fn all_caps() -> CiControlCaps {
     CiControlCaps {
+        trigger: false,
         rerun_all: true,
         rerun_failed: true,
         rerun_failed_or_canceled: false,
@@ -998,6 +999,40 @@ fn a_rerun_is_sent_once_toasts_the_result_and_refetches() {
         ci_cmds(&click_action(&mut a, CiButton::RerunAll.code())).len(),
         1
     );
+}
+
+#[test]
+fn trigger_palette_action_uses_the_selected_workflow_and_refuses_missing_provider_support() {
+    let mut unavailable = checks_app(all_caps(), "fail");
+    let fx = click_action(&mut unavailable, CiButton::Trigger.code());
+    assert!(
+        nets(&fx).iter().all(|command| !matches!(command, NetCmd::CiTrigger { .. })),
+        "an unavailable provider sends no trigger"
+    );
+
+    let mut caps = all_caps();
+    caps.trigger = true;
+    let mut a = checks_app(caps, "fail");
+    let worktree = match a.surfaces.overlay.as_ref() {
+        Some(Overlay::Checks(state)) => state.worktree.clone(),
+        _ => panic!("checks overlay"),
+    };
+    let fx = act(&mut a, UiAction::CiTrigger);
+    assert!(nets(&fx).iter().any(|command| matches!(
+        command,
+        NetCmd::CiTrigger {
+            worktree: target,
+            workflow,
+            inputs,
+            ..
+        } if target == &worktree && workflow == "CI" && inputs.is_empty()
+    )));
+    let mut a = checks_app(caps, "fail");
+    let fx = click_action(&mut a, CiButton::Trigger.code());
+    assert!(nets(&fx).iter().any(|command| matches!(
+        command,
+        NetCmd::CiTrigger { workflow, .. } if workflow == "CI"
+    )));
 }
 
 #[test]

@@ -42,9 +42,10 @@ impl App {
             self.notify(Level::Info, &format!("{}: {why}", button.label()));
             return;
         }
-        let (Some(check), Some(worktree)) = (check, self.panel_worktree()) else {
+        let Some(check) = check else {
             return;
         };
+        let worktree = s.worktree.clone();
         let Some(run_id) = check.run_id.clone() else {
             return;
         };
@@ -63,13 +64,24 @@ impl App {
                 let Some(scope) = rerun_scope(&check, button) else {
                     return;
                 };
+                self.notify(
+                    Level::Info,
+                    &format!("{} for CI run {run_id} in {worktree}", button.label()),
+                );
                 self.send_ci_rerun(worktree, run_id, scope, fx);
+            }
+            CiButton::Trigger => {
+                self.notify(
+                    Level::Info,
+                    &format!("Trigger workflow {} in {worktree}", check.workflow),
+                );
+                self.send_ci_trigger(worktree, check.workflow, fx);
             }
         }
         self.input_chrome();
     }
 
-    fn begin_ci(&mut self, op: CiOp) -> Option<u64> {
+    fn begin_ci(&mut self, op: CiOp, worktree: &str, run_id: &str) -> Option<u64> {
         let Some(Overlay::Checks(s)) = &mut self.surfaces.overlay else {
             return None;
         };
@@ -77,6 +89,7 @@ impl App {
             return None;
         }
         s.busy = Some(op);
+        s.pending_target = Some((worktree.to_owned(), run_id.to_owned()));
         s.revision = s.revision.wrapping_add(1);
         Some(self.surfaces.reqs.issue(ReqKind::Ci))
     }
@@ -95,13 +108,30 @@ impl App {
             CiRerunScope::Failed => CiOp::RerunFailed,
             CiRerunScope::FailedOrCanceled => CiOp::RerunFailedOrCancelled,
         };
-        let Some(req) = self.begin_ci(op) else {
+        let Some(req) = self.begin_ci(op, &worktree, &run_id) else {
             return;
         };
         fx.push(Effect::Net(NetCmd::CiRerun {
             worktree,
             run_id,
             scope,
+            req,
+        }));
+    }
+
+    pub(super) fn send_ci_trigger(
+        &mut self,
+        worktree: String,
+        workflow: String,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(req) = self.begin_ci(CiOp::Trigger, &worktree, &workflow) else {
+            return;
+        };
+        fx.push(Effect::Net(NetCmd::CiTrigger {
+            worktree,
+            workflow,
+            inputs: Vec::new(),
             req,
         }));
     }
@@ -114,7 +144,7 @@ impl App {
         fx: &mut Vec<Effect>,
     ) {
         self.close_dialog();
-        let Some(req) = self.begin_ci(CiOp::Cancel) else {
+        let Some(req) = self.begin_ci(CiOp::Cancel, &worktree, &run_id) else {
             return;
         };
         fx.push(Effect::Net(NetCmd::CiCancel {
@@ -133,6 +163,20 @@ impl App {
         result: Result<String, MutationError>,
         fx: &mut Vec<Effect>,
     ) {
+        let target_worktree = match &self.surfaces.overlay {
+            Some(Overlay::Checks(s)) => s
+                .pending_target
+                .as_ref()
+                .filter(|(_, target_run)| target_run == run_id)
+                .map(|(worktree, _)| worktree.clone()),
+            _ => None,
+        };
+        let Some(target_worktree) = target_worktree else {
+            return;
+        };
+        if !self.surfaces.reqs.accepts(ReqKind::Ci, req) {
+            return;
+        }
         let treatment = match &result {
             Err(e) => self.mutation_fault(
                 Affects::Ci,
@@ -142,10 +186,18 @@ impl App {
             ),
             Ok(_) => Treatment::Ordinary,
         };
-        if treatment != Treatment::Unknown && self.surfaces.reqs.accepts(ReqKind::Ci, req) {
+        let target_is_current = matches!(
+            &self.surfaces.overlay,
+            Some(Overlay::Checks(s)) if s.pending_target.as_ref().is_some_and(|(_, target_run)| target_run == run_id)
+        );
+        if treatment != Treatment::Unknown
+            && target_is_current
+            && self.surfaces.reqs.accepts(ReqKind::Ci, req)
+        {
             self.surfaces.reqs.retire(ReqKind::Ci);
             if let Some(Overlay::Checks(s)) = &mut self.surfaces.overlay {
                 s.busy = None;
+                s.pending_target = None;
                 s.revision = s.revision.wrapping_add(1);
             }
         }
@@ -183,12 +235,14 @@ impl App {
         };
         if refetch
             && matches!(self.surfaces.overlay, Some(Overlay::Checks(_)))
-            && let Some(worktree) = self.panel_worktree()
         {
+            if let Some(Overlay::Checks(s)) = &mut self.surfaces.overlay {
+                s.refresh_run_id = Some(run_id.to_owned());
+            }
             let req = self.surfaces.reqs.issue(ReqKind::Review);
             fx.push(Effect::Net(NetCmd::ReviewFetch {
                 surface: ReviewSurface::Checks,
-                worktree,
+                worktree: target_worktree,
                 req,
             }));
         }

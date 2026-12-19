@@ -90,6 +90,8 @@ fn wire_schema() -> serde_json::Value {
         CiRerunReply,
         CiCancelReq,
         CiCancelReply,
+        CiTriggerReq,
+        CiTriggerReply,
         SearchQueryReq,
         SearchResultRow,
         SearchQueryReply,

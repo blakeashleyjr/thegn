@@ -23,6 +23,7 @@ pub fn snapshot() -> ReviewSnapshot {
         };
         // The demo provider can rerun, rerun only failures and cancel.
         let caps = thegn_proto::control_dto::CiControlCaps {
+            trigger: false,
             rerun_all: true,
             rerun_failed: true,
             rerun_failed_or_canceled: false,

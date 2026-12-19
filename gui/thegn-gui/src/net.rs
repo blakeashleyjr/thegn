@@ -883,6 +883,13 @@ pub enum NetCmd {
         run_id: String,
         req: u64,
     },
+    /// Trigger a provider workflow (`POST /v1/ci/trigger`).
+    CiTrigger {
+        worktree: String,
+        workflow: String,
+        inputs: Vec<(String, String)>,
+        req: u64,
+    },
     /// Commit the staged files. The app has already checked the staged set it
     /// shows is live and non-empty.
     GitCommit {
@@ -1308,6 +1315,8 @@ pub enum CiOp {
     RerunFailedOrCancelled,
     /// Cancel the run.
     Cancel,
+    /// Trigger a workflow.
+    Trigger,
 }
 
 impl CiOp {
@@ -1318,6 +1327,7 @@ impl CiOp {
             Self::RerunFailed => "rerun failed jobs",
             Self::RerunFailedOrCancelled => "rerun failed or cancelled jobs",
             Self::Cancel => "cancel",
+            Self::Trigger => "trigger",
         }
     }
 }

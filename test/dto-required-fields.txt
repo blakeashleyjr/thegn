@@ -62,6 +62,8 @@ schema.CiCancelReply.canceled
 schema.CiCancelReply.run_id
 schema.CiCancelReq.run_id
 schema.CiCancelReq.worktree
+schema.CiTriggerReq.worktree
+schema.CiTriggerReq.workflow
 schema.CiLogsReply.fetched_at
 schema.CiLogsReply.job_id
 schema.CiLogsReply.logs

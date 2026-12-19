@@ -267,7 +267,7 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::WsTicket => Rule::Refuse(NO_WS_TICKET),
         Verb::LaunchCatalog => Rule::Refuse(NO_LAUNCH_MENU),
         Verb::LaunchOpen => Rule::Refuse(EXEC_ONLY),
-        Verb::CiRerun | Verb::CiCancel | Verb::PrQueueAdd | Verb::PrQueueRefresh => {
+        Verb::CiRerun | Verb::CiCancel | Verb::CiTrigger | Verb::PrQueueAdd | Verb::PrQueueRefresh => {
             Rule::Refuse(NO_FORGE_WRITE)
         }
         Verb::InfoGet => Rule::Refuse(NO_INFO),
@@ -881,6 +881,7 @@ mod tests {
         (Verb::WsTicket, Refuse),
         (Verb::CiRerun, Refuse),
         (Verb::CiCancel, Refuse),
+        (Verb::CiTrigger, Refuse),
         (Verb::GitSync, Refuse),
         (Verb::GitDiff, Refuse),
         (Verb::GitUnstage, Refuse),

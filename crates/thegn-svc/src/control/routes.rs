@@ -238,6 +238,7 @@ pub static ROUTES: &[Route] = &[
     route("/v1/ci/logs", &["ci.logs"], || get(http_ci::ci_logs)),
     route("/v1/ci/rerun", &["ci.rerun"], || post(http_ci::ci_rerun)),
     route("/v1/ci/cancel", &["ci.cancel"], || post(http_ci::ci_cancel)),
+    route("/v1/ci/trigger", &["ci.trigger"], || post(http_ci::ci_trigger)),
     route("/v1/agent/sessions", &["agent.sessions"], || {
         get(http::agent_sessions)
     }),
@@ -476,6 +477,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("ci.logs", "GET", "/v1/ci/logs"),
     ("ci.rerun", "POST", "/v1/ci/rerun"),
     ("ci.cancel", "POST", "/v1/ci/cancel"),
+    ("ci.trigger", "POST", "/v1/ci/trigger"),
     ("agent.sessions", "GET", "/v1/agent/sessions"),
     ("notify.push", "POST", "/v1/notify"),
     ("automations.list", "GET", "/v1/automations"),

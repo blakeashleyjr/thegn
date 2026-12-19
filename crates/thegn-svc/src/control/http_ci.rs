@@ -95,3 +95,17 @@ pub(super) async fn ci_cancel(
         Err(error) => error.into_response(),
     }
 }
+
+pub(super) async fn ci_trigger(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiTriggerReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiTrigger, &body.worktree) {
+        return response;
+    }
+    match state.api.ci_trigger(body).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
