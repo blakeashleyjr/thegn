@@ -1626,6 +1626,30 @@ async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
     .is_ok_and(|result| result.is_ok_and(|live| live))
 }
 
+/// [`pairing_is_live`] for a feed that lagged. One burst lags every slow
+/// subscriber at once, so their checks contend for the store; this waits
+/// for the lock (still bounded by the same deadline) instead of reading
+/// contention as revocation and closing healthy streams.
+async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
+    if ctx.pairing_id == "local" {
+        return true;
+    }
+    let store = state.store.clone();
+    let pairing_id = ctx.pairing_id.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .ok()
+                .and_then(|store| store.pairing_for_auth(&pairing_id, now_ms()).ok())
+                .is_some_and(|row| row.is_some())
+        }),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok_and(|live| live))
+}
+
 async fn close_revoked_socket(socket: &mut WebSocket) {
     // best-effort: the peer may have disconnected before revocation was observed.
     let _ = tokio::time::timeout(
@@ -4613,7 +4637,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     // The frame that revoked this credential may be among the
                     // missed ones.
-                    if !pairing_is_live(&state, &ctx).await {
+                    if !pairing_is_live_after_lag(&state, &ctx).await {
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
@@ -4728,7 +4752,7 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             // The frame that revoked this credential may be
                             // among the missed ones.
-                            if !pairing_is_live(&state, &ctx).await {
+                            if !pairing_is_live_after_lag(&state, &ctx).await {
                                 return None;
                             }
                             if filter.signal_lag {
