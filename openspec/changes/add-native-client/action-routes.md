@@ -93,15 +93,16 @@ covers three different things:
   showed contributes nothing (the caption says "N of M panes searched"); the TUI's
   workspace and profile scopes do not exist; only the smart-case literal match,
   not fuzzy, regex, whole-word or exact-case.
-- `enter-replay` and `export-cast` (`Local`; **native equivalent**): not the TUI's
-  feature. The TUI replays a pane's retained PTY output; this client has no such
-  ring, so both work on the GUI's own recordings (the asciicast files
-  `toggle-recorder` writes, so they exist only if the user recorded first). Replay
-  is a modal, read-only view of the newest recording; a playing replay owns one
-  deadline, the next event's, and none while the window is hidden. Export writes a
-  clean owner-only copy of the open (or newest) recording beside the recordings,
-  through the sanctioned writer. Both are desktop-only: the browser build has no
-  recorder and no download path.
+- `enter-replay` and `export-cast` (`Local`; **native pane-history equivalent**):
+  both capture the selected pane's retained PTY output at invocation, including
+  scrollback and its current screen. They do not read the composed GUI recording,
+  so another pane's output is never included. Replay is a modal, read-only view;
+  its existing pause, seek, speed and close controls remain, with no deadline
+  while paused or while the window is hidden. Export writes a readable asciicast
+  v2 file containing only that captured pane through the sanctioned owner-only
+  writer. `export-cast` from an open replay exports that same captured cast. An
+  empty pane history is reported without interrupting the live pane. Both remain
+  desktop-only: the browser build has no cast export path.
 - `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` (`Session`, `SetDrawer`;
   **partial**): a pane docked across the bottom band, its selection in this
   window's own session model (`SetDrawer`, `SetDrawerSession`), not yet shared with

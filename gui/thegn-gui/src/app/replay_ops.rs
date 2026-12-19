@@ -1,29 +1,82 @@
-//! `enter-replay` and `export-cast` for the GUI's own recordings.
+//! `enter-replay` and `export-cast` for the selected pane's retained history.
 //!
-//! The recorder (`toggle-recorder`) writes the composed window to an
-//! asciicast file. Replay opens the newest such file read-only; export writes
-//! a clean owner-only copy of it beside the recordings. Reading and writing
-//! are the shell's (`Effect::LoadReplay`, `Effect::ExportCast`): this module
-//! decides, holds the state and owns the one deadline a playing replay arms.
+//! Each action snapshots one pane's scrollback and screen at invocation. Replay
+//! opens that snapshot read-only; export writes an owner-only asciicast copy
+//! through the shell (`Effect::ExportCast`). This module holds replay state and
+//! owns the one deadline a playing replay arms.
 //!
-//! Both are desktop-only: a recording is a file on this computer, and the
-//! browser build has no recorder and no download path, so both say so.
+//! Both are desktop-only because the browser build has no cast export path.
 
 use thegn_gfx::pacing::Instant;
+use thegn_term::emulator::PaneEmulator;
 use thegn_term::input::{Key, Mods};
 
 use super::{App, Effect, KeyInput};
 use crate::actions::UiAction;
-use crate::surfaces::replay::{Cast, NOTHING_RECORDED, ReplayState, SEEK_STEP_MS};
+use crate::surfaces::replay::{
+    Cast, CastEvent, EventKind, MAX_CAST_BYTES, NOTHING_RECORDED, ReplayState, SEEK_STEP_MS,
+};
 use crate::surfaces::toast::Level;
 use crate::surfaces::{Overlay, keys};
 
 /// What the browser build says to both actions.
 pub const WEB_UNAVAILABLE: &str =
     "Replay and cast export need the native desktop client: recordings are files on that computer.";
+/// What replay and export say when this window has no selected pane.
+pub const NO_PANE_HISTORY: &str = "Replay: select a pane with retained history first";
 
 impl App {
-    /// `enter-replay`: ask the shell for the newest recording.
+    /// Capture the selected pane's retained output before dispatching any
+    /// asynchronous work. A later focus change cannot change this cast.
+    fn selected_cast(&self) -> Result<std::sync::Arc<Cast>, &'static str> {
+        let id = self.input_target_id().ok_or(NO_PANE_HISTORY)?;
+        let pane = self
+            .panes
+            .get(&id)
+            .filter(|pane| pane.spawned)
+            .ok_or(NO_PANE_HISTORY)?;
+        let lines = pane
+            .term
+            .lock()
+            .scrollback_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE, true)
+            .unwrap_or_else(|| {
+                let mut snapshot = thegn_term::rich::RichSnapshot::default();
+                pane.term.snapshot_full(&mut snapshot);
+                super::selection::snapshot_text(&snapshot)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            });
+        if lines.iter().all(|line| line.trim().is_empty()) {
+            return Err(NOTHING_RECORDED);
+        }
+        let (height, width) = pane.term.size();
+        let frame_count = lines.len().min(100);
+        let mut events = Vec::with_capacity(frame_count);
+        let mut cast_bytes = 0usize;
+        for index in 0..frame_count {
+            let end = (index + 1) * lines.len() / frame_count;
+            let start = end.saturating_sub(usize::from(height));
+            let output = format!("\u{1b}[2J\u{1b}[H{}", lines[start..end].join("\r\n"));
+            cast_bytes = cast_bytes.saturating_add(output.len());
+            if cast_bytes > MAX_CAST_BYTES {
+                return Err("Replay: selected pane history is too large to replay or export");
+            }
+            events.push(CastEvent {
+                at_ms: (index as u64) * 100,
+                kind: EventKind::Output(output),
+            });
+        }
+        Ok(std::sync::Arc::new(Cast {
+            name: format!("pane-{id}.cast"),
+            width: usize::from(width),
+            height: usize::from(height),
+            timestamp: 0,
+            events,
+        }))
+    }
+
+    /// `enter-replay`: replay the selected pane's retained PTY output.
     pub(super) fn enter_replay(&mut self, fx: &mut Vec<Effect>) {
         if cfg!(target_arch = "wasm32") {
             self.native_action_unavailable(WEB_UNAVAILABLE);
@@ -32,16 +85,24 @@ impl App {
         if matches!(self.surfaces.overlay, Some(Overlay::Replay(_))) {
             return;
         }
+        let cast = match self.selected_cast() {
+            Ok(cast) => cast,
+            Err(why) => {
+                self.notify(Level::Warn, why);
+                return;
+            }
+        };
         // Each request supersedes the last: a late answer to an older one is
         // dropped (see `on_replay_loaded`).
         self.replay_token += 1;
         fx.push(Effect::LoadReplay {
             token: self.replay_token,
+            cast: Box::new((*cast).clone()),
         });
     }
 
-    /// `export-cast`: write the open replay's recording, or else the newest
-    /// one, as a `.cast` file.
+    /// `export-cast`: write the open replay, or selected pane history, as a
+    /// `.cast` file.
     pub(super) fn export_cast(&mut self, fx: &mut Vec<Effect>) {
         if cfg!(target_arch = "wasm32") {
             self.native_action_unavailable(WEB_UNAVAILABLE);
@@ -51,10 +112,21 @@ impl App {
             Some(Overlay::Replay(state)) => Some(state.cast.clone()),
             _ => None,
         };
-        fx.push(Effect::ExportCast(open));
+        let cast = if let Some(cast) = open {
+            cast
+        } else {
+            match self.selected_cast() {
+                Ok(cast) => cast,
+                Err(why) => {
+                    self.notify(Level::Warn, why);
+                    return;
+                }
+            }
+        };
+        fx.push(Effect::ExportCast(cast));
     }
 
-    /// The shell read and parsed the newest recording (or could not).
+    /// The shell opened the captured pane cast, or could not.
     ///
     /// Only the latest request's answer counts, and only while nothing else
     /// has taken the screen since: a palette, a dialog or another surface the

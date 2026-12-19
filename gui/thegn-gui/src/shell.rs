@@ -147,22 +147,11 @@ pub struct Options {
     pub setup_first_run: bool,
 }
 
-/// Export one cast: the replay's own recording, else the newest on disk,
-/// written beside the recordings. The message the user reads.
+/// Export a cast captured at action invocation, written beside the recordings.
+/// The message the user reads.
 #[cfg(not(target_arch = "wasm32"))]
-fn export_message(
-    cast: Option<std::sync::Arc<crate::surfaces::replay::Cast>>,
-) -> Result<String, String> {
-    use crate::surfaces::replay::{Cast, stamp};
-    let cast = match cast {
-        Some(cast) => cast,
-        None => {
-            let (name, text) = recorder::read_latest()?;
-            std::sync::Arc::new(
-                Cast::parse(&name, &text).map_err(|e| format!("Export failed: {name}: {e}"))?,
-            )
-        }
-    };
+fn export_message(cast: std::sync::Arc<crate::surfaces::replay::Cast>) -> Result<String, String> {
+    use crate::surfaces::replay::stamp;
     if cast.events.is_empty() {
         return Err(crate::surfaces::replay::NOTHING_RECORDED.to_string());
     }
@@ -202,8 +191,8 @@ pub enum UserEvent {
     /// failed), answering [`Effect::LoadSystemFonts`].
     #[cfg(not(target_arch = "wasm32"))]
     SystemFonts(Option<Box<thegn_gfx::SystemFonts>>),
-    /// Desktop: the newest recording was read and parsed (or why not),
-    /// answering [`Effect::LoadReplay`].
+    /// Desktop: the captured pane cast was opened (or why not), answering
+    /// [`Effect::LoadReplay`].
     #[cfg(not(target_arch = "wasm32"))]
     ReplayLoaded {
         token: u64,
@@ -1431,7 +1420,7 @@ impl Shell {
                     self.apply(fx, event_loop);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                Effect::LoadReplay { token } => self.load_replay(token, event_loop),
+                Effect::LoadReplay { token, cast } => self.load_replay(token, cast, event_loop),
                 #[cfg(not(target_arch = "wasm32"))]
                 Effect::ExportCast(cast) => self.export_cast(cast, event_loop),
                 // The app refuses both before it asks (recordings are files on
@@ -1468,31 +1457,25 @@ impl Shell {
         self.sync_window_title();
     }
 
-    /// Read and parse the newest GUI recording on a worker; the answer comes
-    /// back as [`UserEvent::ReplayLoaded`] through the event-loop proxy (the
-    /// loop never waits on the file, and nothing polls for it). While the
-    /// recorder is still writing, its file is not a finished recording.
+    /// Return the cast captured from the selected pane at invocation on a
+    /// worker, preserving the replay request's asynchronous answer path.
     #[cfg(not(target_arch = "wasm32"))]
-    fn load_replay(&mut self, token: u64, event_loop: Option<&ActiveEventLoop>) {
-        if self.gfx.as_ref().is_some_and(|g| g.cast_recorder.is_some()) {
-            let fx = self.app.update(UiEvent::ReplayLoaded {
-                token,
-                result: Err("Replay: stop the recorder first (it is still writing)".into()),
-            });
-            self.apply(fx, event_loop);
-            return;
-        }
+    fn load_replay(
+        &mut self,
+        token: u64,
+        cast: Box<crate::surfaces::replay::Cast>,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("thegn-replay".into())
             .spawn(move || {
-                let result = recorder::read_latest().and_then(|(name, text)| {
-                    crate::surfaces::replay::Cast::parse(&name, &text)
-                        .map(Box::new)
-                        .map_err(|e| format!("Replay: {name}: {e}"))
+                // The cast already contains the chosen pane's snapshot; this
+                // worker never consults focus or reads a recording file.
+                let _ = proxy.send_event(UserEvent::ReplayLoaded {
+                    token,
+                    result: Ok(cast),
                 });
-                // best-effort: the loop is gone only while the app exits.
-                let _ = proxy.send_event(UserEvent::ReplayLoaded { token, result });
             });
         if let Err(error) = spawned {
             let fx = self.app.update(UiEvent::ReplayLoaded {
@@ -1505,21 +1488,14 @@ impl Shell {
 
     /// Write an exported cast on a worker (owner-only, atomic, in the
     /// recordings directory); the outcome returns as [`UserEvent::CastExported`].
-    /// `cast` is the recording the open replay holds; with none, the newest
-    /// recording on disk (which is not finished while the recorder writes it).
+    /// `cast` was captured from the selected pane or the open replay before
+    /// this worker started, so focus changes cannot change its contents.
     #[cfg(not(target_arch = "wasm32"))]
     fn export_cast(
         &mut self,
-        cast: Option<std::sync::Arc<crate::surfaces::replay::Cast>>,
+        cast: std::sync::Arc<crate::surfaces::replay::Cast>,
         event_loop: Option<&ActiveEventLoop>,
     ) {
-        if cast.is_none() && self.gfx.as_ref().is_some_and(|g| g.cast_recorder.is_some()) {
-            let fx = self.app.update(UiEvent::CastExported(Err(
-                "Export failed: stop the recorder first (it is still writing)".into(),
-            )));
-            self.apply(fx, event_loop);
-            return;
-        }
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("thegn-gui-cast".into())

@@ -162,8 +162,8 @@ pub enum UiEvent {
     /// The help pages the shell fetched (`Effect::LoadHelp`), or why it could
     /// not.
     HelpPages(Result<Vec<String>, String>),
-    /// The newest recording the shell read and parsed for the replay
-    /// ([`Effect::LoadReplay`]), or why it could not.
+    /// The selected pane cast dispatched for replay ([`Effect::LoadReplay`]),
+    /// or why it could not be opened.
     ReplayLoaded {
         /// The request it answers ([`Effect::LoadReplay`]).
         token: u64,
@@ -254,17 +254,18 @@ pub enum Effect {
     PersistSession(String),
     /// Run a seat-local media transport command (desktop builds only).
     Media(MediaCommand),
-    /// Read and parse the newest GUI recording and answer with
-    /// [`UiEvent::ReplayLoaded`] (desktop builds only; the app never asks
-    /// where there is no recorder).
+    /// Open the captured pane cast and answer with [`UiEvent::ReplayLoaded`]
+    /// (desktop builds only).
     LoadReplay {
         /// Echoed in the answer; only the latest request's is applied.
         token: u64,
+        /// The selected pane's retained output, captured at invocation.
+        cast: Box<crate::surfaces::replay::Cast>,
     },
     /// Write a cast file beside the recordings and answer with
-    /// [`UiEvent::CastExported`]: the recording the open replay holds, or with
-    /// none the newest one on disk (desktop builds only).
-    ExportCast(Option<std::sync::Arc<crate::surfaces::replay::Cast>>),
+    /// [`UiEvent::CastExported`]: the open replay's cast, else the selected
+    /// pane captured when the action was invoked (desktop builds only).
+    ExportCast(std::sync::Arc<crate::surfaces::replay::Cast>),
 }
 
 /// The first native media-control slice. Commands target this GUI seat, never

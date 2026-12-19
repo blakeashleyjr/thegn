@@ -1110,11 +1110,13 @@ fn the_replay_overlay_is_named_and_says_where_it_is() {
     use thegn_gui::app::Effect;
     let mut rig = Rig::new(1280, 800, 1.0);
     rig.view.set_a11y_names(true);
+    let pane = rig.attach_demo("build-7f3a", 14);
+    rig.output(pane, b"replay accessibility output\r\n");
     let fx = rig.act(UiAction::EnterReplay);
     let token = fx
         .iter()
         .find_map(|e| match e {
-            Effect::LoadReplay { token } => Some(*token),
+            Effect::LoadReplay { token, .. } => Some(*token),
             _ => None,
         })
         .expect("a load was asked for");

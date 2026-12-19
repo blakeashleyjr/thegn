@@ -637,7 +637,7 @@ fn replay_state(a: &App) -> &crate::surfaces::replay::ReplayState {
 fn load_token(fx: &[Effect]) -> u64 {
     fx.iter()
         .find_map(|e| match e {
-            Effect::LoadReplay { token } => Some(*token),
+            Effect::LoadReplay { token, .. } => Some(*token),
             _ => None,
         })
         .expect("a load was asked for")
@@ -645,6 +645,10 @@ fn load_token(fx: &[Effect]) -> u64 {
 
 /// Ask for a replay and answer it with `result`.
 fn load_replay(a: &mut App, result: Result<Box<Cast>, String>) {
+    if a.input_target_id().is_none() {
+        act(a, UiAction::AttachSession("build-7f3a".into()));
+    }
+    write_history(a, "replay fixture history\r\n");
     let token = load_token(&act(a, UiAction::EnterReplay));
     a.update(UiEvent::ReplayLoaded { token, result });
 }
@@ -654,13 +658,41 @@ fn open_replay(a: &mut App) {
 }
 
 #[test]
-fn enter_replay_asks_the_shell_for_the_newest_recording() {
-    let mut a = app();
-    let fx = act(&mut a, UiAction::EnterReplay);
+fn enter_replay_palette_captures_the_selected_panes_history() {
+    let (mut a, _) = shown();
+    let pane = write_history(&mut a, "pane A secret\r\n");
+    act(&mut a, UiAction::AttachSession("agent-2c91".into()));
+    let other = a.input_target_id().expect("second pane is selected");
+    write_history(&mut a, "pane B secret\r\n");
+    assert_ne!(pane, other);
+    a.switch_tab(0);
+    act(&mut a, UiAction::OpenPalette);
+    for c in "replay".chars() {
+        a.update(UiEvent::Ime(c.to_string()));
+    }
+    assert_eq!(
+        a.palette.as_ref().unwrap().items[0].action,
+        UiAction::EnterReplay
+    );
+    let fx = tap(&mut a, Key::Enter);
+    a.switch_tab(1);
     if cfg!(target_arch = "wasm32") {
         assert!(!fx.iter().any(|e| matches!(e, Effect::LoadReplay { .. })));
     } else {
-        assert!(fx.iter().any(|e| matches!(e, Effect::LoadReplay { .. })));
+        let cast = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::LoadReplay { cast, .. } => Some(cast),
+                _ => None,
+            })
+            .expect("palette action asks for replay");
+        assert_eq!(cast.name, format!("pane-{pane}.cast"));
+        let output = match &cast.events[0].kind {
+            crate::surfaces::replay::EventKind::Output(text) => text,
+            other => panic!("expected pane output, got {other:?}"),
+        };
+        assert!(output.contains("pane A secret"));
+        assert!(!output.contains("pane B secret"));
     }
 }
 
@@ -679,7 +711,8 @@ fn a_loaded_recording_opens_paused_and_arms_nothing() {
 
 #[test]
 fn a_late_or_superseded_answer_never_replaces_what_the_user_has_open() {
-    let mut a = app();
+    let (mut a, _) = shown();
+    write_history(&mut a, "replay supersession fixture\r\n");
     let first = load_token(&act(&mut a, UiAction::EnterReplay));
     let second = load_token(&act(&mut a, UiAction::EnterReplay));
     assert_ne!(first, second);
@@ -813,20 +846,30 @@ fn replay_says_when_there_is_nothing_to_replay_or_it_cannot_read() {
 }
 
 #[test]
-fn export_cast_writes_the_open_recording_or_else_the_newest() {
-    let mut a = app();
+fn export_cast_captures_selected_history_and_exports_the_open_replay() {
+    let (mut a, _) = shown();
+    write_history(&mut a, "only this terminal\r\n");
     let fx = act(&mut a, UiAction::ExportCast);
     if !cfg!(target_arch = "wasm32") {
-        assert!(
-            fx.iter().any(|e| matches!(e, Effect::ExportCast(None))),
-            "with nothing open, the newest recording on disk"
-        );
+        let cast = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::ExportCast(cast) => Some(cast),
+                _ => None,
+            })
+            .expect("selected pane history is exported");
+        let readable = Cast::parse(&cast.name, &cast.to_cast_text()).expect("readable asciicast");
+        assert!(readable.events.iter().any(|event| match &event.kind {
+            crate::surfaces::replay::EventKind::Output(text) => text.contains("only this terminal"),
+            _ => false,
+        }));
+        assert!(!cast.to_cast_text().contains("other pane"));
     }
-    open_replay(&mut a);
+    load_replay(&mut a, Ok(Box::new(recording())));
     let fx = press(&mut a, Key::Char('e'), Some("e"), Mods::NONE);
     assert!(
         fx.iter()
-            .any(|e| matches!(e, Effect::ExportCast(Some(c)) if c.name == "gui_1.cast")),
+            .any(|e| matches!(e, Effect::ExportCast(c) if c.name == "gui_1.cast")),
         "the replay's `e` exports what it shows"
     );
     a.update(UiEvent::CastExported(Ok(
@@ -841,10 +884,105 @@ fn export_cast_writes_the_open_recording_or_else_the_newest() {
         Some("Exported 0:02 of recording → /somewhere/export_1.cast"),
         "the replay's footer carries it"
     );
-    a.update(UiEvent::CastExported(
-        Err("Export failed: disk full".into()),
+    a.update(UiEvent::CastExported(Err(
+        "Export failed: Permission denied".into(),
+    )));
+    assert!(said(&a, "Export failed: Permission denied"));
+    assert!(
+        a.input_target_id().is_some(),
+        "export failure leaves the pane live"
+    );
+}
+
+#[test]
+fn empty_selected_history_is_reported_without_touching_the_live_pane() {
+    let (mut a, _) = shown();
+    let fx = act(&mut a, UiAction::EnterReplay);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::LoadReplay { .. })));
+    assert!(said(&a, NOTHING_RECORDED));
+    assert!(
+        a.input_target_id().is_some(),
+        "the live pane remains attached"
+    );
+    let fx = act(&mut a, UiAction::ExportCast);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::ExportCast(_))));
+    assert!(said(&a, NOTHING_RECORDED));
+}
+
+#[test]
+fn unavailable_pane_permission_is_reported_without_detaching_the_pane() {
+    let (mut a, _) = shown();
+    let pane = a.input_target_id().expect("shown pane");
+    a.panes.get_mut(&pane).expect("pane runtime").spawned = false;
+    let fx = act(&mut a, UiAction::EnterReplay);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::LoadReplay { .. })));
+    assert!(said(
+        &a,
+        "Replay: select a pane with retained history first"
     ));
-    assert!(said(&a, "Export failed: disk full"));
+    assert!(
+        a.panes.contains_key(&pane),
+        "the pane remains in the session"
+    );
+}
+
+#[test]
+fn replay_keybinding_captures_history_before_focus_can_change() {
+    let (mut a, _) = shown();
+    write_history(&mut a, "alt-r captured text\r\n");
+    let fx = press(&mut a, Key::Char('r'), Some("r"), Mods::ALT);
+    if !cfg!(target_arch = "wasm32") {
+        let cast = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::LoadReplay { cast, .. } => Some(cast),
+                _ => None,
+            })
+            .expect("Alt+R invokes pane replay");
+        assert!(cast.to_cast_text().contains("alt-r captured text"));
+        assert!(cast.events.len() > 1, "retained history can be scrubbed");
+    }
+    write_history(&mut a, "live output continues\r\n");
+    assert!(a.input_target_id().is_some());
+}
+
+#[test]
+fn replay_scrubbing_and_exit_leave_live_output_available() {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let (mut a, _) = shown();
+    let pane = write_history(&mut a, "before replay\r\n");
+    let fx = act(&mut a, UiAction::EnterReplay);
+    let (token, cast) = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::LoadReplay { token, cast } => Some((*token, cast.clone())),
+            _ => None,
+        })
+        .expect("replay uses the selected pane");
+    a.update(UiEvent::ReplayLoaded {
+        token,
+        result: Ok(cast),
+    });
+    write_history(&mut a, "live output during replay\r\n");
+    tap(&mut a, Key::Right);
+    assert!(
+        replay_state(&a).shown_ms() > 0,
+        "scrub advances through history"
+    );
+    tap(&mut a, Key::Escape);
+    assert!(a.overlay().is_none(), "exit closes playback");
+    let lines = a.panes[&pane]
+        .term
+        .lock()
+        .scrollback_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE, true)
+        .unwrap_or_default();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("live output during replay"))
+    );
 }
 
 #[test]

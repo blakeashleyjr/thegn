@@ -88,6 +88,10 @@ the retained window. `e` exports the retained history as a `.cast` file under
 the recordings directory; when history is partial, the toast and cast marker
 identify it as partial.
 
+In the native GUI, replay and cast export also use the selected pane's retained
+scrollback and current screen. Export writes that pane-only cast with owner-only
+permissions; whole-session recording remains a separate action.
+
 ## Registers
 
 Yanks land in named registers, vim-style. `"` is the default and `+` is
