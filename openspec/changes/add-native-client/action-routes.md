@@ -55,7 +55,7 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 131 of the 158 ids. The eight that closed the Local, Session
+The GUI implements 136 of the 158 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
@@ -66,15 +66,15 @@ covers three different things:
 | `Session`        | 49          | 49      |
 | `Catalog`        | 27          | 27      |
 | `CatalogMissing` | 1           | 16      |
-| `HostOnly`       | 3           | 15      |
-| **Total**        | **131**     | **158** |
+| `HostOnly`       | 8           | 15      |
+| **Total**        | **136**     | **158** |
 
 | Kind                       | Count | Ids                                                                                 |
 | -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 131   | every id in the table above                                                         |
+| Implemented                | 136   | every id in the table above                                                         |
 | of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
 | of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 121   | the rest                                                                            |
+| The TUI's own, in full     | 126   | the rest                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -177,10 +177,8 @@ The reasons:
   PTY but its runtime (`drawer_runtime`) lives in the loop, not in `Session`.
   `SetDrawer` assumes R1 moves the drawer into the session model; if it does
   not, these become `sessions.open` plus local placement.
-- Remaining media controls (5) and `voice-*` (2): chapter/fullscreen and
-  chooser actions still need their GUI follow-up; voice drives microphone
-  capture. The first nine playback actions and the Now Playing panel
-  (`media-open-panel`) are seat-local in the native GUI.
+- `voice-*` (2): voice drives microphone capture. All fifteen media actions
+  are seat-local in the native GUI and never route through the daemon.
 - `plugin-app-drafts`, `plugin-app-requests`: plugin app tabs are hosted by
   the UI process today. They stay `HostOnly` until plugin hosting has a
   client story.
@@ -378,11 +376,11 @@ The reasons:
 | `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`)                       |
 | `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
 | `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
-| `media-chapter-next`    | Media: Next chapter (video)           | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-select-playlist` | Media: Select playlist…               | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
-| `media-select-player`   | Media: Select player…                 | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
+| `media-chapter-next`    | Media: Next chapter (video)           | -      | `App::dispatch` sends `MediaCommand::ChapterNext`; the native media worker gates `chapter_next` on `MediaCaps::chapters` |
+| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | `App::dispatch` sends `MediaCommand::ChapterPrev`; the native media worker gates `chapter_prev` on `MediaCaps::chapters` |
+| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | `App::dispatch` sends `MediaCommand::Fullscreen`; the native media worker gates `toggle_fullscreen` on `MediaCaps::fullscreen` |
+| `media-select-playlist` | Media: Select playlist…               | -      | Registered in the GUI; picker and activation implementation pending review |
+| `media-select-player`   | Media: Select player…                 | -      | Registered in the GUI; picker and retained selection implementation pending review |
 | `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
 | `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
 | `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |

@@ -293,6 +293,16 @@ pub enum MediaCommand {
     SeekForward,
     /// Seek backward by the default step for the loaded media kind.
     SeekBack,
+    /// Advance to the next chapter.
+    ChapterNext,
+    /// Return to the previous chapter.
+    ChapterPrev,
+    /// Toggle fullscreen.
+    Fullscreen,
+    /// Request a player picker.
+    ListPlayers,
+    /// Request a playlist picker.
+    ListPlaylists,
     /// Read the selected platform's current player and track.
     Refresh,
 }
@@ -2650,6 +2660,9 @@ impl App {
                 | UiAction::MediaVolumeDown
                 | UiAction::MediaSeekForward
                 | UiAction::MediaSeekBack
+                | UiAction::MediaChapterNext
+                | UiAction::MediaChapterPrev
+                | UiAction::MediaFullscreen
         ) && let Some(crate::surfaces::Overlay::Media(state)) = &mut self.surfaces.overlay
         {
             state.loading = true;
@@ -2671,6 +2684,11 @@ impl App {
             UiAction::MediaVolumeDown => fx.push(Effect::Media(MediaCommand::VolumeDown)),
             UiAction::MediaSeekForward => fx.push(Effect::Media(MediaCommand::SeekForward)),
             UiAction::MediaSeekBack => fx.push(Effect::Media(MediaCommand::SeekBack)),
+            UiAction::MediaChapterNext => fx.push(Effect::Media(MediaCommand::ChapterNext)),
+            UiAction::MediaChapterPrev => fx.push(Effect::Media(MediaCommand::ChapterPrev)),
+            UiAction::MediaFullscreen => fx.push(Effect::Media(MediaCommand::Fullscreen)),
+            UiAction::MediaSelectPlayer => fx.push(Effect::Media(MediaCommand::ListPlayers)),
+            UiAction::MediaSelectPlaylist => fx.push(Effect::Media(MediaCommand::ListPlaylists)),
             UiAction::MediaOpenPanel => self.dispatch_surface(&action, fx),
             UiAction::SwitchAccount | UiAction::SwitchBundle | UiAction::SwitchIdentity => {
                 self.dispatch_bindings_action(&action, fx);
@@ -3197,6 +3215,11 @@ impl App {
             UiAction::MediaVolumeDown,
             UiAction::MediaSeekForward,
             UiAction::MediaSeekBack,
+            UiAction::MediaChapterNext,
+            UiAction::MediaChapterPrev,
+            UiAction::MediaFullscreen,
+            UiAction::MediaSelectPlayer,
+            UiAction::MediaSelectPlaylist,
             UiAction::ToggleAppKeys,
             UiAction::DismissToasts,
             UiAction::Paste,

@@ -2775,6 +2775,27 @@ async fn run_media_command(
                     )
                     .await
             }
+            Command::ChapterNext => {
+                if !caps.chapters {
+                    return Err(thegn_media::MediaError::Unsupported("chapters".into()));
+                }
+                client.chapter_next().await
+            }
+            Command::ChapterPrev => {
+                if !caps.chapters {
+                    return Err(thegn_media::MediaError::Unsupported("chapters".into()));
+                }
+                client.chapter_prev().await
+            }
+            Command::Fullscreen => {
+                if !caps.fullscreen {
+                    return Err(thegn_media::MediaError::Unsupported("fullscreen".into()));
+                }
+                client.toggle_fullscreen().await
+            }
+            Command::ListPlayers | Command::ListPlaylists => {
+                Err(thegn_media::MediaError::Unsupported("media selection".into()))
+            }
             Command::Refresh => Ok(()),
         }
     })

@@ -48,6 +48,59 @@ fn nets(fx: &[Effect]) -> Vec<&NetCmd> {
         .collect()
 }
 
+#[test]
+fn all_audited_media_ids_resolve_to_native_actions_and_worker_commands() {
+    let cases = [
+        ("media-chapter-next", MediaCommand::ChapterNext),
+        ("media-chapter-prev", MediaCommand::ChapterPrev),
+        ("media-fullscreen", MediaCommand::Fullscreen),
+        ("media-loop-cycle", MediaCommand::LoopCycle),
+        ("media-next", MediaCommand::Next),
+        ("media-play-pause", MediaCommand::PlayPause),
+        ("media-previous", MediaCommand::Previous),
+        ("media-seek-back", MediaCommand::SeekBack),
+        ("media-seek-forward", MediaCommand::SeekForward),
+        ("media-select-player", MediaCommand::ListPlayers),
+        ("media-select-playlist", MediaCommand::ListPlaylists),
+        ("media-shuffle-toggle", MediaCommand::ShuffleToggle),
+        ("media-volume-down", MediaCommand::VolumeDown),
+        ("media-volume-up", MediaCommand::VolumeUp),
+    ];
+    for (id, expected) in cases {
+        let action = UiAction::from_id(id).unwrap_or_else(|| panic!("{id} is registered"));
+        let mut app = app();
+        let effects = app.update(UiEvent::Action(action));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Media(command) if command == &expected)),
+            "{id} must reach the seat-local media worker"
+        );
+    }
+
+    let mut app = app();
+    let effects = app.update(UiEvent::Action(
+        UiAction::from_id("media-open-panel").expect("panel action is registered"),
+    ));
+    assert!(matches!(app.surfaces.overlay, Some(crate::surfaces::Overlay::Media(_))));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Media(MediaCommand::Refresh)
+    )));
+}
+
+#[test]
+fn media_adapter_failure_is_shown_in_the_panel_and_status_notice() {
+    let mut app = app();
+    app.update(UiEvent::Action(UiAction::MediaOpenPanel));
+    app.update(UiEvent::MediaSnapshot(Err("permission denied".into())));
+    assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("permission denied")));
+    let Some(crate::surfaces::Overlay::Media(state)) = app.surfaces.overlay.as_ref() else {
+        panic!("media panel remains open after a control failure");
+    };
+    assert_eq!(state.error.as_deref(), Some("permission denied"));
+}
+
 /// Let the pending session save fire, so the next assertion about timers sees
 /// only what is still pending (a save is a deadline that exists only while a
 /// change waits to be written).

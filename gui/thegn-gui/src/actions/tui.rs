@@ -105,7 +105,15 @@ mod tests {
     /// HostOnly TUI actions with a native GUI registration. They remain
     /// host-local and must not be sent to the daemon. Corner and recorder are
     /// feedback-only registrations and are excluded from behavioral coverage.
-    const NATIVE_HOST_ONLY: &[&str] = &["redraw", "switch-profile"];
+    const NATIVE_HOST_ONLY: &[&str] = &[
+        "redraw",
+        "switch-profile",
+        "media-chapter-next",
+        "media-chapter-prev",
+        "media-fullscreen",
+        "media-select-player",
+        "media-select-playlist",
+    ];
 
     /// The route audit, one `id<TAB>route<TAB>target` row per `ACTION_SPECS` id.
     const ROUTES: &str = include_str!("../../../../test/action-routes.tsv");
@@ -157,12 +165,12 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 131 of the 169 ids (the three of the first daemon
+    /// The audited count: 136 of the 169 ids (the three of the first daemon
     /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
     /// 128 below, which are the 69-action baseline plus
-    /// the following 21 actions verified end to end, the nine seat-local media
-    /// transport rows, `switch-font`, `toggle-recorder`, `setup-wizard`, the
-    /// panel, sidebar and surface actions of later rounds, the five tab and
+    /// the following 21 actions verified end to end, fourteen seat-local media
+    /// controls and the panel, `switch-font`, `toggle-recorder`, `setup-wizard`,
+    /// sidebar and surface actions of later rounds, the five tab and
     /// pane rearranging actions (`move-tab-left`, `move-tab-right`,
     /// `move-pane-to-prev-tab`, `move-pane-to-next-tab`, `break-pane-to-tab`),
     /// and the eight of the second parity lane (`sandbox-profile`,
@@ -180,7 +188,7 @@ mod tests {
     #[test]
     fn the_implemented_count_never_shrinks() {
         assert!(
-            implemented().len() >= 131,
+            implemented().len() >= 136,
             "{} implemented",
             implemented().len()
         );
@@ -199,7 +207,7 @@ mod tests {
     #[test]
     fn implemented_native_equivalent_and_partial_are_counted_apart() {
         let all = implemented();
-        assert_eq!(all.len(), 131);
+        assert_eq!(all.len(), 136);
         assert_eq!(native_equivalent().len(), NATIVE_EQUIVALENTS.len());
         assert_eq!(partial().len(), PARTIAL.len());
         for id in NATIVE_EQUIVALENTS {
@@ -210,8 +218,8 @@ mod tests {
             assert!(all.contains(id), "{id}");
             assert!(!limit.is_empty(), "{id} names its limit");
         }
-        // 131 implemented: 4 native equivalents, 6 partial, 121 the TUI's own.
-        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 121);
+        // 136 implemented: 4 native equivalents, 6 partial, 126 the TUI's own.
+        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 126);
     }
 
     /// Prints the coverage table (`cargo test -p thegn-gui tui_coverage -- --nocapture`).

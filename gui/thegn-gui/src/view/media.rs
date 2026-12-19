@@ -13,7 +13,7 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, state: &MediaPanelState) {
         g,
         "Now Playing",
         None,
-        "space play/pause · n/p track · s shuffle · L repeat · +/- volume · ←/→ seek · Esc close",
+        "space play/pause · n/p track · s shuffle · L repeat · +/- volume · ←/→ seek · more media actions in palette · Esc close",
     );
     let roles = p.roles();
     let pad = p.sp(space::LG);

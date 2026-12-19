@@ -459,6 +459,16 @@ pub enum UiAction {
     MediaSeekBack,
     /// Open the seat-local now-playing surface.
     MediaOpenPanel,
+    /// Advance to the next chapter on the seat-local media player.
+    MediaChapterNext,
+    /// Return to the previous chapter on the seat-local media player.
+    MediaChapterPrev,
+    /// Toggle fullscreen on the seat-local media player.
+    MediaFullscreen,
+    /// Choose a seat-local media player.
+    MediaSelectPlayer,
+    /// Choose a playlist from the selected seat-local media player.
+    MediaSelectPlaylist,
 }
 
 impl UiAction {
@@ -673,6 +683,11 @@ impl UiAction {
             Self::MediaSeekForward => "Media: Skip forward".into(),
             Self::MediaSeekBack => "Media: Skip back".into(),
             Self::MediaOpenPanel => "Media: Now Playing".into(),
+            Self::MediaChapterNext => "Media: Next chapter".into(),
+            Self::MediaChapterPrev => "Media: Previous chapter".into(),
+            Self::MediaFullscreen => "Media: Toggle fullscreen".into(),
+            Self::MediaSelectPlayer => "Media: Select player…".into(),
+            Self::MediaSelectPlaylist => "Media: Select playlist…".into(),
             Self::PaletteNav(k) => match k {
                 PaletteKey::Run => "Palette: run entry",
                 PaletteKey::Up => "Palette: previous entry",
@@ -936,6 +951,11 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("media-seek-forward", A::MediaSeekForward),
         ("media-seek-back", A::MediaSeekBack),
         ("media-open-panel", A::MediaOpenPanel),
+        ("media-chapter-next", A::MediaChapterNext),
+        ("media-chapter-prev", A::MediaChapterPrev),
+        ("media-fullscreen", A::MediaFullscreen),
+        ("media-select-player", A::MediaSelectPlayer),
+        ("media-select-playlist", A::MediaSelectPlaylist),
         ("rollback", A::Rollback),
     ]
 }
