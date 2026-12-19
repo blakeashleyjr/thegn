@@ -3608,6 +3608,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shared_decoder_replaces_a_default_host_chord_with_config() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-down".into(), "Ctrl j".into());
+        let mut map = default_keymap_with_config(&cfg);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('j')),
+            MatchResult::None,
+            "the default j binding is displaced"
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('j')),
+            MatchResult::Matched(Action::FocusDown)
+        );
+    }
+
     /// Build a config with a single composite `[[actions]]` entry.
     fn cfg_with_composite(action: &str, params: &[(&str, &str)]) -> thegn_core::config::Config {
         let mut cfg = thegn_core::config::Config::default();

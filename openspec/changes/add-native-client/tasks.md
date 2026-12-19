@@ -322,6 +322,9 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 
 - [ ] 6.1 B4: neutral `KeyChord`; move `sequence.rs`, the keymap and key tables
       to `thegn-ui-core`; the host converts at its one decode site.
+- [x] 6.1a Extract prefix advancement, match completion and failed-prefix reset
+      into the shared UI-core decoder; route the host and GUI sequence matchers
+      through it, with adapter regressions for reserved chords and rebinds.
 - [ ] 6.2 R2: zone reducers — sidebar, then panel, bars, overlays.
 - [ ] 6.3 R3: add `route` to `ActionSpec`; `ui_core::dispatch` and the host's
       `run_effects`; two shrink-only ratchets (inline arms, `HostOnly` set)

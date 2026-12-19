@@ -92,6 +92,28 @@ copy beside the GUI recordings and report its destination and duration.
 - **WHEN** the user cancels the export confirmation
 - **THEN** the destination remains untouched
 
+### Requirement: Native frontends share key sequence decoding
+
+The native host and graphical client SHALL use the shared sequence decoder
+for keymap prefix advancement, completion and failure reset. Each frontend MAY
+filter bindings according to its context before lookup, but an equivalent
+reserved chord or user rebind SHALL resolve to the same action in both
+frontends. Embedded TUI mode SHALL route key events to the hosted TUI before
+native GUI keymap dispatch, except for its configured leader chord, which
+leaves TUI mode.
+
+#### Scenario: A reserved chord and a replacement rebind resolve alike
+
+- **WHEN** a reserved chord is pressed and then replaced by a user keybind
+- **THEN** both native frontends resolve the reserved action before the rebind
+  and resolve only the replacement action after the rebind
+
+#### Scenario: Embedded TUI keeps its own chords
+
+- **WHEN** embedded TUI mode receives a chord known to the native GUI keymap
+- **THEN** the chord is encoded and forwarded to the hosted TUI
+- **AND** pressing the configured leader leaves TUI mode without forwarding it
+
 ### Requirement: The graphical client is idle when nothing changes
 
 The graphical client's event loop SHALL block with no timeout when there is no

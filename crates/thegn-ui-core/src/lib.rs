@@ -13,6 +13,7 @@ pub mod center;
 pub mod file_drawer;
 pub mod geom;
 pub mod idle_poll;
+pub mod key_sequence;
 pub mod prefs;
 pub mod render_plan;
 pub mod session;

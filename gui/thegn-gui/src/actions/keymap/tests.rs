@@ -516,6 +516,46 @@ fn an_override_replaces_the_default_triggers_of_that_action() {
     );
 }
 
+#[test]
+fn shared_decoder_routes_reserved_chords_and_replaced_defaults() {
+    let mut km = Keymap::new();
+    let mut st = SeqState::default();
+    assert_eq!(
+        press(
+            &km,
+            &mut st,
+            Ctx::PaneObserver,
+            Key::Char('k'),
+            Mods::CTRL
+        ),
+        act(UiAction::OpenPalette)
+    );
+
+    let report = km.apply_overrides(&[("palette", "Ctrl Alt x")]);
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        press(
+            &km,
+            &mut st,
+            Ctx::PaneObserver,
+            Key::Char('k'),
+            Mods::CTRL
+        ),
+        Feed::Pass,
+        "the replaced default chord no longer resolves"
+    );
+    assert_eq!(
+        press(
+            &km,
+            &mut st,
+            Ctx::PaneObserver,
+            Key::Char('x'),
+            Mods::CTRL | Mods::ALT
+        ),
+        act(UiAction::OpenPalette)
+    );
+}
+
 fn once_with(km: &Keymap, ctx: Ctx, key: Key, mods: Mods) -> Feed {
     press(km, &mut SeqState::default(), ctx, key, mods)
 }
