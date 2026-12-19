@@ -1304,8 +1304,9 @@ record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
-resource name. Scoped rows SHALL use contained paths and exact-key compare
-updates/removals under the shared registry lock. Capacity checks SHALL include
+resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
+contained paths and exact-key compare updates/removals under the shared registry
+lock. Capacity checks SHALL include
 all controllers in the same provider authority and account, plus unreadable or
 ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
 available to Sprites and Vercel and may be migrated only after the caller's
@@ -1322,6 +1323,11 @@ id, and live controller-label proof SHALL remain unresolved and SHALL NOT
 authorize name-only cleanup. Until the reaper uses scoped keys, resources
 represented only by scoped rows SHALL be quarantined from its legacy
 name-keyed destructive decisions.
+Fly
+create, resolve, owner checks, and confirmed destroy SHALL use the exact scoped
+key. An ambiguous legacy Fly row SHALL remain intact and block reuse, and a
+scoped creating intent SHALL not enter the legacy name-only reaper's destructive
+candidate set.
 VPS and Sprites registry intent guards SHALL remove records through the
 registry lock only while the record still exactly matches the reserved intent.
 New guarded intents SHALL carry a unique identity so same-second replacements
@@ -1384,6 +1390,16 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: Fly lifecycle operations isolate identical names by scope
+
+- **WHEN** Fly rows share an app name but differ by provider authority, account,
+  or controller id
+- **THEN** reservation, ready publication, IP resolution, owner checks, and
+  confirmed retirement address only the exact scope
+- **AND** an ambiguous legacy Fly row remains intact and blocks a new create
+- **AND** a scoped in-flight create is not a destructive candidate for the
+  legacy name-only Fly reaper
 
 #### Scenario: A stale intent guard preserves a replacement record
 
@@ -1565,9 +1581,14 @@ near-free (unlike a billing stopped VPS): an idle Fly sandbox is **stopped**
 (not destroyed), and start/stop MUST poll the Machine's real state so a
 still-transitioning machine is never treated as ready. The env's
 `max_lifetime_secs` remains the hard destroy ceiling. A dedicated Fly reaper
-(Fly is not a `VpsKind`) SHALL reconcile the `provider = "fly"` ledger records:
-destroy a record past `max_lifetime_secs`, and reap a stale-`creating` record
-whose create crashed between the intent write and finalize.
+(Fly is not a `VpsKind`) MAY inspect legacy name-keyed `provider = "fly"`
+records, but SHALL NOT destroy or retire a legacy-only row through scoped
+lifecycle operations. Legacy reconciliation requires an explicit migration
+or legacy cleanup path with fresh provider evidence. The name-only reaper
+SHALL NOT treat scoped Fly rows as candidates or remove in-flight scoped
+reservations. Scoped-row lifetime and stale-intent reconciliation require
+exact-key provider identity checks and remain assigned to the scoped Fly
+reaper lane.
 
 #### Scenario: An idle Fly sandbox stops instead of being destroyed
 
@@ -1583,13 +1604,13 @@ whose create crashed between the intent write and finalize.
   waiting for a control-plane permit, and succeeds if a later status reports
   `started`; a non-transient status failure is returned immediately
 
-#### Scenario: The Fly reaper enforces the spend ceiling
+#### Scenario: The legacy Fly reaper enforces the spend ceiling
 
 - **WHEN** a `provider = "fly"` ledger record exceeds `max_lifetime_secs`
 - **THEN** the Fly reaper destroys the app/Machine (a running machine bills) and
   clears the record
 
-#### Scenario: A crashed Fly create cannot leak
+#### Scenario: A crashed legacy Fly create cannot leak
 
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)

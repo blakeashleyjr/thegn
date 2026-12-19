@@ -30,6 +30,9 @@ struct Recorded {
 fn start_mock() -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, "mock-token");
     let recorded: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
     let deleted = Arc::new(Mutex::new(HashSet::new()));
     let rec = recorded.clone();
@@ -38,13 +41,19 @@ fn start_mock() -> (String, Arc<Mutex<Vec<Recorded>>>) {
         for stream in listener.incoming().flatten() {
             let rec = rec.clone();
             let deleted = deleted_server.clone();
-            thread::spawn(move || handle(stream, rec, deleted));
+            let account = account.clone();
+            thread::spawn(move || handle(stream, rec, deleted, account));
         }
     });
-    (format!("http://127.0.0.1:{port}"), recorded)
+    (base, recorded)
 }
 
-fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, deleted: Arc<Mutex<HashSet<String>>>) {
+fn handle(
+    stream: TcpStream,
+    rec: Arc<Mutex<Vec<Recorded>>>,
+    deleted: Arc<Mutex<HashSet<String>>>,
+    account: String,
+) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -85,6 +94,7 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, deleted: Arc<Mutex<
     });
 
     let managed = r#"{"managed-by":"thegn","tg-host":"h1"}"#;
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
     let resp = if path == "/graphql" {
         // Two GraphQL calls: app_ips (no v4 yet) then allocate (returns the IP).
         if body.contains("allocateIpAddress") {
@@ -101,6 +111,13 @@ fn handle(stream: TcpStream, rec: Arc<Mutex<Vec<Recorded>>>, deleted: Arc<Mutex<
         }
         // ensure_app: the app already exists.
         r#"{"name":"tg-app","status":"deployed"}"#.to_string()
+    } else if method == "GET" && path.contains("/machines") {
+        format!(
+            r#"[{{"id":"90810","name":"tg-fly-1","state":"started","config":{{"metadata":{{"managed-by":"thegn","tg-host":"h1","{}":"{}","tg-account":"{}"}}}}}}]"#,
+            thegn_svc::vps::CONTROLLER_KEY,
+            controller,
+            account
+        )
     } else if method == "POST" && path.ends_with("/machines") {
         format!(
             r#"{{"id":"90810","name":"tg-fly-1","state":"created","config":{{"metadata":{managed}}}}}"#
@@ -146,6 +163,20 @@ fn spec(base: &str, tmp: &std::path::Path) -> FlySpec {
 /// A structurally valid (throwaway) ed25519 public key.
 const TEST_PUBKEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+
+fn scoped_key(base: &str, name: &str, credential: &str) -> registry::ScopedKey {
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, credential);
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
+    registry::ScopedKey::new(
+        "fly",
+        &authority,
+        &account,
+        &controller,
+        &thegn_svc::fly::app_name(name),
+    )
+    .unwrap()
+}
 
 /// A well-formed minted sandbox token (`tgi_` + 48 lowercase hex).
 fn iroh_token() -> String {
@@ -252,6 +283,7 @@ fn create_list_destroy_with_ledger() {
         bad.name = format!("tg-fly-invalid-{label}");
         mutate(&mut bad);
         let ledger_key = bad.name.clone();
+        let scoped = scoped_key(&base, &ledger_key, "mock-token");
         let error = rt
             .block_on(FlyProvider::new(bad).create())
             .expect_err("invalid spec must be rejected locally");
@@ -262,7 +294,11 @@ fn create_list_destroy_with_ledger() {
             "invalid {label} made a request"
         );
         assert!(
-            registry::read(&ledger_key).is_none() && registry::list().is_empty(),
+            registry::read(&ledger_key).is_none()
+                && registry::read_scoped_at(&registry::dir(), &scoped)
+                    .unwrap()
+                    .is_none()
+                && registry::list().is_empty(),
             "invalid {label} wrote a ledger row"
         );
     }
@@ -308,7 +344,11 @@ fn create_list_destroy_with_ledger() {
     );
 
     // Ledger finalized (provider=fly, machine id + ip recorded).
-    let rec = registry::read("tg-fly-1").expect("ledger record");
+    let scoped = scoped_key(&base, "tg-fly-1", "mock-token");
+    let rec = registry::read_scoped_at(&registry::dir(), &scoped)
+        .expect("scoped ledger read")
+        .expect("ledger record")
+        .record;
     assert_eq!(rec.state, "ready");
     assert_eq!(rec.provider, "fly");
     assert_eq!(rec.instance_id, "90810");
@@ -330,7 +370,9 @@ fn create_list_destroy_with_ledger() {
         delete.path
     );
     assert!(
-        registry::read("tg-fly-1").is_none(),
+        registry::read_scoped_at(&registry::dir(), &scoped)
+            .unwrap()
+            .is_none(),
         "ledger cleared on destroy"
     );
 
