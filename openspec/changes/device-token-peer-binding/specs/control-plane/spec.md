@@ -44,3 +44,88 @@ policy. WebSocket and SSE upgrades SHALL apply this check before upgrading.
   than its bound endpoint
 - **THEN** the shared authentication check refuses the request before the
   protocol upgrade
+
+## MODIFIED Requirements
+
+### Requirement: Device credentials are verified and policy-checked over HTTP
+
+After a control token's secret is verified, a row with a device kind SHALL
+carry a parseable stored device policy and its stored bound peer into the
+authorization context. Missing or invalid policy SHALL reject the credential
+as unauthorized, including when the request also has a same-UID Unix peer.
+Device credentials SHALL take precedence over implicit local Admin when
+presented, SHALL never receive implicit local Admin, and SHALL never be Lead-
+confined by their label or listener. `AuthCtx::local_admin()` and ordinary
+token rows SHALL have no device context. The HTTP authorization gate SHALL
+first require that the authenticated peer is the Iroh endpoint stored in the
+device credential's `bound_peer`. After peer authentication, the required
+scope SHALL be checked first, followed by the stored device policy. A policy
+refusal SHALL return HTTP 403 with the policy refusal text and emit an audit
+record with outcome `device_policy` before any handler action. A missing scope
+SHALL retain the existing `no_scope` outcome. Device policy checks the routed
+verb and the decoded request shape; PTY input length SHALL include the
+appended Enter byte. The separately mounted gRPC adapter SHALL reject device
+credentials before scope or implicit Admin is granted. Session and worktree
+target restrictions are specified by M-POL-6.
+
+#### Scenario: Device policy permits an in-scope HTTP verb
+
+- **WHEN** a device bearer has a valid secret, its authenticated peer matches
+  its bound Iroh endpoint, it has a parseable stored policy and the required
+  scope, and the policy allows the routed verb
+- **THEN** HTTP allows the request and authentication loads the policy and
+  bound peer into the authorization context
+
+#### Scenario: A policy refusal is returned and audited before dispatch
+
+- **WHEN** a peer-authenticated, scoped device bearer requests a verb that its
+  policy refuses
+- **THEN** HTTP returns 403 with the refusal text, emits one
+  `thegn::control::audit` record with outcome `device_policy`, and does not
+  invoke the handler action
+
+#### Scenario: Scope remains required for policy-allowed verbs
+
+- **WHEN** a peer-authenticated device policy allows a verb but its bearer
+  lacks the required scope
+- **THEN** HTTP rejects the request with the existing `no_scope` audit
+  outcome before checking device policy
+
+#### Scenario: The default phone policy allows identity and session listing
+
+- **WHEN** a phone bearer from its bound Iroh endpoint with read scope requests
+  `me` or `sessions.list`
+- **THEN** HTTP allows both requests under the default phone policy
+
+#### Scenario: The default phone policy refuses session opening, killing and pairing
+
+- **WHEN** a phone bearer from its bound Iroh endpoint with admin scope
+  requests `sessions.open`, `sessions.kill`, or pairing issuance
+- **THEN** HTTP refuses each request under device policy and dispatches no
+  handler action
+
+#### Scenario: Device input limits include Enter
+
+- **WHEN** a phone bearer from its bound Iroh endpoint sends decoded PTY input
+  whose size equals the stored cap after Enter is appended
+- **THEN** HTTP allows the request, while input one byte above the cap is
+  refused before dispatch
+
+#### Scenario: Device policy is missing or corrupt
+
+- **WHEN** a device bearer from its bound Iroh endpoint has no policy or its
+  policy cannot be parsed
+- **THEN** HTTP authentication returns the existing unauthorized response,
+  even for a same-UID Unix peer
+
+#### Scenario: Device credentials are presented on a local or gRPC transport
+
+- **WHEN** a device bearer is presented with a matching local peer or to gRPC
+- **THEN** the bearer is evaluated as a credential, never as implicit Admin,
+  and gRPC rejects it before granting scope
+
+#### Scenario: Tokenless same-UID local access remains available
+
+- **WHEN** a same-UID Unix peer sends no bearer credential
+- **THEN** existing implicit local Admin and local-only management behavior
+  remain available

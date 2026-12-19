@@ -1914,6 +1914,11 @@ async fn device_row_with_corrupt_policy_is_401() {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
+            device_call(&r, "GET", "/v1/me", Some(token)).await,
+            StatusCode::UNAUTHORIZED,
+            "matching Iroh peer must not bypass a missing or corrupt device policy"
+        );
+        assert_eq!(
             call_as(
                 &r,
                 "GET",
@@ -1939,8 +1944,7 @@ async fn device_token_allowed_verbs_pass() {
         .unwrap();
     let token = device_token(&r, "lead", Some(&policy));
 
-    // Presented device credentials take precedence over implicit same-UID
-    // Admin and remain outside Lead confinement, including on the Lead listener.
+    // Device labels and the Lead listener do not confine a bearer device token.
     let mut lead_state = r.state.clone();
     lead_state.lead_listener = true;
     let request = Request::builder()
@@ -2162,6 +2166,7 @@ async fn device_token_from_tcp_is_401() {
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
     let response = call_response(&r, "GET", "/v1/me", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response_body: super::ErrorBody = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
@@ -2169,6 +2174,7 @@ async fn device_token_from_tcp_is_401() {
     )
     .unwrap();
     let unknown = call_response(&r, "GET", "/v1/me", Some("tgc1_garbage"), None).await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
     let unknown_body: super::ErrorBody = serde_json::from_slice(
         &axum::body::to_bytes(unknown.into_body(), 64 * 1024)
             .await
@@ -2176,7 +2182,7 @@ async fn device_token_from_tcp_is_401() {
     )
     .unwrap();
 
-    assert_eq!(response_body.code, ControlErrorCode::Unauthorized);
+    assert_eq!(response_body.code, super::ControlErrorCode::Unauthorized);
     assert_eq!(response_body.error, "invalid or revoked token");
     assert_eq!(response_body.code, unknown_body.code);
     assert_eq!(response_body.error, unknown_body.error);
@@ -2209,9 +2215,7 @@ async fn device_token_from_unix_socket_is_401_even_with_local_admin_off() {
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn device_token_from_other_iroh_peer_is_401() {
-    use super::client::{ControlAddr, ControlClient};
-    use super::iroh::{RelayPolicy, bind_direct, direct_address, serve};
-    use iroh::SecretKey;
+    use super::iroh::{bind_direct, direct_address, serve};
     use thegn_core::store::ControlStore;
 
     let r = rig(false);
@@ -2219,18 +2223,7 @@ async fn device_token_from_other_iroh_peer_is_401() {
         .to_json()
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
-    assert_eq!(
-        call_as(
-            &r,
-            "GET",
-            "/v1/me",
-            Some(&token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
-        )
-        .await,
-        StatusCode::UNAUTHORIZED
-    );
-
+    let bound_client = bind_direct([7; 32]).await.unwrap();
     let mut row = r
         .db
         .lock()
@@ -2238,22 +2231,64 @@ async fn device_token_from_other_iroh_peer_is_401() {
         .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
         .unwrap()
         .unwrap();
-    row.bound_peer = Some(SecretKey::from_bytes(&[7; 32]).public().to_string());
+    row.bound_peer = Some(bound_client.id().to_string());
     r.db.lock().unwrap().put_pairing(&row).unwrap();
 
     let endpoint = bind_direct([9; 32]).await.unwrap();
     let address = direct_address(&endpoint).unwrap();
     let server = tokio::spawn(serve(endpoint, r.state));
-    let client = ControlClient::new(ControlAddr::Iroh {
-        endpoint: address,
-        relay: RelayPolicy::Disabled,
-        token,
-    });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), client.me())
-        .await
-        .expect("Iroh request finishes within its timeout");
-    let error = result.expect_err("a fresh client endpoint must not match the bound peer");
-    assert!(error.to_string().contains("invalid or revoked token"), "{error}");
+
+    async fn request(
+        client: &iroh::Endpoint,
+        address: &iroh::EndpointAddr,
+        token: &str,
+    ) -> (u16, String) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let connection = client.connect(address.clone(), super::iroh::CONTROL_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let request = format!(
+            "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        send.write_all(request.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let response = recv.read_to_end(64 * 1024).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    let (bound_status, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&bound_client, &address, &token),
+    )
+    .await
+    .expect("bound Iroh request finishes within its timeout");
+    assert_eq!(bound_status, StatusCode::OK.as_u16());
+
+    let other_client = bind_direct([8; 32]).await.unwrap();
+    assert_ne!(bound_client.id(), other_client.id());
+    let (other_status, other_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&other_client, &address, &token),
+    )
+    .await
+    .expect("other-peer Iroh request finishes within its timeout");
+    assert_eq!(other_status, StatusCode::UNAUTHORIZED.as_u16());
+    let other_error: super::ErrorBody = serde_json::from_str(&other_body).unwrap();
+    assert_eq!(other_error.error, "invalid or revoked token");
+
+    bound_client.close().await;
+    other_client.close().await;
     server.abort();
 }
 
