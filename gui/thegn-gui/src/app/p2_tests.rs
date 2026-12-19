@@ -1155,6 +1155,7 @@ fn cycling_ends_the_old_program_and_starts_the_next_through_the_daemon() {
     let fx = answer_profile(&mut a, &fx, Ok(None));
     let (_, tool, _) = launch_of(&fx).expect("the next is launched");
     assert_eq!(tool, ToolKind::Lazygit);
+    assert_eq!(a.input_target_id(), Some(DRAWER_PANE));
     // And round again to the files occupant.
     act(&mut a, UiAction::CycleDrawer);
     assert_eq!(slot(&a).occupant.as_deref(), Some(drawer_ops::FILES));
@@ -1179,6 +1180,7 @@ fn the_picker_lists_the_occupants_and_a_pick_shows_it() {
     assert!(slot(&a).open);
     let fx = answer_profile(&mut a, &fx, Ok(None));
     assert!(launch_of(&fx).is_some());
+    assert_eq!(a.input_target_id(), Some(DRAWER_PANE));
 }
 
 #[test]
@@ -1256,6 +1258,49 @@ fn every_release_of_a_drawer_session_ends_it_even_when_the_worktree_closes() {
         &fx,
         |c| matches!(c, NetCmd::Kill { session } if session == "drawer-1")
     ));
+}
+
+#[test]
+fn parking_a_drawer_group_detaches_without_killing_its_shared_session() {
+    let (mut a, _) = shown();
+    let group = a.session.group().expect("a worktree group").id;
+    let out = a
+        .session
+        .submit(thegn_ui_core::session::SessionOp::SetDrawer {
+            group,
+            open: true,
+            occupant: None,
+        })
+        .expect("the drawer opens");
+    let mut fx = Vec::new();
+    a.finish(out, &mut fx);
+
+    let thegn_ui_core::session::DrawerPlan::Launch(ticket) = a
+        .session
+        .drawer_plan(group, |_| true)
+        .expect("an open drawer needs a session")
+    else {
+        panic!("a drawer without a session launches");
+    };
+    let out = a
+        .session
+        .finish_drawer_launch(&ticket, "shared-drawer-session".into())
+        .expect("the current drawer launch claims the slot");
+    a.finish(out, &mut fx);
+
+    let out = a
+        .session
+        .submit(thegn_ui_core::session::SessionOp::CloseGroup {
+            group,
+            mode: thegn_ui_core::session::ReleaseMode::Detach,
+        })
+        .expect("the worktree can be parked");
+    a.finish(out, &mut fx);
+
+    assert!(
+        !has(&fx, |cmd| matches!(cmd, NetCmd::Kill { session } if session == "shared-drawer-session")),
+        "parking a client must leave the shared drawer PTY available"
+    );
 }
 
 #[test]

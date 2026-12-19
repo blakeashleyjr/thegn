@@ -30,7 +30,7 @@ use thegn_gfx::pacing::Instant;
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{CenterTree, Dir, Grow, Move, neighbor};
 use thegn_ui_core::session::{
-    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, SessionOp, TabId,
+    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, ReleaseMode, SessionOp, TabId,
     smart_split_dir,
 };
 use thegn_ui_core::{Rect as CellRect, session};
@@ -114,12 +114,16 @@ impl App {
                 _ => None,
             })
             .collect();
-        // The reducer released a drawer's session (the occupant was switched,
-        // the worktree's last tab closed, the group renamed): a drawer is
-        // chrome, never an orphan lease, so every release ends it whatever mode
-        // the group's close policy asked for, and the daemon is told once.
+        // A drawer release follows the reducer's owner policy. Closing the
+        // worktree kills the process; parking it drops this client's ownership
+        // while leaving the shared PTY available to another attachment.
         for effect in &out.authority {
-            if let AuthorityEffect::ReleaseDrawer { session, .. } = effect {
+            if let AuthorityEffect::ReleaseDrawer {
+                session,
+                mode: ReleaseMode::Kill,
+                ..
+            } = effect
+            {
                 fx.push(Effect::Net(NetCmd::Kill {
                     session: session.clone(),
                 }));

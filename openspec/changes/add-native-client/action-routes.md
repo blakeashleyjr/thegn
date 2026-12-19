@@ -104,24 +104,20 @@ covers three different things:
   empty pane history is reported without interrupting the live pane. Both remain
   desktop-only: the browser build has no cast export path.
 - `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` (`Session`, `SetDrawer`;
-  **partial**): a pane docked across the bottom band, its selection in this
-  window's own session model (`SetDrawer`, `SetDrawerSession`), not yet shared with
-  other clients. The program runs in a daemon PTY (`NetCmd::OpenDrawer`, never
-  abandoned by the driver). Every launch carries its own token, and a session is
-  recorded only for the current launch; a session the daemon reports for any other
-  launch (hidden, cycled or left behind meanwhile) is killed, and every release the
-  reducer asks for kills its session, including closing the worktree's last tab.
-  The one case that can still leave a session running is a lost reply (the daemon
-  started it but the answer never came, which the driver announces) and quitting
-  the window while a launch is in flight. Hiding detaches this client and leaves
-  the program running, so each worktree keeps its manager until it is cycled,
-  closed or ends (owner decision below). Limits: a fixed pair of occupants (the
-  file manager, running `yazi`, and lazygit) with no `[drawer]` or `[[tools]]`
-  config; no private file-manager config and no systemd memory containment, which
-  the TUI has for the manager's multi-gigabyte image-preview leaks; a missing
-  program shows an error in the pane, not the TUI's shell fallback; the TUI's
-  `Ctrl+Alt+F` is the GUI's own file search, so `files-drawer` has the leader form
-  only.
+  **partial**): a pane docked across the bottom band, with selection and daemon
+  pane-session identity stored in this window's local `SessionHost` model. This
+  is not yet the shared authority required by the native-client contract; the TUI
+  still uses its separate in-process `DrawerRuntime`. The GUI opens a daemon PTY
+  with a per-launch token and rejects stale launch replies. Hiding detaches this
+  client and leaves the recorded process available for reopen. A reducer release
+  with `Kill` ends the process, while `Detach` preserves it. Focus belongs to this
+  GUI client. Limits: a fixed pair of occupants (the file manager running `yazi`
+  and lazygit), with no configured `[[tools]]` catalog; no shared daemon pane
+  identity or concurrent cross-client launch guard; no authority-side effective
+  isolation check (the GUI only reads its own profile view); no private
+  file-manager config or systemd memory containment; a missing program shows an
+  error in the pane rather than the TUI's shell fallback; and `files-drawer` has
+  only its leader form because `Ctrl+Alt+F` is GUI file search.
 
 #### Owner decisions on the drawer (not code)
 
@@ -133,6 +129,10 @@ covers three different things:
   unsandboxed, in a sealed worktree. The proper fix is daemon-side (refuse raw
   opens of a sealed worktree, or a daemon-resolved drawer program kind that applies
   the profile).
+- **Effective isolation owner decision.** The GUI's profile read does not
+  establish the effective inherited worktree policy at the shared launch
+  authority. A parity-lead decision and daemon-side enforcement are still needed
+  before GUI and TUI drawer launches can share this route safely.
 - **Containment and the file-manager seam (D5).** A daemon drawer program kind that
   runs the TUI's `resolve_launch` and `contain_drawer_argv`.
 - **Warm or killed on hide (D8).** Kill on hide is closest to the TUI (its pool

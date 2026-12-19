@@ -59,7 +59,7 @@ pub const PARTIAL: &[(&str, &str)] = &[
     ),
     (
         "files-drawer",
-        "fixed occupants (file manager, lazygit), no `[drawer]` config, no memory containment, refused in a sealed worktree, a hidden drawer keeps its program running",
+        "fixed occupants (file manager, lazygit), no configured `[[tools]]` catalog, no shared daemon pane identity or cross-client launch guard, GUI-local isolation-profile read only, no memory containment, hidden drawer keeps its program running",
     ),
     (
         "open-info",

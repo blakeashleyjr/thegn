@@ -269,11 +269,14 @@ impl App {
         }) else {
             return;
         };
-        self.drawer.focused = open;
         if open {
             self.focus = Focus::Center;
         }
         self.finish(out, fx);
+        // `finish` synchronizes the runtime and may drop the outgoing drawer,
+        // which clears its client-local focus flag. Restore focus after that
+        // replacement so the initiating client keeps typing into its drawer.
+        self.drawer.focused = open;
     }
 
     // ---- keeping the runtime in line with the slot ---------------------------

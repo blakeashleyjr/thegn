@@ -362,6 +362,11 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       TCP with a scoped token; smoke test against an isolated `thegn serve`.
 - [ ] 8b.8 Startup budget: first frame from the last published snapshot;
       `just bench` before/after recorded.
+- [ ] 8b.9 THE-2505: route `files-drawer`, `yazi`, `drawer-cycle` and
+      `drawer-pick` through the daemon-owned session and pane authority; resolve
+      configured occupants, enforce effective isolation at launch, preserve
+      client-local focus and detach lifetime; verify desktop and concurrent TUI
+      attachments against one worktree on macOS.
 
 ## 9. Validation
 
