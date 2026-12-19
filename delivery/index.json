@@ -2781,7 +2781,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "The scannable UI partially shipped; compact defaults and a read-only snapshot remain."
+      "summary": "Global compact account rows and offline Codex rollout parsing are delivered in this lane; tabs, expansion, cache-only usage.snapshot, macOS navigation, width verification, and snapshots remain pending."
     },
     {
       "change": "mark-unverified-backends",
