@@ -231,36 +231,25 @@ pub fn create_managed_home_with_identity(
         &Path::new("accounts").join(provider_id),
     )
     .map_err(|error| unsafe_path(&path, error))?;
-    // The exclusive mkdir is the claim: it fails with AlreadyExists for a
-    // directory, file or (dangling) symlink, so only the creator proceeds.
-    match std::fs::create_dir(parent.path().join(home_component(name))) {
-        Ok(()) => {}
+    // The exclusive mkdir is the claim and is anchored to the held parent, so
+    // a renamed or replaced provider pathname cannot redirect the claim.
+    let component = home_component(name);
+    let private = match parent.create_private_child_dir_exclusive(&component) {
+        Ok(private) => private,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(AccountHomeError::HomeExists { path });
         }
+        // No directory identity was captured, so leave the claimed name
+        // untouched rather than risking removal of a replacement.
         Err(error) => return Err(unsafe_path(&path, error)),
-    }
-    let rel = Path::new("accounts")
-        .join(provider_id)
-        .join(home_component(name));
-    let private = match crate::fsperm::ensure_private_dir_beneath(&anchor, &rel) {
-        Ok(private) => private,
-        Err(error) => {
-            return Err(created_home_error(
-                &path,
-                None,
-                AccountHomeError::UnsafePath {
-                    path: path.clone(),
-                    error: error.to_string(),
-                },
-            ));
-        }
     };
     match ensure_managed_home_in_private(&private, provider_id, name, &[]) {
         Ok(path) => match private.identity_handle() {
             Ok(identity) => Ok((path, identity)),
             Err(error) => Err(created_home_error(
                 &path,
+                &parent,
+                &component,
                 Some(&private),
                 AccountHomeError::UnsafePath {
                     path: path.clone(),
@@ -268,7 +257,13 @@ pub fn create_managed_home_with_identity(
                 },
             )),
         },
-        Err(error) => Err(created_home_error(&path, Some(&private), error)),
+        Err(error) => Err(created_home_error(
+            &path,
+            &parent,
+            &component,
+            Some(&private),
+            error,
+        )),
     }
 }
 
@@ -685,12 +680,17 @@ fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
 /// removed, and no recursive deletion is permitted here.
 fn created_home_error(
     path: &Path,
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
     private: Option<&crate::fsperm::PrivateDir>,
     original: AccountHomeError,
 ) -> AccountHomeError {
     let rollback = match private {
-        Some(private) => rollback_created_home(private),
-        None => std::fs::remove_dir(path),
+        Some(private) => rollback_created_home(parent, component, private),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity is unavailable; refusing rollback",
+        )),
     };
     let error = match rollback {
         Ok(()) => format!("{original}; managed account home rolled back"),
@@ -704,7 +704,11 @@ fn created_home_error(
     }
 }
 
-fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result<()> {
+fn rollback_created_home(
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
+    private: &crate::fsperm::PrivateDir,
+) -> std::io::Result<()> {
     for entry in private.file_names()? {
         let name = entry.to_str().ok_or_else(|| {
             std::io::Error::new(
@@ -722,7 +726,19 @@ fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result
             "created home contains entries; refusing rollback",
         ));
     }
-    std::fs::remove_dir(private.path())
+    if !parent.child_is_same_directory(component, private)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity changed before rollback",
+        ));
+    }
+    match parent.remove_empty_child_dir(component)? {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "created home changed before rollback",
+        )),
+    }
 }
 
 /// A `[[accounts]]` entry — one credential home for a coding-agent provider
@@ -3596,15 +3612,22 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let private = crate::fsperm::ensure_private_dir_beneath(
+        let parent = crate::fsperm::ensure_private_dir_beneath(
             &anchor,
-            Path::new("accounts/codex/rollback-failure"),
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let private = crate::fsperm::ensure_private_dir_beneath(
+            parent.path(),
+            Path::new("rollback-failure"),
         )
         .unwrap();
         std::fs::write(private.path().join("user-entry"), b"keep").unwrap();
 
         let AccountHomeError::UnsafePath { error, .. } = created_home_error(
             private.path(),
+            &parent,
+            "rollback-failure",
             Some(&private),
             AccountHomeError::UnsafePath {
                 path: private.path().to_path_buf(),
@@ -3618,13 +3641,24 @@ mod tests {
     }
 
     #[test]
-    fn created_home_error_without_a_private_handle_removes_the_empty_home() {
-        let _state = crate::testenv::IsolatedState::new();
-        let home = managed_dir("codex", "no-private-handle");
+    fn created_home_error_without_a_private_handle_preserves_unverified_child() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let home = parent.path().join("no-private-handle");
         std::fs::create_dir_all(&home).unwrap();
+        let unrelated = parent.path().join("unrelated-entry");
+        std::fs::write(&unrelated, b"keep this content").unwrap();
 
         let result = created_home_error(
             &home,
+            &parent,
+            "no-private-handle",
             None,
             AccountHomeError::UnsafePath {
                 path: home.clone(),
@@ -3632,8 +3666,106 @@ mod tests {
             },
         );
 
-        assert!(matches!(result, AccountHomeError::UnsafePath { .. }));
-        assert!(!home.exists());
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("could not verify home"), "{error}");
+        assert!(error.contains("home rollback failed"), "{error}");
+        assert!(home.is_dir());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep this content");
+    }
+
+    #[test]
+    fn created_home_rollback_uses_held_parent_after_path_replacement() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let parent_path = parent.path().to_path_buf();
+        let moved_parent = anchor.join("accounts/codex-held");
+        std::fs::rename(&parent_path, &moved_parent).unwrap();
+        let replacement_parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let component = "renamed-parent-home";
+        let replacement = replacement_parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        std::fs::write(replacement.path().join("keep"), b"replacement content").unwrap();
+        let private = parent.create_private_child_dir_exclusive(component).unwrap();
+        let neighbor = moved_parent.join("neighbor");
+        std::fs::write(&neighbor, b"neighbor content").unwrap();
+
+        let result = created_home_error(
+            private.path(),
+            &parent,
+            component,
+            Some(&private),
+            AccountHomeError::UnsafePath {
+                path: private.path().to_path_buf(),
+                error: "original manifest error".into(),
+            },
+        );
+
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("original manifest error"), "{error}");
+        assert!(error.contains("managed account home rolled back"), "{error}");
+        assert!(!moved_parent.join(component).exists());
+        assert_eq!(std::fs::read(neighbor).unwrap(), b"neighbor content");
+        assert_eq!(
+            std::fs::read(replacement.path().join("keep")).unwrap(),
+            b"replacement content"
+        );
+    }
+
+    #[test]
+    fn created_home_rollback_refuses_replacement_child_identity() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent = crate::fsperm::ensure_private_dir_beneath(
+            &anchor,
+            Path::new("accounts/codex"),
+        )
+        .unwrap();
+        let component = "replacement-home";
+        let private = parent.create_private_child_dir_exclusive(component).unwrap();
+        let moved_home = parent.path().join("claimed-home");
+        std::fs::rename(private.path(), &moved_home).unwrap();
+        let replacement = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        std::fs::write(replacement.path().join("keep"), b"replacement content").unwrap();
+
+        let result = created_home_error(
+            private.path(),
+            &parent,
+            component,
+            Some(&private),
+            AccountHomeError::UnsafePath {
+                path: private.path().to_path_buf(),
+                error: "original manifest error".into(),
+            },
+        );
+
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("original manifest error"), "{error}");
+        assert!(error.contains("home rollback failed"), "{error}");
+        assert!(moved_home.is_dir());
+        assert_eq!(
+            std::fs::read(replacement.path().join("keep")).unwrap(),
+            b"replacement content"
+        );
     }
 
     #[test]
