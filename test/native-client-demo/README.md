@@ -77,14 +77,33 @@ fixture exit; `Ctrl+Shift+Space` (or `Cmd+Shift+Space` on macOS) leaves TUI mode
 Both exits should show the native UI again.
 
 For the live browser/PTY check, run `serve-demo.sh` as above and append `&tui`
-to its printed pairing URL, before opening it. The demo server uses fresh
-throwaway XDG and HOME directories and loopback-only networking; TUI mode then
-opens the daemon's own `thegn` in a real PTY. Check that the app TUI responds to
-normal keys and its own chords, that mouse input reaches it, and that resizing
-changes its layout. Its `TERM=xterm-256color`, `COLORTERM=truecolor` and
-`LC_CTYPE=C.UTF-8` launch environment exercise the truecolor/basic-glyph
-capability path. Leave with `Ctrl+Shift+Space`; also quit the TUI itself and
-confirm both paths restore the native page.
+to its printed pairing URL before opening it in a real browser. The demo server
+uses fresh throwaway XDG and HOME directories and loopback-only networking;
+TUI mode then opens the daemon's own `thegn` in a real PTY. Record each result
+in the THE-2555 issue handoff, with a browser screenshot for the screen checks:
+
+1. Type an ordinary key and a functional key (for example `x` and Up), then a
+   modified chord the TUI recognizes (for example `Ctrl+Shift+P`). Confirm the
+   TUI responds to each; the fixture check above separately shows the exact
+   bytes received by the browser input path.
+2. Click a visible TUI control and scroll over the TUI. Confirm the TUI reacts
+   to both mouse events. Use the `#tui` fixture to check the SGR mouse receipt
+   and its 1-based column and row coordinates.
+3. Resize the browser viewport in both dimensions. Confirm the TUI layout
+   reflows and the session geometry reports new rows and columns.
+4. Confirm the TUI renders its truecolor accents and the basic Unicode samples
+   (`─┬─`, `█▓▒░`, `●`) without replacement boxes. Its `TERM=xterm-256color`,
+   `COLORTERM=truecolor` and `LC_CTYPE=C.UTF-8` launch environment exercises
+   the truecolor/basic-glyph capability path.
+5. Press the leave chord (`Ctrl+Shift+Space`) and confirm the native UI returns.
+   Enter TUI mode again, quit the TUI itself, and confirm the native UI returns
+   through that exit path too.
+
+The deterministic `#tui` fixture receipt and the live daemon/PTY browser pass
+cover different boundaries: the fixture exposes received key and mouse bytes,
+while the live pass verifies the actual TUI behavior and its terminal
+capabilities. Do not mark OpenSpec task 8a.2 complete until both have been
+observed and recorded.
 
 The in-process fixture is deterministic and suitable for browser automation;
 it checks the browser canvas and encoder path but does not replace the live
