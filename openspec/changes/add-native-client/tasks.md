@@ -285,7 +285,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       expiry in the event loop's shared earliest-deadline calculation.
 - [ ] 4.5 GUI: the dock, the `CenterTree` solver generic over its unit, tabs,
       split borders, per-pane attach and local focus. Lands in D4/D5 (THE-3252, THE-3253).
-- [ ] 4.6 Extend the `render_plan` tests: a layout delta is `Full`; an
+- [x] 4.6 Extend the `render_plan` tests: a layout delta is `Full`; an
       attached, quiet client is `Skip`.
 
 ## 5. M3 — sidebar, panel and status from the daemon
