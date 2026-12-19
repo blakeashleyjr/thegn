@@ -19,6 +19,18 @@ THEGN_BIN=target/debug/thegn THEGN_GUI_BIN=target/debug/thegn-gui \
   test/gui/remote-view-fixture.sh
 ```
 
+For Linux package acceptance, pass the installed package executable instead
+of a debug binary, for example
+`THEGN_GUI_BIN=/nix/store/<package>/bin/thegn-gui`. The fixture recognizes
+the package root, verifies that executable plus its installed desktop entry
+and icon belong to the same output, and records the package path, checkout
+revision, and guest platform. Its Linux headless launcher records the GUI
+process's actual HOME and all five XDG paths from `/proc`, replaces inherited
+profile overrides with a private temporary profile, and verifies that only
+the expected GUI window state is written. The GUI must render daemon-owned
+worktree content from the fixture's private loopback daemon; the client profile
+must remain free of daemon database files.
+
 On macOS the script identifies the GUI's one visible normal window by its
 fixture PID and CoreGraphics window number, then asks `screencapture` to capture
 that window only. If it cannot verify one unique window or the window capture

@@ -36,6 +36,26 @@ fi
   echo "no executable at $bin" >&2
   exit 1
 }
+if [ -n "${THEGN_GUI_PACKAGE_ROOT:-}" ]; then
+  package_root="$(readlink -f "$THEGN_GUI_PACKAGE_ROOT")"
+  desktop="$package_root/share/applications/thegn-gui.desktop"
+  icon="$package_root/share/icons/hicolor/scalable/apps/thegn-gui.svg"
+  [ "$(readlink -f "$bin")" = "$package_root/bin/thegn-gui" ] || {
+    echo "GUI executable is not the packaged entry point under $package_root" >&2
+    exit 1
+  }
+  [ -s "$desktop" ] && [ -s "$icon" ] || {
+    echo "packaged desktop entry or icon is missing under $package_root" >&2
+    exit 1
+  }
+  grep -Fqx 'Exec=thegn-gui %U' "$desktop"
+  grep -Fqx 'Icon=thegn-gui' "$desktop"
+  grep -Fqx 'StartupWMClass=thegn-gui' "$desktop"
+  echo "== package: $package_root"
+  echo "== assets: $desktop; $icon"
+  echo "== revision: $(git -C "$root" rev-parse HEAD)"
+  echo "== guest: $(uname -srm)"
+fi
 
 pin() { nix build --no-link --print-out-paths --inputs-from "$root" "nixpkgs-gui#$1" | head -n1; }
 mesa="$(pin mesa)"
@@ -59,11 +79,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+inherited_profile="HOME=${HOME:-<unset>} CONFIG=${XDG_CONFIG_HOME:-<unset>} STATE=${XDG_STATE_HOME:-<unset>} DATA=${XDG_DATA_HOME:-<unset>} CACHE=${XDG_CACHE_HOME:-<unset>} RUNTIME=${XDG_RUNTIME_DIR:-<unset>}"
+echo "== inherited profile overrides: $inherited_profile"
 export XDG_RUNTIME_DIR="$rt"
 # Never let a caller's compositor socket redirect this private session.
 unset SWAYSOCK I3SOCK
 export HOME="$rt/home" XDG_CONFIG_HOME="$rt/config" XDG_STATE_HOME="$rt/state"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+export XDG_DATA_HOME="$rt/data" XDG_CACHE_HOME="$rt/cache"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 echo "== compositor: headless sway ($sway), no dbus"
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
   "$sway/bin/sway" --unsupported-gpu -c /dev/null >"$out/sway.log" 2>&1 &
@@ -86,12 +109,48 @@ export SWAYSOCK="$sway_sock"
 export WAYLAND_DISPLAY
 WAYLAND_DISPLAY="$(basename "$sock")"
 
-echo "== gui: $bin ${gui_args[*]}"
+launch_bin="$bin"
+if [ -n "${THEGN_GUI_PACKAGE_ROOT:-}" ]; then
+  launch_bin=thegn-gui
+fi
+echo "== gui: $launch_bin ${gui_args[*]}"
 echo "== gpu: lavapipe ($icd)"
 env VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" WGPU_BACKEND=vulkan \
   THEGN_GUI_ALLOW_SOFTWARE=1 THEGN_GUI_STATS=1 RUST_LOG=info LP_NUM_THREADS=4 \
-  "$bin" "${gui_args[@]}" >"$out/run.log" 2>&1 &
+  "$launch_bin" "${gui_args[@]}" >"$out/run.log" 2>&1 &
 gui_pid=$!
+
+# Check the environment of the process that owns the presented window, rather
+# than inferring isolation from the launcher's environment. Inherited XDG
+# overrides are deliberately replaced by this private profile.
+python3 - "$gui_pid" "$rt" "${THEGN_GUI_PACKAGE_ROOT:-}" <<'PY'
+import pathlib, sys
+pid, root, package_root = sys.argv[1:]
+expected = {
+    "HOME": f"{root}/home",
+    "XDG_CONFIG_HOME": f"{root}/config",
+    "XDG_STATE_HOME": f"{root}/state",
+    "XDG_DATA_HOME": f"{root}/data",
+    "XDG_CACHE_HOME": f"{root}/cache",
+    "XDG_RUNTIME_DIR": root,
+}
+entries = pathlib.Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+actual = {}
+for entry in entries:
+    key, sep, value = entry.partition(b"=")
+    if sep:
+        actual[key.decode(errors="replace")] = value.decode(errors="replace")
+for key, value in expected.items():
+    if actual.get(key) != value:
+        raise SystemExit(f"GUI process {key}={actual.get(key)!r}; expected {value!r}")
+if package_root:
+    executable = pathlib.Path(f"/proc/{pid}/exe").resolve()
+    expected_executable = pathlib.Path(package_root, "bin/thegn-gui").resolve()
+    if executable != expected_executable:
+        raise SystemExit(f"GUI process executable {executable}; expected {expected_executable}")
+    print(f"== installed executable: {executable}")
+print("== process profile: " + ", ".join(f"{k}={v}" for k, v in expected.items()))
+PY
 
 # Wait for the first presented frame to be visible (the window exists and has
 # content), then give animations a moment to settle.
@@ -139,6 +198,12 @@ gui_pid=""
   echo "GUI did not persist window geometry under isolated XDG_STATE_HOME" >&2
   exit 1
 }
+for profile_dir in "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"; do
+  if find "$profile_dir" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print -quit | grep -q .; then
+    echo "GUI client profile unexpectedly contains a daemon database: $profile_dir" >&2
+    exit 1
+  fi
+done
 
 echo "== ok: $out/native-demo.png ($(stat -c %s "$out/native-demo.png") bytes)"
 echo "== ok: isolated window state: $XDG_STATE_HOME/thegn/gui-window.json"

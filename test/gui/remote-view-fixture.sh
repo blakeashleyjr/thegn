@@ -13,6 +13,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 thegn="${THEGN_BIN:-$root/target/debug/thegn}"
 gui="${THEGN_GUI_BIN:-$root/target/debug/thegn-gui}"
 out="${1:-$root/target/gui-shots/remote-view-fixture}"
+package_root="${THEGN_GUI_PACKAGE_ROOT:-}"
 [ -x "$thegn" ] || {
   echo "missing thegn binary: $thegn" >&2
   exit 2
@@ -21,6 +22,33 @@ out="${1:-$root/target/gui-shots/remote-view-fixture}"
   echo "missing thegn-gui binary: $gui" >&2
   exit 2
 }
+if [ -z "$package_root" ]; then
+  resolved_gui="$(readlink -f "$gui")"
+  case "$resolved_gui" in
+  */bin/thegn-gui)
+    candidate="${resolved_gui%/bin/thegn-gui}"
+    if [ -s "$candidate/share/applications/thegn-gui.desktop" ] && [ -s "$candidate/share/icons/hicolor/scalable/apps/thegn-gui.svg" ]; then
+      package_root="$candidate"
+    fi
+    ;;
+  esac
+fi
+if [ -n "$package_root" ]; then
+  package_root="$(readlink -f "$package_root")"
+  [ "$(readlink -f "$gui")" = "$package_root/bin/thegn-gui" ] || {
+    echo "THEGN_GUI_BIN must be the packaged entry point at $package_root/bin/thegn-gui" >&2
+    exit 2
+  }
+  export THEGN_GUI_PACKAGE_ROOT="$package_root"
+  export PATH="$package_root/bin:$PATH"
+  echo "package output: $package_root"
+  echo "reviewed revision: $(git -C "$root" rev-parse HEAD)"
+  echo "guest/platform: $(uname -srm)"
+  echo "installed desktop entry: $package_root/share/applications/thegn-gui.desktop"
+  echo "installed icon: $package_root/share/icons/hicolor/scalable/apps/thegn-gui.svg"
+fi
+mkdir -p "$out"
+exec > >(tee "$out/acceptance.log") 2>&1
 
 # The fixture runs from a disposable HOME and XDG profile. In particular, the
 # client gets a separate, empty state directory from the daemon.
@@ -177,6 +205,10 @@ unset pair_code
 echo 'client capability: read-only; pairing credential withheld'
 
 export THEGN_GUI_RENDER_RECEIPT="$out/render-receipt.txt"
+if [ -n "$package_root" ]; then
+  export THEGN_GUI_PACKAGE_ROOT="$package_root"
+  export PATH="$package_root/bin:$PATH"
+fi
 receipt="$THEGN_GUI_RENDER_RECEIPT"
 mkdir -p "$out"
 : >"$receipt"
@@ -210,7 +242,9 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
   cleanup_gui
 else
-  "$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file" --config "$client/config/gui.toml"
+  echo "private daemon route: $origin"
+  echo "client inherited XDG profile: HOME=$HOME CONFIG=$XDG_CONFIG_HOME STATE=$XDG_STATE_HOME DATA=$XDG_DATA_HOME CACHE=$XDG_CACHE_HOME RUNTIME=$XDG_RUNTIME_DIR"
+  "$root/test/gui/headless-native.sh" "$gui" "$out" -- --connect "$origin" --token-file "$token_file"
 fi
 [ -s "$receipt" ] || {
   echo 'native renderer receipt missing or empty after GUI launch' >&2
@@ -247,4 +281,12 @@ if find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite
   find "$client" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print >&2
   exit 1
 fi
+for profile_dir in "$client/config" "$client/data" "$client/cache" "$client/run"; do
+  if find "$profile_dir" -type f -print -quit | grep -q .; then
+    echo "client wrote unexpected data outside its state profile: $profile_dir" >&2
+    find "$profile_dir" -type f -maxdepth 3 -print >&2
+    exit 1
+  fi
+done
 echo 'client state after launch: empty'
+echo 'client config/data/cache/runtime after launch: empty; daemon databases remain daemon-owned'
