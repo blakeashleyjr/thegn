@@ -129,6 +129,8 @@ pub struct GraphDetail {
 /// the loop needs to execute it without re-borrowing the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailAction {
+    /// Ask for a key and explain it for the repository shown by the Info popup.
+    ExplainConfig { repo: String },
     /// Open a URL in the system browser.
     OpenUrl(String),
     /// Drill a CI run's detail *in place* in the modal. Carries the cached run so
@@ -541,6 +543,8 @@ pub struct DetailOverlay {
     /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
     /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
     max_rows: usize,
+    /// Repository identity attached to the project/worktree Info popup.
+    info_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,6 +580,12 @@ impl DetailRefusal {
 }
 
 impl DetailOverlay {
+    /// Attach the repository path used by the Info screen's config explanation
+    /// shortcut.
+    pub(crate) fn with_info_repo(mut self, repo: String) -> Self {
+        self.info_repo = Some(repo);
+        self
+    }
     /// The overlay's title bar text — lets the loop recognise an already-open
     /// surface (e.g. to toggle the unified notifications overlay shut).
     pub fn title(&self) -> &str {
@@ -916,6 +926,12 @@ impl DetailOverlay {
         }
         if crate::input::is_escape_key(key) {
             return DetailOutcome::Close;
+        }
+        if key == &KeyCode::Char('c')
+            && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
+            && let Some(repo) = self.info_repo.clone()
+        {
+            return DetailOutcome::Act(DetailAction::ExplainConfig { repo });
         }
         let actionable = self.actionable();
         // Row-cursor max for actionable lists; scroll-offset max otherwise
@@ -1895,6 +1911,7 @@ fn graph(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1924,6 +1941,7 @@ fn keyval(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1947,6 +1965,7 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -2002,6 +2021,7 @@ fn sections_detail(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -2040,6 +2060,7 @@ fn list(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 

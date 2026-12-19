@@ -505,6 +505,8 @@ pub(crate) enum RefreshKind {
     /// A read-only placement plan or recorded decision, built off-loop and
     /// applied only while the same worktree detail remains open.
     Placement(Box<crate::detail::placement::PlacementPayload>),
+    /// A setting explanation resolved off-loop for the selected repository.
+    ConfigExplain(Box<crate::detail::info::ConfigExplainPayload>),
     /// Time to consider a fleet read (the masthead `fleet` burn badge).
     /// Emitted by the ticker at [`FLEET_FIRST_SLOT`] and then every five
     /// minutes, only while `fleet` is placed in a bar AND a provider

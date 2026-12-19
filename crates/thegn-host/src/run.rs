@@ -4346,6 +4346,8 @@ enum GitInputKind {
 pub(crate) enum HostInputKind {
     /// Create/comment/label/move a Kaneo task from the selected Issues row.
     KaneoTaskAction(crate::handlers::tracker::KaneoPanelAction),
+    /// Explain one setting key in the captured repository context.
+    ExplainConfig { repo: String },
     /// Add a `[host.*]` machine from typed input (the wizard's "+ add host…"
     /// row); re-opens the worktree wizard for `repo_root` on success.
     NewHost { repo_root: std::path::PathBuf },
@@ -9099,6 +9101,8 @@ async fn event_loop<T: Terminal>(
     // A bar-item detail popup/modal (CPU history graph, notifications list, …),
     // opened by Enter or a click on a focused masthead/statusbar item.
     let mut bar_detail: Option<crate::detail::DetailOverlay> = None;
+    let mut config_explain_request_id = 0_u64;
+    let mut config_explain_repo: Option<String> = None;
     // The tabbed system monitor. Its own slot (not `bar_detail`) so its scroll
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
@@ -17591,6 +17595,30 @@ async fn event_loop<T: Terminal>(
                         crate::compositor::Rect::full(cols, rows),
                     )
                 }
+                RefreshKind::ConfigExplain(p) => {
+                    let selected = focus
+                        .sidebar()
+                        .then(|| sb.selected_row(&model))
+                        .flatten()
+                        .and_then(|row| row.worktree_path.clone());
+                    let active = session
+                        .active_group()
+                        .map(|group| group.path.clone())
+                        .filter(|path| !path.is_empty());
+                    let current_repo = selected.or(active);
+                    if crate::detail::info::config_explain_is_current(
+                        &p,
+                        config_explain_request_id,
+                        config_explain_repo.as_deref(),
+                        current_repo.as_deref(),
+                    ) {
+                        dirty |= crate::detail::info::apply_config_explain(
+                            &mut bar_detail,
+                            *p,
+                            crate::compositor::Rect::full(cols, rows),
+                        );
+                    }
+                }
                 RefreshKind::Onboarding(r) => {
                     dirty |=
                         crate::handlers::onboarding::apply_probe(&mut onboarding, *r, &mut model)
@@ -23120,6 +23148,15 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                         crate::detail::DetailOutcome::Act(
+                            crate::detail::DetailAction::ExplainConfig { repo },
+                        ) => {
+                            bar_detail = None;
+                            host_input = Some((
+                                menu::InputOverlay::new("configuration key", ""),
+                                HostInputKind::ExplainConfig { repo },
+                            ));
+                        }
+                        crate::detail::DetailOutcome::Act(
                             crate::detail::DetailAction::CiCancel { run_id },
                         ) => {
                             match crate::actions::ci_cancel_gate(
@@ -23743,6 +23780,26 @@ async fn event_loop<T: Terminal>(
                                             waker.clone(),
                                         );
                                         model.status = "Kaneo task action running…".into();
+                                    }
+                                    HostInputKind::ExplainConfig { repo } => {
+                                        config_explain_request_id =
+                                            config_explain_request_id.wrapping_add(1);
+                                        config_explain_repo = Some(repo.clone());
+                                        let title = crate::detail::info::config_explain_title(&text);
+                                        // A fresh ticket: no Info report can match this popup.
+                                        bar_detail = Some(crate::detail::info::loading(
+                                            &title,
+                                            crate::detail::info::next_ticket(),
+                                            Rect::full(cols, rows),
+                                        ));
+                                        crate::detail::info::spawn_config_explain(
+                                            refresh_tx.clone(),
+                                            waker.clone(),
+                                            current_config.clone(),
+                                            text,
+                                            repo,
+                                            config_explain_request_id,
+                                        );
                                     }
                                     HostInputKind::NewHost { repo_root } => {
                                         match crate::handlers::wizard::add_host_from_input(
@@ -31673,6 +31730,33 @@ async fn event_loop<T: Terminal>(
                                     session.active_group().map(|g| g.name.clone())
                                 {
                                     let _ = sb.mark_unread_tabs(vec![name], &mut model, &session);
+                                }
+                            }
+                            Action::ExplainConfig => {
+                                let row = focus
+                                    .sidebar()
+                                    .then(|| sb.selected_row(&model))
+                                    .flatten();
+                                let repo = row
+                                    .and_then(|row| {
+                                        (row.kind.is_worktree()
+                                            || row.kind == crate::sidebar::RowKind::Workspace)
+                                        .then(|| row.worktree_path.clone())
+                                        .flatten()
+                                    })
+                                    .or_else(|| {
+                                        session
+                                            .active_group()
+                                            .map(|group| group.path.clone())
+                                            .filter(|path| !path.is_empty())
+                                    });
+                                if let Some(repo) = repo {
+                                    host_input = Some((
+                                        menu::InputOverlay::new("configuration key", ""),
+                                        HostInputKind::ExplainConfig { repo },
+                                    ));
+                                } else {
+                                    model.status = "select a project or worktree first".into();
                                 }
                             }
                             Action::OpenShares => {

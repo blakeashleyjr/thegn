@@ -229,6 +229,8 @@ pub enum Action {
     PlacementExplain,
     /// Return a seen (hollow) activity dot to its filled unread state.
     MarkUnread,
+    /// Explain a setting key for the selected repository.
+    ExplainConfig,
     /// Open the tabbed system monitor.
     OpenMonitor,
     /// Open the system monitor straight onto the agent-pipeline board.
@@ -757,6 +759,7 @@ impl Action {
             Action::PlacementPlan => "placement-plan",
             Action::PlacementExplain => "placement-explain",
             Action::MarkUnread => "mark-unread",
+            Action::ExplainConfig => "explain-config",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
             Action::OpenCalendar => "open-calendar",
@@ -935,6 +938,7 @@ impl Action {
             "placement-plan" => Action::PlacementPlan,
             "placement-explain" => Action::PlacementExplain,
             "mark-unread" => Action::MarkUnread,
+            "explain-config" | "config-explain" => Action::ExplainConfig,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
             "open-calendar" => Action::OpenCalendar,
@@ -2774,6 +2778,18 @@ mod tests {
     fn open_info_key_round_trips() {
         assert_eq!(Action::from_key("open-info"), Some(Action::OpenInfo));
         assert_eq!(Action::OpenInfo.key(), "open-info");
+    }
+
+    #[test]
+    fn explain_config_key_round_trips_as_a_searchable_palette_action() {
+        assert_eq!(
+            Action::from_key("explain-config"),
+            Some(Action::ExplainConfig)
+        );
+        assert_eq!(Action::ExplainConfig.key(), "explain-config");
+        let spec = action_spec("explain-config").expect("palette action spec");
+        assert!(spec.palette);
+        assert!(spec.keywords.contains(&"configuration"));
     }
 
     /// The registry is complete: every `Action::key()` id that `from_key`

@@ -16,6 +16,7 @@ actions:
     sidebar-wider,
     open-info,
     mark-unread,
+    explain-config,
   ]
 ---
 
@@ -26,7 +27,9 @@ terminals. `Alt-s` (or `Ctrl-←` from the leftmost pane) focuses it;
 `Ctrl-Alt-s` cycles it through three states: **full → rail → hidden**. The
 rail is a slim strip that keeps each row's activity dot and initial visible
 while reclaiming the columns; press `Alt-s` to grow it back into the full
-tree. `q` or `Esc` returns to the terminal.
+tree. `q` or `Esc` returns to the terminal. In the Info screen, press `c` to
+explain a configuration key for that project or worktree. The command palette
+also finds **Explain configuration key…**.
 
 Workspace headers show the workspace's zone after its name (`zone work`).
 `zone ?` means the zone catalog could not be read; a trailing `!` (amber)

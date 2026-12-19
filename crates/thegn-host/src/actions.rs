@@ -2206,6 +2206,9 @@ impl CiActionCtx<'_> {
     ) -> Option<crate::detail::DetailOverlay> {
         let keep = action.keeps_overlay();
         match action {
+            // Intercepted by the loop's Act arm, which owns the host input
+            // overlay; this context has no repository-prompt wiring.
+            DetailAction::ExplainConfig { .. } => {}
             DetailAction::OpenUrl(u) => {
                 self.model.status = open_status(open_url_detached(&u), || {
                     "Opened CI run in the browser".into()

@@ -720,7 +720,7 @@ through `Action::from_key`.
 ### Rows added when the stack was rebased onto main (alpha.180)
 
 Main added 11 action specs after the audit base. Each now has a row in
-`test/action-routes.tsv` (169 rows in all); the tables and counts above still
+`test/action-routes.tsv` (170 rows in all); the tables and counts above still
 describe the original 158. All 11 are judgement calls, not yet audited arm by arm:
 
 - `branch-from-issue`: CatalogMissing, proposed `worktrees.create_from_issue` (the

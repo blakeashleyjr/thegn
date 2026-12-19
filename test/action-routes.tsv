@@ -27,6 +27,7 @@ drawer-cycle	Session	SetDrawer
 drawer-pick	Session	SetDrawer
 editor	Session	OpenToolTab
 enter-replay	Local	-
+explain-config	HostOnly	-
 export-cast	Local	-
 export-layout	Local	-
 files-drawer	Session	SetDrawer

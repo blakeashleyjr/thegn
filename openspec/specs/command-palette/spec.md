@@ -95,6 +95,12 @@ selectable; the selected index SHALL continue to refer only to result rows.
 - **WHEN** the user presses Escape in All mode
 - **THEN** the palette closes and the underlying frame is restored unchanged
 
+#### Scenario: Explain a configuration key
+
+- **WHEN** the user selects Explain configuration key and enters a setting key
+- **THEN** the key's effective value, contributing layers, and applicable
+  reload or repository clamp status are shown for the active or selected repo
+
 ### Requirement: Prefix-routed search modes
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.

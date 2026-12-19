@@ -1609,6 +1609,22 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "explain-config",
+        label: "Explain configuration key…",
+        message_key: "action-explain-config",
+        hint: "config explain",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "config",
+            "configuration",
+            "setting",
+            "effective value",
+            "layer",
+            "source",
+        ],
+    },
+    ActionSpec {
         id: "open-monitor",
         label: "System monitor",
         message_key: "action-open-monitor",
