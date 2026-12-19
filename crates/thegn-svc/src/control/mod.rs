@@ -74,6 +74,8 @@ pub use thegn_core::control_dto::{
     GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply,
     LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings, NotifyMarkAllReadReq,
     NotifyMarkReadReq, OpenSpec, PoolTargetReply, PoolTargetReq, PrQueueAddReply, PrQueueAddReq,
+    PlacementCandidate, PlacementDecisionTrace, PlacementInspectQuery, PlacementInspectReply,
+    PlacementPlan,
     PrQueueChecks, PrQueueListReply, PrQueueListRow, PrQueueRefreshReply, PrQueueRefreshReq,
     PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, ReorderDirection,
     SESSION_PROGRAM_ENV_ALLOWLIST, SearchApplyFile, SearchQueryReply, SearchQueryReq,
@@ -1704,6 +1706,14 @@ pub trait ControlApi: Send + Sync + 'static {
     /// what it withheld in [`InfoReply::redacted`].
     fn info_get(&self, _query: InfoQuery, _full: bool) -> BoxFuture<'_, ControlResult<InfoReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("info.get is not enabled")) })
+    }
+
+    /// Read the fresh placement dry-run and last recorded trace for one worktree.
+    fn placement_inspect(
+        &self,
+        _query: PlacementInspectQuery,
+    ) -> BoxFuture<'_, ControlResult<PlacementInspectReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("placement.inspect is not enabled")) })
     }
 
     /// Cached CI run history, filled from the provider only on a cache miss.

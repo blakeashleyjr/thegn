@@ -177,6 +177,8 @@ pub enum UiAction {
     WarmPoolDecrement,
     /// Show the Info report for the selected worktree.
     OpenInfo,
+    /// Inspect the selected worktree's placement plan and last decision.
+    InspectPlacement,
     /// Queue the selected worktree's pull request.
     PrQueueAdd,
     /// Start a refresh pass over the selected worktree's PR queue.
@@ -551,6 +553,9 @@ impl UiAction {
             Self::WarmPoolIncrement => "Warm pool: add a spare".into(),
             Self::WarmPoolDecrement => "Warm pool: remove a spare".into(),
             Self::OpenInfo => "Info screen".into(),
+            Self::InspectPlacement => {
+                "Hosts / Fleet: inspect placement for selected worktree".into()
+            }
             Self::PrQueueAdd => "PR queue: watch this PR".into(),
             Self::PrQueueRefresh => "PR queue: refresh now".into(),
             Self::CycleLatency => "Cycle latency mode".into(),
@@ -826,6 +831,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("warm-pool-increment", A::WarmPoolIncrement),
         ("warm-pool-decrement", A::WarmPoolDecrement),
         ("open-info", A::OpenInfo),
+        ("gui-placement-inspect", A::InspectPlacement),
         ("pr-queue-add", A::PrQueueAdd),
         ("pr-queue-refresh", A::PrQueueRefresh),
         ("gui-cycle-latency", A::CycleLatency),

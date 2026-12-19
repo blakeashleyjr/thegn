@@ -9,6 +9,64 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Read-only placement plan and most recent recorded decision for one worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementInspectQuery {
+    /// Absolute path identifying the selected worktree on the host.
+    pub worktree: String,
+}
+
+/// One candidate host and its dry-run eligibility outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PlacementCandidate {
+    /// Candidate host or placement lane.
+    pub host: String,
+    /// `eligible` or the reason this candidate was excluded.
+    pub outcome: String,
+}
+
+/// A fresh, read-only broker dry-run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PlacementPlan {
+    /// The selected broker decision.
+    pub decision: String,
+    /// The chosen host or lane, empty when the decision has no target.
+    pub chosen: String,
+    /// Candidate outcomes considered by the broker.
+    pub candidates: Vec<PlacementCandidate>,
+}
+
+/// The latest persisted placement decision and its candidate trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PlacementDecisionTrace {
+    /// Unix timestamp in milliseconds.
+    pub ts: i64,
+    /// Exact registered worktree path.
+    pub worktree: String,
+    /// The decision made by the broker.
+    pub decision: String,
+    /// The chosen host or lane, empty when the decision had no target.
+    pub chosen: String,
+    /// Candidate outcomes recorded with the decision.
+    pub candidates: Vec<PlacementCandidate>,
+}
+
+/// Placement inspection result. `plan: None` means planning is unavailable for
+/// this worktree (for example because the engine is disabled); `last_decision:
+/// None` means no decision has been recorded for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PlacementInspectReply {
+    /// Exact worktree path the service inspected.
+    pub worktree: String,
+    /// Fresh dry-run output, or `None` when the planner is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlacementPlan>,
+    /// Most recent persisted decision trace, if one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_decision: Option<PlacementDecisionTrace>,
+}
+
 /// Requested set of jobs for a CI run rerun.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

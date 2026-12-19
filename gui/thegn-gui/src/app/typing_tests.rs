@@ -10,7 +10,8 @@
 //! bug lived in what each target did with the key it was handed.
 
 use thegn_proto::control_dto::{
-    GitDiffFile, GitDiffReply, GitSyncOp, SearchQueryReply, SearchReplaceReply, SearchResultRow,
+    GitDiffFile, GitDiffReply, GitSyncOp, PlacementCandidate, PlacementDecisionTrace,
+    PlacementInspectReply, PlacementPlan, SearchQueryReply, SearchReplaceReply, SearchResultRow,
 };
 use thegn_term::input::{Key, Mods};
 use thegn_ui_core::center::Grow;
@@ -546,6 +547,119 @@ fn a_superseded_or_failed_info_read_opens_no_dialog() {
         result: Err("the daemon refused".into()),
     }));
     assert!(a.dialog.is_none(), "a refusal is a notice, not a dialog");
+}
+
+#[test]
+fn placement_inspection_is_searchable_and_shows_plan_history_and_candidate_reasons() {
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::OpenPalette));
+    let entry = a
+        .palette
+        .as_ref()
+        .and_then(|palette| {
+            palette.items.iter().position(|item| {
+                item.action == UiAction::InspectPlacement && item.label.contains("Fleet")
+            })
+        })
+        .expect("Hosts / Fleet placement action in the searchable palette");
+    a.palette.as_mut().expect("palette open").selected = entry;
+
+    let worktree = a.panel_worktree().expect("selected worktree");
+    let fx = a.update(UiEvent::Key(chord(Key::Enter, Mods::NONE)));
+    let (req, requested) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadPlacementInspect { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("typed placement read");
+    assert_eq!(requested, worktree);
+    a.update(UiEvent::Net(NetEvent::PlacementInspectRead {
+        req,
+        worktree: requested.clone(),
+        result: Ok(PlacementInspectReply {
+            worktree: requested.clone(),
+            plan: Some(PlacementPlan {
+                decision: "packed".into(),
+                chosen: "build-host-1".into(),
+                candidates: vec![
+                    PlacementCandidate {
+                        host: "build-host-1".into(),
+                        outcome: "eligible".into(),
+                    },
+                    PlacementCandidate {
+                        host: "example-host".into(),
+                        outcome: "unknown_spec".into(),
+                    },
+                ],
+            }),
+            last_decision: Some(PlacementDecisionTrace {
+                ts: 1,
+                worktree: requested.clone(),
+                decision: "dedicated".into(),
+                chosen: "example-host".into(),
+                candidates: vec![PlacementCandidate {
+                    host: "example-host".into(),
+                    outcome: "eligible".into(),
+                }],
+            }),
+        }),
+    }));
+    let dialog = a.dialog.as_ref().expect("inspection report");
+    assert!(dialog.lines.iter().any(|line| line.contains("Fresh plan")));
+    assert!(dialog.lines.iter().any(|line| line.contains("Last recorded decision")));
+    assert!(dialog.lines.iter().any(|line| line.contains("build-host-1: eligible")));
+    assert!(dialog.lines.iter().any(|line| line.contains("example-host: excluded — unknown_spec")));
+}
+
+#[test]
+fn placement_inspection_reports_unavailable_and_empty_history_and_drops_stale_reply() {
+    let mut a = app();
+    let worktree = a.panel_worktree().expect("selected worktree");
+    let fx = act(&mut a, UiAction::InspectPlacement);
+    let (req, requested) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadPlacementInspect { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("placement read");
+    assert_eq!(requested, worktree);
+    a.update(UiEvent::Net(NetEvent::PlacementInspectRead {
+        req,
+        worktree: requested,
+        result: Ok(PlacementInspectReply {
+            worktree,
+            plan: None,
+            last_decision: None,
+        }),
+    }));
+    let dialog = a.dialog.as_ref().expect("unavailable report");
+    assert!(dialog.lines.iter().any(|line| line.contains("Fresh plan unavailable")));
+    assert!(dialog.lines.iter().any(|line| line.contains("no decisions recorded")));
+
+    a.dialog = None;
+    let old = a.panel_worktree().expect("selected worktree");
+    let fx = act(&mut a, UiAction::InspectPlacement);
+    let (req, requested) = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ReadPlacementInspect { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        })
+        .expect("second placement read");
+    a.update(UiEvent::Action(UiAction::NextWorktree));
+    assert_ne!(a.panel_worktree().as_deref(), Some(old.as_str()));
+    a.update(UiEvent::Net(NetEvent::PlacementInspectRead {
+        req,
+        worktree: requested.clone(),
+        result: Ok(PlacementInspectReply {
+            worktree: requested,
+            plan: None,
+            last_decision: None,
+        }),
+    }));
+    assert!(a.dialog.is_none(), "a reply for the old selection is discarded");
 }
 
 #[test]

@@ -36,6 +36,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/me", &["me"], || get(http::me)),
     route("/v1/fleet", &["fleet.list"], || get(http::fleet_list)),
     route("/v1/env/status", &["env.status"], || get(http::env_status)),
+    route("/v1/placement/inspect", &["placement.inspect"], || {
+        post(http::placement_inspect)
+    }),
     route("/v1/hello", &["hello"], || get(http::hello)),
     route("/v1/actions", &["actions.list"], || get(http::actions_list)),
     route("/v1/actions/invoke", &["actions.invoke"], || {
@@ -473,6 +476,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("pr_queue.add", "POST", "/v1/pr_queue/add"),
     ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
     ("info.get", "GET", "/v1/info"),
+    ("placement.inspect", "POST", "/v1/placement/inspect"),
     ("ci.runs", "GET", "/v1/ci/runs"),
     ("ci.logs", "GET", "/v1/ci/logs"),
     ("ci.rerun", "POST", "/v1/ci/rerun"),

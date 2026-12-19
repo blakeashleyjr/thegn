@@ -1294,6 +1294,24 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     })),
                 });
             }
+            NetCmd::ReadPlacementInspect { req, worktree } => {
+                sink.send(NetEvent::PlacementInspectRead {
+                    req,
+                    worktree: worktree.clone(),
+                    result: Ok(thegn_proto::control_dto::PlacementInspectReply {
+                        worktree,
+                        plan: Some(thegn_proto::control_dto::PlacementPlan {
+                            decision: "dedicated".into(),
+                            chosen: "demo-host".into(),
+                            candidates: vec![thegn_proto::control_dto::PlacementCandidate {
+                                host: "demo-host".into(),
+                                outcome: "eligible".into(),
+                            }],
+                        }),
+                        last_decision: None,
+                    }),
+                });
+            }
             NetCmd::Shutdown => break,
         }
     }

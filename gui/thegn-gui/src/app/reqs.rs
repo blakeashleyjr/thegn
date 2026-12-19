@@ -38,6 +38,8 @@ pub enum ReqKind {
     DrawerGate,
     /// The Info report read that opens the Info dialog.
     Info,
+    /// The placement plan and trace read that opens its report dialog.
+    Placement,
 }
 
 /// The current request of each kind.

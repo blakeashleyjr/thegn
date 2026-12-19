@@ -18,6 +18,74 @@ use crate::surfaces::toast::Level;
 const MAX_LINES: usize = 24;
 
 impl App {
+    /// Ask the daemon for placement inspection bound to the selected worktree.
+    pub(super) fn inspect_placement(&mut self, fx: &mut Vec<Effect>) {
+        let Some(worktree) = self.panel_worktree() else {
+            self.notify(Level::Warn, "placement unavailable: select a worktree first");
+            return;
+        };
+        let req = self.surfaces.reqs.issue(ReqKind::Placement);
+        fx.push(Effect::Net(NetCmd::ReadPlacementInspect { req, worktree }));
+    }
+
+    /// Apply a placement inspection only while the request and selection still match.
+    pub(super) fn on_placement_inspect_read(
+        &mut self,
+        req: u64,
+        worktree: &str,
+        result: Result<thegn_proto::control_dto::PlacementInspectReply, String>,
+    ) {
+        if !self.surfaces.reqs.accepts(ReqKind::Placement, req) {
+            return;
+        }
+        self.surfaces.reqs.retire(ReqKind::Placement);
+        if self.panel_worktree().as_deref() != Some(worktree) {
+            return;
+        }
+        match result {
+            Ok(reply) if reply.worktree == worktree => {
+                if self.dialog.is_some()
+                    || self.palette.is_some()
+                    || self.surfaces.overlay.is_some()
+                {
+                    return;
+                }
+                let mut lines = vec![format!("Worktree: {worktree}"), String::new()];
+                match reply.plan {
+                    Some(plan) => {
+                        lines.push("Fresh plan (read-only dry run)".into());
+                        lines.push(format!(
+                            "  Decision: {} → {}",
+                            plan.decision,
+                            if plan.chosen.is_empty() { "-" } else { &plan.chosen }
+                        ));
+                        append_candidate_lines(&mut lines, &plan.candidates);
+                    }
+                    None => lines.push("Fresh plan unavailable (engine off or not applicable)".into()),
+                }
+                lines.push(String::new());
+                match reply.last_decision {
+                    Some(decision) => {
+                        lines.push("Last recorded decision".into());
+                        lines.push(format!(
+                            "  Decision: {} → {}",
+                            decision.decision,
+                            if decision.chosen.is_empty() { "-" } else { &decision.chosen }
+                        ));
+                        append_candidate_lines(&mut lines, &decision.candidates);
+                    }
+                    None => lines.push("Last recorded decision: no decisions recorded".into()),
+                }
+                self.open_dialog(Dialog::info_report("Placement inspection", lines));
+            }
+            Ok(_) => {}
+            Err(error) => self.notify(
+                Level::Warn,
+                &format!("could not inspect placement: {error}"),
+            ),
+        }
+    }
+
     /// `open-info`: ask the daemon for the selected worktree's report.
     pub(super) fn open_info(&mut self, fx: &mut Vec<Effect>) {
         let Some(worktree) = self.panel_worktree() else {
@@ -60,6 +128,26 @@ impl App {
                 );
                 self.input_chrome();
             }
+        }
+    }
+}
+
+fn append_candidate_lines(
+    lines: &mut Vec<String>,
+    candidates: &[thegn_proto::control_dto::PlacementCandidate],
+) {
+    if candidates.is_empty() {
+        lines.push("  No candidate details".into());
+        return;
+    }
+    for candidate in candidates {
+        if candidate.outcome == "eligible" {
+            lines.push(format!("  {}: eligible", candidate.host));
+        } else {
+            lines.push(format!(
+                "  {}: excluded — {}",
+                candidate.host, candidate.outcome
+            ));
         }
     }
 }

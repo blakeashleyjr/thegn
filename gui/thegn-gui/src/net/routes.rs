@@ -77,6 +77,11 @@ pub fn info(worktree: &str) -> String {
     format!("/v1/info?worktree={}", escape(worktree))
 }
 
+/// `POST /v1/placement/inspect`: read the exact worktree's plan and trace.
+pub fn placement_inspect() -> String {
+    "/v1/placement/inspect".into()
+}
+
 /// `DELETE /v1/sessions/{id}`: kill one session.
 pub fn session(id: &str) -> String {
     format!("/v1/sessions/{}", escape(id).replace('/', "%2F"))

@@ -35,6 +35,76 @@ fn acquire() -> ControlResult<tokio::sync::SemaphorePermit<'static>> {
 }
 
 impl DaemonService {
+    /// Build a read-only broker dry-run and fetch the latest trace for the exact worktree.
+    pub(crate) async fn native_placement_inspect(
+        &self,
+        query: thegn_svc::control::PlacementInspectQuery,
+    ) -> ControlResult<thegn_svc::control::PlacementInspectReply> {
+        if query.worktree.is_empty() || query.worktree.len() > MAX_SELECTOR_BYTES {
+            return Err(ControlError::InvalidArgument(
+                "placement.inspect needs a valid worktree path".into(),
+            ));
+        }
+        let worktree = query.worktree;
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            use thegn_core::store::PlacementStore;
+            let registry = Db::open().map_err(ControlError::Internal)?;
+            let target = thegn_core::info_facts::resolve_target(
+                &registry,
+                None,
+                Some(&worktree),
+                Path::new("/"),
+            )
+            .map_err(|error| ControlError::NotFound(error.to_string()))?;
+            if target.worktree.as_deref() != Some(worktree.as_str()) {
+                return Err(ControlError::InvalidArgument(
+                    "placement.inspect requires the exact registered worktree path".into(),
+                ));
+            }
+            let plan = crate::placement_flow::plan(&config, &worktree)
+                .map_err(ControlError::Internal)?
+                .map(|value| thegn_svc::control::PlacementPlan {
+                    decision: value.decision,
+                    chosen: value.chosen,
+                    candidates: value
+                        .candidates
+                        .into_iter()
+                        .map(|candidate| thegn_svc::control::PlacementCandidate {
+                            host: candidate.host,
+                            outcome: candidate.outcome,
+                        })
+                        .collect(),
+                });
+            let db = Db::open().map_err(ControlError::Internal)?;
+            let last_decision = db
+                .placement_events(Some(&worktree), 1)
+                .map_err(ControlError::Internal)?
+                .into_iter()
+                .next()
+                .map(|event| {
+                    let candidates = serde_json::from_str::<
+                        Vec<thegn_svc::control::PlacementCandidate>,
+                    >(&event.trace_json)
+                    .unwrap_or_default();
+                    thegn_svc::control::PlacementDecisionTrace {
+                        ts: event.ts,
+                        worktree: event.worktree,
+                        decision: event.decision,
+                        chosen: event.chosen,
+                        candidates,
+                    }
+                });
+            Ok(thegn_svc::control::PlacementInspectReply {
+                worktree,
+                plan,
+                last_decision,
+            })
+        })
+        .await
+        .map_err(|e| ControlError::Internal(anyhow::anyhow!("placement.inspect task join: {e}")))?
+    }
+
     /// `info.get`. `full` is the transport's decision from the authenticated
     /// caller; `false` returns the redacted subset and names what it withheld.
     pub(crate) async fn native_info_get(

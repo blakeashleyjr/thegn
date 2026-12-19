@@ -770,6 +770,9 @@ pub async fn run(
             NetCmd::ReadInfo { req, worktree } => {
                 spawn(Box::pin(read_info(ctx.clone(), req, worktree)))
             }
+            NetCmd::ReadPlacementInspect { req, worktree } => {
+                spawn(Box::pin(read_placement_inspect(ctx.clone(), req, worktree)))
+            }
             NetCmd::Shutdown => break,
         }
     }
@@ -1064,6 +1067,29 @@ async fn read_info(ctx: Rc<Ctx>, req: u64, worktree: String) {
     .await
     .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::InfoRead {
+        req,
+        worktree,
+        result,
+    });
+}
+
+/// `POST /v1/placement/inspect`: plan computation and trace lookup are read-only.
+async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
+    let body = serde_json::json!({ "worktree": worktree.clone() });
+    let result = calls::read(
+        &ctx,
+        "placement inspection",
+        "POST",
+        routes::placement_inspect(),
+        Some(&body),
+        calls::Budget::Read,
+    )
+    .await
+    .and_then(|value| serde_json::from_value(value).map_err(|error| {
+        crate::net::ClientError::InvalidResponse(format!("placement inspection: {error}"))
+    }))
+    .map_err(|error| describe(&error));
+    ctx.sink.send(NetEvent::PlacementInspectRead {
         req,
         worktree,
         result,

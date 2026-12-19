@@ -148,6 +148,11 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "PrQueueRefreshReply",
     ),
     ("info.get", "InfoQuery", "InfoReply"),
+    (
+        "placement.inspect",
+        "PlacementInspectQuery",
+        "PlacementInspectReply",
+    ),
     ("ci.runs", "{worktree, limit}", "CiRunsReply"),
     ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
     ("ci.rerun", "CiRerunReq", "CiRerunReply"),

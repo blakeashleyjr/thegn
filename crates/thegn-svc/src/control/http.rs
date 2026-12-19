@@ -39,7 +39,7 @@ use super::stream_guard::{PairingWatch, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
-    ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PreviewFetchRequest, RecordSpec,
+    ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery, PreviewFetchRequest, RecordSpec,
     SessionModel, SplitDir, WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
@@ -4017,6 +4017,22 @@ pub(super) async fn info_get(
     // it is neither the local owner nor holds admin: never "full".
     let full = ctx.is_local_owner() || ctx.scopes.allows(thegn_core::control::Scope::Admin);
     match state.api.info_get(query, full).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `placement.inspect` is a read-only worktree-scoped dry-run plus trace lookup.
+pub(super) async fn placement_inspect(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    axum::Json(query): axum::Json<PlacementInspectQuery>,
+) -> Response {
+    let _ctx = match authed_target(&state, &headers, Verb::PlacementInspect, &query.worktree) {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    match state.api.placement_inspect(query).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(e) => e.into_response(),
     }

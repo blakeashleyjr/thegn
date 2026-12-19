@@ -5245,6 +5245,13 @@ impl ControlApi for DaemonService {
         Box::pin(async move { self.native_info_get(query, full).await })
     }
 
+    fn placement_inspect(
+        &self,
+        query: thegn_svc::control::PlacementInspectQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PlacementInspectReply>> {
+        Box::pin(async move { self.native_placement_inspect(query).await })
+    }
+
     /// `ci.runs`: cache-first run history. A provider miss is deliberately
     /// isolated in `spawn_blocking`; control requests must never make the
     /// daemon's async runtime wait on `gh`/`glab`.

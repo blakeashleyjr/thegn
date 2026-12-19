@@ -969,6 +969,11 @@ pub enum NetCmd {
         /// The worktree.
         worktree: String,
     },
+    /// Read the selected worktree's fresh placement plan and recorded trace.
+    ReadPlacementInspect {
+        req: u64,
+        worktree: String,
+    },
     /// Detach everything and stop.
     Shutdown,
 }
@@ -1166,6 +1171,12 @@ pub enum NetEvent {
         req: u64,
         worktree: String,
         result: Result<serde_json::Value, String>,
+    },
+    /// Result of [`NetCmd::ReadPlacementInspect`], bound to its worktree.
+    PlacementInspectRead {
+        req: u64,
+        worktree: String,
+        result: Result<thegn_proto::control_dto::PlacementInspectReply, String>,
     },
     /// Launch open result.
     LaunchOpenResult {

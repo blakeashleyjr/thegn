@@ -372,6 +372,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/git/unstage` | `git.unstage` | `git` | `stable` | `http cli` | `GitUnstageReq` | `GitUnstageReply` | Unstage selected paths or the entire index of a registered worktree |
 | `GET /v1/hello` | `hello` | `read` | `stable` | `http cli` | — | `{proto, server, features, scopes}` | The service's greeting as one call: server label, protocol version, features and the caller's scopes |
 | `GET /v1/info` | `info.get` | `read` | `stable` | `http cli` | `InfoQuery` | `InfoReply` | The Info report for a workspace or worktree: identity, git, sessions, effective sandbox and backend, overrides (redacted for a remote caller) |
+| `POST /v1/placement/inspect` | `placement.inspect` | `read` | `stable` | `http cli` | `PlacementInspectQuery` | `PlacementInspectReply` | Read a fresh placement plan and the latest recorded decision for one worktree |
 | `GET /v1/issues` | `issues.list` | `read` | `stable` | `http grpc cli mcp plugin` | `IssuesQuery` | `{issues, cursor, complete, incomplete}` | List tracker issues (filter by team/state/label/status/limit/project/query/cursor) from the configured provider |
 | `POST /v1/issues` | `issues.create` | `write` | `stable` | `http cli mcp` | `{IssueDraft}` | `{Issue}` | Create a tracker issue through the repo-bound tracker account |
 | `GET /v1/issues/{id}` | `issues.get` | `read` | `stable` | `http grpc cli mcp plugin` | `IssueRepoQuery` | `{IssueDetail}` | Read one tracker issue with its detail and comments |

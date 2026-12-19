@@ -343,6 +343,8 @@ pub enum Verb {
     /// Read one worktree's remote sandbox health (provider state, lifetime,
     /// cost, one read-only probe exec). Read scope; never wakes a sleeping sandbox.
     EnvStatus,
+    /// Inspect the fresh placement plan and last recorded decision for a worktree.
+    PlacementInspect,
     /// Move one persisted worktree presentation between profile stores. This
     /// is deliberately a CLI-only admin operation, not a daemon route.
     MigrateSession,
@@ -687,6 +689,7 @@ impl Verb {
         Verb::SearchSessions,
         Verb::FleetList,
         Verb::EnvStatus,
+        Verb::PlacementInspect,
         Verb::MigrateSession,
         Verb::ListWorktrees,
         Verb::OpenSession,
@@ -862,6 +865,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::SearchSessions
         | Verb::FleetList
         | Verb::EnvStatus
+        | Verb::PlacementInspect
         | Verb::ListWorktrees
         | Verb::WorktreeSandboxProfile
         | Verb::ZonesList

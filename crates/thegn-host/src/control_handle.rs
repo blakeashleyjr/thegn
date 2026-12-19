@@ -78,6 +78,7 @@ use thegn_svc::control::{
     GitDiscardReply, GitDiscardReq, GitStageLinesReply, GitStageLinesReq, GitSyncReply, GitSyncReq,
     GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogReply, LaunchOpenReply,
     LaunchOpenReq, NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PoolTargetReply,
+    PlacementInspectQuery, PlacementInspectReply,
     PoolTargetReq, PrQueueAddReply, PrQueueAddReq, PrQueueListReply, PrQueueRefreshReply,
     PrQueueRefreshReq, SessionInfo, SidebarReorderReq, WaitCondition, WaitOutcome, WorkspaceAddReq,
     WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq, WorktreeInfo, WorktreeRemoveReply,
@@ -885,6 +886,23 @@ impl ControlHandle {
                 )?;
                 host.api()
                     .info_get(query, host.info_full())
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Read the fresh placement plan and last trace for one worktree.
+    pub(crate) async fn placement_inspect(
+        &self,
+        query: PlacementInspectQuery,
+    ) -> HandleResult<PlacementInspectReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "placement.inspect", &query).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::PlacementInspect, &query.worktree)?;
+                host.api()
+                    .placement_inspect(query)
                     .await
                     .map_err(HandleError::from_control)
             }

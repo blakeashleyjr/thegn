@@ -224,6 +224,12 @@ pub const CATALOG: &[HostCapability] = &[
         "Read a worktree's remote sandbox health (state, lifetime, cost, probe)",
     ),
     cap(
+        "placement.inspect",
+        Verb::PlacementInspect,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Read a worktree's fresh placement plan and most recent recorded decision",
+    ),
+    cap(
         "sessions.migrate",
         Verb::MigrateSession,
         SurfaceSet::of(&[Surface::Cli]),

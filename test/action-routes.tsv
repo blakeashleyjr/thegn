@@ -40,6 +40,7 @@ fork-session	Catalog	sessions.fork
 git-fetch	Catalog	git.sync
 git-pull	Catalog	git.sync
 git-push	Catalog	git.sync
+gui-placement-inspect	Catalog	placement.inspect
 grow-strip	Local	-
 help	Local	-
 import-layout	Session	ApplyLayout

@@ -34,6 +34,7 @@ use crate::hit::{self, Hit, PaneButton};
 use crate::layout::{self, Layout, LayoutInput, PaletteGeom, Splitter};
 use crate::model::{RowKey, RowKind, SidebarOpts, SidebarRow, build_sidebar_with, session_label};
 use crate::net::{ConnState, NetCmd, NetEvent, PaneStatus, PaneTerm, PanelData, ToolKind, Topic};
+use self::reqs::ReqKind;
 use crate::surfaces::stale::Stale;
 use crate::theme::Theme;
 use crate::ui::hit_map::SharedHitMap;
@@ -1295,6 +1296,9 @@ impl App {
     /// The pane focus moved into the center: forget the sidebar pick and
     /// highlight the focused pane's worktree.
     fn on_focus_moved(&mut self) {
+        if self.panel_worktree() != self.focused().and_then(|pane| pane.worktree.clone()) {
+            self.surfaces.reqs.retire(ReqKind::Placement);
+        }
         self.explicit_wt = None;
         let Some(p) = self.focused() else { return };
         let key = p
@@ -2151,6 +2155,11 @@ impl App {
                 worktree,
                 result,
             } => self.on_info_read(req, &worktree, result),
+            NetEvent::PlacementInspectRead {
+                req,
+                worktree,
+                result,
+            } => self.on_placement_inspect_read(req, &worktree, result),
             NetEvent::PaneSession { pane, session } => {
                 if self.pending_pin_kills.remove(&pane) {
                     fx.push(Effect::Net(NetCmd::Kill { session }));
@@ -2450,6 +2459,9 @@ impl App {
 
     fn select(&mut self, key: RowKey, fx: &mut Vec<Effect>) {
         let wt = self.worktree_of(&key);
+        if self.panel_worktree() != wt {
+            self.surfaces.reqs.retire(ReqKind::Placement);
+        }
         if wt.is_some() {
             self.explicit_wt = wt;
         }
@@ -2731,6 +2743,7 @@ impl App {
                 self.dispatch_session_action(&action, fx);
             }
             UiAction::OpenInfo => self.open_info(fx),
+            UiAction::InspectPlacement => self.inspect_placement(fx),
             UiAction::OpenHelp
             | UiAction::OpenSettings
             | UiAction::OpenKeymap
@@ -3332,6 +3345,7 @@ impl App {
             UiAction::WarmPoolIncrement,
             UiAction::WarmPoolDecrement,
             UiAction::OpenInfo,
+            UiAction::InspectPlacement,
             UiAction::PrQueueAdd,
             UiAction::PrQueueRefresh,
         ];

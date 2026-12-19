@@ -408,6 +408,11 @@
       "path": "/v1/info"
     },
     {
+      "cap": "placement.inspect",
+      "method": "POST",
+      "path": "/v1/placement/inspect"
+    },
+    {
       "cap": "ci.runs",
       "method": "GET",
       "path": "/v1/ci/runs"
@@ -1034,6 +1039,21 @@
     },
     "PipelineView": {
       "$ref": "#/definitions/PipelineView"
+    },
+    "PlacementCandidate": {
+      "$ref": "#/definitions/PlacementCandidate"
+    },
+    "PlacementDecisionTrace": {
+      "$ref": "#/definitions/PlacementDecisionTrace"
+    },
+    "PlacementInspectQuery": {
+      "$ref": "#/definitions/PlacementInspectQuery"
+    },
+    "PlacementInspectReply": {
+      "$ref": "#/definitions/PlacementInspectReply"
+    },
+    "PlacementPlan": {
+      "$ref": "#/definitions/PlacementPlan"
     },
     "ShareViewItem": {
       "$ref": "#/definitions/ShareViewItem"
@@ -6340,6 +6360,138 @@
       "required": [
         "code"
       ]
+    },
+    "PlacementCandidate": {
+      "description": "One candidate host and its dry-run eligibility outcome.",
+      "properties": {
+        "host": {
+          "description": "Candidate host or placement lane.",
+          "type": "string"
+        },
+        "outcome": {
+          "description": "`eligible` or the reason this candidate was excluded.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "PlacementDecisionTrace": {
+      "description": "The latest persisted placement decision and its candidate trace.",
+      "properties": {
+        "candidates": {
+          "description": "Candidate outcomes recorded with the decision.",
+          "items": {
+            "$ref": "#/definitions/PlacementCandidate"
+          },
+          "type": "array"
+        },
+        "chosen": {
+          "description": "The chosen host or lane, empty when the decision had no target.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "The decision made by the broker.",
+          "type": "string"
+        },
+        "ts": {
+          "description": "Unix timestamp in milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "worktree": {
+          "description": "Exact registered worktree path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidates",
+        "chosen",
+        "decision",
+        "ts",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "PlacementInspectQuery": {
+      "additionalProperties": false,
+      "description": "Read-only placement plan and most recent recorded decision for one worktree.",
+      "properties": {
+        "worktree": {
+          "description": "Absolute path identifying the selected worktree on the host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "PlacementInspectReply": {
+      "description": "Placement inspection result. `plan: None` means planning is unavailable for this worktree (for example because the engine is disabled); `last_decision: None` means no decision has been recorded for it.",
+      "properties": {
+        "last_decision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PlacementDecisionTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Most recent persisted decision trace, if one exists."
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PlacementPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Fresh dry-run output, or `None` when the planner is unavailable."
+        },
+        "worktree": {
+          "description": "Exact worktree path the service inspected.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "PlacementPlan": {
+      "description": "A fresh, read-only broker dry-run.",
+      "properties": {
+        "candidates": {
+          "description": "Candidate outcomes considered by the broker.",
+          "items": {
+            "$ref": "#/definitions/PlacementCandidate"
+          },
+          "type": "array"
+        },
+        "chosen": {
+          "description": "The chosen host or lane, empty when the decision has no target.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "The selected broker decision.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidates",
+        "chosen",
+        "decision"
+      ],
+      "type": "object"
     },
     "PairReply": {
       "type": "object",
