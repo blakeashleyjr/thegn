@@ -135,6 +135,120 @@ Evidence labels distinguish vendor documentation from live verification.
   cleanup. Until then, Boat remains an evaluation candidate for the
   interactive-worktree use case.
 
+## DigitalOcean Harness Runtime
+
+- **Reviewed:** 2026-12-18; vendor documentation rechecked after the
+  2026-11-18 baseline review. No account-backed or live test was run.
+- **Priority:** pursue a bounded live evaluation; defer integration.
+- **Candidate use:** headless jobs that need arbitrary commands, file and
+  directory transfer, or access to a sandbox service, operated through
+  `doctl` or the API. The `harness: none` sandbox starts without an agent and
+  exposes `exec`, `upload`, `download`, and `port-forward`.
+- **Create and execute:** `doctl harness-runtime create --template sandbox`
+  creates a no-harness sandbox and waits until it is ready. `exec` runs a
+  command in `/workspace` by default and returns output and exit status; calls
+  are independent, so working-directory changes do not persist. The API can
+  keep stdin open for a running command, but interactive stdin must be enabled
+  for the team or requests return `403`, and older sessions created from an
+  incompatible template image return `409`. An individual `exec` can be used
+  for command jobs, but the interactive stdin feature is not evidence of a
+  PTY. See the [interactive stdin
+  guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+- **Transfer and networking:** files and directories move both ways, with a
+  maximum size of 50 GiB per file. Port forwarding makes a guest TCP port
+  available through an authenticated local tunnel; it is not a public URL.
+  Transfers are staged. Confirm behavior and limits for a representative
+  worktree archive during qualification.
+- **Lifecycle and retained state:** the no-harness guide documents
+  `idle_timeout` and `keep_warm` with the same behavior as agent sessions: the
+  default idle pause is 15 minutes, `keep_warm` prevents idle pause, and
+  `exec` and port-forward activity resets the idle timer. Either activity can
+  also resume a paused sandbox. A paused sandbox runs nothing, including
+  background commands, so long-running headless jobs need an explicit idle
+  policy and deadline; qualify actual account behavior before relying on it.
+  The vendor documents checkpoint, fork, and rollback for no-harness sessions.
+  Fork and rollback require the Environment Config saved when the sandbox was
+  created; config-less inline sessions cannot use them. A fork is an
+  independent session and consumes another concurrency slot. Pausing stops
+  compute charges but retains session state and holds its slot; removing the
+  session releases the slot and removes its snapshots and checkpoints. A
+  checkpoint can also be deleted while keeping the session. Snapshot and
+  checkpoint storage costs $0.05/GiB-month and continues accruing while
+  paused, including at zero balance. The Environment Config survives session
+  removal, and each fork requires its own cleanup. An optional persistent
+  workspace also survives removal and must be deleted separately. Verify
+  destruction, retained resources, and billing settlement during
+  qualification. See the [Run a Sandbox
+  guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/run-sandbox/),
+  [Agent Adapters](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/agent-adapters/#sandboxes-without-a-harness),
+  [checkpoint, fork, and rollback guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/checkpoint-fork-rollback-sessions/),
+  [pricing](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/#snapshots-and-checkpoints),
+  [session states](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/sessions/#session-states),
+  [Manage Sessions](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/manage-sessions/),
+  and [persistent workspaces](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/use-persistent-workspaces/).
+  Creating a sandbox also saves an Environment Config; removing the session
+  does not delete that config, so cleanup must account for it.
+- **PTY:** not established by the reviewed documentation. `keep_stdin_open`
+  allows stdin to be written to a command; the docs do not promise a terminal
+  device, terminal resize, or shell reattachment. The terminal attached by
+  `doctl harness-runtime launch` is an agent-session interface and does not
+  prove a general-purpose PTY for `harness: none`. See the [interactive stdin
+  contract](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+- **Commercial terms and account controls:** at full allocation, the published
+  rates are $0.0535/hour for 1 vCPU / 1 GB and $0.126/hour for 2 vCPU / 4 GB.
+  CPU is charged on actual consumption, memory on allocated capacity, and
+  session storage separately at $0.05/GiB-month; public egress is
+  $0.01/GiB. A funded Agent Droplets subscription balance, promotional credit,
+  Inference and Agents balance, or general prepay balance is required to start
+  sessions. Usage draws first from the Agent Droplets subscription balance,
+  then promotional credits, the Inference and Agents balance, and general
+  prepay balance. The subscription alone cannot cap spend; usage continues
+  from the other balances, and auto-reload can replenish the Inference and
+  Agents balance. A dedicated Inference and Agents balance isolates these
+  workloads from other DigitalOcean products, while organization teams share
+  the organization's balances; only a standalone team has separate balances.
+  Harness Runtime has no per-session or per-product spend limit. When all
+  applicable balances are empty, sessions pause at a safe stopping point, but
+  retained checkpoints continue to incur storage charges. Thegn would need
+  to account for all balances and replenishment, impose a per-job budget and
+  deadline, and settle retained storage when stopping; the service does not
+  supply a Harness Runtime spend cap. See [How Your Usage Is Paid
+  For](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/pay-for-harness-runtime/#how-your-usage-is-paid-for).
+- **Evidence and remaining limits:** vendor docs only; no account, sandbox,
+  API credential, or `doctl` lifecycle was exercised. Review covered the
+  [harness-free sandbox guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/run-sandbox/),
+  [session concepts](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/sessions/),
+  [API reference](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/reference/api/harness-runtime/),
+  [file transfers](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/transfer-files/),
+  [port forwarding](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/forward-ports/),
+  [Agent Adapters](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/agent-adapters/),
+  [limits](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/limits/),
+  [pricing](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/),
+  [how balances pay for usage](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/pay-for-harness-runtime/),
+  and the [interactive stdin guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+  Current published limits include up to 100 concurrent sessions per team,
+  depending on account tier/history, a 744-hour monthly active-compute cap per
+  session, and a 900-second maximum timeout for streaming exec with open stdin.
+  Rates and account-specific limits can change.
+- **Qualification still needed:** with a funded account, create a tagged
+  no-harness session; exercise create, upload/download byte equality, command
+  stdout/stderr and non-zero exit status, port forwarding, pause/resume state
+  retention, checkpoint, fork, rollback, and removal. Confirm team-level
+  interactive stdin enablement and use a template image that supports it;
+  record whether a PTY can be allocated and resized and whether a command
+  survives client disconnect. Record the effective API scopes and account
+  limits, all available balances and auto-reload settings, and whether the
+  job budget/deadline stops work as intended. After removal, verify session,
+  snapshot, checkpoint, Environment Config, fork, and persistent-workspace
+  cleanup and storage settlement. Compare session and storage settlement
+  with a Droplet for the target job. All these documented capabilities and
+  account-specific outcomes remain subject to live qualification.
+- **Decision:** pursue that bounded evaluation only; defer integration and
+  any claim of PTY support. The documented execution and transfer surface is a
+  credible headless-job fit, but missing PTY evidence, lack of service spend
+  limits, and absent live lifecycle and billing results leave key Thegn
+  requirements unsettled.
+
 ## Jcode Cloud
 
 - **Reviewed:** 2026-12-12; refreshes the evidence date in THE-2314's brief.
