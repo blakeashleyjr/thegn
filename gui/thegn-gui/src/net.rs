@@ -780,6 +780,13 @@ pub enum NetCmd {
         /// Encoded bytes.
         bytes: Vec<u8>,
     },
+    /// A one-shot paste frame for `pane`; never replayed after reconnect.
+    Paste {
+        /// The pane.
+        pane: PaneId,
+        /// Text from the clipboard.
+        text: String,
+    },
     /// Resize `pane`'s PTY (interactive attaches only).
     Resize {
         /// The pane.

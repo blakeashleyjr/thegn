@@ -1,7 +1,7 @@
 //! Attach and event streams with reconnect.
 //!
 //! A [`LiveStream`] owns one WebSocket at a time and a
-//! [`StreamState`] that enforces the stream contract across reconnects. All
+//! `StreamState` that enforces the stream contract across reconnects. All
 //! work happens inside [`LiveStream::next`]: it reads frames, flushes queued
 //! input from [`StreamSender`]s, and on a lost transport yields
 //! [`StreamItem::Reconnecting`], sleeps the backoff on the next call, and
@@ -132,6 +132,7 @@ pub enum StreamItem {
 #[derive(Debug, Clone)]
 enum Outgoing {
     Input { seq: u64, bytes: Vec<u8> },
+    Paste(String),
     Resize { rows: u16, cols: u16 },
     View(ViewCommand),
 }
@@ -148,14 +149,15 @@ struct OutgoingQueue {
     queued_bytes: usize,
 }
 
-/// A cloneable handle for sending input and resizes on an attach. Messages
-/// queue and are written by the stream's next `next()` call, before it reads
-/// further frames; input queued while reconnecting is sent once reattached.
+/// A cloneable handle for sending typed input, paste and resizes on an attach.
+/// Messages queue and are written by the stream's next `next()` call, before it
+/// reads further frames; only typed input queued while reconnecting is replayed.
 #[derive(Clone)]
 pub struct StreamSender {
     tx: mpsc::UnboundedSender<()>,
     wake_pending: Arc<AtomicBool>,
     queue: Arc<Mutex<OutgoingQueue>>,
+    latest_resize: Arc<Mutex<Option<(u16, u16)>>>,
     input_ttl_ms: Arc<AtomicU64>,
     next_input_seq: Arc<AtomicU64>,
     attach: bool,
@@ -177,9 +179,29 @@ impl StreamSender {
         self.enqueue(msg)
     }
 
-    fn enqueue(&self, mut msg: Outgoing) -> Result<(), ClientError> {
+    fn push_at(&self, msg: Outgoing, enqueued_at_ms: u64) -> Result<(), ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly);
+        }
+        if !self.attach {
+            return Err(ClientError::Unsupported(
+                "input and resize on the event feed",
+            ));
+        }
+        self.enqueue_at(msg, Some(enqueued_at_ms))
+    }
+
+    fn enqueue(&self, msg: Outgoing) -> Result<(), ClientError> {
+        self.enqueue_at(msg, None)
+    }
+
+    fn enqueue_at(&self, mut msg: Outgoing, input_time: Option<u64>) -> Result<(), ClientError> {
         let (enqueued_at, queued_bytes) = match &msg {
-            Outgoing::Input { bytes, .. } => (Some(monotonic_ms()), bytes.len().max(1)),
+            Outgoing::Input { bytes, .. } => (
+                Some(input_time.unwrap_or_else(monotonic_ms)),
+                bytes.len().max(1),
+            ),
+            Outgoing::Paste(text) => (None, text.len().max(1)),
             Outgoing::Resize { rows, cols } => (
                 None,
                 serde_json::json!({ "type": "resize", "rows": rows, "cols": cols })
@@ -236,7 +258,7 @@ impl StreamSender {
         self.enqueue(Outgoing::View(command))
     }
 
-    /// Queue keystrokes or pasted bytes for the PTY.
+    /// Queue sequenced typed bytes for the PTY.
     pub fn send_input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), ClientError> {
         // `seq` is assigned at enqueue, under the queue lock.
         self.push(Outgoing::Input {
@@ -245,9 +267,35 @@ impl StreamSender {
         })
     }
 
+    /// Queue typed input with its original enqueue time, preserving freshness
+    /// when a GUI parked it while the initial attach was starting.
+    pub fn send_input_at(
+        &self,
+        bytes: impl Into<Vec<u8>>,
+        enqueued_at_ms: u64,
+    ) -> Result<(), ClientError> {
+        self.push_at(
+            Outgoing::Input {
+                seq: 0,
+                bytes: bytes.into(),
+            },
+            enqueued_at_ms,
+        )
+    }
+
+    /// Queue one paste frame. Paste is transient and is never replayed after a reconnect.
+    pub fn send_paste(&self, text: impl Into<String>) -> Result<(), ClientError> {
+        self.push(Outgoing::Paste(text.into()))
+    }
+
     /// Queue a resize. It also becomes the geometry used on reconnect.
     pub fn resize(&self, rows: u16, cols: u16) -> Result<(), ClientError> {
-        self.push(Outgoing::Resize { rows, cols })
+        self.push(Outgoing::Resize { rows, cols })?;
+        *self
+            .latest_resize
+            .lock()
+            .expect("latest resize lock poisoned") = Some((rows, cols));
+        Ok(())
     }
 
     /// Set how long queued terminal input remains eligible for replay after
@@ -270,6 +318,7 @@ pub struct LiveStream {
     outgoing: mpsc::UnboundedReceiver<()>,
     wake_pending: Arc<AtomicBool>,
     outgoing_queue: Arc<Mutex<OutgoingQueue>>,
+    latest_resize: Arc<Mutex<Option<(u16, u16)>>>,
     input_ttl_ms: Arc<AtomicU64>,
     unacked_input: VecDeque<QueuedInput>,
     input_ack_enabled: bool,
@@ -300,7 +349,7 @@ enum Event {
     Deadline,
 }
 
-/// What [`LiveStream::next_until`] produced.
+/// What `LiveStream::next_until` produced.
 pub(crate) enum Waited {
     Item(StreamItem),
     /// The stream has ended (see [`LiveStream::next`]).
@@ -319,6 +368,7 @@ impl LiveStream {
     ) -> Result<Self, ClientError> {
         let (tx, outgoing) = mpsc::unbounded();
         let outgoing_queue = Arc::new(Mutex::new(OutgoingQueue::default()));
+        let latest_resize = Arc::new(Mutex::new(None));
         let wake_pending = Arc::new(AtomicBool::new(false));
         let input_ttl_ms = Arc::new(AtomicU64::new(
             u64::try_from(DEFAULT_INPUT_TTL.as_millis()).unwrap_or(u64::MAX),
@@ -330,6 +380,7 @@ impl LiveStream {
                 tx,
                 wake_pending: wake_pending.clone(),
                 queue: outgoing_queue.clone(),
+                latest_resize: latest_resize.clone(),
                 input_ttl_ms: input_ttl_ms.clone(),
                 next_input_seq,
                 attach: matches!(target, StreamTarget::Attach { .. }),
@@ -350,6 +401,7 @@ impl LiveStream {
             outgoing,
             wake_pending,
             outgoing_queue,
+            latest_resize,
             input_ttl_ms,
             unacked_input: VecDeque::new(),
             input_ack_enabled: false,
@@ -461,7 +513,7 @@ impl LiveStream {
         }
     }
 
-    /// [`Self::next`] that also returns [`Waited::Deadline`] once
+    /// [`Self::next`] that also returns a deadline result once
     /// `deadline_ms` (on [`monotonic_ms`]) passes while the connected stream is
     /// idle. This is how a view stream paces its own retries without a timer
     /// task and without cancelling a half-done send: only the idle wait is
@@ -496,11 +548,13 @@ impl LiveStream {
                     self.reconnect_deadline_ms = None;
                 }
                 self.state.reconnect();
+                self.apply_latest_resize();
                 match self.connect(false).await {
                     Ok(hello) => {
                         self.counter.greeted(monotonic_ms());
                         self.input_ack_enabled =
                             hello.supports(thegn_proto::control_wire::FEATURE_INPUT_ACK_V1);
+                        self.drop_transient_outgoing();
                         let dropped = self.drop_stale_input();
                         let unacked_dropped = self.restore_unacked_input();
                         if dropped + unacked_dropped > 0 {
@@ -705,6 +759,41 @@ impl LiveStream {
             .map(|input| input.enqueued_at_ms.saturating_add(ttl).saturating_add(1))
     }
 
+    fn drop_transient_outgoing(&mut self) {
+        let mut queue = self
+            .outgoing_queue
+            .lock()
+            .expect("outgoing queue lock poisoned");
+        let mut kept = VecDeque::with_capacity(queue.entries.len());
+        while let Some(entry) = queue.entries.pop_front() {
+            if matches!(&entry.message, Outgoing::Input { .. }) {
+                kept.push_back(entry);
+            } else {
+                queue.queued_bytes = queue.queued_bytes.saturating_sub(entry.queued_bytes);
+            }
+        }
+        queue.entries = kept;
+    }
+
+    fn apply_latest_resize(&mut self) {
+        let Some((rows, cols)) = *self
+            .latest_resize
+            .lock()
+            .expect("latest resize lock poisoned")
+        else {
+            return;
+        };
+        if let StreamTarget::Attach {
+            rows: current_rows,
+            cols: current_cols,
+            ..
+        } = &mut self.target
+        {
+            *current_rows = rows;
+            *current_cols = cols;
+        }
+    }
+
     fn drop_expired_unacked(&mut self) -> usize {
         let ttl = self.input_ttl_ms.load(Ordering::Relaxed);
         let now = monotonic_ms();
@@ -798,6 +887,9 @@ impl LiveStream {
             Outgoing::Resize { rows, cols } => WsOutgoing::Text(
                 serde_json::json!({ "type": "resize", "rows": rows, "cols": cols }).to_string(),
             ),
+            Outgoing::Paste(text) => {
+                WsOutgoing::Text(serde_json::json!({ "type": "paste", "text": text }).to_string())
+            }
             Outgoing::View(command) => WsOutgoing::Text(view_command_text(command)),
         }
     }
@@ -816,6 +908,7 @@ impl LiveStream {
                     *current_cols = *cols;
                 }
             }
+            Outgoing::Paste(_) => {}
             Outgoing::View(command) => {
                 if let StreamTarget::Views { topics } = &mut self.target {
                     match command {

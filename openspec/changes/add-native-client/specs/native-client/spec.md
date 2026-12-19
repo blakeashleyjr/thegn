@@ -140,7 +140,8 @@ method SHALL be delivered as committed text.
 #### Scenario: Paste into a program with bracketed paste
 
 - **WHEN** the user pastes while bracketed paste is enabled
-- **THEN** the client wraps the pasted text in the bracketed-paste markers
+- **THEN** the client sends one paste message and the daemon wraps the text in
+  the bracketed-paste markers
 
 ### Requirement: The graphical client survives disconnection and skew
 
@@ -148,6 +149,13 @@ The graphical client SHALL treat a lost connection, an expired token, a denied
 scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
+The shared client MUST replay only sequenced typed input whose original age is
+within the input TTL, using the same sequence so the daemon applies it at most
+once. Paste and resize messages MUST remain transient across reconnects.
+Expired typed input MUST be reported as discarded, and input whose application
+cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
+may be retried only when the daemon advertises `idempotency.v1`, using one key
+for that logical operation; unkeyed mutations MUST NOT be retried.
 
 #### Scenario: A phone returns from the background
 
@@ -160,6 +168,29 @@ snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 
 - **WHEN** a user points the client at a non-loopback plaintext address
 - **THEN** the client refuses to connect and names the supported topologies
+
+#### Scenario: A lost input acknowledgement
+
+- **WHEN** a typed input frame is applied but its acknowledgement is lost
+- **THEN** the client resends the same sequence within the input TTL and the
+  daemon applies the input once
+
+#### Scenario: Input expires before reconnect
+
+- **WHEN** typed input is older than the TTL before the connection returns
+- **THEN** the client discards it and tells the user that typed input was lost
+
+#### Scenario: Paste and resize cross a reconnect
+
+- **WHEN** paste or resize is queued as a connection is lost
+- **THEN** neither queued frame is replayed on the replacement connection
+
+#### Scenario: A keyed mutation loses its response
+
+- **WHEN** the daemon advertises `idempotency.v1` and a `by-key` mutation loses
+  its response
+- **THEN** the client may retry once with the same key, or reports an ambiguous
+  outcome if the replay cannot establish the result
 
 ### Requirement: The graphical client exposes an accessibility tree
 

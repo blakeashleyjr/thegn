@@ -23,9 +23,7 @@ use thegn_client::SessionInfo;
 use thegn_gfx::Rect;
 use thegn_proto::control_dto::WorktreeInfo;
 use thegn_term::emulator::PaneEmulator;
-use thegn_term::input::{
-    Key, Mods, MouseButton, MouseEvent, MouseKind, TermModes, encode_mouse, encode_paste,
-};
+use thegn_term::input::{Key, Mods, MouseButton, MouseEvent, MouseKind, TermModes, encode_mouse};
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{CenterTree, Dir, Grow, Move};
 use thegn_ui_core::render_plan::{Damage, Overlays};
@@ -1362,8 +1360,7 @@ impl App {
             self.damage.statusbar = true;
             return;
         }
-        let bytes = encode_paste(text, &Self::modes(p));
-        self.send_paste_to_focused(bytes, fx);
+        self.send_paste_to_focused(text, fx);
     }
 
     fn set_mono_px(&mut self, px: f32, fx: &mut Vec<Effect>) {
@@ -3486,19 +3483,19 @@ impl App {
     /// Typed input (a key press or committed IME text) for the focused pane,
     /// mirrored to the tab's other interactive panes while sync is on.
     fn send_to_focused(&mut self, bytes: Vec<u8>, fx: &mut Vec<Effect>) {
-        self.send_input(bytes, self.sync_panes, fx);
+        self.send_input(bytes, self.sync_panes, false, fx);
     }
 
     /// A paste for the focused pane only: never mirrored (see `app::sync_panes`).
-    fn send_paste_to_focused(&mut self, bytes: Vec<u8>, fx: &mut Vec<Effect>) {
+    fn send_paste_to_focused(&mut self, text: &str, fx: &mut Vec<Effect>) {
         if self.sync_panes {
             self.notice = Some("sync panes: the paste went to the focused pane only".into());
             self.damage.statusbar = true;
         }
-        self.send_input(bytes, false, fx);
+        self.send_input(text.as_bytes().to_vec(), false, true, fx);
     }
 
-    fn send_input(&mut self, bytes: Vec<u8>, mirror: bool, fx: &mut Vec<Effect>) {
+    fn send_input(&mut self, bytes: Vec<u8>, mirror: bool, paste: bool, fx: &mut Vec<Effect>) {
         if bytes.is_empty() || self.focus != Focus::Center {
             return;
         }
@@ -3532,9 +3529,16 @@ impl App {
                 }
                 self.clear_selection(id);
             }
-            fx.push(Effect::Net(NetCmd::Input {
-                pane: id,
-                bytes: bytes.clone(),
+            fx.push(Effect::Net(if paste {
+                NetCmd::Paste {
+                    pane: id,
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                }
+            } else {
+                NetCmd::Input {
+                    pane: id,
+                    bytes: bytes.clone(),
+                }
             }));
         }
         if sent_any {

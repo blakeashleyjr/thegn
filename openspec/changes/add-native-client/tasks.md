@@ -365,6 +365,11 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 
 ## 9. Validation
 
+- [ ] 9.3 THE-2501 reconnect delivery: cover typed-input acknowledgement replay
+      once, age expiry notices, transient paste and resize, and keyed mutation
+      replay/ambiguous outcomes in native and browser paths; verify against an
+      isolated daemon and record receipts in the issue handoff.
+
 - [ ] 9.1 At the end of each milestone, run `just ci` once (includes
       `openspec-validate`) plus the milestone's exit test below.
 - [ ] 9.2 Exit tests: M0 — `attach-dump` passes the fixture suite and the

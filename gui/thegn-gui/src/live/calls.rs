@@ -7,20 +7,19 @@
 //! [`ClientError::OutcomeUnknown`] instead of a plain timeout. The driver has
 //! no timers of its own for HTTP calls.
 //!
-//! **A READ that is rate-limited is repeated** ([`read`]): the daemon said
+//! **A READ that is rate-limited is repeated** (`read`): the daemon said
 //! "come back in a moment", so the driver waits the advertised time (clamped)
 //! and asks again, up to [`MAX_READ_RETRIES`] times, telling the app each
-//! second how long is left ([`NetEvent::Throttled`]). **A mutation is never
-//! repeated**: the daemon cannot yet tell a repeat from a new request, so a
-//! failed or unknown mutation goes back to the user ([`once`] is all a
-//! mutation uses). Where a result channel carries only text, the driver
-//! announces a lost reply itself ([`announce_unknown`]); where it carries a
+//! second how long is left ([`NetEvent::Throttled`]). A keyed mutation may be
+//! repeated once with the same key after a lost response; unkeyed mutations
+//! are never repeated. Where a result channel carries only text, the driver
+//! announces a lost reply itself (`announce_unknown`); where it carries a
 //! `MutationError`, the error already says so.
 
 use std::time::Duration;
 
 use serde_json::Value;
-use thegn_client::{CallOptions, ClientError};
+use thegn_client::{CallOptions, Client, ClientError};
 
 use super::Ctx;
 use crate::net::fault::{Fault, MAX_READ_RETRIES, is_outcome_unknown};
@@ -60,15 +59,15 @@ impl Budget {
         }
     }
 
-    fn options(self) -> CallOptions {
+    fn options(self, idempotency_key: Option<String>) -> CallOptions {
         CallOptions {
             timeout: Some(self.timeout()),
-            idempotency_key: None,
+            idempotency_key,
         }
     }
 }
 
-/// One call, once, under `budget`. A mutation is always this.
+/// One logical call under `budget`, with at most one same-key replay.
 pub(super) async fn once(
     ctx: &Ctx,
     method: &'static str,
@@ -78,11 +77,37 @@ pub(super) async fn once(
 ) -> Result<Value, ClientError> {
     let mutating = thegn_client::is_mutating_request(method, &path);
     let capability = path.clone();
-    match ctx
+    let keyed = mutating && ctx.idempotency_v1.get() && keyed_route(method, &path);
+    let key = keyed.then(Client::new_idempotency_key).and_then(Result::ok);
+    let can_retry = key.is_some();
+    let retry_key = key.clone();
+    let first = ctx
         .client
-        .call_json_with(method, path, body, budget.options())
-        .await
+        .call_json_with(method, path.clone(), body, budget.options(key))
+        .await;
+    if can_retry
+        && matches!(
+            &first,
+            Err(ClientError::Transport(_) | ClientError::OutcomeUnknown { .. })
+        )
     {
+        let retried = ctx
+            .client
+            .call_json_with(method, path.clone(), body, budget.options(retry_key))
+            .await;
+        return match retried {
+            Err(ClientError::Transport(_)) if mutating => {
+                Err(ClientError::OutcomeUnknown { capability })
+            }
+            Err(ClientError::Http {
+                code: Some(code), ..
+            }) if matches!(code.as_str(), "in_progress" | "outcome_unknown") => {
+                Err(ClientError::OutcomeUnknown { capability })
+            }
+            other => other,
+        };
+    }
+    match first {
         // The request was written and the connection broke before the answer:
         // the daemon may have applied it, exactly as if it had timed out.
         Err(ClientError::Transport(_)) if mutating => {
@@ -90,6 +115,17 @@ pub(super) async fn once(
         }
         other => other,
     }
+}
+
+/// Only routes marked `by-key` in `test/mutating-verbs.tsv` may be replayed.
+/// Dynamic catalog dispatch is excluded because its target determines whether
+/// a specific action supports keys.
+fn keyed_route(method: &str, path: &str) -> bool {
+    method == "POST"
+        && matches!(
+            path.split('?').next().unwrap_or(path),
+            "/v1/launch/open" | "/v1/ci/rerun" | "/v1/git/sync"
+        )
 }
 
 /// Tell the app a mutation's reply was lost, if `e` says so. Sent BEFORE the
@@ -192,12 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn every_call_carries_its_budget_and_no_idempotency_key() {
-        let o = Budget::Search.options();
+    fn budgets_allow_keys_only_for_keyed_mutation_contract_routes() {
+        let o = Budget::Search.options(None);
         assert_eq!(o.timeout, Some(Duration::from_secs(25)));
-        assert_eq!(
-            o.idempotency_key, None,
-            "keys do not exist on the daemon yet"
-        );
+        assert_eq!(o.idempotency_key, None);
+        assert!(keyed_route("POST", "/v1/launch/open"));
+        assert!(!keyed_route("POST", "/v1/sessions/kill"));
+        assert!(!keyed_route("GET", "/v1/launch/open"));
     }
 }

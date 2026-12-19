@@ -7,7 +7,7 @@
 //! so the driver parks them here and replays them, in order, the instant the
 //! attach completes.
 //!
-//! - Input is kept in order, adjacent chunks merged, up to
+//! - Typed input is kept in order with its timestamp, adjacent chunks merged, up to
 //!   [`MAX_PENDING_INPUT`] bytes; what does not fit is dropped from the TAIL
 //!   (the oldest keystrokes are the ones the user meant first) and counted so
 //!   the driver can say so.
@@ -15,15 +15,18 @@
 //!   It keeps its place relative to the input typed after it.
 
 use std::collections::VecDeque;
+use thegn_client::platform::monotonic_ms;
 
-/// Typed or pasted bytes kept per pane while attaching (64 KiB).
+/// Typed input kept per pane while attaching (64 KiB).
 pub const MAX_PENDING_INPUT: usize = 64 * 1024;
 
 /// One parked command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pending {
     /// Bytes for the PTY.
-    Input(Vec<u8>),
+    Input { bytes: Vec<u8>, typed_at_ms: u64 },
+    /// Paste text; delivered only on the initial attach, never reconnect.
+    Paste(String),
     /// The PTY geometry the pane wants.
     Resize {
         /// Rows.
@@ -43,7 +46,12 @@ pub struct PendingQueue {
 
 impl PendingQueue {
     /// Park input. Bytes beyond the bound are dropped (and counted).
-    pub fn input(&mut self, mut bytes: Vec<u8>) {
+    pub fn input(&mut self, bytes: Vec<u8>) {
+        self.input_at(bytes, monotonic_ms());
+    }
+
+    /// Park typed input while preserving the original monotonic timestamp.
+    pub fn input_at(&mut self, mut bytes: Vec<u8>, typed_at_ms: u64) {
         let room = MAX_PENDING_INPUT - self.input_bytes;
         if bytes.len() > room {
             self.dropped += bytes.len() - room;
@@ -54,9 +62,14 @@ impl PendingQueue {
         }
         self.input_bytes += bytes.len();
         match self.items.back_mut() {
-            Some(Pending::Input(tail)) => tail.extend_from_slice(&bytes),
-            _ => self.items.push_back(Pending::Input(bytes)),
+            Some(Pending::Input { bytes: tail, .. }) => tail.extend_from_slice(&bytes),
+            _ => self.items.push_back(Pending::Input { bytes, typed_at_ms }),
         }
+    }
+
+    /// Park a paste as a distinct transient command.
+    pub fn paste(&mut self, text: String) {
+        self.items.push_back(Pending::Paste(text));
     }
 
     /// Park a resize; the latest one wins.
@@ -66,7 +79,9 @@ impl PendingQueue {
         let mut merged: VecDeque<Pending> = VecDeque::with_capacity(self.items.len() + 1);
         for p in self.items.drain(..) {
             match (merged.back_mut(), p) {
-                (Some(Pending::Input(tail)), Pending::Input(more)) => tail.extend_from_slice(&more),
+                (Some(Pending::Input { bytes: tail, .. }), Pending::Input { bytes: more, .. }) => {
+                    tail.extend_from_slice(&more)
+                }
                 (_, p) => merged.push_back(p),
             }
         }
@@ -103,30 +118,42 @@ mod tests {
     #[test]
     fn input_keeps_its_order_and_adjacent_chunks_merge() {
         let mut q = PendingQueue::default();
-        q.input(b"ls".to_vec());
-        q.input(b" -l\r".to_vec());
-        assert_eq!(q.drain(), vec![Pending::Input(b"ls -l\r".to_vec())]);
+        q.input_at(b"ls".to_vec(), 1);
+        q.input_at(b" -l\r".to_vec(), 2);
+        assert_eq!(
+            q.drain(),
+            vec![Pending::Input {
+                bytes: b"ls -l\r".to_vec(),
+                typed_at_ms: 1
+            }]
+        );
         assert!(q.is_empty() && q.input_len() == 0);
     }
 
     #[test]
     fn the_latest_resize_wins_and_keeps_its_place_after_the_input_typed_before_it() {
         let mut q = PendingQueue::default();
-        q.input(b"a".to_vec());
+        q.input_at(b"a".to_vec(), 1);
         q.resize(24, 80);
-        q.input(b"b".to_vec());
+        q.input_at(b"b".to_vec(), 2);
         q.resize(40, 120);
         q.resize(50, 132);
-        q.input(b"c".to_vec());
+        q.input_at(b"c".to_vec(), 3);
         assert_eq!(
             q.drain(),
             vec![
-                Pending::Input(b"ab".to_vec()),
+                Pending::Input {
+                    bytes: b"ab".to_vec(),
+                    typed_at_ms: 1
+                },
                 Pending::Resize {
                     rows: 50,
                     cols: 132
                 },
-                Pending::Input(b"c".to_vec()),
+                Pending::Input {
+                    bytes: b"c".to_vec(),
+                    typed_at_ms: 3
+                },
             ]
         );
     }
@@ -145,7 +172,7 @@ mod tests {
         let total: usize = items
             .iter()
             .map(|p| {
-                if let Pending::Input(b) = p {
+                if let Pending::Input { bytes: b, .. } = p {
                     b.len()
                 } else {
                     0

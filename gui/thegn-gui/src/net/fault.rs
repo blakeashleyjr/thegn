@@ -8,7 +8,7 @@
 //! - **`outcome_unknown`** (the client's [`ClientError::OutcomeUnknown`], or the
 //!   daemon's code): a mutation whose reply was lost. It may have happened. The
 //!   app says so, re-reads what the call touches and settles the screen from
-//!   that; it never sends the call again by itself, and nothing that could
+//!   that; any eligible same-key replay has already been tried, and nothing that could
 //!   repeat it is enabled until the re-read has arrived.
 //! - **`rate_limited`** (HTTP 429, also what admission and permit exhaustion
 //!   answer): the daemon asks the caller to come back. A READ is retried by the

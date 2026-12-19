@@ -819,6 +819,7 @@ fn inputs(fx: &[Effect]) -> Vec<(PaneId, String)> {
         .into_iter()
         .filter_map(|c| match c {
             NetCmd::Input { pane, bytes } => Some((*pane, String::from_utf8_lossy(bytes).into())),
+            NetCmd::Paste { pane, text } => Some((*pane, text.clone())),
             _ => None,
         })
         .collect()

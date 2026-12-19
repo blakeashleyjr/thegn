@@ -1,13 +1,14 @@
 //! One pane's way to the PTY: the stream's sender once the attach has
 //! completed, and a [`PendingQueue`] until then.
 //!
-//! **Input freshness is the client library's.** While a stream reconnects, the
+//! **Typed-input freshness is the client library's.** While a stream reconnects, the
 //! library's own queue holds what it is handed with the moment it was typed;
 //! when the connection is back it sends what is still fresh, drops the rest
 //! (older than three seconds) and says so once, as a `Notice` with the code
-//! `input_dropped` ([`crate::live`] words it). This channel therefore holds
+//! `input_dropped` (the live driver words it). This channel therefore holds
 //! nothing during a reconnect and has no staleness policy of its own: a second
-//! one would drop input twice and tell the user twice. What this channel adds
+//! one would drop input twice and tell the user twice. Paste and resize remain
+//! transient across reconnects. What this channel adds
 //! is the stretch the library cannot cover, between asking for an attach and
 //! having a stream to send on: input and resizes typed then are parked here
 //! and replayed in order when the stream is up. A reconnect sends no resize of
@@ -18,6 +19,7 @@
 //! finished" story is a plain unit test with a recording transmitter; the live
 //! driver instantiates it with the client's `StreamSender`.
 
+use thegn_client::platform::monotonic_ms;
 use thegn_client::{ClientError, StreamSender};
 
 use super::PaneId;
@@ -27,6 +29,14 @@ use super::pending::{Pending, PendingQueue};
 pub trait PaneTx {
     /// Queue keystrokes or pasted bytes for the PTY.
     fn send_input(&self, bytes: Vec<u8>) -> Result<(), ClientError>;
+    /// Queue typed bytes with the time they were entered.
+    fn send_input_at(&self, bytes: Vec<u8>, _typed_at_ms: u64) -> Result<(), ClientError> {
+        self.send_input(bytes)
+    }
+    /// Queue a paste frame, which the sender never replays after reconnect.
+    fn send_paste(&self, text: String) -> Result<(), ClientError> {
+        self.send_input(text.into_bytes())
+    }
     /// Queue a PTY resize.
     fn resize(&self, rows: u16, cols: u16) -> Result<(), ClientError>;
 }
@@ -34,6 +44,12 @@ pub trait PaneTx {
 impl PaneTx for StreamSender {
     fn send_input(&self, bytes: Vec<u8>) -> Result<(), ClientError> {
         StreamSender::send_input(self, bytes)
+    }
+    fn send_input_at(&self, bytes: Vec<u8>, typed_at_ms: u64) -> Result<(), ClientError> {
+        StreamSender::send_input_at(self, bytes, typed_at_ms)
+    }
+    fn send_paste(&self, text: String) -> Result<(), ClientError> {
+        StreamSender::send_paste(self, text)
     }
     fn resize(&self, rows: u16, cols: u16) -> Result<(), ClientError> {
         StreamSender::resize(self, rows, cols)
@@ -79,16 +95,34 @@ impl<T: PaneTx> PaneChannel<T> {
     /// Send input now, or park it until the attach completes. After a
     /// reconnect the client library holds it (and drops it if stale).
     pub fn input(&mut self, pane: PaneId, bytes: Vec<u8>) -> Notice {
+        self.input_at(pane, bytes, monotonic_ms())
+    }
+
+    /// Send or park typed input while preserving its original age.
+    pub fn input_at(&mut self, pane: PaneId, bytes: Vec<u8>, typed_at_ms: u64) -> Notice {
         match &self.tx {
-            Some(tx) => report(pane, tx.send_input(bytes)),
+            Some(tx) => report(pane, tx.send_input_at(bytes, typed_at_ms)),
             None if self.interactive => {
-                self.pending.input(bytes);
+                self.pending.input_at(bytes, typed_at_ms);
                 self.overflow(pane)
             }
             None => {
                 log::debug!("pane {pane}: observer; input not sent");
                 None
             }
+        }
+    }
+
+    /// Send paste now or park it for the initial attach. Paste is not typed
+    /// input and is never queued for reconnect replay.
+    pub fn paste(&mut self, pane: PaneId, text: String) -> Notice {
+        match &self.tx {
+            Some(tx) => report(pane, tx.send_paste(text)),
+            None if self.interactive => {
+                self.pending.paste(text);
+                self.overflow(pane)
+            }
+            None => None,
         }
     }
 
@@ -125,7 +159,16 @@ impl<T: PaneTx> PaneChannel<T> {
         notes.extend(self.overflow(pane));
         for p in self.pending.drain() {
             let r = match p {
-                Pending::Input(bytes) => tx.send_input(bytes),
+                Pending::Input { bytes, typed_at_ms } => {
+                    if monotonic_ms().saturating_sub(typed_at_ms) > 3_000 {
+                        notes.push(format!(
+                            "pane {pane}: discarded stale typed input while attaching"
+                        ));
+                        continue;
+                    }
+                    tx.send_input_at(bytes, typed_at_ms)
+                }
+                Pending::Paste(text) => tx.send_paste(text),
                 Pending::Resize { rows, cols } => tx.resize(rows, cols),
             };
             notes.extend(report(pane, r));
@@ -175,6 +218,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Sent {
         Input(Vec<u8>),
+        Paste(Vec<u8>),
         Resize(u16, u16),
     }
 
@@ -183,6 +227,10 @@ mod tests {
     impl PaneTx for Rec {
         fn send_input(&self, bytes: Vec<u8>) -> Result<(), ClientError> {
             self.0.borrow_mut().push(Sent::Input(bytes));
+            Ok(())
+        }
+        fn send_paste(&self, text: String) -> Result<(), ClientError> {
+            self.0.borrow_mut().push(Sent::Paste(text.into_bytes()));
             Ok(())
         }
         fn resize(&self, rows: u16, cols: u16) -> Result<(), ClientError> {
@@ -269,6 +317,18 @@ mod tests {
         assert_eq!(ch.resize(1, 10, 10), None);
         assert_eq!(ch.pending_input(), 0);
         assert!(ch.connect(1, Rec::default()).is_empty());
+    }
+
+    #[test]
+    fn initial_attach_drops_stale_typed_input_but_delivers_paste_as_paste() {
+        let rec = Rec::default();
+        let mut ch = PaneChannel::<Rec>::new(true);
+        ch.input_at(1, b"stale".to_vec(), 0);
+        ch.paste(1, "clipboard".into());
+        let notes = ch.connect(1, rec.clone());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("stale typed input"));
+        assert_eq!(*rec.0.borrow(), vec![Sent::Paste(b"clipboard".to_vec())]);
     }
 
     #[test]

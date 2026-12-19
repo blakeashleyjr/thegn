@@ -1391,12 +1391,10 @@ fn paste_reads_the_clipboard_and_brackets_when_asked() {
     }));
     assert!(fx.iter().any(|e| matches!(e, Effect::ReadClipboard)));
     let fx = a.update(UiEvent::Paste("ls -la".into()));
-    assert!(matches!(nets(&fx).as_slice(), [NetCmd::Input { bytes, .. }] if bytes == b"ls -la"));
+    assert!(matches!(nets(&fx).as_slice(), [NetCmd::Paste { text, .. }] if text == "ls -la"));
     a.panes[&id].term.feed(b"\x1b[?2004h");
     let fx = a.update(UiEvent::Paste("x".into()));
-    assert!(
-        matches!(nets(&fx).as_slice(), [NetCmd::Input { bytes, .. }] if bytes == b"\x1b[200~x\x1b[201~")
-    );
+    assert!(matches!(nets(&fx).as_slice(), [NetCmd::Paste { text, .. }] if text == "x"));
     // The active tab retains its pane while a narrow chrome zone replaces it
     // visually. A late clipboard response must not type into that hidden pane.
     a.update(UiEvent::Resized {

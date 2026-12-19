@@ -128,6 +128,8 @@ struct Ctx {
     /// itself from [`thegn_proto::control_dto::SessionProgram`]. Unset until
     /// the first greeting, which selects the older `argv` launch.
     program_tui: Cell<bool>,
+    /// HTTP daemon greeting confirmed keyed mutation support.
+    idempotency_v1: Cell<bool>,
 }
 
 /// A stream's open, or a transport error after [`OPEN_STREAM_TIMEOUT`].
@@ -200,6 +202,14 @@ impl Ctx {
                 log::debug!("pane {pane}: not attached; input dropped");
                 None
             }
+        };
+        note.into_iter().for_each(|n| self.notice(n));
+    }
+
+    fn send_paste(&self, pane: PaneId, text: String) {
+        let note = match self.slots.borrow_mut().get_mut(&pane) {
+            Some(slot) => slot.chan.paste(pane, text),
+            None => None,
         };
         note.into_iter().for_each(|n| self.notice(n));
     }
@@ -373,6 +383,9 @@ fn stream_notice(pane: Option<PaneId>, code: Option<&str>, message: &str) -> Str
                 "{who}reconnected; {message} (typed more than 3 s before the connection returned)"
             )
         }
+        Some("input_unacknowledged") => {
+            format!("{who}input sent, but the daemon did not confirm whether it was applied")
+        }
         Some(c) => format!("{who}refused ({c}): {message}"),
         None => format!("{who}refused: {message}"),
     }
@@ -471,6 +484,7 @@ pub async fn run(
         shell,
         chrome: views::Chrome::new(),
         program_tui: Cell::new(false),
+        idempotency_v1: Cell::new(false),
     });
     spawn(Box::pin(refresh_loop(ctx.clone(), refresh_rx)));
     let (stop_events, events_stop) = oneshot::channel();
@@ -528,6 +542,7 @@ pub async fn run(
                 ctx.recs.borrow_mut().remove(&pane);
             }
             NetCmd::Input { pane, bytes } => ctx.send_input(pane, bytes),
+            NetCmd::Paste { pane, text } => ctx.send_paste(pane, text),
             NetCmd::Resize { pane, rows, cols } => ctx.send_resize(pane, rows, cols),
             NetCmd::Kill { session } => {
                 let ctx = ctx.clone();
@@ -824,6 +839,7 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                                 .iter()
                                 .any(|f| f == crate::app::tui_mode::SESSION_PROGRAM_TUI),
                         );
+                        ctx.idempotency_v1.set(h.supports("idempotency.v1"));
                         ctx.sink
                             .send(NetEvent::Features(DaemonFeatures::from_hello(&h.features)));
                         ctx.sink.send(NetEvent::LaunchFeature(
@@ -1338,6 +1354,10 @@ mod tests {
         assert!(
             dropped.starts_with("pane 2: reconnected") && dropped.contains("dropped 7 stale"),
             "{dropped}"
+        );
+        assert_eq!(
+            stream_notice(Some(2), Some("input_unacknowledged"), "expired"),
+            "pane 2: input sent, but the daemon did not confirm whether it was applied"
         );
         assert_eq!(
             stream_notice(

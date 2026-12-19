@@ -1074,6 +1074,11 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     let _ = s.input.unbounded_send(ScriptEvent::Input(bytes));
                 }
             }
+            NetCmd::Paste { pane, text } => {
+                if let Some(s) = demo.slots.borrow().get(&pane).filter(|s| s.interactive) {
+                    let _ = s.input.unbounded_send(ScriptEvent::Input(text.into_bytes()));
+                }
+            }
             NetCmd::Resize { pane, rows, cols } => {
                 if let Some(s) = demo.slots.borrow().get(&pane).filter(|s| s.interactive) {
                     // Like a daemon: the PTY changes size, no new snapshot is announced.
