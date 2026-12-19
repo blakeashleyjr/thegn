@@ -4098,6 +4098,18 @@
       "summary": "Help pages audited against the current CLI, keys and config keys for launch."
     },
     {
+      "change": "the-2722-ci-fix-until-green",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2722",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Design a reviewable workflow-derived job profile, durable capped CI repair loop, CI panel projection, and optional pinned agent-review gate."
+    },
+    {
       "change": "the-2754-builder-policy",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
