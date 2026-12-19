@@ -901,7 +901,15 @@ impl ControlApi for FakeApi {
         cols: u16,
         history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        self.attach_for(super::LOCAL_PRINCIPAL, client_id, session, kind, rows, cols, history)
+        self.attach_for(
+            super::LOCAL_PRINCIPAL,
+            client_id,
+            session,
+            kind,
+            rows,
+            cols,
+            history,
+        )
     }
     fn attach_as<'a>(
         &'a self,
