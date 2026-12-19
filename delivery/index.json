@@ -2490,6 +2490,10 @@
         {
           "issue": "THE-395",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-2351",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Journaled sync pull-back, exec account routing, stderr on failed exec, merge provenance and remote runtimes; live checks open."
@@ -2514,6 +2518,10 @@
         {
           "issue": "THE-97",
           "project": "Alpha Reliability & State Compatibility"
+        },
+        {
+          "issue": "THE-2351",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Inventory-proven sandbox teardown, fail-closed wt rm, doctor remote readiness and quit confirmation."
