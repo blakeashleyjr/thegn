@@ -4028,7 +4028,9 @@ pub(super) async fn placement_inspect(
     headers: HeaderMap,
     axum::Json(query): axum::Json<PlacementInspectQuery>,
 ) -> Response {
-    let _ctx = match authed_target(&state, &headers, Verb::PlacementInspect, &query.worktree) {
+    let _ctx = match authed_target(&state, &headers, Verb::PlacementInspect, &query.worktree)
+        .await
+    {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };

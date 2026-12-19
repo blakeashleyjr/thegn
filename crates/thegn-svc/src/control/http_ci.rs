@@ -101,7 +101,7 @@ pub(super) async fn ci_trigger(
     headers: RequestAuth,
     axum::Json(body): axum::Json<super::CiTriggerReq>,
 ) -> Response {
-    if let Err(response) = authed_target(&state, &headers, Verb::CiTrigger, &body.worktree) {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiTrigger, &body.worktree).await {
         return response;
     }
     match state.api.ci_trigger(body).await {

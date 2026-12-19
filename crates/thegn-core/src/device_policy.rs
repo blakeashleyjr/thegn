@@ -163,6 +163,8 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::PrQueueList
         | Verb::CiRerun
         | Verb::CiCancel
+        | Verb::CiTrigger
+        | Verb::PlacementInspect
         | Verb::GitSync
         | Verb::GitDiff
         | Verb::GitUnstage

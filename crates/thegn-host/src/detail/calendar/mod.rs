@@ -231,6 +231,7 @@ pub(super) fn open(
         screen_cap: None,
 
         max_rows: ctx.screen.rows.saturating_sub(3).max(1),
+        info_repo: None,
     })
 }
 
@@ -525,6 +526,7 @@ mod request_tests {
             screen_cap: None,
 
             max_rows: usize::MAX,
+            info_repo: None,
         }
     }
 

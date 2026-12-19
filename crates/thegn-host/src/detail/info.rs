@@ -422,6 +422,7 @@ mod config_explain_tests {
     fn info_popup_shortcut_requests_a_key_for_its_repository() {
         let mut overlay = loading(
             "Info: project",
+            1,
             crate::compositor::Rect::full(120, 40),
         )
         .with_info_repo("/repo/project".into());

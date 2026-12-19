@@ -112,6 +112,7 @@ fn shell(content: DetailContent, cols: usize, rows: usize) -> DetailOverlay {
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     };
     ov.rows = ov
         .content_rows()

@@ -285,7 +285,7 @@ pub fn rule(verb: Verb) -> Rule {
         }
         Verb::LaunchPreset | Verb::ToolsRun => Rule::Refuse(EXEC_ONLY),
         Verb::PreviewFetch => Rule::Refuse(NO_DAEMON_NETWORK),
-        Verb::EnvStatus => Rule::Refuse(NO_REMOTE_PROBE),
+        Verb::EnvStatus | Verb::PlacementInspect => Rule::Refuse(NO_REMOTE_PROBE),
         Verb::IssuePairing
         | Verb::WorktreeSandboxProfileSet
         | Verb::ListPairings
@@ -744,6 +744,7 @@ mod tests {
         (Verb::SearchSessions, Allow),
         (Verb::FleetList, Allow),
         (Verb::EnvStatus, Refuse),
+        (Verb::PlacementInspect, Refuse),
         (Verb::MigrateSession, Refuse),
         (Verb::ListWorktrees, Allow),
         (Verb::OpenSession, AllowIf),

@@ -17937,6 +17937,9 @@ async fn event_loop<T: Terminal>(
                 crate::hydrate::HydrateHints {
                     open: panel_ui.open,
                     expanded: panel_ui.width.is_expanded(),
+                    // Snapshot the TUI toggles on the loop; `spawn_model_hydration`
+                    // fills the empty active-worktree tag from the active tab.
+                    scope: crate::panel::scope::PanelScope::current(String::new()),
                     profile: current_config.profile.clone(),
                     // One-shot: a worktree switch pre-warms the commit cache; the
                     // periodic ticker (which shares this spawn) leaves it false.
