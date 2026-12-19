@@ -2531,6 +2531,7 @@ pub(crate) struct CiActionCtx<'a> {
     pub cfg: &'a thegn_core::config::Config,
     pub refresh_tx: &'a UnboundedSender<RefreshKind>,
     pub waker: &'a TerminalWaker,
+    pub pipeline_lane: Option<String>,
 }
 
 impl CiActionCtx<'_> {
@@ -2538,9 +2539,12 @@ impl CiActionCtx<'_> {
     /// section's `display_runs` (one row per workflow), NOT raw `ci_runs`, so
     /// the action hits exactly the run the user sees on the cursor row.
     fn run_id_at(&self, cursor: usize) -> Option<String> {
-        crate::panel::sections::ci::display_runs(&self.model.panel)
-            .get(cursor)
-            .map(|r| r.id.clone())
+        crate::panel::sections::ci::display_runs_for_lane(
+            &self.model.panel,
+            self.pipeline_lane.as_deref(),
+        )
+        .get(cursor)
+        .map(|r| r.id.clone())
     }
 
     /// Kick the off-loop fetch that fills a CI-run drill (the overlay already
@@ -2879,9 +2883,12 @@ impl CiActionCtx<'_> {
         cursor: usize,
         overlay: &mut Option<crate::detail::DetailOverlay>,
     ) {
-        if let Some(run) = crate::panel::sections::ci::display_runs(&self.model.panel)
-            .get(cursor)
-            .map(|run| (*run).clone())
+        if let Some(run) = crate::panel::sections::ci::display_runs_for_lane(
+            &self.model.panel,
+            self.pipeline_lane.as_deref(),
+        )
+        .get(cursor)
+        .map(|run| (*run).clone())
         {
             *overlay = Some(crate::detail::overlay_for_run(&run));
             self.drill_ci_detail(run.clone(), overlay.as_mut());
@@ -2909,9 +2916,12 @@ impl CiActionCtx<'_> {
                 true
             }
             KeyCode::Char('o') => {
-                if let Some(url) = crate::panel::sections::ci::display_runs(&self.model.panel)
-                    .get(cursor)
-                    .map(|r| r.url.clone())
+                if let Some(url) = crate::panel::sections::ci::display_runs_for_lane(
+                    &self.model.panel,
+                    self.pipeline_lane.as_deref(),
+                )
+                .get(cursor)
+                .map(|r| r.url.clone())
                     && !url.is_empty()
                 {
                     self.model.status = open_status(open_url_detached(&url), || {
@@ -2921,9 +2931,12 @@ impl CiActionCtx<'_> {
                 true
             }
             KeyCode::Char('t') => {
-                let workflow = crate::panel::sections::ci::display_runs(&self.model.panel)
-                    .get(cursor)
-                    .map(|run| run.name.clone());
+                let workflow = crate::panel::sections::ci::display_runs_for_lane(
+                    &self.model.panel,
+                    self.pipeline_lane.as_deref(),
+                )
+                .get(cursor)
+                .map(|run| run.name.clone());
                 if let Some(action) = ci_trigger_action(workflow) {
                     self.spawn_mutation(action);
                 }
