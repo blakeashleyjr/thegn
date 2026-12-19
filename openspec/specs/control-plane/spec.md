@@ -427,6 +427,11 @@ and Events terminate with `PERMISSION_DENIED`.
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.
 
+A daemon started in server mode SHALL remain available without attached clients,
+must not idle-exit, and SHALL NOT run relay lease expiry. Provider reapers and
+their lease-protected cleanup passes SHALL continue on the daemon process
+without requiring UI hydration.
+
 #### Scenario: Reconnect resumes warm
 
 - **WHEN** a remote client disconnects and reconnects while its session lease is open

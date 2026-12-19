@@ -8284,7 +8284,11 @@ mod tests {
             .expect("runtime");
         let worker_stayed_free = runtime.block_on(async {
             let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
-            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx));
+            let lease = tokio::spawn(super::super::lease_loop(
+                Arc::clone(&svc),
+                idle_rx,
+                true,
+            ));
             let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
             let progress = tokio::spawn(async move {
                 tokio::task::yield_now().await;

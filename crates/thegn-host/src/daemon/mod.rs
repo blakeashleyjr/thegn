@@ -2026,13 +2026,20 @@ async fn run(
         // Heartbeat (registry freshness for discovery).
         tokio::spawn(heartbeat_loop(db.clone(), daemon_id.clone()));
         // Lease bookkeeping: idle/busy transitions + expiry reaping.
-        tokio::spawn(lease_loop(svc.clone(), idle_rx));
+        tokio::spawn(lease_loop(
+            svc.clone(),
+            idle_rx,
+            lease_reaper_enabled(serve.is_some()),
+        ));
         // Idle-exit: leave no orphan daemon behind an unused state dir. `thegn
         // serve` is exempt — its TCP listener exists precisely for thin clients
         // that haven't connected yet, and self-terminating would tear the control
         // plane down under them.
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
+        }
+        if serve.is_some() {
+            tokio::spawn(server_provider_reapers(cfg.clone(), shutdown.clone()));
         }
 
         // The push command inbox (off by default): a phone-initiated command
@@ -2603,6 +2610,37 @@ fn idle_exit_window(idle_exit_secs: u64, serve_mode: bool) -> Option<std::time::
     (!serve_mode && idle_exit_secs > 0).then(|| std::time::Duration::from_secs(idle_exit_secs))
 }
 
+/// A serving daemon has no compositor owning UI-triggered session expiry. Keep
+/// relay sessions for the lifetime of the server process instead.
+fn lease_reaper_enabled(serve_mode: bool) -> bool {
+    !serve_mode
+}
+
+/// Provider maintenance normally starts from UI hydration. A server has no UI,
+/// so it owns the same self-throttled passes while its listener is running.
+async fn server_provider_reapers(
+    cfg: Config,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    const CADENCE: std::time::Duration = std::time::Duration::from_secs(300);
+    let mut tick = tokio::time::interval(CADENCE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                crate::vps_reaper::tick(&cfg);
+                crate::fly_reaper::tick(&cfg);
+                crate::vercel_reaper::tick(&cfg);
+                crate::sprites_reaper::tick(&cfg);
+                crate::worker_reaper::tick(&cfg);
+                crate::remote_health_sampler::tick(&cfg);
+                crate::placement_flow::maintain_tick(&cfg);
+            }
+        }
+    }
+}
+
 async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2662,7 +2700,11 @@ fn lease_pass(
 /// Lease supervision: consume idle/busy transitions from session actors and
 /// reap sessions whose relay grace expired. Event-driven — sleeps until the
 /// earliest pending expiry or the next transition, never polls.
-async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceiver<IdleTransition>) {
+async fn lease_loop(
+    svc: Arc<DaemonService>,
+    mut idle_rx: mpsc::UnboundedReceiver<IdleTransition>,
+    reap_expired: bool,
+) {
     loop {
         // Reclaim expired tombstones here rather than under a janitor of their
         // own. This loop already wakes on every session death — the actor sends
@@ -2672,19 +2714,23 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
         svc.tombs.lock().await.sweep(now_ms());
 
         // Decide: reap what's due, then sleep until the next expiry (if any).
-        let db = Arc::clone(&svc.db);
-        let daemon_id = svc.daemon_id.clone();
-        let pass = tokio::task::spawn_blocking(move || {
-            let db = db.lock().expect("daemon db lock");
-            lease_pass(&*db, &daemon_id, now_ms(), now_ms)
-        })
-        .await;
-        let (due, next_wake_at) = match pass {
-            Ok(pass) => pass,
-            Err(error) => {
-                tracing::warn!(target: "thegn::daemon", %error, "lease supervision worker failed; retrying");
-                (Vec::new(), Some(lease_retry_at(now_ms())))
+        let (due, next_wake_at) = if reap_expired {
+            let db = Arc::clone(&svc.db);
+            let daemon_id = svc.daemon_id.clone();
+            let pass = tokio::task::spawn_blocking(move || {
+                let db = db.lock().expect("daemon db lock");
+                lease_pass(&*db, &daemon_id, now_ms(), now_ms)
+            })
+            .await;
+            match pass {
+                Ok(pass) => pass,
+                Err(error) => {
+                    tracing::warn!(target: "thegn::daemon", %error, "lease supervision worker failed; retrying");
+                    (Vec::new(), Some(lease_retry_at(now_ms())))
+                }
             }
+        } else {
+            (Vec::new(), None)
         };
         for lease in due {
             // Reap the PTY: the grace period ended with no client returning.
@@ -4150,6 +4196,12 @@ mod tests {
         assert_eq!(idle_exit_window(0, false), None, "0 = never");
         assert_eq!(idle_exit_window(1800, true), None, "serve never idle-exits");
         assert_eq!(idle_exit_window(0, true), None);
+    }
+
+    #[test]
+    fn serving_daemon_does_not_reap_relay_leases() {
+        assert!(lease_reaper_enabled(false));
+        assert!(!lease_reaper_enabled(true));
     }
 
     #[test]
