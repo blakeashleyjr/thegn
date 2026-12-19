@@ -834,7 +834,7 @@
     },
     {
       "issue": "THE-2132",
-      "project": "Sandbox & Remote 00: Shared contracts",
+      "project": "Sandbox & Remote 11: Agent presets and UX",
       "changes": [
         "add-agent-presets"
       ]
