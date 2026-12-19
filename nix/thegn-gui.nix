@@ -137,7 +137,7 @@ in
         icon=$out/share/icons/hicolor/scalable/apps/thegn-gui.svg
         test -s "$desktop"
         test -s "$icon"
-        grep -Fqx 'Exec=thegn-gui %U' "$desktop"
+        grep -Fqx 'Exec=thegn-gui' "$desktop"
         grep -Fqx 'Icon=thegn-gui' "$desktop"
         grep -Fqx 'StartupWMClass=thegn-gui' "$desktop"
       '';

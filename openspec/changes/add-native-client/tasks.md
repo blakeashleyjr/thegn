@@ -230,6 +230,17 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       colour emoji.
 - [ ] 2.10 Move `platform::qos` to the `thegn-proc` leaf so GUI threads can
       declare a class; GUI threads use `spawn_named`.
+- [x] 2.14 Keep the Linux desktop entry's argument-free `Exec=thegn-gui`
+      contract aligned with the Nix package assertion, and keep the documented
+      macOS staging command executable. Add packaging regression checks for
+      both contracts.
+- [ ] 2.15 Qualify packaged desktop launch on `ws-mac-1` and its Linux guest
+      from an unrelated working directory, checking bundled fonts/resources
+      and connection to the matching daemon. Check Windows artifacts built
+      from real target executables and record native launch/named-pipe fixture
+      status separately; interactive macOS product smoke remains under
+      THE-2496. Record commands, results and remaining validation in the
+      THE-2528 handoff.
 
 ## 3. M1.5 — web and Android spikes
 
