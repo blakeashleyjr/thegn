@@ -1348,6 +1348,7 @@ pub async fn main(
         &cfg,
         std::sync::Arc::new(crate::ui_waker::TermWaker(waker.clone())),
         tokio::runtime::Handle::current(),
+        cli.connect.clone(),
     );
     // The stats cadence is user-cyclable at runtime (click the top-right
     // stats block); the ticker thread reads it per tick.

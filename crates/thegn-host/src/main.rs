@@ -430,6 +430,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
+    /// Connect the interactive TUI to a remote daemon at this origin.
+    #[arg(long, global = true, value_name = "ORIGIN")]
+    pub connect: Option<String>,
+
     /// A non-interactive subcommand. With none, launch the compositor.
     #[command(subcommand)]
     pub command: Option<Command>,

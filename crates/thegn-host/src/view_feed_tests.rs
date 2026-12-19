@@ -332,7 +332,7 @@ async fn a_bare_config_wants_only_the_sidebar_inputs_and_a_settled_feed_never_wa
     // The sidebar tree's daemon-owned inputs are always wanted; no widget
     // topic is subscribed unless its config draws it.
     assert_eq!(wanted_topics(&cfg), [TopicId::Sidebar, TopicId::Worktrees]);
-    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current());
+    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current(), None);
     // The initial snapshots wake the loop; wait for the first one (a loaded
     // machine can take seconds), then until that burst has settled.
     for _ in 0..200 {
@@ -380,7 +380,7 @@ async fn a_cached_reading_reaches_the_cache_through_the_stream_and_wakes_the_loo
         .expect("seed the cache row");
 
     let wakes = Arc::new(Counting::default());
-    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current());
+    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current(), None);
     assert!(matches!(feed.link, Link::Connecting));
 
     let mut model = crate::chrome::FrameModel::default();
@@ -463,7 +463,7 @@ async fn a_scraped_target_reaches_the_sidebar_state_through_the_stream() {
         .targets
         .push(metrics_target(&format!("http://{addr}/metrics")));
     let wakes = Arc::new(Counting::default());
-    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current());
+    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current(), None);
     let mut model = crate::chrome::FrameModel::default();
     let applied = pump(&mut feed, &mut model, &wakes, |m| {
         !m.metrics.targets.is_empty()
@@ -567,6 +567,7 @@ async fn refreshing_a_topic_that_is_not_subscribed_does_nothing() {
         &bare_cfg(),
         wakes.clone(),
         tokio::runtime::Handle::current(),
+        None,
     );
     feed.set_wanted(Vec::new());
     feed.refresh(&TopicId::Usage);
@@ -585,7 +586,7 @@ async fn a_usage_gather_reaches_the_loop_through_the_stream() {
     cfg.usage.discover_profiles = false;
     cfg.usage.token_rollups = false;
     let wakes = Arc::new(Counting::default());
-    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current());
+    let mut feed = ViewFeed::new(&cfg, wakes.clone(), tokio::runtime::Handle::current(), None);
     let mut model = crate::chrome::FrameModel::default();
     let mut polled = false;
     for _ in 0..500 {

@@ -29,6 +29,19 @@ addresses unless `--allow-plaintext-remote` is set. Use that opt-in only on a
 trusted private network. See [[daemon-and-sessions]] for serving, pairing
 scopes, and approval.
 
+## Connect the terminal UI to a served daemon
+
+The terminal UI can use the same remote control API. Forward the serve port
+over SSH, then run `thegn --connect http://127.0.0.1:5380`. The origin may also
+come from `THEGN_CONNECT`. Supply a scoped bearer token through
+`THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`; the token file is resolved
+through the protected secret-file reader. The command-line origin takes
+precedence over `THEGN_CONNECT`. A remote authentication or connection failure
+is shown in the status bar, and the UI does not start or attach to a local
+service as a fallback. Mint a token with the scopes needed by the UI, for
+example `thegn pair new --scope read,write`, and revoke it with
+`thegn pair revoke ID` when it is no longer needed.
+
 ## Pair a browser
 
 To build and serve the browser client locally, install the WebAssembly target

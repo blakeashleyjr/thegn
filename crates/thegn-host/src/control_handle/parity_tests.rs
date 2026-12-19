@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thegn_core::control_wire::{EventFrame, FeedFilter};
+use thegn_core::control::{ScopeSet, TokenKind};
 use thegn_core::view::TopicId;
 use thegn_svc::control::{
     ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope,
@@ -1045,6 +1046,89 @@ async fn a_tui_session_open_uses_the_same_control_api_with_daemon_disabled_or_en
         "disabled TUI service unlinks its listener on exit"
     );
     daemon_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn production_tui_startup_uses_local_default_and_scoped_loopback_remote() {
+    use thegn_core::store::ControlStore;
+
+    let state = IsolatedState::new();
+    let waker: Arc<dyn Waker> = Arc::new(NoWake);
+
+    // No origin follows the ordinary local in-process TUI path.
+    let mut cfg = thegn_core::config::Config::default();
+    cfg.daemon.enabled = false;
+    let local = open_for_tui_with_inputs(&cfg, waker.clone(), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(local.transport_kind(), TransportKind::InProcess);
+    assert!(local.sessions().await.unwrap().is_empty());
+    local.shutdown().await;
+
+    // Build a reachable serve-style HTTP listener around an isolated service,
+    // and install a disposable read-scoped credential directly in its store.
+    let (service, _) = hosted(&state, "remote-http");
+    let Transport::InProcess(host) = &*service.transport else {
+        unreachable!("the hosted fixture starts in process");
+    };
+    let mut server_state = host.control_state();
+    server_state.local_admin = false;
+    let minted = thegn_svc::control::auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "isolated TUI fixture",
+        None,
+        None,
+        0,
+    );
+    server_state
+        .store
+        .lock()
+        .unwrap()
+        .put_pairing(&minted.row)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, thegn_svc::control::http::router(server_state))
+            .await
+            .unwrap();
+    });
+
+    // The production selector refuses missing credentials before it can pick
+    // either local transport, and the remote handle reaches the service only
+    // with the fixture-issued scoped token.
+    let Err(missing) =
+        open_for_tui_with_inputs(&cfg, waker.clone(), Some(&origin), None, None).await
+    else {
+        panic!("remote startup without a token must fail");
+    };
+    assert!(missing.to_string().contains("needs a token"), "{missing}");
+    let invalid = open_for_tui_with_inputs(
+        &cfg,
+        waker.clone(),
+        Some(&origin),
+        None,
+        Some("invalid-fixture-token".into()),
+    )
+    .await
+    .unwrap();
+    assert!(invalid.sessions().await.is_err());
+
+    let remote = open_for_tui_with_inputs(
+        &cfg,
+        waker,
+        Some(&origin),
+        None,
+        Some(minted.token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(remote.transport_kind(), TransportKind::Remote);
+    assert!(remote.sessions().await.unwrap().is_empty());
+
+    server.abort();
+    service.shutdown().await;
 }
 
 /// Wait for the service's durable exited roster row instead of the `wait`

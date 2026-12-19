@@ -65,6 +65,7 @@ use crate::control_handle::{
 /// never ends.
 const MAX_CONNECT_ATTEMPTS: u32 = 5;
 const VIEW_OFFLINE_BANNER: &str = "views offline; retrying automatically";
+const VIEW_CONNECT_ERROR_PREFIX: &str = "views connection failed; retrying automatically: ";
 const REQUIRED_VIEW_FEATURES: &[&str] = &[FEATURE_VIEWS_V1, FEATURE_SIDEBAR_V1];
 
 /// The damage channel a topic's update needs. Maps onto
@@ -172,7 +173,7 @@ struct Connected {
 enum Msg {
     Connected(Box<Connected>),
     RestartDaemon(Vec<String>),
-    GaveUp,
+    GaveUp(String),
     Retry,
 }
 
@@ -195,6 +196,7 @@ struct Live {
 /// The loop's end of the view stream. See the module docs.
 pub(crate) struct ViewFeed {
     cfg: Arc<Config>,
+    connect_flag: Option<String>,
     waker: Arc<dyn Waker>,
     rt: tokio::runtime::Handle,
     link: Link,
@@ -206,6 +208,7 @@ pub(crate) struct ViewFeed {
     inbox: Receiver<Msg>,
     restart_banner: Option<String>,
     offline: bool,
+    offline_reason: Option<String>,
     degraded_logged: bool,
 }
 
@@ -213,10 +216,16 @@ impl ViewFeed {
     /// A feed for `cfg`'s widgets. Connects (on `rt`) only if something is
     /// wanted. `waker` is the UI loop's; it must be pulsed by whatever delivers
     /// a frame or a connection.
-    pub(crate) fn new(cfg: &Config, waker: Arc<dyn Waker>, rt: tokio::runtime::Handle) -> Self {
+    pub(crate) fn new(
+        cfg: &Config,
+        waker: Arc<dyn Waker>,
+        rt: tokio::runtime::Handle,
+        connect_flag: Option<String>,
+    ) -> Self {
         let (tx, inbox) = std::sync::mpsc::channel();
         let mut feed = Self {
             cfg: Arc::new(cfg.clone()),
+            connect_flag,
             waker,
             rt,
             link: Link::Idle,
@@ -227,6 +236,7 @@ impl ViewFeed {
             inbox,
             restart_banner: None,
             offline: false,
+            offline_reason: None,
             degraded_logged: false,
         };
         feed.set_wanted(wanted_topics(cfg));
@@ -268,11 +278,13 @@ impl ViewFeed {
     fn connect(&mut self) {
         self.link = Link::Connecting;
         let cfg = self.cfg.clone();
+        let connect_flag = self.connect_flag.clone();
         let waker = self.waker.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            let mut last_error = None;
             for attempt in 0..MAX_CONNECT_ATTEMPTS {
-                match connect_once(&cfg, waker.clone()).await {
+                match connect_once(&cfg, waker.clone(), connect_flag.as_deref()).await {
                     Ok(ConnectResult::Ready(connected)) => {
                         send(&tx, &waker, Msg::Connected(Box::new(connected)));
                         return;
@@ -283,12 +295,14 @@ impl ViewFeed {
                     }
                     Err(error) => {
                         tracing::debug!(target: "thegn::views", attempt, %error, "view stream connect failed");
+                        last_error = Some(error);
                         tokio::time::sleep(reconnect_delay(attempt)).await;
                     }
                 }
             }
-            tracing::warn!(target: "thegn::views", "the service did not answer; masthead and statusbar widgets keep what they show");
-            send(&tx, &waker, Msg::GaveUp);
+            let error = last_error.unwrap_or_else(|| "unknown connection error".into());
+            tracing::warn!(target: "thegn::views", %error, "the service did not answer; masthead and statusbar widgets keep what they show");
+            send(&tx, &waker, Msg::GaveUp(error));
         });
     }
 
@@ -403,16 +417,21 @@ impl ViewFeed {
     pub(crate) fn apply_pending(&mut self, model: &mut crate::chrome::FrameModel) -> Applied {
         let mut applied = Applied::default();
         let updated = self.drain().updated;
-        let banner = self
-            .restart_banner
+        let offline_banner = self
+            .offline_reason
             .as_deref()
-            .or_else(|| self.offline.then_some(VIEW_OFFLINE_BANNER));
+            .map(|reason| format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
+        let banner = self.restart_banner.as_deref().or(offline_banner.as_deref()).or_else(|| {
+            self.offline.then_some(VIEW_OFFLINE_BANNER)
+        });
         match banner {
             Some(message) if model.config_banner.as_deref() != Some(message) => {
                 model.config_banner = Some(message.to_string());
                 applied.raise(Channel::Statusbar);
             }
-            None if model.config_banner.as_deref() == Some(VIEW_OFFLINE_BANNER) => {
+            None if model.config_banner.as_deref().is_some_and(|banner| {
+                banner == VIEW_OFFLINE_BANNER || banner.starts_with(VIEW_CONNECT_ERROR_PREFIX)
+            }) => {
                 model.config_banner = None;
                 applied.raise(Channel::Statusbar);
             }
@@ -526,6 +545,7 @@ impl ViewFeed {
                     self.cache.clear();
                     self.subscribed.clear();
                     self.offline = false;
+                    self.offline_reason = None;
                     self.restart_banner = None;
                     self.link = Link::Live(Box::new(Live {
                         _service: handle,
@@ -538,10 +558,11 @@ impl ViewFeed {
                     self.restart_banner = Some(message);
                     self.link = Link::GaveUp;
                 }
-                Ok(Msg::GaveUp) => {
+                Ok(Msg::GaveUp(reason)) => {
                     if matches!(self.link, Link::Connecting) {
                         self.link = Link::GaveUp;
                         self.offline = true;
+                        self.offline_reason = Some(reason);
                         if !self.wanted.is_empty() {
                             self.arm_retry();
                         }
@@ -643,8 +664,12 @@ enum ConnectResult {
     Restart(Vec<String>),
 }
 
-async fn connect_once(cfg: &Config, waker: Arc<dyn Waker>) -> Result<ConnectResult, String> {
-    let handle = open_for_tui(cfg, waker)
+async fn connect_once(
+    cfg: &Config,
+    waker: Arc<dyn Waker>,
+    connect_flag: Option<&str>,
+) -> Result<ConnectResult, String> {
+    let handle = open_for_tui(cfg, waker, connect_flag)
         .await
         .map_err(|error| error.to_string())?;
     let skew = handle

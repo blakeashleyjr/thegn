@@ -89,7 +89,7 @@ use in_process::InProcessHost;
 pub(crate) use in_process::Producer;
 pub(crate) use select::{Caller, SelectError, SelectInputs, TransportChoice, select_transport};
 pub(crate) use skew::{RESTART_FEATURES, Skew, skew_policy};
-pub(crate) use startup::{open_for_cli, open_for_tui};
+pub(crate) use startup::{open_for_cli, open_for_tui, open_for_tui_with_inputs};
 pub(crate) use stream::{
     ControlStream, Next, Refused, Role, StreamCommand, StreamControl, StreamEnded,
 };

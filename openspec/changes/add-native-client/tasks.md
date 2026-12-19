@@ -376,7 +376,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       (`SessionOp`), completing `add-runtime-session-split`.
 - [ ] 8b.6 Every action dispatches as a `SessionOp` or a catalog capability
       (worklist: `action-routes.md`); add the missing catalog rows.
-- [ ] 8b.7 `thegn --connect <origin>`: the TUI against a remote daemon over
+- [x] 8b.7 `thegn --connect <origin>`: the TUI against a remote daemon over
       TCP with a scoped token; smoke test against an isolated `thegn serve`.
 - [ ] 8b.8 Startup budget: first frame from the last published snapshot;
       `just bench` before/after recorded.

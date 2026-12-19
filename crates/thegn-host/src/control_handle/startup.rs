@@ -14,9 +14,8 @@
 //! - `[daemon] enabled = false` — the service hosted in this process, seeded by
 //!   [`crate::daemon::tui_seed`] (its own database connection, opened off the
 //!   loop);
-//! - a remote origin — not wired for the TUI yet (`--connect`, task 8b.7): the
-//!   two [`SelectInputs`] fields that carry it are `None` here, and filling them
-//!   is the whole change.
+//! - `--connect <origin>` or `THEGN_CONNECT` — a remote daemon with the scoped
+//!   token from `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`.
 //!
 //! **Async and off the loop.** Both branches do blocking work (a daemon probe or
 //! spawn, a database open). The caller runs [`open_for_tui`] on the runtime, not
@@ -38,9 +37,42 @@ use super::{
 pub(crate) async fn open_for_tui(
     cfg: &Config,
     waker: Arc<dyn Waker>,
+    connect_flag: Option<&str>,
 ) -> HandleResult<ControlHandle> {
-    let choice =
-        select_transport(&tui_inputs(cfg)).map_err(|error| HandleError::Transport(error.into()))?;
+    let connect_env = std::env::var("THEGN_CONNECT").ok();
+    let needs_token = connect_flag
+        .into_iter()
+        .chain(connect_env.as_deref())
+        .any(|origin| !origin.trim().is_empty());
+    let token = if needs_token {
+        if let Ok(token) = std::env::var("THEGN_CONNECT_TOKEN") {
+            Some(token)
+        } else if let Some(path) = std::env::var_os("THEGN_CONNECT_TOKEN_FILE") {
+            tokio::task::spawn_blocking(move || {
+                crate::secret::resolve(&format!("file:{}", std::path::PathBuf::from(path).display()))
+            })
+            .await
+            .map_err(|error| HandleError::Transport(error.into()))?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    open_for_tui_with_inputs(cfg, waker, connect_flag, connect_env.as_deref(), token).await
+}
+
+/// Testable production selection path with ambient environment resolved by the
+/// caller. The token remains scoped to the selected remote transport.
+pub(crate) async fn open_for_tui_with_inputs(
+    cfg: &Config,
+    waker: Arc<dyn Waker>,
+    connect_flag: Option<&str>,
+    connect_env: Option<&str>,
+    token: Option<String>,
+) -> HandleResult<ControlHandle> {
+    let choice = select_transport(&tui_inputs(cfg, connect_flag, connect_env, token))
+        .map_err(|error| HandleError::Transport(error.into()))?;
     // Keep the production TUI entry point on the same constructor used by the
     // transport-selection tests. Only the selected branch's dependency runs:
     // disabled mode opens its DB seed off-loop; enabled mode finds/starts the
@@ -71,10 +103,18 @@ pub(crate) async fn open_for_tui(
 /// usable private socket. Reading only `cfg.daemon.enabled` here started a
 /// background daemon for a `THEGN_NO_DAEMON=1` run (every perf harness sets
 /// it) and left it running after the UI exited.
-fn tui_inputs(cfg: &Config) -> SelectInputs {
+fn tui_inputs(
+    cfg: &Config,
+    connect_flag: Option<&str>,
+    connect_env: Option<&str>,
+    token: Option<String>,
+) -> SelectInputs {
     SelectInputs {
         caller: Caller::Tui,
         daemon_enabled: crate::handlers::startup::daemon_active(cfg),
+        connect_flag: connect_flag.map(str::to_owned),
+        connect_env: connect_env.map(str::to_owned),
+        token,
         ..SelectInputs::default()
     }
 }
@@ -168,10 +208,10 @@ mod tests {
         cfg.daemon.enabled = true;
         for var in ["THEGN_NO_DAEMON", "THEGN_BENCH_FIRST_FRAME_EXIT"] {
             let _state = IsolatedState::with_env(&[(var, "1")]);
-            assert!(!tui_inputs(&cfg).daemon_enabled, "{var}");
+            assert!(!tui_inputs(&cfg, None, None, None).daemon_enabled, "{var}");
             assert!(
                 matches!(
-                    select_transport(&tui_inputs(&cfg)),
+                    select_transport(&tui_inputs(&cfg, None, None, None)),
                     Ok(TransportChoice::InProcess)
                 ),
                 "{var}"
@@ -180,7 +220,7 @@ mod tests {
         let _state = IsolatedState::new();
         cfg.daemon.enabled = false;
         assert!(matches!(
-            select_transport(&tui_inputs(&cfg)),
+            select_transport(&tui_inputs(&cfg, None, None, None)),
             Ok(TransportChoice::InProcess)
         ));
     }

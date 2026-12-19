@@ -2,6 +2,31 @@
 
 ## ADDED Requirements
 
+### Requirement: The terminal UI can connect to a scoped remote daemon
+
+The terminal UI SHALL accept `--connect <origin>` and `THEGN_CONNECT` as
+remote daemon origins, with the command-line value taking precedence. It SHALL
+authenticate with `THEGN_CONNECT_TOKEN` or the protected file named by
+`THEGN_CONNECT_TOKEN_FILE`. An explicit remote origin MUST NOT fall back to a
+local daemon or in-process service when authentication or connection fails.
+
+#### Scenario: A scoped token connects the terminal UI
+
+- **WHEN** the user starts the terminal UI with a reachable origin and a token
+  scoped for its requested operations
+- **THEN** the TUI uses that remote daemon through the control API
+
+#### Scenario: Remote authentication fails
+
+- **WHEN** the origin is explicit and its token is missing, invalid or lacks a
+  required scope
+- **THEN** the TUI reports the failure and does not connect to a local service
+
+#### Scenario: No remote origin is selected
+
+- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin
+- **THEN** the TUI follows its configured local daemon or in-process route
+
 ### Requirement: The graphical client is a paired thin client
 
 The graphical client SHALL reach a thegn instance only through the control
