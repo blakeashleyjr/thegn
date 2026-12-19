@@ -544,6 +544,8 @@ impl std::fmt::Display for CiError {
     }
 }
 
+impl std::error::Error for CiError {}
+
 /// Classify a tool's lowercased stderr into a [`CiError`] (parallels the
 /// private `classify` helper in `crate::github`). Pure + tested.
 pub fn classify_stderr(stderr: &str) -> CiError {

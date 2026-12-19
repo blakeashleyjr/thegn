@@ -187,6 +187,8 @@ impl std::fmt::Display for AdmissionConfigError {
     }
 }
 
+impl std::error::Error for AdmissionConfigError {}
+
 /// The typed per-account budget every backend is constructed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionBudget {

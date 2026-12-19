@@ -1,5 +1,7 @@
 //! Native audio/inference leaf. No core, host, terminal, or database dependency.
 //! Native handles belong exclusively to the disposable voice worker process.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 #[cfg(all(test, unix))]
 #[path = "build_support.rs"]
 mod build_support;
@@ -53,6 +55,7 @@ pub fn preview_snippet(text: &str) -> &str {
 /// Streaming area resampler. Carries fractional frames across callbacks;
 /// averages channels and integrates each input frame over 16 kHz output bins.
 /// Memory and output rate are independent of the hardware sample rate.
+#[derive(Debug)]
 pub struct Normalizer {
     rate: u32,
     channels: usize,
@@ -148,7 +151,7 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
 
 /// Revisions to the same window replace its tail. When a window advances,
 /// merge the longest word overlap, preserving the committed prefix.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct RollingTranscript {
     prefix: String,
     tail: String,

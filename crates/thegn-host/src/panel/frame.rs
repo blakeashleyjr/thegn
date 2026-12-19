@@ -536,7 +536,7 @@ type TabBar = (
 );
 
 /// One-row tab bar: `git  work  system  help` with the active tab accented,
-/// and the width chip right-aligned when it fits (its [`ColHit`] on row 0
+/// and the width chip right-aligned when it fits (its `ColHit` on row 0
 /// resolves to `Expand`). Every tab `Tab`/`Shift-Tab` can cycle onto is
 /// rendered — an invisible tab made the 4th press look like a dead keystroke.
 fn tab_bar_row(model: &FrameModel, ui: &PanelUi, focused: bool, cols: usize) -> TabBar {

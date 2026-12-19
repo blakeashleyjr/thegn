@@ -614,6 +614,8 @@ impl Display for PluginApiError {
     }
 }
 
+impl std::error::Error for PluginApiError {}
+
 /// A negotiated load session: the host's answer to the manifest.
 #[derive(Debug, Clone, Default)]
 pub struct NegotiatedManifest {
@@ -2713,6 +2715,21 @@ pub enum RpcErrorCode {
     Other,
 }
 
+impl std::fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "unsupported",
+            Self::NotFound => "not_found",
+            Self::Denied => "denied",
+            Self::Auth => "auth",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::Invalid => "invalid",
+            Self::Other => "other",
+        })
+    }
+}
+
 impl RpcErrorCode {
     /// The seam classification of this code.
     pub fn class(self) -> crate::seam::ErrorClass {
@@ -2735,6 +2752,14 @@ pub struct RpcError {
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub data: serde_json::Value,
 }
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 impl RpcError {
     pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {

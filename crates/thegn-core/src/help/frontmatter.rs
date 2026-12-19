@@ -83,6 +83,8 @@ impl fmt::Display for FrontmatterError {
     }
 }
 
+impl std::error::Error for FrontmatterError {}
+
 /// A page id: non-empty kebab-case (`[a-z0-9-]`, no leading `-`).
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()

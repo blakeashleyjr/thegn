@@ -28,7 +28,7 @@ use thegn_core::remote_table;
 use thegn_core::theme::Hue;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The overlay title — also the marker [`refresh_open`] (and the loop's
+/// The overlay title — also the marker `refresh_open` (and the loop's
 /// "popup open" check for the poll cadence) recognise the popup by.
 pub(crate) const TITLE: &str = "Fleet";
 

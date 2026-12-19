@@ -22,6 +22,14 @@ pub struct Capture {
     abort: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("running", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Capture {
     /// Called only in the disposable worker, after model and config validation.
     pub fn start(max_seconds: u64, stop: Arc<AtomicBool>, on_thread_start: fn()) -> Result<Self> {
