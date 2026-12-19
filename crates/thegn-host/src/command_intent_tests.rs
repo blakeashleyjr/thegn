@@ -133,7 +133,6 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         case!(Command::Recent { .. }, ["recent"]);
         case!(Command::RepoTrust { .. }, ["repo-trust"]);
         case!(Command::Secret { .. }, ["secret", "list"]);
-        case!(Command::Creds { .. }, ["creds", "list"]);
         case!(Command::Proxy { .. }, ["proxy", "status"]);
         case!(Command::Env { .. }, ["env", "list"]);
         case!(Command::Zone { .. }, ["zone", "list"]);
@@ -191,6 +190,21 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
             CommandIntent::Configured
         );
     });
+}
+
+#[test]
+fn creds_verbs_are_source_inspection() {
+    for args in [
+        &["creds"][..],
+        &["creds", "list"],
+        &["creds", "show", "github-app"],
+        &["creds", "audit", "--since", "1d"],
+    ] {
+        assert_eq!(
+            classify(parse(args).command.as_ref()),
+            CommandIntent::SourceInspection
+        );
+    }
 }
 
 #[test]

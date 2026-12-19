@@ -1049,6 +1049,8 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
+    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
+    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend

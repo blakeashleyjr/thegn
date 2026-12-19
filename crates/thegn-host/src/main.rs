@@ -676,7 +676,7 @@ pub enum Command {
     /// Inventory configured credential sources and inspect their audit history.
     Creds {
         #[command(subcommand)]
-        action: cmd::creds::Action,
+        action: Option<cmd::creds::Action>,
     },
     /// Model proxy: status/stats (read), start/stop (admin) — tier routing,
     /// failover, cost accounting. Opt-in via `[model_proxy]`.
@@ -1522,6 +1522,7 @@ fn report_startup_error<W, F>(
 
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
+    install_credential_audit_sink();
     let mut error_policy = StartupErrorPolicy {
         record: true,
         allow_chain_stderr: true,
@@ -1572,6 +1573,32 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::from(code as u8)
         }
+    }
+}
+
+fn install_credential_audit_sink() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(512);
+    if !thegn_core::secret_audit::install_persistence_sink(sender) {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("credential-audit-writer".into())
+        .spawn(move || {
+            let db = match thegn_core::db::Db::open() {
+                Ok(db) => db,
+                Err(error) => {
+                    tracing::debug!(%error, "credential audit DB unavailable");
+                    return;
+                }
+            };
+            while let Ok(row) = receiver.recv() {
+                if let Err(error) = db.record_credential_audit(&row) {
+                    tracing::warn!(%error, "could not persist credential audit row");
+                }
+            }
+        });
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not start credential audit writer");
     }
 }
 
@@ -2782,7 +2809,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             cmd::config::run(&cfg, action, config_path, repo_context.clone())
         }
         Command::Secret { action } => cmd::secret::run(&cfg, action, config_path),
-        Command::Creds { action } => cmd::creds::run(&cfg, action),
+        Command::Creds { action } => cmd::creds::run(&cfg, action.unwrap_or_default()),
         Command::Proxy { action } => cmd::proxy::run(&cfg, action),
         Command::Env { action } => cmd::env::run(&cfg, action),
         Command::Zone { action } => cmd::zone::run(&cfg, action),

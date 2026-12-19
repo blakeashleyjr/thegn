@@ -12,6 +12,18 @@
 //! resolution already runs off the render loop, so this adds no wake source.
 
 use crate::secretref::SecretRef;
+use std::sync::{OnceLock, mpsc::SyncSender};
+
+static PERSISTENCE_SINK: OnceLock<SyncSender<crate::db_credentials::CredentialAuditRow>> =
+    OnceLock::new();
+
+/// Install the optional bounded audit queue. Producers use `try_send`, so
+/// credential resolution never waits for SQLite or queue capacity.
+pub fn install_persistence_sink(
+    sender: SyncSender<crate::db_credentials::CredentialAuditRow>,
+) -> bool {
+    PERSISTENCE_SINK.set(sender).is_ok()
+}
 
 /// What happened when a ref was resolved. Names an outcome class, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -91,27 +103,18 @@ impl SecretAudit {
             outcome = self.outcome.as_str(),
             "secret resolve",
         );
-        // Resolution is performed off the render loop. Keep the tracing event
-        // as the existing sink, and persist the same value-free metadata for
-        // `creds audit`; failure to open the optional state DB must not block
-        // credential use.
-        match crate::db::Db::open() {
-            Ok(db) => {
-                let row = crate::db_credentials::CredentialAuditRow {
-                    at: crate::util::now(),
-                    actor: self.consumer.clone(),
-                    action: "resolve".into(),
-                    credential_id: Some(self.ref_name.clone()),
-                    worktree: None,
-                    sandbox: None,
-                    outcome: self.outcome.as_str().into(),
-                };
-                if let Err(error) = db.record_credential_audit(&row) {
-                    tracing::warn!(target: "thegn::secret::audit", %error, "could not persist secret audit row");
-                }
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::secret::audit", %error, "credential audit DB unavailable")
+        if let Some(sender) = PERSISTENCE_SINK.get() {
+            let row = crate::db_credentials::CredentialAuditRow {
+                at: crate::util::now(),
+                actor: self.consumer.clone(),
+                action: "resolve".into(),
+                credential_id: Some(self.ref_name.clone()),
+                worktree: None,
+                sandbox: None,
+                outcome: self.outcome.as_str().into(),
+            };
+            if sender.try_send(row).is_err() {
+                tracing::debug!(target: "thegn::secret::audit", "credential audit sink unavailable or full");
             }
         }
     }

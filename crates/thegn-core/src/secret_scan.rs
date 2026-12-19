@@ -28,8 +28,8 @@ pub struct SecretFieldRef {
 
 /// Every configured secret field across the config, in a stable order.
 ///
-/// Covers provider, issue, CI, calendar, VPN, snapshot, MCP upstream, and MPD
-/// fields. The field-specific bare-string meaning is explicit at every
+/// Covers provider, issue, CI, calendar, VPN, snapshot, MCP upstream, model
+/// proxy, and MPD fields. The field-specific bare-string meaning is explicit at every
 /// insertion.
 pub fn secret_refs(cfg: &Config) -> Vec<SecretFieldRef> {
     let mut out = Vec::new();
@@ -124,6 +124,22 @@ pub fn secret_refs(cfg: &Config) -> Vec<SecretFieldRef> {
                 path: format!("mcp_servers.{server}.env.{name}"),
                 reference: SecretRef::parse(value, BareAs::Literal),
                 consumer: format!("mcp:{server}:{name}"),
+            });
+        }
+    }
+
+    for provider in &cfg.model_proxy.providers {
+        for (index, value) in std::iter::once(&provider.api_key)
+            .chain(provider.api_keys.iter())
+            .enumerate()
+        {
+            if value.trim().is_empty() {
+                continue;
+            }
+            out.push(SecretFieldRef {
+                path: format!("model_proxy.providers[{}].api_keys[{index}]", provider.name),
+                reference: SecretRef::parse(value, BareAs::Literal),
+                consumer: format!("model-proxy:{}", provider.name),
             });
         }
     }

@@ -26,6 +26,12 @@ pub enum Action {
     },
 }
 
+impl Default for Action {
+    fn default() -> Self {
+        Self::List { json: false }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct CredentialRow {
     name: String,
@@ -33,20 +39,50 @@ struct CredentialRow {
     #[serde(rename = "where")]
     where_: String,
     used_by: String,
-    present: bool,
+    health: &'static str,
 }
 
 fn rows(cfg: &Config) -> Vec<CredentialRow> {
-    secret_scan::secret_refs(cfg)
+    let mut rows: Vec<_> = secret_scan::secret_refs(cfg)
         .into_iter()
         .map(|field| CredentialRow {
             name: field.path,
             kind: field.reference.backend_kind().to_string(),
             where_: field.reference.audit_name(),
             used_by: field.consumer,
-            present: crate::secret::present(&field.reference),
+            health: "unknown",
         })
-        .collect()
+        .collect();
+    for account in &cfg.accounts {
+        rows.push(CredentialRow {
+            name: format!("accounts[{}]", account.name),
+            kind: format!("{} login", account.provider),
+            where_: account.dir.as_deref().unwrap_or("managed account home").to_string(),
+            used_by: format!("coding agent account {}", account.name),
+            health: "unknown",
+        });
+    }
+    for (env_name, env) in &cfg.env {
+        for (agent, path) in &env.provider.login_homes {
+            rows.push(CredentialRow {
+                name: format!("env.{env_name}.provider.login_homes.{agent}"),
+                kind: format!("{agent} login home"),
+                where_: path.clone(),
+                used_by: format!("env {env_name} coding agent {agent}"),
+                health: "unknown",
+            });
+        }
+        for grant in &env.provider.native_pane_credential_grants {
+            rows.push(CredentialRow {
+                name: format!("env.{env_name}.provider.native_pane_credential_grants"),
+                kind: "native-pane grant".into(),
+                where_: format!("provider:{} account:{}", grant.provider, grant.account),
+                used_by: format!("env {env_name} categories {:?}", grant.categories),
+                health: "configured",
+            });
+        }
+    }
+    rows
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -63,11 +99,11 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 for row in rows {
                     crate::outln!(
                         "{}  {}  {}  {}  {}",
-                        row.name,
-                        row.kind,
-                        row.where_,
-                        row.used_by,
-                        if row.present { "present" } else { "missing" }
+                        terminal_safe(&row.name),
+                        terminal_safe(&row.kind),
+                        terminal_safe(&row.where_),
+                        terminal_safe(&row.used_by),
+                        row.health
                     );
                 }
                 Ok(())
@@ -87,11 +123,11 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 for row in found {
                     crate::outln!(
                         "{}: {} at {}; used by {}; {}",
-                        row.name,
-                        row.kind,
-                        row.where_,
-                        row.used_by,
-                        if row.present { "present" } else { "missing" }
+                        terminal_safe(&row.name),
+                        terminal_safe(&row.kind),
+                        terminal_safe(&row.where_),
+                        terminal_safe(&row.used_by),
+                        row.health
                     );
                 }
                 Ok(())
@@ -111,16 +147,22 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                     crate::outln!(
                         "{}  {}  {}  {}  {}",
                         event.at,
-                        event.actor,
-                        event.action,
-                        event.credential_id.as_deref().unwrap_or("-"),
-                        event.outcome
+                        terminal_safe(&event.actor),
+                        terminal_safe(&event.action),
+                        terminal_safe(event.credential_id.as_deref().unwrap_or("-")),
+                        terminal_safe(&event.outcome)
                     );
                 }
                 Ok(())
             }
         }
     }
+}
+
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 fn parse_since(value: Option<&str>) -> Result<i64> {
@@ -159,6 +201,27 @@ mod tests {
         let serialized = format!("{}", serde_json::to_value(&rows(&cfg)).unwrap());
         assert!(!serialized.contains("fixture-secret-value"));
         assert!(serialized.contains("literal:"));
+    }
+
+    #[test]
+    fn inventory_health_is_unknown_without_resolving_values() {
+        let cfg: Config = toml::from_str(
+            "[env.remote.provider]\nprovider='sprites'\napi_key_env='env:UNAVAILABLE_CREDENTIAL_TEST'\nlogin_homes={claude='/accounts/claude'}\n",
+        )
+        .unwrap();
+        let rows = rows(&cfg);
+        assert!(rows.iter().any(|row| {
+            row.name == "env.remote.provider.api_key_env" && row.health == "unknown"
+        }));
+        assert!(rows.iter().any(|row| {
+            row.name == "env.remote.provider.login_homes.claude"
+                && row.where_ == "/accounts/claude"
+        }));
+    }
+
+    #[test]
+    fn terminal_safe_metadata_escapes_controls() {
+        assert_eq!(terminal_safe("bad\u{1b}[2J\nname"), "bad\\u{1b}[2J\\nname");
     }
 
     #[test]

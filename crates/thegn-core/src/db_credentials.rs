@@ -38,6 +38,9 @@ impl crate::db::Db {
 
     /// Read recent audit records, newest first, bounded by `limit`.
     pub fn credential_audit(&self, since: i64, limit: usize) -> Result<Vec<CredentialAuditRow>> {
+        let now = crate::util::now();
+        self.prune_credential_audit(now)?;
+        let since = since.max(now.saturating_sub(90 * 24 * 60 * 60));
         let mut statement = self.conn().prepare(
             "SELECT at, actor, action, credential_id, worktree, sandbox, outcome
              FROM credential_audit WHERE at >= ?1 ORDER BY at DESC, id DESC LIMIT ?2",
@@ -73,7 +76,7 @@ mod tests {
     #[test]
     fn audit_retention_keeps_boundary_and_prunes_older_rows() {
         let db = Db::open_memory().unwrap();
-        let now = 2_000_000_000;
+        let now = crate::util::now();
         for (at, action) in [(now - 90 * 86400 - 1, "old"), (now - 90 * 86400, "keep")] {
             db.record_credential_audit(&CredentialAuditRow {
                 at,
@@ -86,9 +89,22 @@ mod tests {
             })
             .unwrap();
         }
-        db.prune_credential_audit(now).unwrap();
-        let rows = db.credential_audit(now - 90 * 86400, 10).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO credential_audit (at, actor, action, outcome)
+                 VALUES (?1, 'test', 'idle-old', 'ok')",
+                [now - 90 * 86400 - 2],
+            )
+            .unwrap();
+        // An idle audit read also prunes; query from zero to inspect every
+        // surviving timestamp rather than filtering away the deleted row.
+        let rows = db.credential_audit(0, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "keep");
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM credential_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "the expired row must be physically deleted");
     }
 }
