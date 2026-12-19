@@ -551,6 +551,32 @@ pub(crate) fn try_record_with_facts(
     worktree: &str,
     facts: crate::automation_events::EventFacts,
 ) -> (RouteDecision, anyhow::Result<Option<i64>>) {
+    try_record_with_facts_using(
+        db,
+        state,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        crate::automation_runtime::submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notification recorder forwards the event subscriber to the canonical store seam"
+)]
+pub(crate) fn try_record_with_facts_using(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: crate::automation_events::EventFacts,
+    submit: impl FnMut(thegn_core::automation::AutomationEvent),
+) -> (RouteDecision, anyhow::Result<Option<i64>>) {
     // Burst suppression for repeat failure alerts: a crash-respawning pane on
     // a flaky remote fires an identical process_failed every few seconds; one
     // per window is signal, the rest are inbox noise.
@@ -566,8 +592,8 @@ pub(crate) fn try_record_with_facts(
         }
     }
     let decision = state.decide(kind, source_ref, message, worktree);
-    let id = crate::automation_events::insert_routed(
-        db, kind, source_ref, message, worktree, facts, &decision, false,
+    let id = crate::automation_events::insert_routed_using(
+        db, kind, source_ref, message, worktree, facts, &decision, false, submit,
     );
     emit_channels(state, &decision, kind, source_ref, message, worktree);
     (decision, id)

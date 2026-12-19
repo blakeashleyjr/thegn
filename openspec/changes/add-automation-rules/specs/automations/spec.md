@@ -37,6 +37,14 @@ NOT select the capability, executable, or shell fragment.
 - **THEN** those rules are ignored and the trusted-source restriction is
   surfaced
 
+#### Scenario: Overlapping PR refreshes emit one state transition
+
+- **WHEN** the UI and daemon refresh the same PR revision from the same cached
+  state during lease handover
+- **THEN** only the refresh that wins the cache compare-and-set emits the
+  persisted state-change notification and automation fact
+- **AND** a later revision can emit its own distinct transition
+
 #### Scenario: Unsupported action is rejected
 
 - **WHEN** a rule names an action outside the supported closed action set

@@ -5767,12 +5767,24 @@ fn pr_refresh_blocking_fenced(
             && crate::hydrate_schedule::generation_is_current(generation)
         {
             let expected = old_row.as_ref().map(|(j, at)| (j.as_str(), *at));
-            let cas = db.put_pr_cache_if(&cache_key, &panel.branch, &json, expected);
-            if let Err(error) = &cas {
-                tracing::debug!(target: "thegn::pr", %error, "pr_cache CAS write failed; skipping emit");
-            }
-            if !pr_cas_should_emit(&cas) {
-                return PrRefreshOutcome::Skipped;
+            let worktree = cwd.to_string_lossy().into_owned();
+            match persist_pr_transition(
+                &db,
+                &cache_key,
+                &panel.branch,
+                &json,
+                expected,
+                old_pr_state.as_deref(),
+                &panel,
+                &worktree,
+                crate::automation_runtime::submit,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return PrRefreshOutcome::Skipped,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::pr", %error, "pr_cache CAS write failed; skipping emit");
+                    return PrRefreshOutcome::Skipped;
+                }
             }
         }
 
@@ -5866,44 +5878,12 @@ fn pr_refresh_blocking_fenced(
             }
         }
 
-        // Emit a notification when the PR transitions between states
-        // (e.g. OPEN → MERGED). Only fires when there was a prior known state
-        // to diff against — avoids spurious notifications on first fetch.
+        // Lifecycle automation runs only when this pass observed a PR state edge.
         if let thegn_core::forge::model::PanelState::Pr(ref pr) = panel.state
             && let Some(old) = &old_pr_state
             && old != &pr.state
         {
-            let pr_ref = format!("pr:{}", pr.number);
-            let msg = format!("PR #{} {} → {}", pr.number, old, pr.state);
             let wt = cwd.to_string_lossy();
-            let merged = pr.state == "MERGED";
-            let _ = crate::automation_events::emit_with_facts(
-                &db,
-                "pr_state_changed",
-                &pr_ref,
-                &msg,
-                &wt,
-                crate::automation_events::EventFacts {
-                    branch: Some(panel.branch.clone()),
-                    pr_merged: Some(merged),
-                    ..Default::default()
-                },
-            ); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            if merged {
-                let origin = crate::automation_events::take_merge_origin(&db, &wt);
-                crate::automation_events::submit_fact(
-                    thegn_core::automation::AutomationEventKind::MergeLanded,
-                    format!("{pr_ref}:merged"),
-                    Some(wt.to_string()),
-                    Some(msg.clone()),
-                    crate::automation_events::EventFacts {
-                        branch: Some(panel.branch.clone()),
-                        pr_merged: Some(true),
-                        origin,
-                        ..Default::default()
-                    },
-                );
-            }
 
             // Lifecycle automation: on merge, move this worktree's linked
             // issue(s) to Done on their tracker (opt-in via `[issues].move_on_merge`).
@@ -5980,9 +5960,72 @@ pub(crate) fn pr_cas_should_emit(cas: &anyhow::Result<bool>) -> bool {
     matches!(cas, Ok(true))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the transition seam binds the cache observation, panel payload, and event subscriber"
+)]
+fn persist_pr_transition(
+    db: &thegn_core::db::Db,
+    cache_key: &str,
+    branch: &str,
+    json: &str,
+    expected: Option<(&str, i64)>,
+    old_state: Option<&str>,
+    panel: &thegn_core::forge::model::PrPanel,
+    worktree: &str,
+    mut submit: impl FnMut(thegn_core::automation::AutomationEvent),
+) -> anyhow::Result<bool> {
+    use thegn_core::store::CacheStore;
+
+    let cas = db.put_pr_cache_if(cache_key, branch, json, expected);
+    if !pr_cas_should_emit(&cas) {
+        return cas;
+    }
+
+    if let (Some(old), thegn_core::forge::model::PanelState::Pr(pr)) = (old_state, &panel.state)
+        && old != pr.state
+    {
+        let pr_ref = format!("pr:{}", pr.number);
+        let message = format!("PR #{} {} → {}", pr.number, old, pr.state);
+        let merged = pr.state == "MERGED";
+        if let Err(error) = crate::automation_events::emit_with_facts_using(
+            db,
+            "pr_state_changed",
+            &pr_ref,
+            &message,
+            worktree,
+            crate::automation_events::EventFacts {
+                branch: Some(panel.branch.clone()),
+                pr_merged: Some(merged),
+                ..Default::default()
+            },
+            &mut submit,
+        ) {
+            tracing::debug!(target: "thegn::pr", %error, "could not persist PR state notification");
+        }
+        if merged {
+            let origin = crate::automation_events::take_merge_origin(db, worktree);
+            crate::automation_events::submit_fact_using(
+                thegn_core::automation::AutomationEventKind::MergeLanded,
+                format!("{pr_ref}:merged"),
+                Some(worktree.to_string()),
+                Some(message),
+                crate::automation_events::EventFacts {
+                    branch: Some(panel.branch.clone()),
+                    pr_merged: Some(true),
+                    origin,
+                    ..Default::default()
+                },
+                submit,
+            );
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod pr_cas_tests {
-    use super::pr_cas_should_emit;
+    use super::{persist_pr_transition, pr_cas_should_emit};
     use thegn_core::store::CacheStore;
 
     #[test]
@@ -6010,41 +6053,178 @@ mod pr_cas_tests {
         assert_eq!(emits, 1);
     }
 
-    /// Source-order pin: in `pr_refresh_blocking_fenced` the CAS write and its
-    /// `Skipped` early return precede the review-cache write and every event
-    /// (`submit_fact`, `emit_with_facts`, `take_merge_origin`, move-on-merge),
-    /// and the unconditional `put_pr_cache` is gone from the body.
+    /// A UI/daemon handover may outlive one process and leave an old read in
+    /// flight. Only the pass that advances the persisted revision records the
+    /// transition; a later revision can still record its own transition.
+    #[test]
+    fn overlapping_pr_passes_persist_one_event_per_revision_across_restart() {
+        use thegn_core::automation::AutomationEventKind;
+        use thegn_core::forge::model::PrPanel;
+        use thegn_core::store::NotificationStore;
+
+        fn fixture(state: &str, revision: &str) -> (String, PrPanel) {
+            let json = serde_json::json!({
+                "kind": "pr",
+                "number": 42,
+                "title": "Sample PR",
+                "state": state,
+                "url": "https://example.com/acme/repo/pull/42",
+                "headRefName": "feature",
+                "headRefOid": revision,
+                "baseRefName": "main",
+                "worktree": "/wt/a",
+                "branch": "feature",
+                "fetched_at": 1,
+                "threads": [],
+                "issues": [],
+                "source_scope": null
+            })
+            .to_string();
+            let panel = serde_json::from_str::<PrPanel>(&json).unwrap();
+            (json, panel)
+        }
+
+        fn apply(
+            db: &thegn_core::db::Db,
+            panel: &PrPanel,
+            json: &str,
+            expected: Option<(&str, i64)>,
+            old_state: &str,
+            subscriber: &std::sync::mpsc::Sender<thegn_core::automation::AutomationEvent>,
+        ) -> anyhow::Result<bool> {
+            persist_pr_transition(
+                db,
+                "/wt/a",
+                "feature",
+                json,
+                expected,
+                Some(old_state),
+                panel,
+                "/wt/a",
+                {
+                    let subscriber = subscriber.clone();
+                    move |event| {
+                        subscriber.send(event).expect("isolated subscriber receiver");
+                    }
+                },
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let (open_json, _) = fixture("OPEN", "r0");
+        let (merged_json, merged) = fixture("MERGED", "r0");
+        let (stale_json, stale) = fixture("CLOSED", "r0");
+        let (next_json, next) = fixture("CLOSED", "r1");
+        let initial = thegn_core::db::Db::open_at(&path).unwrap();
+        initial.put_pr_cache("/wt/a", "feature", &open_json).unwrap();
+        let ui_observation = initial.get_pr_cache("/wt/a").unwrap().unwrap();
+        let daemon = thegn_core::db::Db::open_at(&path).unwrap();
+        let daemon_observation = daemon.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(ui_observation, daemon_observation);
+        let (subscriber, received) = std::sync::mpsc::channel();
+
+        let expected = Some((ui_observation.0.as_str(), ui_observation.1));
+        assert!(matches!(apply(
+            &initial,
+            &merged,
+            &merged_json,
+            expected,
+            "OPEN",
+            &subscriber,
+        ), Ok(true)));
+        drop(initial);
+        let restarted = thegn_core::db::Db::open_at(&path).unwrap();
+        let winner = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(winner.0, merged_json);
+        let persisted = restarted.get_all_notifications(10).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].kind.as_str(), "pr_state_changed");
+        assert_eq!(persisted[0].source_ref, "pr:42");
+        assert_eq!(persisted[0].message, "PR #42 OPEN → MERGED");
+        let first_delivery: Vec<_> = received.try_iter().collect();
+        assert_eq!(first_delivery.len(), 2);
+        assert!(first_delivery.iter().any(|event| {
+            event.kind == AutomationEventKind::Notification
+                && event.source_ref.as_deref() == Some("pr:42")
+                && event.message.as_deref() == Some("PR #42 OPEN → MERGED")
+                && event.pr_merged == Some(true)
+        }));
+        assert!(first_delivery.iter().any(|event| {
+            event.kind == AutomationEventKind::MergeLanded && event.pr_merged == Some(true)
+        }));
+
+        // The daemon still holds its old observation after restart. Its CAS
+        // loses cleanly and cannot replace the winner or submit another event.
+        let stale_expected = Some((daemon_observation.0.as_str(), daemon_observation.1));
+        assert!(matches!(apply(
+            &daemon,
+            &stale,
+            &stale_json,
+            stale_expected,
+            "OPEN",
+            &subscriber,
+        ), Ok(false)));
+        let after_stale = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(after_stale.0, merged_json);
+        assert_eq!(restarted.get_all_notifications(10).unwrap().len(), 1);
+        assert_eq!(received.try_iter().count(), 0);
+
+        let next_expected = Some((winner.0.as_str(), winner.1));
+        assert!(matches!(apply(
+            &restarted,
+            &next,
+            &next_json,
+            next_expected,
+            "MERGED",
+            &subscriber,
+        ), Ok(true)));
+        let events = restarted.get_all_notifications(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].id, events[1].id);
+        assert_ne!(events[0].message, events[1].message);
+        let second_delivery: Vec<_> = received.try_iter().collect();
+        assert_eq!(second_delivery.len(), 1);
+        assert_eq!(second_delivery[0].kind, AutomationEventKind::Notification);
+        assert_eq!(second_delivery[0].message.as_deref(), Some("PR #42 MERGED → CLOSED"));
+    }
+
+    /// Source-order pin: the refresh calls the shared transition helper before
+    /// review-cache writes and later event producers; inside the helper the CAS
+    /// gate precedes both notification and merge-fact submission.
     #[test]
     fn pr_cas_precedes_every_emit_in_refresh_body() {
         let src = include_str!("hydrate.rs");
         let start = src
             .find("fn pr_refresh_blocking_fenced(")
             .expect("refresh body");
-        let end = start
-            + src[start..]
-                .find("pub(crate) fn pr_cas_should_emit(")
-                .expect("body end");
+        let end = start + src[start..].find("PrRefreshOutcome::Fetched").expect("body end");
         let body = &src[start..end];
-        let cas = body.find("put_pr_cache_if(").expect("CAS write in body");
         let gate = body
-            .find("if !pr_cas_should_emit(&cas)")
-            .expect("CAS gate in body");
-        assert!(cas < gate);
+            .find("match persist_pr_transition(")
+            .expect("transition gate in refresh body");
         assert!(
             !body.contains("db.put_pr_cache(&"),
             "the definitive write must be the CAS"
         );
-        for later in [
-            "put_pr_review_cache(",
-            "submit_fact(",
-            "emit_with_facts(",
-            "take_merge_origin(",
-            "move_linked_issues_done(",
-        ] {
+        assert!(gate < body.find("put_pr_review_cache(").expect("review cache write"));
+        for later in ["submit_fact(", "move_linked_issues_done("] {
             let first = body
                 .find(later)
                 .unwrap_or_else(|| panic!("{later} in body"));
             assert!(gate < first, "{later} must follow the CAS gate");
+        }
+        let helper_start = src.find("fn persist_pr_transition(").expect("transition helper");
+        let helper_end = src[helper_start..]
+            .find("#[cfg(test)]\nmod pr_cas_tests")
+            .expect("helper end")
+            + helper_start;
+        let helper = &src[helper_start..helper_end];
+        let cas = helper.find("put_pr_cache_if(").expect("CAS write");
+        let cas_gate = helper.find("pr_cas_should_emit(&cas)").expect("CAS result gate");
+        assert!(cas < cas_gate);
+        for later in ["emit_with_facts_using(", "submit_fact_using("] {
+            assert!(cas_gate < helper.find(later).expect("transition emission"));
         }
     }
 }
