@@ -109,6 +109,24 @@ the requested item limit or its pagination cap leaves another page unfetched.
 - **THEN** the returned snapshot is marked truncated, even below the requested
   item limit
 
+#### Scenario: Todoist repeats a task across pages
+
+- **WHEN** Todoist returns the same task id on multiple pages
+- **THEN** the snapshot contains that task once and a duplicate does not count
+  toward the item limit
+
+#### Scenario: Repeated Todoist refresh
+
+- **WHEN** the daemon first sees a Todoist task after its account baseline,
+  notification routing records its row, and the daemon refreshes it again
+- **THEN** one durable inbox row and one new-item event exist for that task
+
+#### Scenario: Todoist rate limit recovers
+
+- **WHEN** Todoist returns HTTP 429 and a later account refresh succeeds
+- **THEN** the failed refresh is transient and the successful refresh returns
+  its tasks
+
 ### Requirement: Panel reports failed account refreshes
 
 The native Notifications panel SHALL display the stored refresh error beside
