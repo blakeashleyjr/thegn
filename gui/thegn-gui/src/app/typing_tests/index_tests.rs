@@ -658,6 +658,165 @@ fn rollback_opens_the_unstaged_diff_for_single_file_review() {
 }
 
 #[test]
+fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
+    fn reviewed_app(path: &str, blob: &str) -> App {
+        let mut a = panel_app();
+        let fx = act(&mut a, UiAction::Rollback);
+        let list_req = nets(&fx)
+            .into_iter()
+            .find_map(|c| match c {
+                NetCmd::GitDiffListAgainst { req, against, .. } => {
+                    assert_eq!(*against, GitDiffAgainst::Index);
+                    Some(*req)
+                }
+                _ => None,
+            })
+            .expect("rollback asks the daemon for the unstaged file list");
+        let fx = a.update(UiEvent::Net(NetEvent::GitDiffList {
+            req: list_req,
+            result: Ok(reply(&[path])),
+        }));
+        let (file_req, file_path) = nets(&fx)
+            .into_iter()
+            .find_map(|c| match c {
+                NetCmd::GitDiffFileAgainst {
+                    req,
+                    path,
+                    against,
+                    ..
+                } => {
+                    assert_eq!(*against, GitDiffAgainst::Index);
+                    Some((*req, path.clone()))
+                }
+                _ => None,
+            })
+            .expect("the selected file preview is requested");
+        let mut preview = body(&file_path);
+        preview.blob = blob.into();
+        a.update(UiEvent::Net(NetEvent::GitDiffFileFingerprint {
+            req: file_req,
+            result: Ok(("reviewed-diff".into(), preview)),
+        }));
+        a
+    }
+
+    let path = "gui/thegn-gui/src/view.rs";
+
+    // Cancel is the default. It closes the dialog without sending a mutation,
+    // leaving the reviewed file and its preview in the worktree view.
+    let mut cancelled = reviewed_app(path, "reviewed-blob");
+    let before = diff(&cancelled).files[0].blob.clone();
+    feed(&mut cancelled, &letter('d'));
+    assert_eq!(cancelled.dialog.as_ref().unwrap().buttons[0].label, "Cancel");
+    let fx = feed(&mut cancelled, &chord(Key::Enter, Mods::NONE));
+    assert!(discards(&fx).is_empty());
+    assert!(cancelled.dialog.is_none());
+    assert_eq!(diff(&cancelled).files[0].blob, before);
+
+    // The confirmed path sends exactly the reviewed blob. A successful daemon
+    // result closes confirmation, reports success and replaces the file list.
+    let mut accepted = reviewed_app(path, "reviewed-blob");
+    feed(&mut accepted, &letter('d'));
+    feed(&mut accepted, &chord(Key::Tab, Mods::NONE));
+    let fx = feed(&mut accepted, &chord(Key::Enter, Mods::NONE));
+    assert_eq!(discards(&fx), [(path.into(), "reviewed-blob".into(), false)]);
+    let req = nets(&fx)
+        .into_iter()
+        .find_map(|c| match c {
+            NetCmd::GitDiscard { req, .. } => Some(*req),
+            _ => None,
+        })
+        .expect("confirmation sends the reviewed discard");
+    let fx = accepted.update(UiEvent::Net(NetEvent::GitDiscardResult {
+        req,
+        result: Ok(GitDiscardReply {
+            discarded: 1,
+            skipped: Vec::new(),
+        }),
+    }));
+    assert!(accepted.dialog.is_none());
+    assert!(said(&accepted, "discarded 1 file"));
+    let refresh_req = nets(&fx)
+        .into_iter()
+        .find_map(|c| match c {
+            NetCmd::GitDiffListAgainst { req, .. } => Some(*req),
+            _ => None,
+        })
+        .expect("success refreshes the reviewed list");
+    accepted.update(UiEvent::Net(NetEvent::GitDiffList {
+        req: refresh_req,
+        result: Ok(reply(&[])),
+    }));
+    assert!(diff(&accepted).files.is_empty(), "the discarded file is gone");
+
+    // A stale reviewed blob is reported with the daemon's refusal reason, then
+    // the refreshed list and preview carry the newer content id.
+    let mut stale = reviewed_app(path, "old-reviewed-blob");
+    feed(&mut stale, &letter('d'));
+    feed(&mut stale, &chord(Key::Tab, Mods::NONE));
+    let fx = feed(&mut stale, &chord(Key::Enter, Mods::NONE));
+    let req = nets(&fx)
+        .into_iter()
+        .find_map(|c| match c {
+            NetCmd::GitDiscard { req, .. } => Some(*req),
+            _ => None,
+        })
+        .expect("confirmed stale content reaches the daemon");
+    let fx = stale.update(UiEvent::Net(NetEvent::GitDiscardResult {
+        req,
+        result: Ok(GitDiscardReply {
+            discarded: 0,
+            skipped: vec![GitDiscardSkipped {
+                path: path.into(),
+                reason: "content changed since review".into(),
+            }],
+        }),
+    }));
+    assert!(matches!(
+        stale.dialog.as_ref().unwrap().purpose,
+        Purpose::DiscardReport
+    ));
+    assert!(stale
+        .dialog
+        .as_ref()
+        .unwrap()
+        .lines
+        .join("\n")
+        .contains("content changed since review"));
+    let refresh_req = nets(&fx)
+        .into_iter()
+        .find_map(|c| match c {
+            NetCmd::GitDiffListAgainst { req, .. } => Some(*req),
+            _ => None,
+        })
+        .expect("a refusal also refreshes the list");
+    let mut refreshed = reply(&[path]);
+    refreshed.files[0].blob = "new-reviewed-blob".into();
+    let fx = stale.update(UiEvent::Net(NetEvent::GitDiffList {
+        req: refresh_req,
+        result: Ok(refreshed),
+    }));
+    let file_req = nets(&fx)
+        .into_iter()
+        .find_map(|c| match c {
+            NetCmd::GitDiffFileAgainst { req, .. } => Some(*req),
+            _ => None,
+        })
+        .expect("the refused file's preview reloads");
+    let mut preview = body(path);
+    preview.blob = "new-reviewed-blob".into();
+    stale.update(UiEvent::Net(NetEvent::GitDiffFileFingerprint {
+        req: file_req,
+        result: Ok(("fresh-diff".into(), preview)),
+    }));
+    assert_eq!(diff(&stale).files[0].blob, "new-reviewed-blob");
+    assert!(matches!(
+        diff(&stale).file,
+        crate::surfaces::diff::FileLoad::Ready(_)
+    ));
+}
+
+#[test]
 fn the_panel_unstages_everything_and_does_not_resend_while_it_runs() {
     let mut a = panel_app();
     assert!(
