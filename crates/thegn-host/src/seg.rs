@@ -22,6 +22,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};
 use crate::compositor::Rect;
+use thegn_core::termcaps::ColorDepth;
 use thegn_core::theme::{self, OwnerRole, Palette, RampId, SeriesRole, StateRole, StyleToken};
 
 /// Whether the outer terminal renders curly underlines; when false, [`Under::Curly`]
@@ -61,30 +62,41 @@ pub enum Tok {
 }
 
 impl Tok {
+    /// Resolve palette-backed tokens to portable sRGB bytes.
+    ///
+    /// Semantic palette colors stay in sRGB at every depth. Ramp tokens use
+    /// the palette's depth policy, including the three ANSI16 bands. The
+    /// terminal adapter below converts the result to a termwiz color; wire
+    /// quantization remains in `wire`.
+    pub fn resolve_rgb(&self, p: &Palette, depth: ColorDepth) -> Option<(u8, u8, u8)> {
+        let shared = match *self {
+            Tok::Attr(_) => return None,
+            Tok::Rgb(r, g, b) => return Some((r, g, b)),
+            Tok::Slot(slot) => StyleToken::Slot(slot),
+            Tok::Hue(hue) => StyleToken::Hue(hue),
+            Tok::Heat(level) => StyleToken::Heat(level),
+            Tok::SelAccent => StyleToken::SelAccent,
+            Tok::Sel(hue, percent) => StyleToken::Sel(hue, percent),
+            Tok::Ramp(id, level) => StyleToken::Ramp(id, level),
+            Tok::Series(role) => StyleToken::Series(role),
+            Tok::State(role) => StyleToken::State(role),
+            Tok::Owner(role) => StyleToken::Owner(role),
+        };
+        p.resolve_style(shared, depth)
+    }
+
     /// Resolve against a borrowed palette (callers hold the lock once).
     pub fn resolve(&self, p: &Palette) -> ColorAttribute {
         match self {
             Tok::Attr(c) => *c,
-            Tok::Rgb(r, g, b) => rgb_color(*r, *g, *b),
             token => {
-                let shared = match *token {
-                    Tok::Slot(slot) => StyleToken::Slot(slot),
-                    Tok::Hue(hue) => StyleToken::Hue(hue),
-                    Tok::Heat(level) => StyleToken::Heat(level),
-                    Tok::SelAccent => StyleToken::SelAccent,
-                    Tok::Sel(hue, percent) => StyleToken::Sel(hue, percent),
-                    Tok::Ramp(id, level) => StyleToken::Ramp(id, level),
-                    Tok::Series(role) => StyleToken::Series(role),
-                    Tok::State(role) => StyleToken::State(role),
-                    Tok::Owner(role) => StyleToken::Owner(role),
-                    Tok::Rgb(..) | Tok::Attr(_) => unreachable!(),
-                };
-                let depth = if matches!(shared, StyleToken::Ramp(..)) {
+                let depth = if matches!(token, Tok::Ramp(..)) {
                     crate::caps::color_depth()
                 } else {
-                    thegn_core::termcaps::ColorDepth::Truecolor
+                    ColorDepth::Truecolor
                 };
-                p.resolve_style(shared, depth)
+                token
+                    .resolve_rgb(p, depth)
                     .map(|(r, g, b)| rgb_color(r, g, b))
                     .unwrap_or(ColorAttribute::Default)
             }
@@ -1268,6 +1280,26 @@ mod tests {
                 assert_ne!(tok.resolve(p), ColorAttribute::Default, "{tok:?}");
             }
         });
+    }
+
+    #[test]
+    fn token_rgb_resolution_uses_palette_and_ansi16_ramp_bands() {
+        let palette = Palette {
+            accent: "12;34;56".into(),
+            ..Palette::default()
+        };
+        assert_eq!(
+            Tok::Slot(S::Accent).resolve_rgb(&palette, ColorDepth::Truecolor),
+            Some((12, 34, 56))
+        );
+
+        let truecolor = Tok::Ramp(RampId::Util, 7).resolve_rgb(&palette, ColorDepth::Truecolor);
+        let ansi16 = Tok::Ramp(RampId::Util, 7).resolve_rgb(&palette, ColorDepth::Ansi16);
+        assert_eq!(
+            ansi16,
+            palette.resolve_ramp_level(RampId::Util, 7, ColorDepth::Ansi16)
+        );
+        assert_ne!(truecolor, ansi16);
     }
 
     #[test]

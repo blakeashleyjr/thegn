@@ -292,6 +292,11 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 
 - [ ] 5.1 B5: move the model half of `seg.rs`; `Tok::resolve` takes the palette
       and colour depth; painters stay in the host.
+      Lane slice: `Tok::resolve_rgb` now resolves selected-palette tokens to
+      portable sRGB bytes, and `Tok::resolve` adapts those bytes to termwiz at
+      the host painting edge. The regression `token_rgb_resolution_uses_palette_and_ansi16_ramp_bands`
+      checks a selected palette slot and the ANSI16 ramp policy. Moving the
+      remaining segment/token model out of `thegn-host` is still open.
 - [ ] 5.2 B6: move `element/mod.rs` and `statusbar_fit.rs`; hit spans address
       rows and segment ranges.
 - [ ] 5.3 B8: view-model DTOs in `thegn-proto` and `vm_project.rs` in the host,
