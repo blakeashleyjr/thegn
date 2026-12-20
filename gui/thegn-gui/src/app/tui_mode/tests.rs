@@ -749,8 +749,16 @@ fn tui_default_chords_vectors() {
 fn pasting_goes_to_the_tui_wrapped_when_it_asked_for_brackets() {
     let (mut a, _pane, term) = in_tui("tui-1");
     term.feed(b"\x1b[?2004h");
+    // The paste travels as its own frame (THE-2501); the pane's modes wrap it
+    // in brackets when it is written.
+    let fx = a.update(UiEvent::Paste("hello".into()));
+    let sent = nets(&fx);
+    let [NetCmd::Paste { text, .. }] = sent.as_slice() else {
+        panic!("one paste frame: {fx:?}");
+    };
+    assert_eq!(text, "hello");
     assert_eq!(
-        input_bytes(&a.update(UiEvent::Paste("hello".into()))),
+        thegn_term::input::encode_paste(text, &term.modes()),
         b"\x1b[200~hello\x1b[201~"
     );
 }

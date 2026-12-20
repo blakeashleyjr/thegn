@@ -750,7 +750,8 @@ fn an_import_layout_nobody_answered_does_not_swallow_a_later_paste() {
     act(&mut a, UiAction::ImportLayout);
     a.layout_import = Some(Instant::now() - Duration::from_secs(10));
     let fx = a.update(UiEvent::Paste("ls".into()));
-    assert!(matches!(nets(&fx).as_slice(), [NetCmd::Input { bytes, .. }] if bytes == b"ls"));
+    // Pastes travel as their own frame (THE-2501), never as typed input.
+    assert!(matches!(nets(&fx).as_slice(), [NetCmd::Paste { text, .. }] if text == "ls"));
 }
 
 #[test]

@@ -398,7 +398,7 @@ fn pin_strip_renders_selects_resizes_and_promotes_from_the_existing_pane_fixture
     let paste = r.app.update(UiEvent::Paste("paste-to-pin".into()));
     assert!(
         paste.iter().any(|effect| matches!(effect,
-            Effect::Net(NetCmd::Input { pane, bytes }) if *pane == other && bytes == b"paste-to-pin"
+            Effect::Net(NetCmd::Paste { pane, text }) if *pane == other && text == "paste-to-pin"
         )),
         "paste follows the focused pin"
     );
