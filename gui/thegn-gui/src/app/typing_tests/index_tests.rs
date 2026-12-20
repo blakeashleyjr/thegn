@@ -701,6 +701,9 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
             req: file_req,
             result: Ok(("reviewed-diff".into(), preview)),
         }));
+        // The diff opens on its message editor; the discard key is the diff's.
+        feed(&mut a, &chord(Key::Char('g'), Mods::CTRL));
+        assert_eq!(diff(&a).focus, DiffFocus::Diff);
         a
     }
 
