@@ -191,7 +191,6 @@ mod terminal_teardown_tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use termwiz::caps::{Capabilities, ProbeHints};
-    use termwiz::input::InputEvent;
     use termwiz::terminal::{Terminal, UnixTerminal};
 
     fn pty() -> (std::fs::File, std::fs::File) {

@@ -198,7 +198,7 @@ mod tests {
             "[[issues.issue_accounts]]\nname='sample'\nprovider='linear'\ntoken='fixture-secret-value'\n",
         )
         .unwrap();
-        let serialized = format!("{}", serde_json::to_value(&rows(&cfg)).unwrap());
+        let serialized = format!("{}", serde_json::to_value(rows(&cfg)).unwrap());
         assert!(!serialized.contains("fixture-secret-value"));
         assert!(serialized.contains("literal:"));
     }
