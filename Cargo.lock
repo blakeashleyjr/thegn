@@ -7787,6 +7787,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "same-file",
  "schemars",
