@@ -81,15 +81,18 @@ impl ObserveTile {
         };
         sources.insert("host".to_string(), Arc::new(host_source));
         if !prometheus_url.is_empty() {
-            let token =
-                thegn_core::config::expand_env_ref(&cfg.prometheus.token).unwrap_or_default();
+            let token = resolve_source_token(
+                "prometheus",
+                &cfg.prometheus.token,
+                "env:PROMETHEUS_TOKEN",
+            )?;
             sources.insert(
                 "prometheus".to_string(),
                 Arc::new(PrometheusSource::new(prometheus_url.to_string(), token)),
             );
         }
         if !loki_url.is_empty() {
-            let token = thegn_core::config::expand_env_ref(&cfg.loki.token).unwrap_or_default();
+            let token = resolve_source_token("loki", &cfg.loki.token, "env:LOKI_TOKEN")?;
             sources.insert(
                 "loki".to_string(),
                 Arc::new(LokiSource::new(loki_url.to_string(), token)),
@@ -346,10 +349,32 @@ impl fmt::Display for DashboardLoadError {
 
 impl std::error::Error for DashboardLoadError {}
 
+/// Resolve a datasource token. The default `env:` reference may be unset for an
+/// unauthenticated endpoint, but a failed explicit reference must not silently
+/// downgrade the source to no auth.
+fn resolve_source_token(
+    source: &str,
+    configured: &str,
+    default_ref: &str,
+) -> Result<String, ObserveTileError> {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return Ok(String::new());
+    }
+    match thegn_core::config::expand_env_ref(configured) {
+        Some(token) => Ok(token),
+        None if configured == default_ref => Ok(String::new()),
+        None => Err(ObserveTileError::Token(format!(
+            "{source} token reference could not be resolved"
+        ))),
+    }
+}
+
 #[derive(Debug)]
 pub enum ObserveTileError {
     Dashboard(DashboardLoadError),
     Source(gtui_query::host::HostSourceSpawnError),
+    Token(String),
 }
 
 impl fmt::Display for ObserveTileError {
@@ -357,6 +382,7 @@ impl fmt::Display for ObserveTileError {
         match self {
             Self::Dashboard(error) => fmt::Display::fmt(error, f),
             Self::Source(error) => fmt::Display::fmt(error, f),
+            Self::Token(message) => f.write_str(message),
         }
     }
 }
@@ -390,8 +416,10 @@ fn load_dashboard(
     if !metadata.is_file() {
         return Err(DashboardLoadError::Invalid("not a regular file".into()));
     }
-    let file = std::fs::File::open(&expanded)
-        .map_err(|error| classify_open_error(&expanded, error.kind()))?;
+    let file = thegn_core::fsperm::open_regular_file_nofollow(std::path::Path::new(
+        expanded.as_str(),
+    ))
+    .map_err(|error| classify_open_error(&expanded, error.kind()))?;
     let mut bytes = Vec::new();
     file.take(MAX_DASHBOARD_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -924,7 +952,11 @@ fn bounds_for(frame: &Frame) -> [f64; 4] {
         hi = lo + 1.0;
     }
     let pad = (hi - lo) * 0.1;
-    [0.0, x_max, lo - pad, hi + pad]
+    let (y_min, y_max) = (lo - pad, hi + pad);
+    if !(y_min.is_finite() && y_max.is_finite() && y_min < y_max) {
+        return [0.0, x_max, 0.0, 1.0];
+    }
+    [0.0, x_max, y_min, y_max]
 }
 
 /// A bordered block with a centered message — the loading/error/empty state.
@@ -1416,6 +1448,26 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn custom_dashboard_rejects_symlink_leaf() {
+        let target = dashboard_file(valid_toml(1, "host").as_bytes());
+        let link = std::env::temp_dir().join(format!(
+            "gtui-dashboard-link-{}-{}",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::os::unix::fs::symlink(std::path::Path::new(&target), &link).unwrap();
+        let result = load_dashboard(
+            &config_for(link.to_string_lossy().into_owned()),
+            &make_source_ids(&["host"]),
+        );
+        std::fs::remove_file(&link).unwrap();
+        remove_dashboard_file(&target);
+        assert!(matches!(result, Err(DashboardLoadError::Invalid(_))));
+    }
+
+
     #[test]
     fn error_placeholder_uses_the_supplied_semantic_red() {
         let mut theme = Theme::prism();
@@ -1476,6 +1528,32 @@ mod tests {
 
             assert_eq!(buf.cell((0, 0)).unwrap().fg, next_theme.color(Tok::Border));
         });
+    }
+
+    #[test]
+    fn token_resolution_fails_explicit_unresolved_refs_but_allows_default_unset() {
+        let missing = "env:THEGN_TEST_OBSERVE_UNSET_TOKEN";
+        assert!(matches!(
+            resolve_source_token("prometheus", missing, "env:PROMETHEUS_TOKEN"),
+            Err(ObserveTileError::Token(message)) if message.contains("prometheus")
+        ));
+        assert!(matches!(
+            resolve_source_token("loki", missing, "env:LOKI_TOKEN"),
+            Err(ObserveTileError::Token(message)) if message.contains("loki")
+        ));
+        let default_ref = "env:THEGN_TEST_OBSERVE_DEFAULT_REF";
+        assert!(matches!(
+            resolve_source_token("prometheus", default_ref, default_ref),
+            Ok(token) if token.is_empty()
+        ));
+        assert_eq!(
+            resolve_source_token("prometheus", "literal-token", "env:PROMETHEUS_TOKEN").unwrap(),
+            "literal-token"
+        );
+        assert!(matches!(
+            resolve_source_token("loki", "  ", "env:LOKI_TOKEN"),
+            Ok(token) if token.is_empty()
+        ));
     }
 
     #[test]
@@ -1694,6 +1772,22 @@ mod tests {
         )]);
         let b = bounds_for(&flat);
         assert!(b[3] > b[2], "flat series still yields a non-zero y range");
+    }
+
+    #[test]
+    fn bounds_for_extreme_finite_values_fall_back_to_unit_box() {
+        let spanning = Frame::new(vec![Field::new(
+            "v",
+            FieldType::Float64,
+            vec![f64::MIN, f64::MAX],
+        )]);
+        assert_eq!(bounds_for(&spanning), [0.0, 1.0, 0.0, 1.0]);
+        let flat_max = Frame::new(vec![Field::new(
+            "v",
+            FieldType::Float64,
+            vec![f64::MAX, f64::MAX],
+        )]);
+        assert_eq!(bounds_for(&flat_max), [0.0, 1.0, 0.0, 1.0]);
     }
 
     #[test]
