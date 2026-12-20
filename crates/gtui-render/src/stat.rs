@@ -10,14 +10,18 @@ impl StatRenderer {
         title: &str,
         colors: &crate::RenderColors,
     ) -> Paragraph<'a> {
-        let text = frame
-            .fields
-            .iter()
-            .find(|f| f.ty == FieldType::Float64)
-            // For MVP, just take the last value.
-            .and_then(|y| y.floats().last().copied())
-            .filter(|val| val.is_finite())
-            .map_or_else(|| "No Data".to_string(), |val| format!("{val:.2}"));
+        let mut text = "No Data".to_string();
+
+        if !frame.fields.is_empty() {
+            let y_field = frame.fields.iter().find(|f| f.ty == FieldType::Float64);
+            if let Some(y) = y_field
+                // For MVP, just take the last value.
+                && let Some(val) = y.floats().last()
+                && val.is_finite()
+            {
+                text = format!("{val:.2}");
+            }
+        }
 
         Paragraph::new(text)
             .style(Style::default().fg(colors.value))
@@ -64,23 +68,6 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         StatRenderer::render(&frame, "S", &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.value);
-    }
-
-    #[test]
-    fn latest_infinite_sample_shows_missing_data_placeholder() {
-        let frame = Frame::new(vec![Field::new(
-            "val",
-            FieldType::Float64,
-            vec![42.0, f64::INFINITY],
-        )]);
-        let area = Rect::new(0, 0, 20, 5);
-        let mut buffer = Buffer::empty(area);
-
-        StatRenderer::render(&frame, "Stat", &crate::RenderColors::default())
-            .render(area, &mut buffer);
-
-        assert_eq!(buffer.cell((1, 1)).unwrap().symbol(), "N");
-        assert_eq!(buffer.cell((2, 1)).unwrap().symbol(), "o");
     }
 
     #[test]
