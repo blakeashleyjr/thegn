@@ -226,13 +226,27 @@ impl TreeOwnerInner {
 }
 
 #[cfg(windows)]
+struct SpawnSetupFailure {
+    error: io::Error,
+    cleanup_complete: bool,
+}
+
+#[cfg(windows)]
 fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
+    spawn_owned_with_setup(cmd).map_err(|failure| failure.error)
+}
+
+#[cfg(windows)]
+fn spawn_owned_with_setup(cmd: &mut Command) -> Result<(Child, GroupGuard), SpawnSetupFailure> {
     // Create and configure the job before spawning; no user code can escape
     // between process creation and assignment because the child starts paused.
     // SAFETY: the handle is either transferred to OwnedHandle or closed below.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
-        return Err(io::Error::last_os_error());
+        return Err(SpawnSetupFailure {
+            error: io::Error::last_os_error(),
+            cleanup_complete: true,
+        });
     }
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -248,14 +262,20 @@ fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
     {
         let error = io::Error::last_os_error();
         unsafe { CloseHandle(job) };
-        return Err(error);
+        return Err(SpawnSetupFailure {
+            error,
+            cleanup_complete: true,
+        });
     }
     cmd.creation_flags(CREATE_SUSPENDED);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             unsafe { CloseHandle(job) };
-            return Err(error);
+            return Err(SpawnSetupFailure {
+                error,
+                cleanup_complete: true,
+            });
         }
     };
     // SAFETY: the child is still suspended and its process handle is live.
@@ -276,8 +296,12 @@ fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
     });
     if let Some(error) = assignment_error {
         let cleanup = terminate_and_reap(&mut child, None);
+        let cleanup_complete = cleanup.is_ok();
         unsafe { CloseHandle(job) };
-        return Err(cleanup_error(error, cleanup));
+        return Err(SpawnSetupFailure {
+            error: cleanup_error(error, cleanup),
+            cleanup_complete,
+        });
     }
     // SAFETY: `job` is a live, uniquely-owned kernel handle from CreateJobObjectW.
     let guard = GroupGuard(unsafe { OwnedHandle::from_raw_handle(job) });
@@ -293,7 +317,11 @@ fn spawn_owned(cmd: &mut Command) -> io::Result<(Child, GroupGuard)> {
         let terminated = guard.terminate();
         drop(guard);
         let cleanup = terminate_and_reap(&mut child, Some(terminated));
-        return Err(cleanup_error(error, cleanup));
+        let cleanup_complete = cleanup.is_ok();
+        return Err(SpawnSetupFailure {
+            error: cleanup_error(error, cleanup),
+            cleanup_complete,
+        });
     }
     Ok((child, guard))
 }
@@ -379,6 +407,29 @@ pub(super) fn spawn_tree(cmd: &mut Command, requested: OwnedPipeRequest) -> io::
         Stdio::null()
     });
     let (mut child, job) = spawn_owned(cmd)?;
+    let pipes = OwnedPipes {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+    };
+    Ok(OwnedChild {
+        owner: TreeOwner {
+            inner: TreeOwnerInner { child, job },
+        },
+        pipes,
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn spawn_streaming_tree(
+    cmd: &mut Command,
+    _deadline: Instant,
+) -> Result<OwnedChild, (io::Error, bool)> {
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let (mut child, job) = spawn_owned_with_setup(cmd)
+        .map_err(|failure| (failure.error, failure.cleanup_complete))?;
     let pipes = OwnedPipes {
         stdin: child.stdin.take(),
         stdout: child.stdout.take(),
@@ -888,6 +939,30 @@ fn run_inner(
                     leader_exit_at.is_some_and(|exited| exited.elapsed() >= quiesce)
                 })
             {
+                if !group.is_empty() {
+                    if !limits.term_grace.is_zero() {
+                        let grace = Instant::now();
+                        while !group.is_empty() && grace.elapsed() < limits.term_grace {
+                            let remaining = limits.term_grace.saturating_sub(grace.elapsed());
+                            thread::sleep(POLL_INTERVAL.min(remaining));
+                        }
+                    }
+                    if group.is_empty() {
+                        run.group = GroupState::Drained;
+                    } else {
+                        group.terminate();
+                        let settle = Instant::now();
+                        while !group.is_empty() && settle.elapsed() < limits.kill_settle {
+                            let remaining = limits.kill_settle.saturating_sub(settle.elapsed());
+                            thread::sleep(POLL_INTERVAL.min(remaining));
+                        }
+                        run.group = if group.is_empty() {
+                            GroupState::Terminated
+                        } else {
+                            GroupState::Survivors
+                        };
+                    }
+                }
                 break;
             }
             if streams_done(&run, &completion, limits) && group.is_empty() {
@@ -985,7 +1060,9 @@ fn run_inner(
         GroupState::Unknown | GroupState::Survivors | GroupState::Detached
     ) {
         run.group = if matches!(&run.end, End::LeaderExited) {
-            if group.is_empty() {
+            if matches!(run.group, GroupState::Terminated) {
+                GroupState::Terminated
+            } else if group.is_empty() {
                 GroupState::Drained
             } else {
                 GroupState::Terminated
@@ -1299,6 +1376,30 @@ mod tests {
         assert!(matches!(result.end, End::LeaderExited));
         assert_eq!(result.group, GroupState::Terminated);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leader_exit_quiesce_terminates_remaining_job_members_before_reader_grace() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "start /B ping -n 30 127.0.0.1"]);
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 64 },
+            stderr: Stream::Tail { cap: 64 },
+            quiesce_after_leader: Some(Duration::ZERO),
+            kill_settle: Duration::from_secs(2),
+            reader_grace: Duration::from_secs(5),
+            ..Limits::silent(Duration::from_secs(10))
+        };
+        let started = Instant::now();
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "quiesce termination must not fall through to reader_grace: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(windows)]
