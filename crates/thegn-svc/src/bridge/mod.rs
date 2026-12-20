@@ -574,6 +574,22 @@ struct ProcExitNote {
     code: i32,
 }
 
+/// Server→client notification envelope, serialized directly without an
+/// intermediate `serde_json::Value` tree.
+#[derive(Serialize)]
+struct Notification<T> {
+    method: &'static str,
+    params: T,
+}
+
+/// Borrowing form of `ProcOutNote` for the per-chunk relay path.
+#[derive(Serialize)]
+struct ProcOutEmit<'a> {
+    chan: u64,
+    stream: &'static str,
+    data: &'a str,
+}
+
 /// An event from a streaming process channel ([`BridgeClient::spawn_proc`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcEvent {
@@ -2390,10 +2406,10 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
                 map.remove(&chan);
             }
         }
-        let note = serde_json::json!({
-            "method": "proc.exit",
-            "params": ProcExitNote { chan, code },
-        });
+        let note = Notification {
+            method: "proc.exit",
+            params: ProcExitNote { chan, code },
+        };
         write_frame(&writer, &note);
         ctl2.set(ProcPhase::Announced(code));
     });
@@ -2443,14 +2459,15 @@ fn spawn_stream_relay(
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let note = serde_json::json!({
-                        "method": "proc.out",
-                        "params": ProcOutNote {
+                    let data = B64.encode(&buf[..n]);
+                    let note = Notification {
+                        method: "proc.out",
+                        params: ProcOutEmit {
                             chan,
-                            stream: stream.to_string(),
-                            data: B64.encode(&buf[..n]),
+                            stream,
+                            data: data.as_str(),
                         },
-                    });
+                    };
                     write_frame(&writer, &note);
                 }
             }
@@ -2949,7 +2966,10 @@ fn flush_watch_events(
 
 fn write_fs_event(writer: &SharedWriter, watch_id: u64, mut note: FsEventNote) {
     note.watch_id = watch_id;
-    let frame = serde_json::json!({ "method": "fs.event", "params": note });
+    let frame = Notification {
+        method: "fs.event",
+        params: note,
+    };
     write_frame(writer, &frame);
 }
 
@@ -5390,6 +5410,82 @@ mod tests {
             }
         }
         assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn bridge_notification_emitters_serialize_typed_frames_without_json_values() {
+        let source = include_str!("mod.rs");
+        let marker = "#[cfg(test)]\nmod tests";
+        let test_start = source
+            .find(marker)
+            .expect("test module marker must be present");
+        let production = &source[..test_start];
+        for method in ["proc.out", "proc.exit", "fs.event"] {
+            let legacy_shape = format!("\"method\": \"{method}\"");
+            assert!(
+                !production.contains(&legacy_shape),
+                "{method} notification regressed to a serde_json::Value frame"
+            );
+            let typed_shape = format!("method: \"{method}\"");
+            assert!(
+                production.contains(&typed_shape),
+                "{method} notification must build the typed Notification envelope"
+            );
+        }
+        assert!(
+            !production.contains("stream.to_string()"),
+            "proc.out must borrow its static stream label, not clone it into a String"
+        );
+    }
+
+    #[test]
+    fn bridge_notification_frames_keep_wire_compatibility() {
+        let data = B64.encode(b"chunk");
+        let out = Notification {
+            method: "proc.out",
+            params: ProcOutEmit {
+                chan: 7,
+                stream: "stderr",
+                data: data.as_str(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&out).unwrap(),
+            serde_json::json!({
+                "method": "proc.out",
+                "params": { "chan": 7, "stream": "stderr", "data": data.as_str() },
+            })
+        );
+        let exit = Notification {
+            method: "proc.exit",
+            params: ProcExitNote { chan: 7, code: -9 },
+        };
+        assert_eq!(
+            serde_json::to_value(&exit).unwrap(),
+            serde_json::json!({
+                "method": "proc.exit",
+                "params": { "chan": 7, "code": -9 },
+            })
+        );
+        let event = Notification {
+            method: "fs.event",
+            params: FsEventNote {
+                watch_id: 42,
+                paths: vec!["/w/a.rs".into()],
+                kind: "modify".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "method": "fs.event",
+                "params": {
+                    "watch_id": 42,
+                    "paths": ["/w/a.rs"],
+                    "kind": "modify",
+                },
+            })
+        );
     }
 
     #[test]
