@@ -2673,6 +2673,13 @@
       "changes": [
         "the-3710-server-image"
       ]
+    },
+    {
+      "issue": "THE-3712",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-sprites-journey"
+      ]
     }
   ]
 }

@@ -337,6 +337,7 @@ mod doc_drift {
                     "clear",
                     "create",
                     "deprovision",
+                    "disown",
                     "down",
                     "forward",
                     "image-bake",
@@ -380,7 +381,7 @@ mod doc_drift {
 
         let grammar_forms = [
             "wt list\\|new\\|rm\\|folder\\|reopen\\|prune\\|diff\\|disk\\|clean",
-            "env list\\|show\\|status\\|set\\|clear\\|up\\|down\\|forward\\|provision\\|deprovision\\|snapshot\\|snapshots\\|restore\\|image-bake\\|create\\|rm\\|test\\|pull\\|reap\\|adopt\\|sync-retry\\|pool-fill",
+            "env list\\|show\\|status\\|set\\|clear\\|up\\|down\\|forward\\|provision\\|deprovision\\|snapshot\\|snapshots\\|restore\\|image-bake\\|create\\|rm\\|test\\|pull\\|reap\\|adopt\\|disown\\|sync-retry\\|pool-fill",
             "session move\\|list\\|search\\|open\\|fork\\|close\\|send\\|snapshot\\|attach\\|wait\\|split\\|record\\|leases",
             "api list\\|coverage\\|schema\\|call",
             "agent list\\|backends\\|sessions\\|run\\|result",

@@ -310,9 +310,10 @@ pub struct VpsRecord {
     pub name: String,
     /// Provider kind, e.g. `"hetzner"`.
     pub provider: String,
-    /// `"creating"` (intent written, instance may not exist yet) | `"ready"`.
+    /// `"creating"` (intent written) | `"ready"` | `"disowned"` (non-owning
+    /// handover marker).
     pub state: String,
-    /// The provider's instance id (empty while `creating`).
+    /// The provider's instance id (empty while `creating` or `disowned`).
     pub instance_id: String,
     /// Public IPv4 (empty while `creating`).
     pub ip: String,
@@ -1083,7 +1084,9 @@ fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> 
         matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
     let other_account =
         !account.is_empty() && !record.account.is_empty() && record.account != account;
-    !other_provider && !other_account
+    !other_provider
+        && !other_account
+        && !(record.provider == "sprites" && record.state == "disowned")
 }
 
 fn occupied_at(
