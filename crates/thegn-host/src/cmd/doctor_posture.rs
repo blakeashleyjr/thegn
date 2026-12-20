@@ -115,15 +115,15 @@ fn non_loopback_bind(cfg: &Config) -> Option<String> {
         .map(|address| address.to_string())
 }
 
-fn pairing_rows_from_db(db: super::doctor::DoctorDb) -> (Option<Vec<PairingRow>>, &'static str) {
+fn pairing_rows_from_db(db: crate::cmd::doctor::DoctorDb) -> (Option<Vec<PairingRow>>, &'static str) {
     match db {
-        super::doctor::DoctorDb::Ready(db) => match db.pairings() {
+        crate::cmd::doctor::DoctorDb::Ready(db) => match db.pairings() {
             Ok(rows) => (Some(rows), "available"),
             Err(_) => (None, "unavailable"),
         },
-        super::doctor::DoctorDb::Absent => (Some(Vec::new()), "absent"),
-        super::doctor::DoctorDb::OtherSchema { .. }
-        | super::doctor::DoctorDb::Unavailable(_) => (None, "unavailable"),
+        crate::cmd::doctor::DoctorDb::Absent => (Some(Vec::new()), "absent"),
+        crate::cmd::doctor::DoctorDb::OtherSchema { .. }
+        | crate::cmd::doctor::DoctorDb::Unavailable(_) => (None, "unavailable"),
     }
 }
 
@@ -555,12 +555,12 @@ mod tests {
 
     #[test]
     fn absent_pairing_database_is_empty_but_unavailable_database_is_unknown() {
-        let (absent, absent_state) = pairing_rows_from_db(super::doctor::DoctorDb::Absent);
+        let (absent, absent_state) = pairing_rows_from_db(crate::cmd::doctor::DoctorDb::Absent);
         assert!(absent.is_some_and(|rows| rows.is_empty()));
         assert_eq!(absent_state, "absent");
 
         let (unavailable, unavailable_state) = pairing_rows_from_db(
-            super::doctor::DoctorDb::Unavailable("read failed".into()),
+            crate::cmd::doctor::DoctorDb::Unavailable("read failed".into()),
         );
         assert!(unavailable.is_none());
         assert_eq!(unavailable_state, "unavailable");

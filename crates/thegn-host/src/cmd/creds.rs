@@ -92,12 +92,12 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             if json {
                 crate::cmd::emit_json(&rows)
             } else if rows.is_empty() {
-                crate::outln!("no configured credentials");
+                thegn_core::outln!("no configured credentials");
                 Ok(())
             } else {
-                crate::outln!("NAME  KIND  WHERE  USED BY  HEALTH");
+                thegn_core::outln!("NAME  KIND  WHERE  USED BY  HEALTH");
                 for row in rows {
-                    crate::outln!(
+                    thegn_core::outln!(
                         "{}  {}  {}  {}  {}",
                         terminal_safe(&row.name),
                         terminal_safe(&row.kind),
@@ -121,7 +121,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 crate::cmd::emit_json(&found)
             } else {
                 for row in found {
-                    crate::outln!(
+                    thegn_core::outln!(
                         "{}: {} at {}; used by {}; {}",
                         terminal_safe(&row.name),
                         terminal_safe(&row.kind),
@@ -140,11 +140,11 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             if json {
                 crate::cmd::emit_json(&events)
             } else if events.is_empty() {
-                crate::outln!("no credential audit events in the selected period");
+                thegn_core::outln!("no credential audit events in the selected period");
                 Ok(())
             } else {
                 for event in events {
-                    crate::outln!(
+                    thegn_core::outln!(
                         "{}  {}  {}  {}  {}",
                         event.at,
                         terminal_safe(&event.actor),

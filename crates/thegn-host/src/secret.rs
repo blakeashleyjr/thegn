@@ -1989,7 +1989,7 @@ pub(crate) fn unsealed_file_entries() -> Result<Vec<String>, SecretError> {
     for account in accounts {
         let name = resolve_token_name(&private, &account)
             .map_err(|error| SecretError::denied(error.to_string()))?;
-        let file = private
+        let mut file = private
             .open_regular_nofollow(&name)
             .map_err(|error| SecretError::denied(error.to_string()))?;
         use std::io::Read;

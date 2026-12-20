@@ -122,10 +122,7 @@ impl Drop for ChildReaper {
                 Err(_) => {}
             }
             // best-effort: kill may report InvalidInput if the child exited between operations.
-            match child.wait() {
-                Ok(_) => {}
-                Err(_) => {}
-            }
+            let _ = child.wait();
         }
     }
 }
