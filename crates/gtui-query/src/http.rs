@@ -62,15 +62,15 @@ pub(crate) async fn status_error(response: reqwest::Response, label: &str) -> Qu
 fn body_diagnostic(body: &str) -> Option<(Option<String>, String)> {
     let (category, message) = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         let message = value.get("error")?.as_str()?;
+        let message = sanitize_diagnostic(message);
         let category = value
             .get("errorType")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         (category, message)
     } else {
-        (None, body)
+        (None, sanitize_diagnostic(body))
     };
-    let message = sanitize_diagnostic(message);
     (!message.is_empty()).then(|| (category, message))
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gtui_core::datasource::QueryError;
 use gtui_core::frame::{Field, FieldType, Frame};
@@ -194,7 +194,7 @@ fn series_names(results: &[LokiResult]) -> Vec<String> {
                 .map(|key| {
                     format!(
                         "{}=\"{}\"",
-                        escape_control_chars(*key),
+                        escape_control_chars(key),
                         escape_label_value(result.stream.get(*key).unwrap())
                     )
                 })
@@ -208,16 +208,21 @@ fn series_names(results: &[LokiResult]) -> Vec<String> {
         };
         names.push(name);
     }
+    let mut used: HashSet<String> = HashSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     names
         .into_iter()
         .map(|name| {
-            let count = seen.entry(name.clone()).or_default();
-            *count += 1;
-            if *count == 1 {
-                name
-            } else {
-                format!("{name} #{}", *count)
+            if used.insert(name.clone()) {
+                return name;
+            }
+            let count = seen.entry(name.clone()).or_insert(1);
+            loop {
+                *count += 1;
+                let candidate = format!("{name} #{}", *count);
+                if used.insert(candidate.clone()) {
+                    return candidate;
+                }
             }
         })
         .collect()
@@ -333,8 +338,46 @@ mod tests {
         let json = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"up"},"value":[1,"1"]}]}}"#;
         assert!(matches!(
             parse_loki_response(json),
-            Err(QueryError::Syntax(message)) if message.contains("matrix")
+            Err(QueryError::Syntax(message))
+                if message == "unsupported Loki resultType 'matrix' (expected 'streams')"
         ));
+    }
+
+    #[test]
+    fn unsupported_result_type_diagnostic_is_escaped_and_bounded() {
+        let result_type = format!("\u{1b}[31m{}", "a".repeat(1_000));
+        let json = serde_json::json!({
+            "status": "success",
+            "data": {"resultType": result_type, "result": []},
+        })
+        .to_string();
+        let error = parse_loki_response(&json).unwrap_err();
+        let QueryError::Syntax(message) = error else {
+            panic!("expected QueryError::Syntax");
+        };
+        assert!(message.contains(r"\u{1b}[31m"));
+        assert!(message.chars().all(|character| !character.is_control()));
+        let remote_chars = message.matches('a').count();
+        assert!(remote_chars <= MAX_DIAGNOSTIC_CHARS);
+        assert!(remote_chars < 1_000);
+    }
+
+    #[test]
+    fn serde_type_error_diagnostic_is_escaped_and_bounded() {
+        let backend = format!("\u{1b}[31m{}", "b".repeat(1_000));
+        let json = serde_json::json!({
+            "status": "success",
+            "data": backend,
+        })
+        .to_string();
+        let error = parse_loki_response(&json).unwrap_err();
+        let QueryError::Syntax(message) = error else {
+            panic!("expected QueryError::Syntax");
+        };
+        assert!(message.chars().all(|character| !character.is_control()));
+        let backend_chars = message.matches('b').count();
+        assert!(backend_chars <= MAX_DIAGNOSTIC_CHARS);
+        assert!(backend_chars < 1_000);
     }
 
     #[test]
@@ -353,14 +396,31 @@ mod tests {
     }
 
     #[test]
-    fn stream_names_escape_terminal_controls() {
-        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/\u001b[31mapp","job":"\u001b]0;pwn\u0007"},"values":[["1000000000","line"]]}]}}"#;
+    fn unique_filename_escapes_terminal_controls() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/\u001b[31mapp","job":"web"},"values":[["1000000000","line"]]}]}}"#;
         let frames = parse_loki_response(json).unwrap();
         let name = &frames[0].fields[1].name;
         assert!(name.chars().all(|character| !character.is_control()));
+        assert_eq!(name, r#"/logs/\u{1b}[31mapp"#);
+    }
+
+    #[test]
+    fn stream_label_values_escape_terminal_controls() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/app","job":"\u001b]0;pwn\u0007"},"values":[["1000000000","line"]]},{"stream":{"filename":"/logs/app","job":"web"},"values":[["2000000000","line"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        let names: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.fields[1].name.as_str())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|name| name.chars().all(|character| !character.is_control())));
         assert_eq!(
-            name,
-            r#"/logs/\u{1b}[31mapp{job="\u{1b}]0;pwn\u{7}"}"#
+            names,
+            vec![
+                r#"/logs/app{job="\u{1b}]0;pwn\u{7}"}"#,
+                r#"/logs/app{job="web"}"#,
+            ]
         );
     }
 
@@ -369,6 +429,27 @@ mod tests {
         let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"\u001b[31m":"x"},"values":[["1000000000","line"]]}]}}"#;
         let frames = parse_loki_response(json).unwrap();
         assert_eq!(frames[0].fields[1].name, r#"{\u{1b}[31m="x"}"#);
+    }
+
+    #[test]
+    fn escaped_stream_names_never_collide_with_suffixes() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"x\u001b"},"values":[["1000000000","a"]]},{"stream":{"filename":"x\\u{1b}"},"values":[["2000000000","b"]]},{"stream":{"filename":"x\\u{1b} #2"},"values":[["3000000000","c"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        let names: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.fields[1].name.clone())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|name| name.chars().all(|character| !character.is_control())));
+        assert_eq!(
+            names,
+            vec![
+                r"x\u{1b}".to_string(),
+                r"x\u{1b} #2".to_string(),
+                r"x\u{1b} #2 #2".to_string(),
+            ]
+        );
     }
 
     #[test]
