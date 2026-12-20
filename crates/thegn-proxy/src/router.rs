@@ -396,7 +396,7 @@ async fn try_chain(
         )
         .await;
 
-        let resp = match attempt {
+        let mut resp = match attempt {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(backend = %ident, error = %e, "backend request error");
@@ -413,6 +413,10 @@ async fn try_chain(
             }
         };
 
+        let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+            tracing::debug!(backend = %ident, %error, "upstream error body read failed");
+            read_reason
+        });
         let (kind, reason) = classify_response(resp.status, &resp.body);
         match kind {
             FailKind::Serve => {
@@ -445,12 +449,14 @@ async fn try_chain(
                 state
                     .health
                     .mark_exhausted(&ident, &backend.model, &reason, until, now);
-                state.metrics.inc_backend_attempt(&ident, "exhausted");
-                state.metrics.inc_fallthrough(&ident, "exhausted");
+                let fallthrough = read_reason.unwrap_or("exhausted");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
             FailKind::Soft => {
-                state.metrics.inc_backend_attempt(&ident, "soft_fail");
-                state.metrics.inc_fallthrough(&ident, "soft_fail");
+                let fallthrough = read_reason.unwrap_or("soft_fail");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
         }
     }
@@ -601,7 +607,11 @@ async fn try_stream_chain(
             )
             .await;
             match attempt {
-                Ok(Ok(resp)) => {
+                Ok(Ok(mut resp)) => {
+                    let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+                        tracing::debug!(backend = %ident, %error, "anthropic error body read failed");
+                        read_reason
+                    });
                     let (kind, reason) = classify_response(resp.status, &resp.body);
                     match kind {
                         FailKind::Serve => {
@@ -653,9 +663,15 @@ async fn try_stream_chain(
                                 until,
                                 now,
                             );
-                            state.metrics.inc_fallthrough(&ident, "exhausted");
+                            state.metrics.inc_fallthrough(
+                                &ident,
+                                read_reason.unwrap_or("exhausted"),
+                            );
                         }
-                        FailKind::Soft => state.metrics.inc_fallthrough(&ident, "soft_fail"),
+                        FailKind::Soft => state.metrics.inc_fallthrough(
+                            &ident,
+                            read_reason.unwrap_or("soft_fail"),
+                        ),
                     }
                 }
                 Ok(Err(e)) => {
