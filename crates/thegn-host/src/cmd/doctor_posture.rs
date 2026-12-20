@@ -243,8 +243,6 @@ fn text_from_report(report: &serde_json::Value) -> String {
                     lines.push(format!("    pairing {} scope admin", escaped(label)));
                 } else if key == "keyring_only_secret_refs" {
                     lines.push(format!("    field {}", escaped(field)));
-                } else if key == "sprites_model_credentials_unset" {
-                    lines.push(format!("    environment {}", escaped(field)));
                 } else {
                     lines.push(format!("    environment {}", escaped(field)));
                 }

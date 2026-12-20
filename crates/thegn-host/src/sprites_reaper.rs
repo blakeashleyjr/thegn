@@ -111,13 +111,6 @@ fn is_sprites_provider_env(env: &EnvConfig) -> bool {
     env.placement == PlacementMode::Provider && env.provider.provider.trim() == KIND
 }
 
-fn opts_in(env: &EnvConfig) -> bool {
-    is_sprites_provider_env(env)
-        && env.provider.lifetime_reap
-        && env.provider.max_lifetime_secs > 0
-        && env.provider.max_lifetime_secs <= thegn_core::time_policy::MAX_DURATION_SECS
-}
-
 /// One throttled reaper and ownership-lease pass. Returns when Sprites is absent.
 pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(is_sprites_provider_env) {
@@ -148,11 +141,6 @@ pub fn tick(cfg: &Config) {
     } else {
         tracing::warn!(target: "thegn::provider", "sprites reaper thread could not start");
     }
-}
-
-/// Whether any env opts into the background lifetime reaper (pure config scan).
-pub(crate) fn reaper_enabled(cfg: &Config) -> bool {
-    cfg.env.values().any(opts_in)
 }
 
 /// The provider calls one pass makes. Production wraps a scoped
