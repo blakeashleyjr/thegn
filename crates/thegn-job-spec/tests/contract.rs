@@ -795,3 +795,55 @@ fn secondary_panic_payload_drop_does_not_skip_hooks_or_replace_first_panic() {
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"first hook panic"));
     assert!(ran.load(Ordering::SeqCst));
 }
+
+#[test]
+fn cache_key_interpolation_hashes_only_a_snapshot_file() {
+    let invalid = EXAMPLE.replace("hash(package-lock.json)", "hash(test-results/)");
+    assert_ne!(invalid, EXAMPLE);
+    assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+}
+
+#[test]
+fn an_indeterminate_receipt_with_a_blank_attempt_id_is_unproven() {
+    struct BlankAttempt(&'static str);
+    impl SelectedRunner for BlankAttempt {
+        fn submit(
+            &self,
+            runner_alias: &str,
+            recipe: Recipe,
+            source: &Digest,
+            _deadline: Duration,
+            _cancel: &SelectedCancel,
+        ) -> Result<SelectedJobResult, RunnerRefusal> {
+            Ok(SelectedJobResult {
+                attempt_id: Some(self.0.into()),
+                runner: runner_alias.to_owned(),
+                recipe,
+                source: source.clone(),
+                completion: SelectedCompletion::Indeterminate,
+                log_tail: String::new(),
+                truncated: false,
+            })
+        }
+    }
+    struct Directory(BlankAttempt);
+    impl RunnerDirectory for Directory {
+        fn resolve(&self, alias: &str) -> Option<&dyn SelectedRunner> {
+            (alias == "fixture-linux").then_some(&self.0)
+        }
+    }
+    let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
+    for blank in ["", "   "] {
+        let failure = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(BlankAttempt(blank)),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            SelectedFailure::Unproven(RunnerRefusal::Indeterminate)
+        );
+    }
+}

@@ -254,6 +254,10 @@ fn check_cache_key(mut key: &str) -> Result<()> {
             .strip_prefix("hash(")
             .and_then(|s| s.strip_suffix(')'))
             .context("expected hash(file) in cache key")?;
+        ensure!(
+            !file.ends_with('/'),
+            "cache key hash expects a snapshot-relative file"
+        );
         check_path(file, false)?;
         key = remaining;
     }

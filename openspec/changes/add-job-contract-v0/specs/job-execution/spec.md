@@ -16,7 +16,7 @@ The submission parser SHALL validate the version, reject unknown execution field
 
 #### Scenario: Out-of-policy limits and degenerate paths
 
-- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace or contains a blank, `.` or `..` component, or gives a cache restore key containing a `${` expression
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace or contains a blank, `.` or `..` component, gives a cache restore key containing a `${` expression, or gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`
 - **THEN** submission fails before placement
 
 ### Requirement: Canonical snapshot identity
