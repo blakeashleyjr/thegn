@@ -2107,6 +2107,13 @@
       ]
     },
     {
+      "issue": "THE-3146",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-session-target-fence"
+      ]
+    },
+    {
       "issue": "THE-3192",
       "project": "Client API & Remote Access",
       "changes": [

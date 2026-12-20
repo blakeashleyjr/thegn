@@ -160,6 +160,9 @@ pub const REFUSAL_PREFIX: &str = "device-policy: ";
 /// Maximum PTY input size for the default phone policy.
 pub const PHONE_MAX_INPUT_BYTES: usize = 4096;
 
+/// Maximum timeout for a device's `sessions.wait` request, in milliseconds.
+pub const DEVICE_MAX_WAIT_MS: i64 = 30_000;
+
 /// Capability ids allowed by the default phone policy (decision D8).
 pub const PHONE_CAPABILITIES: &[&str] = &[
     "me",
@@ -246,6 +249,8 @@ pub enum DeviceRefusal {
     NotAgentPane { verb: Verb },
     /// The wait request attempted to send a regex to the daemon.
     WaitRegex { verb: Verb },
+    /// A device wait request did not specify a timeout.
+    WaitNeedsTimeout { verb: Verb },
 }
 
 impl DeviceRefusal {
@@ -257,7 +262,8 @@ impl DeviceRefusal {
             | Self::NoWorktree { verb }
             | Self::WorktreeNotAllowed { verb }
             | Self::NotAgentPane { verb }
-            | Self::WaitRegex { verb } => *verb,
+            | Self::WaitRegex { verb }
+            | Self::WaitNeedsTimeout { verb } => *verb,
         }
     }
 }
@@ -300,6 +306,11 @@ impl fmt::Display for DeviceRefusal {
             Self::WaitRegex { verb } => write!(
                 f,
                 "{REFUSAL_PREFIX}{}: output_matches is refused; a device may not send a regex to the daemon",
+                verb_label(*verb)
+            ),
+            Self::WaitNeedsTimeout { verb } => write!(
+                f,
+                "{REFUSAL_PREFIX}{}: a device must give timeout_ms (at most 30000)",
                 verb_label(*verb)
             ),
         }
@@ -346,17 +357,17 @@ pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<()
     if !policy.allows(verb) {
         return Err(DeviceRefusal::Capability { verb });
     }
-    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
-        return Err(DeviceRefusal::WaitRegex { verb });
-    }
     let Some(worktree) = facts
         .worktree
         .filter(|worktree| !worktree.trim().is_empty())
     else {
-        return Err(DeviceRefusal::NoWorktree { verb });
+        return Err(DeviceRefusal::WorktreeNotAllowed { verb });
     };
     if !allows_worktree(policy, worktree) {
         return Err(DeviceRefusal::WorktreeNotAllowed { verb });
+    }
+    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
+        return Err(DeviceRefusal::WaitRegex { verb });
     }
     if device_rule == DeviceRule::Input && policy.input_agent_panes_only && !facts.is_agent_pane {
         return Err(DeviceRefusal::NotAgentPane { verb });
@@ -511,15 +522,25 @@ mod tests {
     }
 
     #[test]
-    fn session_without_worktree_is_refused() {
+    fn session_without_worktree_uses_the_forbidden_target_refusal() {
         for worktree in [None, Some("  ")] {
             assert_eq!(
                 check_target(&phone(), &target(Verb::Snapshot, worktree)),
-                Err(DeviceRefusal::NoWorktree {
+                Err(DeviceRefusal::WorktreeNotAllowed {
                     verb: Verb::Snapshot,
                 })
             );
         }
+    }
+
+    #[test]
+    fn worktree_authorization_precedes_regex_wait_refusal() {
+        let mut facts = target(Verb::Wait, None);
+        facts.wait_uses_regex = true;
+        assert_eq!(
+            check_target(&phone(), &facts),
+            Err(DeviceRefusal::WorktreeNotAllowed { verb: Verb::Wait })
+        );
     }
 
     #[test]
@@ -590,6 +611,7 @@ mod tests {
                 verb: Verb::SendInput,
             },
             DeviceRefusal::WaitRegex { verb: Verb::Wait },
+            DeviceRefusal::WaitNeedsTimeout { verb: Verb::Wait },
         ];
         for refusal in refusals {
             let message = refusal.to_string();

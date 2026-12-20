@@ -1864,6 +1864,18 @@
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
     },
     {
+      "change": "device-session-target-fence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3146",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
+    },
+    {
       "change": "disable-unsafe-plugin-merge-add",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

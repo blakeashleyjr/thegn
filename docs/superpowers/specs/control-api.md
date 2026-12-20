@@ -87,6 +87,9 @@ diagnostics `thegn doctor` reports.
   ordinary replies omit both device fields. A phone token is always parked
   (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
   ordinary tokens follow `[serve] require_approval`.
+- Device callers' snapshot, wait and input requests are limited to the policy's
+  worktrees; input is limited to agent panes, and wait requires `timeout_ms`
+  clamped to 0–30 seconds (negative values become 0).
 - Revoke: `DELETE /v1/pairings/{id}` (admin) or `thegn pair revoke <id>`.
 - Approve/revoke answer `404` for an unknown id and `409` when the pairing
   exists but cannot move (approve: already approved, revoked, expired, or a
