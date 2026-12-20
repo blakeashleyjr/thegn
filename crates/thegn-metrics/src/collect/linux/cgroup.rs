@@ -28,11 +28,10 @@ pub struct RealFs {
 impl CgroupFs for RealFs {
     fn read(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<usize> {
         let mut file = File::open(path)?;
-        let size = buf.capacity().max(4096);
-        buf.resize(size, 0);
-        let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
-        buf.truncate(length);
-        Ok(length)
+        if buf.len() < 4096 {
+            buf.resize(4096, 0);
+        }
+        procfile::fill(&mut file, buf, &mut self.fallback)
     }
 }
 
@@ -403,6 +402,21 @@ mod tests {
         assert!(fs.0 <= 12);
         assert_eq!(sample.mem_current, Some(123));
         assert_eq!(sample.cpu, None);
+    }
+
+    #[test]
+    fn real_fs_reuses_report_buffer_across_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory.current");
+        std::fs::write(&path, b"123\n").unwrap();
+        let mut fs = super::RealFs::default();
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            let length = fs.read(&path, &mut buf).unwrap();
+            assert_eq!(length, 4);
+            assert_eq!(&buf[..length], b"123\n");
+            assert!(buf.len() >= 4096);
+        }
     }
 
     #[test]
