@@ -35,7 +35,10 @@ fn routed(effects: &[thegn_gui::app::Effect]) -> Vec<thegn_ui_core::PaneId> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            thegn_gui::app::Effect::Net(thegn_gui::net::NetCmd::Input { pane, .. }) => Some(*pane),
+            thegn_gui::app::Effect::Net(
+                thegn_gui::net::NetCmd::Input { pane, .. }
+                | thegn_gui::net::NetCmd::Paste { pane, .. },
+            ) => Some(*pane),
             _ => None,
         })
         .collect()

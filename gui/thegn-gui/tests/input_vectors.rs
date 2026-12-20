@@ -234,6 +234,24 @@ fn sent(app: &mut App, ev: UiEvent) -> Vec<u8> {
         .collect()
 }
 
+/// The bytes the PTY receives for a paste: the app sends the text and the
+/// daemon brackets it with the pane's current modes (THE-2501), the same
+/// `encode_paste` either way.
+fn pasted(app: &mut App, term: &PaneTerm, text: String) -> Vec<u8> {
+    let modes = term.modes();
+    app.update(UiEvent::Paste(text))
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Net(NetCmd::Paste { text, .. }) => {
+                Some(thegn_term::input::encode_paste(&text, &modes))
+            }
+            Effect::Net(NetCmd::Input { bytes, .. }) => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 #[test]
 fn input_modes_table() {
     let rows = rows("input_modes.tsv", 6);
@@ -251,10 +269,10 @@ fn input_modes_table() {
             c[3].as_str(),
             c[4].as_str(),
         );
-        let (mut app, _term) = app_in_mode(mode);
+        let (mut app, term) = app_in_mode(mode);
         let got = if let Some(p) = key.strip_prefix("paste:") {
             match unescape(p) {
-                Ok(t) => sent(&mut app, UiEvent::Paste(t)),
+                Ok(t) => pasted(&mut app, &term, t),
                 Err(e) => {
                     bad.push(format!("input_modes.tsv:{line}: {e}"));
                     continue;
