@@ -79,6 +79,15 @@ control_path=$(head -n 1 "$tmp/control-paths")
 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out2" 2>&1 || fail "a passing gate did not exit 0"
 grep -q '^fake$' "$tmp/ssh-destinations" || fail "SSH host was not passed as a destination"
 
+# 2a. A high configured floor refuses the gate before the command can run.
+set +e
+THEGN_REMOTE_MIN_FREE_GIB=100000 THEGN_REMOTE_CMD='touch gate-ran' run >"$tmp/out-space" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "low-space preflight returned $rc instead of 1"
+grep -q 'refusing heavy run on fake' "$tmp/out-space" || fail "low-space refusal was not explained"
+[ ! -e "$fakehome/rt/src/gate-ran" ] || fail "gate ran despite low-space refusal"
+
 # Option-shaped host values must be rejected before SSH sees any invocation.
 : >"$tmp/ssh-destinations"
 set +e

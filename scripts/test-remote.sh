@@ -47,6 +47,7 @@
 #   THEGN_REMOTE_FETCH_DIR    local destination for the fetched basename.
 #                            Default: $repo/target/remote-fetch.
 #   THEGN_REMOTE_CLEAN=1     also delete <remote-dir> (incl. target/) afterwards.
+#   THEGN_REMOTE_MIN_FREE_GIB minimum free space before a gate starts (default: 40).
 #
 # No credentials live here: authentication is whatever your ssh config says.
 set -euo pipefail
@@ -166,6 +167,14 @@ else
 fi
 remote_dir=${remote_dir#\~/}
 check_remote_path THEGN_REMOTE_DIR "$remote_dir"
+min_free_gib=${THEGN_REMOTE_MIN_FREE_GIB:-40}
+case "$min_free_gib" in
+'' | *[!0-9]*) echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must be a non-negative integer" >&2; exit 2 ;;
+esac
+[ "$min_free_gib" -le 100000 ] || {
+  echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must not exceed 100000" >&2
+  exit 2
+}
 
 # --- 1. pack ----------------------------------------------------------------
 # `ls-files --cached` still lists a tracked file deleted in the working tree;
@@ -213,6 +222,16 @@ if ! command -v nix >/dev/null 2>&1 && [ -r /nix/var/nix/profiles/default/etc/pr
   . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 fi
 cd '$remote_dir/src'
+min_free_bytes=\$(( $min_free_gib * 1024 * 1024 * 1024 ))
+disk_free_bytes=\$(df -Pk . | awk 'NR==2 {print $4 * 1024}')
+case "\$disk_free_bytes" in
+'' | *[!0-9]*) echo 'test-remote: cannot read free space on remote build host' >&2; exit 1 ;;
+esac
+echo "test-remote: remote build host has \$((disk_free_bytes / 1073741824)) GiB free (minimum ${min_free_gib} GiB)" >&2
+if [ "\$disk_free_bytes" -lt "\$min_free_bytes" ]; then
+  echo "test-remote: refusing heavy run on $host: less than ${min_free_gib} GiB free on remote build host" >&2
+  exit 1
+fi
 export CARGO_TARGET_DIR="\$(cd .. && pwd)/target"
 if command -v git >/dev/null 2>&1; then
   git init -q && git add -A &&
@@ -265,6 +284,16 @@ else
 \$ErrorActionPreference = 'Stop'
 \$env:Path = "\$env:USERPROFILE\\.cargo\\bin;\$env:Path"
 Set-Location -LiteralPath '$winpath\\src'
+\$minFreeBytes = [UInt64]$min_free_gib * 1GB
+\$drive = [System.IO.Path]::GetPathRoot((Get-Location).Path)
+\$driveId = \$drive.Substring(0, 1)
+\$disk = Get-PSDrive -Name \$driveId
+if (-not \$disk) { [Console]::Error.WriteLine('test-remote: cannot read free space on remote build host'); exit 1 }
+[Console]::Error.WriteLine("test-remote: remote build host has {0:N0} GiB free (minimum $min_free_gib GiB)" -f [Math]::Floor(\$disk.Free / 1GB))
+if ([UInt64]\$disk.Free -lt \$minFreeBytes) {
+  [Console]::Error.WriteLine("test-remote: refusing heavy run on $host: less than $min_free_gib GiB free on remote build host")
+  exit 1
+}
 \$env:CARGO_TARGET_DIR = (Join-Path (Resolve-Path ..).Path 'target')
 if (Get-Command git -ErrorAction SilentlyContinue) {
   git init -q; git -c core.autocrlf=false add -A
