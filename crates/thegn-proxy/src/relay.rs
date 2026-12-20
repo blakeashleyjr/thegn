@@ -539,6 +539,12 @@ where
                                 client_gone = true;
                             }
                         }
+                        if tx.is_closed() {
+                            // The biased select polls the upstream first; do not
+                            // keep consuming ready output-free chunks for a gone
+                            // client after parsing the chunk in flight.
+                            client_gone = true;
+                        }
                     }
                     Some(Err(_)) => break,
                     None => {
@@ -746,6 +752,53 @@ mod tests {
             .await
             .expect("body closure must wake the relay before its timers")
             .expect("on_finish should run");
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_stops_after_current_output_free_chunk() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_polls = polls.clone();
+        let chunks = futures::stream::unfold(0usize, move |index| {
+            let stream_polls = stream_polls.clone();
+            async move {
+                stream_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if index < 8 {
+                    Some((
+                        Ok::<_, reqwest::Error>(Bytes::from_static(b": keep-alive\n")),
+                        index + 1,
+                    ))
+                } else {
+                    None
+                }
+            }
+        });
+        let rest: ByteStream = Box::pin(chunks);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            crate::anthropic_stream::AnthropicSink::new("msg", "model", 0),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("relay should finalize after client disconnect")
+            .expect("on_finish should run");
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "relay must stop after the output-free chunk in flight"
+        );
     }
 
     #[tokio::test]

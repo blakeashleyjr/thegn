@@ -145,6 +145,7 @@ mod tests {
         assert_eq!(&secret[..4], &[0x01, 0x23, 0x45, 0x67]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_secret_refuses_non_private_or_linked_files() {
         let dir = tempfile::tempdir().unwrap();
