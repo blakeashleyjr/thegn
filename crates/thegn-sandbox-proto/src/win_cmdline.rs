@@ -2,17 +2,24 @@
 //!
 //! Both sides of the sandbox call this: core builds the helper's command line
 //! and the helper (and any test harness) parses one. The rules are the
-//! MSVCRT/`CommandLineToArgvW` rules for arguments after `argv[0]`:
+//! `CommandLineToArgvW` rules for arguments after `argv[0]`, matching Wine's
+//! shell parser:
 //!
 //! * arguments are separated by spaces and tabs;
 //! * whitespace inside quotes is literal, and consecutive quotes are
 //!   interpreted modulo three with the opening quote counted in the run: one
 //!   literal quote is emitted per three quotes, and the remainder decides
-//!   whether the quoted region stays open or closes;
+//!   whether the quoted region stays open or closes (so a doubled quote inside
+//!   a quoted region emits one literal quote and closes it);
 //! * `2n` backslashes before a `"` are `n` literal backslashes and the quote is
 //!   a delimiter; `2n + 1` backslashes are `n` literal backslashes and the quote
 //!   is literal;
 //! * backslashes not followed by a `"` are literal.
+//!
+//! The consecutive-quote rule is `CommandLineToArgvW` behavior, not modern
+//! Microsoft C runtime behavior: the modern CRT keeps a quoted region open
+//! after a doubled quote, so `a"b"" c d` is one argument there but three in
+//! this fixture oracle.
 //!
 //! [`split`] is a test oracle, not evidence: WS06-P6-01 (Wine) and WS06-P1-06
 //! (Windows CI) compare these fixtures against the real API.
@@ -48,8 +55,8 @@ impl fmt::Display for CmdlineError {
 
 impl std::error::Error for CmdlineError {}
 
-/// Join `argv` into one Windows command line that [`split`] (and the CRT parser)
-/// reads back as the same arguments.
+/// Join `argv` into one Windows command line that [`split`] (and
+/// `CommandLineToArgvW`) reads back as the same arguments.
 ///
 /// An argument is quoted when it is empty or contains a space, a tab or a quote.
 /// Quotes are included because an embedded quote is only literal inside a
