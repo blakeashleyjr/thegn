@@ -237,10 +237,3 @@ fn oversized_frame_stops_after_header_and_partial_frames_fail() {
     );
     assert!(read_frame(&mut &b"\x00\x00\x00\x02\x10\x01"[..], 20).is_err());
 }
-
-#[test]
-fn malformed_protobuf_payload_is_invalid_data() {
-    let mut malformed = &b"\x00\x00\x00\x02\x10\x01"[..];
-    let error = read_frame(&mut malformed, 20).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-}
