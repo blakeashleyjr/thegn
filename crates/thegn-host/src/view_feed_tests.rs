@@ -224,13 +224,15 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
 
 #[test]
 fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() {
-    let mut model = crate::chrome::FrameModel::default();
-    model.sidebar_workspaces = vec![(
-        "app".into(),
-        "repo".into(),
-        "repo".into(),
-        "/repo".into(),
-    )];
+    let mut model = crate::chrome::FrameModel {
+        sidebar_workspaces: vec![(
+            "app".into(),
+            "repo".into(),
+            "repo".into(),
+            "/repo".into(),
+        )],
+        ..crate::chrome::FrameModel::default()
+    };
     let first = SidebarView {
         worktrees: vec![
             sidebar_worktree("/repo/a", "a"),

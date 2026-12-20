@@ -1219,6 +1219,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("Widgets");
         std::fs::create_dir_all(&repo).expect("repo dir");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates a real Git repository for the repository-override explanation"
+        )]
         let init = util::git_cmd(&repo)
             .arg("init")
             .output()

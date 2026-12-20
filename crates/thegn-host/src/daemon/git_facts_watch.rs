@@ -303,6 +303,7 @@ impl GitFactsWatch {
 
     /// Make the watched set exactly `desired`. An empty set stops the thread;
     /// a non-empty one starts it if needed. Never blocks on registration.
+    #[cfg(test)]
     pub(super) fn reconcile(&self, desired: HashSet<String>, on_change: impl FnOnce() -> OnChange) {
         let _newly_watched = self.reconcile_and_report(desired, on_change);
     }

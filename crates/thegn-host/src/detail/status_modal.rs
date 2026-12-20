@@ -43,18 +43,14 @@ const WIDE_AT: usize = 70;
 /// Body rows the session table shows before collapsing the tail into `+N more`.
 const MAX_SESSION_ROWS: usize = 6;
 
-/// The daemon's live session list, fetched on demand over the control socket.
-/// The probe states are distinct on purpose: "we never asked" must not render
-/// the same as "we asked and the daemon owns nothing".
+/// The daemon's live session list, carried by the shared view stream.
+/// The states are distinct on purpose: "no roster yet" must not render the
+/// same as "the daemon owns nothing".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DaemonSessions {
     /// Not asked yet (or the daemon answered `/health` but not `/v1/sessions`).
     #[default]
     Unknown,
-    /// A probe is in flight; the modal is already painted from cached status.
-    Probing,
-    /// The probe found no daemon at all — panes here run inline.
-    NoDaemon,
     /// The daemon's own registry, newest last (the daemon sorts by open time).
     Live(Vec<SessionInfo>),
 }
@@ -353,8 +349,6 @@ fn identity_cells(
 fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
     match s {
         DaemonSessions::Unknown => ("unavailable".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Probing => ("probing daemon…".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::NoDaemon => ("no daemon — inline panes only".into(), Tok::Slot(S::Ghost)),
         DaemonSessions::Live(all) => {
             let v = live_only(all);
             if v.is_empty() {
@@ -996,12 +990,14 @@ mod session_roster_tests {
     #[test]
     fn live_roster_refresh_keeps_selection_by_session_id_and_recovers_after_reconnect() {
         let model = FrameModel::default();
-        let mut docs = PanelDocs::default();
-        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![
-            session("one"),
-            session("selected"),
-            session("three"),
-        ]);
+        let mut docs = PanelDocs {
+            daemon_sessions: crate::detail::DaemonSessions::Live(vec![
+                session("one"),
+                session("selected"),
+                session("three"),
+            ]),
+            ..PanelDocs::default()
+        };
         let cfg = thegn_core::config::DaemonConfig::default();
         let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
         let mut overlay = status_detail(&model, &ctx, Placement::Center);

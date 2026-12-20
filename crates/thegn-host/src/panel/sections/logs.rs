@@ -115,7 +115,7 @@ pub(crate) fn visible_with_seq<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(i, l)| {
-            let visible = row_in_scope(l.worktree.as_deref(), all, &active)
+            let visible = row_in_scope(l.worktree.as_deref(), all, active)
                 && min.is_none_or(|m| rank(&l.level) >= m)
                 && (filter.is_empty()
                     || l.message.to_lowercase().contains(&filter)
