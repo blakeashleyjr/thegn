@@ -174,7 +174,10 @@ fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let stdout = match loc.git_run(&["ls-files", "-z", "--deduplicate"], &policy, &cancel) {
         thegn_core::git_run::GitOutcome::Ok(bytes)
-            if bytes.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES => bytes,
+            if bytes.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES =>
+        {
+            bytes
+        }
         thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
         thegn_core::git_run::GitOutcome::Exit { .. } => {
             return Some(GitTsFiles {
@@ -275,9 +278,12 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         // The crawler's marker is deliberately distinct from the graph
         // builder's completion marker: the crawler does not query LSP. It can
         // still skip rows already completed by the builder for the same text.
-        if db.file_source_hash(&abs_s).ok().flatten().is_some_and(|stored| {
-            stored == hash || stored == graph_hash
-        }) {
+        if db
+            .file_source_hash(&abs_s)
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored == hash || stored == graph_hash)
+        {
             continue;
         }
         let entities = semantic::parse_entities(&src, lang);
@@ -362,7 +368,15 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
         ts_files = outcome.ts_files;
         rows = db.entities_under(root_s).unwrap_or_default();
     }
-    load_map_from_rows(root_s, cap, db, file_filter, rows, Some(ts_files), unavailable)
+    load_map_from_rows(
+        root_s,
+        cap,
+        db,
+        file_filter,
+        rows,
+        Some(ts_files),
+        unavailable,
+    )
 }
 
 /// Read a repo map without writing to the persisted state database. A cold
@@ -658,7 +672,10 @@ mod tests {
         for index in 0..MAX_GIT_TS_FILE_RECORDS {
             within_limit.extend_from_slice(format!("path-{index:06}.rs\0").as_bytes());
         }
-        assert_eq!(parse_git_ts_files(&within_limit).unwrap().len(), MAX_GIT_TS_FILE_RECORDS);
+        assert_eq!(
+            parse_git_ts_files(&within_limit).unwrap().len(),
+            MAX_GIT_TS_FILE_RECORDS
+        );
         within_limit.extend_from_slice(b"path-over-limit.rs\0");
         assert!(
             parse_git_ts_files(&within_limit)
@@ -735,8 +752,14 @@ mod tests {
         assert_eq!(outcome.indexed, 2);
         let rows = db.entities_under(&root.to_string_lossy()).unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().any(|row| row.file.ends_with("/src/line\nbreak.rs")));
-        assert!(rows.iter().any(|row| row.file.ends_with("/src/tab\tname.rs")));
+        assert!(
+            rows.iter()
+                .any(|row| row.file.ends_with("/src/line\nbreak.rs"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.file.ends_with("/src/tab\tname.rs"))
+        );
     }
 
     #[cfg(unix)]

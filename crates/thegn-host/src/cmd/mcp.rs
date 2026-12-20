@@ -2092,13 +2092,13 @@ mod tests {
     use super::open_spec_from_args;
 
     use super::known_agent_worktrees_with;
+    use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
     use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
-    use super::notification_control_error_message;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 

@@ -528,7 +528,10 @@ impl ModelProxyStore for Db {
 
     fn settle_model_proxy_attempt(&self, receipt: &ModelProxyAttemptReceipt) -> Result<bool> {
         validate_micro_amount(receipt.list_micro_usd.as_ref(), "list")?;
-        validate_micro_amount(receipt.provider_actual_micro_usd.as_ref(), "provider actual")?;
+        validate_micro_amount(
+            receipt.provider_actual_micro_usd.as_ref(),
+            "provider actual",
+        )?;
         validate_micro_amount(receipt.estimate_micro_usd.as_ref(), "estimate")?;
         validate_micro_amount(receipt.local_billed_micro_usd.as_ref(), "local billed")?;
         let conn = self.conn();
