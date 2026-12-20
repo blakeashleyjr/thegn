@@ -1190,18 +1190,19 @@ fn owner_reap_after(child: &mut Child, guard: &mut Guard, budget: Duration) -> L
     }
 }
 
+fn start_reap_thread(pid: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REAPER_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(io::Error::other("injected reaper spawn failure"));
+    }
+    std::thread::Builder::new()
+        .name("thegn-proc-reap".to_owned())
+        .spawn(move || reap_pid(pid as libc::pid_t))
+        .map(drop)
+}
+
 fn detach_bounded(child: &mut Child) -> Leader {
-    let pid = child.id();
-    detach_bounded_with(pid, move |pid| {
-        #[cfg(test)]
-        if FAIL_REAPER_SPAWN.with(|fail| fail.replace(false)) {
-            return Err(io::Error::other("injected reaper spawn failure"));
-        }
-        std::thread::Builder::new()
-            .name("thegn-proc-reap".to_owned())
-            .spawn(move || reap_pid(pid as libc::pid_t))
-            .map(drop)
-    })
+    detach_bounded_with(child.id(), start_reap_thread)
 }
 
 fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()>) -> Leader {
@@ -1214,7 +1215,16 @@ fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()
 }
 
 fn detach(child: &mut Child) -> Leader {
-    detach_bounded(child)
+    match start_reap_thread(child.id()) {
+        Ok(()) => Leader::Detached,
+        // Reaper startup failed, so this thread remains the only owner able to
+        // wait for the leader. Blocking here preserves eventual reaping instead
+        // of dropping Child and leaving a zombie.
+        Err(_spawn_error) => match child.wait() {
+            Ok(status) => Leader::Reaped(status),
+            Err(error) => Leader::ReapFailed(error),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -3869,21 +3879,35 @@ mod tests {
     }
 
     #[test]
-    fn detach_uses_bounded_fallback_when_reaper_cannot_start() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("5");
+    fn reap_after_reaps_leader_when_reaper_cannot_start() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.2; exit 0"]);
         let mut child = cmd.spawn().unwrap();
+        let mut guard = Guard {
+            pid: child.id() as libc::pid_t,
+            active: true,
+            reaped: None,
+            generation_bound: false,
+        };
         FAIL_REAPER_SPAWN.with(|fail| fail.set(true));
         let started = Instant::now();
-        let leader = detach(&mut child);
+        let leader = reap_after(&mut child, &mut guard, Duration::from_millis(10), true);
         FAIL_REAPER_SPAWN.with(|fail| fail.set(false));
-        let elapsed = started.elapsed();
-        if matches!(&leader, Leader::ReapFailed(_)) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
-        assert!(matches!(&leader, Leader::ReapFailed(_)), "{leader:?}");
-        assert!(elapsed < Duration::from_secs(2));
+        assert!(
+            matches!(&leader, Leader::Reaped(status) if status.success()),
+            "{leader:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // SAFETY: the fallback already reaped this child; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
+        let again = unsafe { libc::waitpid(guard.pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1, "leader was not collected by the fallback");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        guard.disarm();
     }
 
     #[test]
@@ -3909,6 +3933,9 @@ mod tests {
     }
 
     #[test]
+    // The raw waitpid below is deliberately the operation under test; Clippy's
+    // zombie_processes lint cannot see that `reap_pid` is the actual reaper.
+    #[allow(clippy::zombie_processes)]
     fn reap_pid_retries_eintr() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "exit 0"]);
@@ -3922,6 +3949,8 @@ mod tests {
         WAITPID_INTERRUPTS.with(|interrupts| interrupts.set(1));
         reap_pid(pid);
         WAITPID_INTERRUPTS.with(|interrupts| assert_eq!(interrupts.get(), 0));
+        // SAFETY: the child was just reaped by `reap_pid`; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
         let again = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
         assert_eq!(again, -1, "child was left unreaped");
         assert_eq!(
