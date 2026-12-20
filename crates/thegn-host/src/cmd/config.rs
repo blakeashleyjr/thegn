@@ -1247,7 +1247,7 @@ mod tests {
         );
         let shown = explain_for_ui(&cfg, "merge_queue.gate_command", &repo, path);
         assert!(shown.contains("merge_queue.gate_command = \"pnpm test\""), "{shown}");
-        assert!(shown.contains(&format!("project [project.{slug}]")), "{shown}");
+        assert!(shown.contains(&format!("project `[project.{slug}]`")), "{shown}");
     }
 
     // ---- secret-leak regression tests (synthetic canaries only) -----------
