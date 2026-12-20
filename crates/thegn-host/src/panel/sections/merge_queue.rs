@@ -286,14 +286,11 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
     }
     if let Some(err) = r.error_detail.as_deref().filter(|s| !s.is_empty()) {
         let trusted_headless_hold = r.headless_hold_code().is_some();
-        let rendered =
-            thegn_core::merge_sweep::describe_reserved_detail(err, thegn_core::util::now())
-                .unwrap_or_else(|| err.to_owned());
         detail.push(Vec::new());
         detail.push(vec![seg(g2(), "detail".to_string()).bold()]);
         // The whole recorded detail (gate log tail), line by line, wrapped —
         // the Normal row shows only the first line.
-        for line in rendered.lines() {
+        for line in err.lines() {
             if trusted_headless_hold && line.starts_with("[thegn-headless-hold:v1:") {
                 continue;
             }

@@ -1118,12 +1118,10 @@ fn rm_claimed_message(wt: &str) -> String {
 fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
     let root = repo_root()?;
     let mq = cfg.repo_merge_queue(&root);
-    // Move is an explicit keep policy. Remove/detach can still have durable
-    // immediate-cleanup retries for this command to resume.
-    if matches!(
-        mq.on_landed,
-        thegn_core::config::OnLanded::Move | thegn_core::config::OnLanded::Off
-    ) {
+    // Say why nothing happened rather than printing a bare zero: under any other
+    // `on_landed` there is no grace period for a sweep to end, and a silent no-op
+    // reads as "there was nothing merged", which is a different fact.
+    if mq.on_landed != thegn_core::config::OnLanded::Expire {
         if json {
             let mut doc =
                 crate::merge_sweep::sweep_json(&crate::merge_sweep::SweepReport::default());
@@ -1134,7 +1132,7 @@ fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
             return super::emit_json(&doc);
         }
         outln!(
-            "Nothing to sweep: [merge_queue] on_landed = \"{}\", so landed worktrees are retained.",
+            "Nothing to sweep: [merge_queue] on_landed = \"{}\", so merged worktrees are not held for a grace period.",
             mq.on_landed.as_str()
         );
         return Ok(());
@@ -2500,7 +2498,6 @@ mod list_claim_tests {
                 attempts: 1,
                 next_at: 42,
                 class_id: Some("removal".into()),
-                action_id: None,
             }
             .marker(),
         );

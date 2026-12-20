@@ -3646,10 +3646,6 @@
         {
           "issue": "THE-600",
           "project": "Runtime Security & Host Architecture"
-        },
-        {
-          "issue": "THE-236",
-          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Verified automatic collection ownership and actual removal; THE-588 actual-land acceptance is on local main. THE-596 direct-ref restoration remains separately open."
