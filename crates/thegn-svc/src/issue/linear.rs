@@ -217,6 +217,8 @@ struct IssueNodes {
 
 #[derive(Deserialize)]
 struct ViewerData {
+    // Decoded only to prove the credential resolves a viewer.
+    #[allow(dead_code)]
     viewer: LinearViewer,
 }
 
