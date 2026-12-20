@@ -1105,7 +1105,7 @@ mod tests {
             uptime_secs: 0,
         };
 
-        let sections = build_sections(&FrameModel::default(), &ctx);
+        let sections = build_sections(&FrameModel::default(), &ctx).sections;
         let sessions_heading = sections
             .iter()
             .position(|section| {

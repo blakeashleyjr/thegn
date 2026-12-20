@@ -3477,14 +3477,6 @@ pub(crate) fn build_model(
             .map(|(_, _, _, repo)| repo.as_str()),
     );
     let zone_catalog = ZoneCatalog::read(db);
-    // Folders for every workspace shown in the sidebar (not just the active
-    // tab's): the sidebar filters this list per-workspace by `repo_path`, so a
-    // worktree filed into a folder stays visible whichever tab is active.
-    let sidebar_db_folders: Vec<thegn_core::models::FolderRow> = sidebar_workspaces
-        .iter()
-        .filter(|(_, _, _, repo)| !repo.is_empty())
-        .flat_map(|(_, _, _, repo)| db.folders_for_workspace(repo).unwrap_or_default())
-        .collect();
     let sidebar_db_terminals = crate::hydrate_terminal::sidebar_terminals(db);
     // One-shot at process start: collapse any stale running/active activity dot
     // (a session killed mid-run) to a settled state before the sidebar first

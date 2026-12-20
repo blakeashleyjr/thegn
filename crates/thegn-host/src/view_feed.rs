@@ -685,6 +685,9 @@ fn apply_sidebar_tree_inputs(
             sandbox_profile: wire.sandbox_profile.clone(),
             env_degraded: wire.env_degraded,
             external: wire.external,
+            // The daemon snapshot carries no checkout-presence fact; a row it
+            // lists is registered, so it renders as present.
+            folder_gone: false,
         })
         .collect();
     let changed = model.sidebar_db_worktrees != worktrees || model.sidebar_db_folders != folders;
