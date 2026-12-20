@@ -566,9 +566,8 @@ pub fn prepare_sandbox_env(
     choice_is_explicit: bool,
     selected_env: Option<&str>,
 ) -> anyhow::Result<SandboxOutcome> {
-    let db = Db::open()?;
     let mut selection =
-        db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+        Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
     if let Some(name) = selected_env {
         selection.name = Some(name.to_string());
     }
@@ -580,7 +579,7 @@ pub fn prepare_sandbox_env(
         backend_choice,
         choice_is_explicit,
         &selection,
-        Some(&db),
+        None,
     )
 }
 

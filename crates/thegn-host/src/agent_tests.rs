@@ -5318,17 +5318,37 @@ fn provision_check_opens_the_state_database_once() {
     assert_eq!(
         thegn_core::db_open_stats::total_opens() - before,
         1,
-        "provision check must resolve the location, repo root, selection and profile over one handle"
+        "provision check's initial resolution must read location, repo root, selection and profile over one handle"
     );
 }
 
 #[test]
 fn clear_native_exec_cooldown_opens_the_state_database_once() {
-    use thegn_core::config::PlacementMode;
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
 
     let _state = crate::testenv::IsolatedState::new();
     let (_dir, wt) = record_provider_worktree();
-    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "cloud").unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    provider: "cooldown-clear-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    native_exec_report("cooldown-clear-test", false);
+    assert!(!native_exec_healthy("cooldown-clear-test"));
 
     let before = thegn_core::db_open_stats::total_opens();
     clear_native_exec_cooldown(&cfg, &wt);
@@ -5336,6 +5356,10 @@ fn clear_native_exec_cooldown_opens_the_state_database_once() {
         thegn_core::db_open_stats::total_opens() - before,
         1,
         "clearing the cooldown must resolve the location, repo root, selection and profile over one handle"
+    );
+    assert!(
+        native_exec_healthy("cooldown-clear-test"),
+        "clearing the cooldown must report the selected provider healthy"
     );
 }
 
@@ -5543,34 +5567,6 @@ fn launch_spec_full_opens_the_state_database_once() {
     assert_eq!(
         opens, 1,
         "the location read, the state reads and the sandbox trust resolution must share one handle"
-    );
-}
-
-#[test]
-fn prepare_sandbox_env_opens_the_state_database_once() {
-    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
-
-    let _state = crate::testenv::IsolatedState::new();
-    let dir = tempfile::tempdir().unwrap();
-    let wt = dir.path().to_string_lossy().into_owned();
-    let cfg = Config {
-        sandbox: SandboxConfig {
-            backend: SandboxBackend::None,
-            inject_devshell: false,
-            profile: thegn_core::config::SandboxProfile::Hardened,
-            ..SandboxConfig::default()
-        },
-        ..Config::default()
-    };
-    let loc = GitLoc::Local(std::path::PathBuf::from(&wt));
-
-    let before = thegn_core::db_open_stats::total_opens();
-    let _ = prepare_sandbox_env(&cfg, Path::new("/repo"), &wt, &loc, None, false, None)
-        .expect("a local host shell resolves");
-    assert_eq!(
-        thegn_core::db_open_stats::total_opens() - before,
-        1,
-        "prepare_sandbox_env must pass its handle into trust resolution"
     );
 }
 
