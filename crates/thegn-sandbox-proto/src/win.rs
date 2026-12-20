@@ -445,9 +445,9 @@ pub fn decode_request_env(
     env: &mut Vec<(String, String)>,
 ) -> Result<WinSandboxRequest, ProtoError> {
     let mut chunks = Vec::new();
-    env.retain(|(name, value)| match chunk_index(name) {
+    env.retain_mut(|(name, value)| match chunk_index(name) {
         Some(suffix) => {
-            chunks.push((suffix.to_owned(), value.clone()));
+            chunks.push((suffix.to_owned(), std::mem::take(value)));
             false
         }
         None => true,
@@ -483,7 +483,8 @@ pub fn decode_request_env(
         return Err(ProtoError::DuplicateChunk(pair[0].0));
     }
 
-    let mut json = String::new();
+    let total_len: usize = numbered.iter().map(|(_, value)| value.len()).sum();
+    let mut json = String::with_capacity(total_len);
     for (expected, (index, value)) in numbered.into_iter().enumerate() {
         if index != expected {
             return Err(ProtoError::MissingChunk(expected));
