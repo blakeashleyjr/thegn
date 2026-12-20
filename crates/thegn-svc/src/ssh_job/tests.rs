@@ -1357,6 +1357,47 @@ fn configured_builder_floor_refuses_low_or_missing_ram_before_recipe_launch() {
 }
 
 #[test]
+fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    for (awk_body, config, expected) in [
+        (
+            "#!/bin/sh\ncase \"$*\" in *NR==2*) echo 'FREE_KB 1';; *) exit 0;; esac\n",
+            EnvBuilderConfig {
+                min_free_disk_mib: 8,
+                ..Default::default()
+            },
+            "free disk 0 MiB is below",
+        ),
+        (
+            "#!/bin/sh\ncase \"$*\" in *LOAD1*) echo 'LOAD1 6.0';; *) exit 0;; esac\n",
+            EnvBuilderConfig {
+                max_load: 6.0,
+                ..Default::default()
+            },
+            "one-minute load 6.000 is at or above the 6.000 limit",
+        ),
+    ] {
+        let rig = Rig::new("#!/bin/sh\ntouch \"$HOME/recipe-started\"\n");
+        write_exec(&rig.home.join(".cargo/bin/awk"), awk_body);
+        let runner = rig.runner().with_builder_config(config);
+        let refusal = submit(
+            &runner,
+            &rig,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+        .expect_err("the enabled builder floor must fail closed");
+        let RunnerRefusal::NotStarted(reason) = refusal else {
+            panic!("expected a pre-launch refusal, got {refusal:?}");
+        };
+        assert!(reason.contains(expected), "{reason}");
+        assert!(!rig.home.join("recipe-started").exists());
+    }
+}
+
+#[test]
 fn the_doctor_probe_reads_the_builder() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
