@@ -58,6 +58,7 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 mod termwiz_regression {
     use std::os::fd::AsRawFd;
     use termwiz::caps::{Capabilities, ProbeHints};
+    use termwiz::input::InputEvent;
     use termwiz::terminal::{Terminal, UnixTerminal};
 
     mod drop_tests {
@@ -190,6 +191,7 @@ mod terminal_teardown_tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use termwiz::caps::{Capabilities, ProbeHints};
+    use termwiz::input::InputEvent;
     use termwiz::terminal::{Terminal, UnixTerminal};
 
     fn pty() -> (std::fs::File, std::fs::File) {
