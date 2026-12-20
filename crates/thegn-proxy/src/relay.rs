@@ -284,17 +284,18 @@ pub fn parse_openai_usage(usage: &serde_json::Value) -> Usage {
     }
 }
 
+/// Whether a parsed SSE chunk carries usable output (text, a tool call, or a
+/// tool-call finish).
+pub(crate) fn chunk_has_output(chunk: &OpenAiChunk) -> bool {
+    chunk.content.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || !chunk.tool_calls.is_empty()
+        || chunk.finish_reason.as_deref() == Some("tool_calls")
+}
+
 /// Whether an SSE `data:` line carries usable output (text, a tool call, or a
 /// tool-call finish). Port of `sseChunkHasOutput`.
 pub fn sse_chunk_has_output(line: &[u8]) -> bool {
-    match parse_sse_data_line(line) {
-        Some(c) => {
-            c.content.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || !c.tool_calls.is_empty()
-                || c.finish_reason.as_deref() == Some("tool_calls")
-        }
-        None => false,
-    }
+    parse_sse_data_line(line).as_ref().is_some_and(chunk_has_output)
 }
 
 /// Maps upstream SSE lines to client bytes while accumulating usage. Each surface
@@ -305,6 +306,12 @@ pub trait StreamSink: Send + 'static {
     /// Process one complete SSE line (including its trailing `\n`), returning the
     /// bytes to send to the client (may be empty).
     fn process(&mut self, line: &[u8]) -> Vec<u8>;
+    /// Process one complete SSE line and report whether it carried usable output.
+    /// Implementations override this to parse the line only once.
+    fn process_line(&mut self, line: &[u8]) -> (Vec<u8>, bool) {
+        let has_output = sse_chunk_has_output(line);
+        (self.process(line), has_output)
+    }
     /// Emit any trailing frames once the upstream stream ends.
     fn finish(&mut self) -> Vec<u8>;
     /// The reconciled usage observed across the stream.
@@ -336,6 +343,17 @@ pub enum Peek<S: StreamSink> {
 
 /// The boxed upstream byte stream type.
 pub type ByteStream = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+/// Processes one complete line and clears the buffer while retaining its
+/// capacity for the next line in the stream.
+fn process_line_and_clear<S: StreamSink>(
+    sink: &mut S,
+    line_buf: &mut Vec<u8>,
+) -> (Vec<u8>, bool) {
+    let result = sink.process_line(line_buf);
+    line_buf.clear();
+    result
+}
 
 /// Peeks the upstream stream: reads until usable output appears (commit), the
 /// buffer hits 1KB (commit), the stream ends with nothing usable (empty), or the
@@ -379,11 +397,12 @@ pub async fn peek<S: StreamSink>(
                         if line_buf.last() != Some(&b'\n') {
                             break;
                         }
-                        let line = std::mem::take(&mut line_buf);
-                        if sse_chunk_has_output(&line) {
+                        let (out, has_output) =
+                            process_line_and_clear(&mut sink, &mut line_buf);
+                        if has_output {
                             committed = true;
                         }
-                        prefix_out.extend_from_slice(&sink.process(&line));
+                        prefix_out.extend_from_slice(&out);
                     }
                     if committed || total >= PEEK_CAP {
                         return PeekInner::Commit;
@@ -393,11 +412,12 @@ pub async fn peek<S: StreamSink>(
                 None => {
                     // EOF: flush any trailing partial line, then decide.
                     if !line_buf.is_empty() {
-                        let line = std::mem::take(&mut line_buf);
-                        if sse_chunk_has_output(&line) {
+                        let (out, has_output) =
+                            process_line_and_clear(&mut sink, &mut line_buf);
+                        if has_output {
                             committed = true;
                         }
-                        prefix_out.extend_from_slice(&sink.process(&line));
+                        prefix_out.extend_from_slice(&out);
                     }
                     return if committed {
                         PeekInner::Commit
@@ -521,8 +541,7 @@ where
                             if line_buf.last() != Some(&b'\n') {
                                 break;
                             }
-                            let line = std::mem::take(&mut line_buf);
-                            let out = sink.process(&line);
+                            let (out, _) = process_line_and_clear(&mut sink, &mut line_buf);
                             if !out.is_empty()
                                 && !send_before_deadline(
                                     &tx,
@@ -617,7 +636,12 @@ impl StreamSink for OpenAiSink {
         b": keep-alive\n\n".to_vec()
     }
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
-        if let Some(chunk) = parse_sse_data_line(line) {
+        self.process_line(line).0
+    }
+    fn process_line(&mut self, line: &[u8]) -> (Vec<u8>, bool) {
+        let parsed = parse_sse_data_line(line);
+        let has_output = parsed.as_ref().is_some_and(chunk_has_output);
+        if let Some(chunk) = parsed {
             self.proposals.observe(&chunk);
             if let Some(u) = chunk.usage {
                 // Last non-null usage wins (mirrors parseOpenAIStreamingUsage).
@@ -627,7 +651,7 @@ impl StreamSink for OpenAiSink {
                 self.finish_reason = Some(fr);
             }
         }
-        line.to_vec() // true passthrough
+        (line.to_vec(), has_output) // true passthrough
     }
     fn finish(&mut self) -> Vec<u8> {
         Vec::new()
@@ -991,6 +1015,27 @@ mod tests {
         assert!(sse_chunk_has_output(
             b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
         ));
+    }
+
+    #[test]
+    fn peeked_line_reports_output_and_reuses_its_buffer_capacity() {
+        let mut sink = OpenAiSink::default();
+        let mut line_buf = Vec::with_capacity(64);
+        let capacity = line_buf.capacity();
+        let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n";
+        line_buf.extend_from_slice(line);
+        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
+        assert!(has_output);
+        assert_eq!(out, line.to_vec());
+        assert!(line_buf.is_empty());
+        assert_eq!(line_buf.capacity(), capacity);
+
+        let blank = b"\n";
+        line_buf.extend_from_slice(blank);
+        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
+        assert!(!has_output);
+        assert_eq!(out, blank.to_vec());
+        assert_eq!(line_buf.capacity(), capacity);
     }
 
     #[test]

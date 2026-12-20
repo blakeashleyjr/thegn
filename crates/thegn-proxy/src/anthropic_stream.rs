@@ -17,7 +17,8 @@ use thegn_core::proxy::cost::Usage;
 use thegn_core::proxy::translate::map_stop_reason;
 
 use crate::relay::{
-    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, parse_sse_data_line,
+    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, chunk_has_output,
+    parse_sse_data_line,
 };
 
 #[derive(PartialEq)]
@@ -68,16 +69,20 @@ impl AnthropicSink {
         }
     }
 
-    fn event(name: &str, data: Value) -> Vec<u8> {
-        format!(
-            "event: {name}\ndata: {}\n\n",
-            serde_json::to_string(&data).unwrap_or_default()
-        )
-        .into_bytes()
+    fn push_event(out: &mut Vec<u8>, name: &str, data: Value) {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\ndata: ");
+        let payload_start = out.len();
+        if serde_json::to_writer(&mut *out, &data).is_err() {
+            out.truncate(payload_start);
+        }
+        out.extend_from_slice(b"\n\n");
     }
 
-    fn message_start(&self) -> Vec<u8> {
-        Self::event(
+    fn push_message_start(&self, out: &mut Vec<u8>) {
+        Self::push_event(
+            out,
             "message_start",
             json!({
                 "type": "message_start",
@@ -92,22 +97,23 @@ impl AnthropicSink {
                     "usage": {"input_tokens": self.input_tokens_estimate, "output_tokens": 0},
                 },
             }),
-        )
+        );
     }
 
     fn close_open_block(&mut self, out: &mut Vec<u8>) {
         if self.block != Block::None {
-            out.extend_from_slice(&Self::event(
+            Self::push_event(
+                out,
                 "content_block_stop",
                 json!({"type": "content_block_stop", "index": self.open_index}),
-            ));
+            );
             self.block = Block::None;
         }
     }
 
     fn ensure_started(&mut self, out: &mut Vec<u8>) {
         if !self.started {
-            out.extend_from_slice(&self.message_start());
+            self.push_message_start(out);
             self.started = true;
         }
     }
@@ -122,23 +128,25 @@ impl AnthropicSink {
                 self.open_index = self.next_index;
                 self.next_index += 1;
                 self.block = Block::Text;
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_start",
                     json!({
                         "type": "content_block_start",
                         "index": self.open_index,
                         "content_block": {"type": "text", "text": ""},
                     }),
-                ));
+                );
             }
-            out.extend_from_slice(&Self::event(
+            Self::push_event(
+                out,
                 "content_block_delta",
                 json!({
                     "type": "content_block_delta",
                     "index": self.open_index,
                     "delta": {"type": "text_delta", "text": text},
                 }),
-            ));
+            );
         }
 
         // Tool-call deltas → open a tool_use block per OpenAI tool index, then
@@ -152,7 +160,8 @@ impl AnthropicSink {
                 self.tool_block.insert(tc.index, idx);
                 self.open_index = idx;
                 self.block = Block::Tool;
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_start",
                     json!({
                         "type": "content_block_start",
@@ -164,19 +173,20 @@ impl AnthropicSink {
                             "input": {},
                         },
                     }),
-                ));
+                );
             }
             let is_open_block = self.block == Block::Tool
                 && self.tool_block.get(&tc.index) == Some(&self.open_index);
             if is_open_block && !tc.args_fragment.is_empty() {
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_delta",
                     json!({
                         "type": "content_block_delta",
                         "index": self.open_index,
                         "delta": {"type": "input_json_delta", "partial_json": tc.args_fragment},
                     }),
-                ));
+                );
             }
         }
 
@@ -195,13 +205,18 @@ impl StreamSink for AnthropicSink {
     }
 
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
+        self.process_line(line).0
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> (Vec<u8>, bool) {
         let Some(chunk) = parse_sse_data_line(line) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
+        let has_output = chunk_has_output(&chunk);
         self.proposals.observe(&chunk);
         let mut out = Vec::new();
         self.handle_chunk(chunk, &mut out);
-        out
+        (out, has_output)
     }
 
     fn finish(&mut self) -> Vec<u8> {
@@ -213,18 +228,20 @@ impl StreamSink for AnthropicSink {
         self.ensure_started(&mut out);
         self.close_open_block(&mut out);
         let stop = map_stop_reason(self.finish_reason.as_deref().unwrap_or("stop"));
-        out.extend_from_slice(&Self::event(
+        Self::push_event(
+            &mut out,
             "message_delta",
             json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop, "stop_sequence": Value::Null},
                 "usage": {"output_tokens": self.usage.completion_tokens},
             }),
-        ));
-        out.extend_from_slice(&Self::event(
+        );
+        Self::push_event(
+            &mut out,
             "message_stop",
             json!({"type": "message_stop"}),
-        ));
+        );
         out
     }
 
@@ -253,6 +270,25 @@ mod tests {
         }
         out.extend_from_slice(&sink.finish());
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn process_line_reports_usable_output_and_events_escape_payloads() {
+        let mut sink = AnthropicSink::new("msg_1", "claude-x", 10);
+        let (out, has_output) =
+            sink.process_line(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n");
+        assert!(has_output);
+        assert!(String::from_utf8(out).unwrap().contains("text_delta"));
+        let (out, has_output) = sink.process_line(b"\n");
+        assert!(!has_output);
+        assert!(out.is_empty());
+
+        let mut frame = Vec::new();
+        AnthropicSink::push_event(&mut frame, "demo", json!({"text": "a\nb"}));
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            "event: demo\ndata: {\"text\":\"a\\nb\"}\n\n"
+        );
     }
 
     #[test]

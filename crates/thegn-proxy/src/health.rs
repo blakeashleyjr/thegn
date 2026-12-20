@@ -23,11 +23,7 @@ struct Marker {
 /// Tracks which backends are cooled down and until when.
 #[derive(Default)]
 pub struct Health {
-    markers: Mutex<HashMap<String, Marker>>,
-}
-
-fn key(backend: &str, model: &str) -> String {
-    format!("{backend}:{model}")
+    markers: Mutex<HashMap<String, HashMap<String, Marker>>>,
 }
 
 impl Health {
@@ -41,10 +37,10 @@ impl Health {
             .markers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match markers.get(&key(backend, model)) {
-            Some(m) => now_ms < m.next_probe_ms,
-            None => false,
-        }
+        markers
+            .get(backend)
+            .and_then(|by_model| by_model.get(model))
+            .is_some_and(|m| now_ms < m.next_probe_ms)
     }
 
     /// Marks a backend exhausted, classifying the reason and applying the
@@ -63,9 +59,9 @@ impl Health {
             .markers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = key(backend, model);
-        let consecutive = markers
-            .get(&k)
+        let by_model = markers.entry(backend.to_string()).or_default();
+        let consecutive = by_model
+            .get(model)
             .map(|m| m.consecutive_failures + 1)
             .unwrap_or(0);
         let next_probe_ms = match until_ms {
@@ -75,8 +71,8 @@ impl Health {
                 now_ms.saturating_add(thegn_core::time_policy::saturating_i64(backoff.as_millis()))
             }
         };
-        markers.insert(
-            k,
+        by_model.insert(
+            model.to_string(),
             Marker {
                 reason: reason.to_string(),
                 next_probe_ms,
@@ -102,9 +98,9 @@ impl Health {
             .markers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = key(backend, model);
-        let consecutive = markers
-            .get(&k)
+        let by_model = markers.entry(backend.to_string()).or_default();
+        let consecutive = by_model
+            .get(model)
             .map(|m| m.consecutive_failures + 1)
             .unwrap_or(0);
         let cfg = thegn_core::backoff::BackoffConfig {
@@ -114,8 +110,8 @@ impl Health {
             jitter: 0.2,
         };
         let backoff = backoff_from_config(cfg, consecutive as u32);
-        markers.insert(
-            k,
+        by_model.insert(
+            model.to_string(),
             Marker {
                 reason: reason.to_string(),
                 next_probe_ms: now_ms
@@ -127,10 +123,19 @@ impl Health {
 
     /// Clears the marker and failure counter on a successful request.
     pub fn record_success(&self, backend: &str, model: &str) {
-        self.markers
+        let mut markers = self
+            .markers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key(backend, model));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty = if let Some(by_model) = markers.get_mut(backend) {
+            by_model.remove(model);
+            by_model.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            markers.remove(backend);
+        }
     }
 
     /// A snapshot of exhausted backends for the status endpoints:
@@ -140,17 +145,18 @@ impl Health {
             .markers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        markers
-            .iter()
-            .map(|(k, m)| {
-                (
-                    k.clone(),
-                    m.reason.clone(),
-                    m.next_probe_ms,
-                    now_ms >= m.next_probe_ms,
-                )
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (backend, by_model) in markers.iter() {
+            for (model, marker) in by_model {
+                out.push((
+                    format!("{backend}:{model}"),
+                    marker.reason.clone(),
+                    marker.next_probe_ms,
+                    now_ms >= marker.next_probe_ms,
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -184,6 +190,27 @@ mod tests {
         h.record_success("p", "m");
         h.mark_soft_cooldown("p", "m", "x", Duration::ZERO, 0);
         assert!(!h.is_exhausted("p", "m", 0));
+    }
+
+    #[test]
+    fn markers_are_indexed_by_backend_then_model_without_composite_keys() {
+        let h = Health::new();
+        h.mark_exhausted("worktree:/a", "m", "HTTP 429 (rate limit)", Some(10), 0);
+        let markers = h.markers.lock().unwrap();
+        assert!(markers.contains_key("worktree:/a"));
+        assert!(markers["worktree:/a"].contains_key("m"));
+    }
+
+    #[test]
+    fn record_success_prunes_empty_backend_entries() {
+        let h = Health::new();
+        h.mark_exhausted("p", "m1", "HTTP 429 (rate limit)", Some(5_000), 0);
+        h.mark_exhausted("p", "m2", "HTTP 429 (rate limit)", Some(5_000), 0);
+        h.record_success("p", "m1");
+        assert!(!h.is_exhausted("p", "m1", 0));
+        assert!(h.is_exhausted("p", "m2", 0));
+        h.record_success("p", "m2");
+        assert!(h.markers.lock().unwrap().is_empty());
     }
 
     #[test]
