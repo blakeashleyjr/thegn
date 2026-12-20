@@ -392,3 +392,8 @@ schema.PlacementInspectReply.worktree
 schema.PlacementPlan.candidates
 schema.PlacementPlan.chosen
 schema.PlacementPlan.decision
+schema.AccountVerification.account
+schema.AccountVerification.checked_at_ms
+schema.AccountVerification.client
+schema.AccountVerification.provider
+schema.AccountVerification.status
