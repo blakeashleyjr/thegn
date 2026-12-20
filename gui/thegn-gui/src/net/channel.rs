@@ -323,6 +323,11 @@ mod tests {
     fn initial_attach_drops_stale_typed_input_but_delivers_paste_as_paste() {
         let rec = Rec::default();
         let mut ch = PaneChannel::<Rec>::new(true);
+        // The clock counts from process start, so input typed at 0 is only
+        // stale once the process is older than the 3 s window.
+        while monotonic_ms() <= 3_000 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         ch.input_at(1, b"stale".to_vec(), 0);
         ch.paste(1, "clipboard".into());
         let notes = ch.connect(1, rec.clone());
