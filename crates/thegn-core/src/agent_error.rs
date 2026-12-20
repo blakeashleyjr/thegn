@@ -168,16 +168,14 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         };
     }
 
-    let tail = evidence
+    let mut tail_lines: Vec<&str> = evidence
         .output_tail
         .lines()
         .rev()
         .take(evidence.tail_lines)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    tail_lines.reverse();
+    let tail = tail_lines.join("\n");
     if let Some(class) = classify_text_for_harness(&harness, &tail) {
         let reset_at = find_reset_marker(&tail);
         return FailureClassification { class, reset_at };
@@ -291,7 +289,10 @@ fn strongest_class(
 }
 
 fn classify_text(text: &str) -> Option<FailureClass> {
-    let haystack = text.to_ascii_lowercase();
+    classify_lowercase_text(&text.to_ascii_lowercase())
+}
+
+fn classify_lowercase_text(haystack: &str) -> Option<FailureClass> {
     FAILURE_CLASSES.iter().find_map(|(class, signatures)| {
         signatures
             .iter()
@@ -301,7 +302,8 @@ fn classify_text(text: &str) -> Option<FailureClass> {
 }
 
 fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> {
-    let class = classify_text(text)?;
+    let haystack = text.to_ascii_lowercase();
+    let class = classify_lowercase_text(&haystack)?;
     if !matches!(class, FailureClass::Quota | FailureClass::RateLimit) {
         return Some(class);
     }
@@ -329,7 +331,6 @@ fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> 
         ],
         _ => return None,
     };
-    let haystack = text.to_ascii_lowercase();
     signatures
         .iter()
         .any(|signature| haystack.contains(*signature))
@@ -425,6 +426,25 @@ impl AgentErrorSignatures {
     }
 }
 
+/// Whether an already-lowercased `haystack` contains `needle`
+/// case-insensitively, without allocating for the ASCII signatures that are
+/// the common case.
+fn contains_lowercased(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if needle.is_ascii() {
+        if !needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return haystack.contains(needle);
+        }
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.contains(&needle.to_lowercase())
+}
+
 /// Classify one output line. `None` means that the line is not an agent-level
 /// error. Matching is case-insensitive substring matching.
 pub fn classify_error_line(line: &str, sig: &AgentErrorSignatures) -> Option<AgentErrorKind> {
@@ -439,7 +459,7 @@ pub fn classify_error_line(line: &str, sig: &AgentErrorSignatures) -> Option<Age
         // Invalid empty entries are rejected by strict config validation. Do
         // not let one nevertheless classify every line when callers construct
         // the pure value directly or use a leniently loaded config.
-        .find(|signature| !signature.trim().is_empty() && line.contains(&signature.to_lowercase()))
+        .find(|signature| !signature.trim().is_empty() && contains_lowercased(&line, signature))
         .map(|_| AgentErrorKind::HarnessBanner)
 }
 
@@ -675,6 +695,22 @@ mod tests {
             classify_error_line("CONNECTION ERROR.", &signatures),
             Some(AgentErrorKind::HarnessBanner)
         );
+    }
+
+    #[test]
+    fn configured_signatures_match_ascii_and_unicode_case_insensitively() {
+        let signatures = AgentErrorSignatures {
+            signatures: vec!["Usage LIMIT".into(), "GRENZE ÜBERSCHRITTEN".into()],
+        };
+        assert_eq!(
+            classify_error_line("weekly usage limit reached", &signatures),
+            Some(AgentErrorKind::HarnessBanner)
+        );
+        assert_eq!(
+            classify_error_line("grenze überschritten", &signatures),
+            Some(AgentErrorKind::HarnessBanner)
+        );
+        assert_eq!(classify_error_line("ordinary output", &signatures), None);
     }
 
     #[test]
