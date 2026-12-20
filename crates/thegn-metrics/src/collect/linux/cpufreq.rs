@@ -86,7 +86,13 @@ impl Attr {
             *held = (*held).saturating_sub(1);
         }
     }
-    fn read(&mut self, held: &mut usize, cap: usize, reopen: bool) -> Option<Vec<u8>> {
+    fn read_with<R>(
+        &mut self,
+        held: &mut usize,
+        cap: usize,
+        reopen: bool,
+        parse: impl FnOnce(&[u8]) -> Option<R>,
+    ) -> Option<R> {
         if reopen
             && self
                 .reader
@@ -97,7 +103,8 @@ impl Attr {
             *held = (*held).saturating_sub(1);
         }
         if let Some(reader) = self.reader.as_mut() {
-            return reader.read().ok().map(|bytes| bytes.to_vec());
+            let bytes = reader.read().ok()?;
+            return parse(bytes);
         }
         let path = self.path.as_ref()?;
         let mut file = match ProcFile::open(path) {
@@ -111,13 +118,12 @@ impl Attr {
         if *held < cap {
             self.reader = Some(Box::new(file));
             *held += 1;
-            return self
-                .reader
-                .as_mut()
-                .and_then(|reader| reader.read().ok())
-                .map(|bytes| bytes.to_vec());
+            let reader = self.reader.as_mut()?;
+            let bytes = reader.read().ok()?;
+            return parse(bytes);
         }
-        file.read_all().ok().map(|bytes| bytes.to_vec())
+        let bytes = file.read_all().ok()?;
+        parse(bytes)
     }
 }
 struct PolicyFiles {
@@ -401,10 +407,7 @@ impl Collector for CpuFreqCollector {
                     files.cur_avg = None;
                 }
             }
-            let mut cur = files
-                .cur
-                .read(&mut self.held, self.cap, slow)
-                .and_then(|bytes| parse_khz(&bytes));
+            let mut cur = files.cur.read_with(&mut self.held, self.cap, slow, parse_khz);
             if files.cur.open_failed
                 && let Some(scaling_cur) = files.cur_fallback.take()
             {
@@ -413,8 +416,7 @@ impl Collector for CpuFreqCollector {
                 files.cur = Attr::open_recoverable(scaling_cur, &mut self.held, self.cap);
                 cur = files
                     .cur
-                    .read(&mut self.held, self.cap, slow)
-                    .and_then(|bytes| parse_khz(&bytes));
+                    .read_with(&mut self.held, self.cap, slow, parse_khz);
             }
             let mut cur_source = cur.map(|_| {
                 if files.cur_fallback.is_some() {
@@ -437,49 +439,37 @@ impl Collector for CpuFreqCollector {
             files.policy.cur_khz = cur;
             files.policy.cur_source = cur_source;
             if slow {
-                files.policy.scaling_min_khz = files
-                    .scaling_min
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_khz(&bytes));
-                files.policy.scaling_max_khz = files
-                    .scaling_max
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_khz(&bytes));
-                files.policy.governor = files
-                    .governor
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_token(&bytes));
+                files.policy.scaling_min_khz =
+                    files.scaling_min.read_with(&mut self.held, self.cap, true, parse_khz);
+                files.policy.scaling_max_khz =
+                    files.scaling_max.read_with(&mut self.held, self.cap, true, parse_khz);
+                files.policy.governor =
+                    files.governor.read_with(&mut self.held, self.cap, true, parse_token);
                 files.policy.epp = files
                     .epp
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_token(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_token);
                 files.policy.boost = files
                     .boost
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_flag(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_flag);
                 files.policy.prefcore_rank = files
                     .rank
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_u32(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_u32);
             }
         }
         if slow && let Some(power) = &mut self.power_files {
             let boost = power
                 .boost
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_flag(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_flag));
             let no_turbo = power
                 .no_turbo
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_flag(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_flag));
             self.power.boost = boost.or_else(|| no_turbo.map(|disabled| !disabled));
             self.power.platform_profile = power
                 .profile
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_token(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_token));
         }
         let part = &mut frame.parts.cpu_freq;
         part.policies.clear();
@@ -1114,6 +1104,40 @@ mod tests {
         fn needs_reopen(&self) -> bool {
             self.failed
         }
+    }
+
+    #[derive(Debug)]
+    struct StaticRead(&'static [u8]);
+    impl AttrRead for StaticRead {
+        fn read(&mut self) -> io::Result<&[u8]> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn attr_read_with_parses_directly_and_keeps_the_descriptor_budget() {
+        let parse_khz = crate::collect::parse::cpufreq::parse_khz;
+        let mut attr = super::Attr {
+            path: None,
+            reader: Some(Box::new(StaticRead(b"2400000\n"))),
+            open_failed: false,
+        };
+        let mut held = 1;
+        let mut parse_calls = 0;
+        let value = attr.read_with(&mut held, 1, false, |bytes| {
+            parse_calls += 1;
+            parse_khz(bytes)
+        });
+        assert_eq!(value, Some(2_400_000));
+        assert_eq!(parse_calls, 1);
+        assert_eq!(held, 1);
+
+        let root = tempdir().unwrap();
+        let path = root.path().join("scaling_cur_freq");
+        fs::write(&path, "1800000\n").unwrap();
+        let mut unheld = super::Attr::open(path, &mut held, 1);
+        assert_eq!(unheld.read_with(&mut held, 1, false, parse_khz), Some(1_800_000));
+        assert_eq!(held, 1);
     }
 
     #[test]
