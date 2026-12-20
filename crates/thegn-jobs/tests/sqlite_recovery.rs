@@ -564,7 +564,7 @@ fn publish_replay_rejects_changed_artifacts() {
     ));
     assert_eq!(queue.artifacts("run").unwrap(), original);
 
-    let reordered = vec![original[1].clone(), original[0].clone()];
+    let reordered = [original[1].clone(), original[0].clone()];
     assert_eq!(
         queue
             .publish(&attempt, "fingerprint", "receipt", &reordered)
