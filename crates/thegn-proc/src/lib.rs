@@ -401,20 +401,11 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
     while !reader.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    if std::thread::Builder::new()
-        .name("thegn-reader-reaper".to_owned())
-        .spawn(move || {
-            // The receiver may have given up waiting; nothing to report then.
-            let _sent = done_tx.send(reader.join().is_ok());
-        })
-        .is_err()
-    {
-        return false;
+    if reader.is_finished() {
+        reader.join().is_ok()
+    } else {
+        false
     }
-    done_rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or(false)
 }
 
 struct StreamingSpawnFailure {
@@ -466,7 +457,7 @@ mod streaming_start_tests {
         process::Command,
         sync::atomic::AtomicBool,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     fn consume_stdout(
@@ -596,6 +587,18 @@ mod streaming_start_tests {
         assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
         assert!(error.stdout_reader_joined);
         assert!(error.stderr_reader_joined);
+    }
+
+    #[test]
+    fn join_reader_until_reports_a_finished_reader_past_the_deadline() {
+        let handle = thread::Builder::new()
+            .name("thegn-finished-rd".to_owned())
+            .spawn(|| {})
+            .expect("finished reader thread starts");
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(super::join_reader_until(Some(handle), Instant::now()));
     }
 }
 
