@@ -171,6 +171,9 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
     ) -> &[ContainerStatsRow] {
         self.generation = self.generation.wrapping_add(1);
         for scope in scopes {
+            if !valid_scope_path(&scope.path) {
+                continue;
+            }
             if let Some(previous) = self.previous.get_mut(scope.id.as_ref()) {
                 previous.present_generation = self.generation;
             }
@@ -284,7 +287,9 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
 
     fn select_scopes(&mut self, scopes: &[ResolvedContainerScope]) {
         self.prioritized.clear();
-        self.prioritized.extend(0..scopes.len());
+        self.prioritized.extend(
+            (0..scopes.len()).filter(|index| valid_scope_path(&scopes[*index].path)),
+        );
         self.prioritized.sort_unstable_by(|left, right| {
             let left_cpu = self
                 .previous
@@ -296,7 +301,7 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
                 .map_or(0.0, |previous| previous.cpu_pct);
             right_cpu.total_cmp(&left_cpu).then_with(|| left.cmp(right))
         });
-        let priority_count = scopes.len().min(CPU_PRIORITY_SLOTS);
+        let priority_count = self.prioritized.len().min(CPU_PRIORITY_SLOTS);
         self.priority.resize(scopes.len(), false);
         self.priority.fill(false);
         self.selected.clear();
@@ -305,12 +310,13 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         for &index in &self.selected {
             self.priority[index] = true;
         }
-        let remainder_count = scopes.len().saturating_sub(priority_count);
+        let remainder_count = self.prioritized.len().saturating_sub(priority_count);
         if remainder_count > 0 {
             let needed = MAX_CONTAINER_SCOPES_PER_TICK.saturating_sub(self.selected.len());
             self.prioritized.clear();
-            self.prioritized
-                .extend((0..scopes.len()).filter(|index| !self.priority[*index]));
+            self.prioritized.extend((0..scopes.len()).filter(|index| {
+                valid_scope_path(&scopes[*index].path) && !self.priority[*index]
+            }));
             self.prioritized.sort_unstable_by(|left, right| {
                 let seen = |index: usize| {
                     let id = &scopes[index].id;
