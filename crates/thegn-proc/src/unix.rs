@@ -88,14 +88,18 @@ pub(super) struct TreeOwnerInner {
 }
 
 impl TreeOwnerInner {
-    fn group_empty(&mut self) -> Option<bool> {
-        owner_group_empty(&self.guard)
+    fn group_empty(&mut self, liveness: &mut LivenessScan) -> Option<bool> {
+        owner_group_empty(&self.guard, liveness)
     }
 
-    fn wait_group_empty(&mut self, deadline: Instant) -> Option<bool> {
+    fn wait_group_empty(
+        &mut self,
+        deadline: Instant,
+        liveness: &mut LivenessScan,
+    ) -> Option<bool> {
         let mut backoff = POLL_INTERVAL;
         loop {
-            match self.group_empty() {
+            match self.group_empty(liveness) {
                 Some(true) => return Some(true),
                 None => return None,
                 Some(false) => {}
@@ -112,20 +116,22 @@ impl TreeOwnerInner {
     pub(super) fn stop(mut self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
         let term_grace = term_grace.min(MAX_OWNER_PHASE);
         let kill_settle = kill_settle.min(MAX_OWNER_PHASE);
-        let state = if self.group_empty() == Some(true) {
+        let mut liveness = LivenessScan::default();
+        let state = if self.group_empty(&mut liveness) == Some(true) {
             TreeStopState::Drained
         } else {
             let term_empty = if term_grace.is_zero() {
                 false
             } else {
                 owner_signal_group(&self.guard, Signal::SIGTERM);
-                self.wait_group_empty(owner_deadline(term_grace)) == Some(true)
+                self.wait_group_empty(owner_deadline(term_grace), &mut liveness) == Some(true)
             };
             if term_empty {
                 TreeStopState::Terminated
             } else {
                 owner_signal_group(&self.guard, Signal::SIGKILL);
-                if self.wait_group_empty(owner_deadline(kill_settle)) == Some(true) {
+                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true)
+                {
                     TreeStopState::Terminated
                 } else {
                     TreeStopState::Unverified
@@ -326,11 +332,29 @@ impl Accumulator {
                     }
                 }
                 Stream::Tail { cap } => {
-                    self.capture.bytes.extend_from_slice(bytes);
-                    if self.capture.bytes.len() > cap {
-                        let excess = self.capture.bytes.len() - cap;
-                        self.capture.bytes.drain(..excess);
+                    let old_len = self.capture.bytes.len();
+                    let total = old_len.saturating_add(bytes.len());
+                    if total > cap {
                         self.capture.truncated = true;
+                        if bytes.len() >= cap {
+                            // The newest chunk alone fills the tail: replace the
+                            // buffer instead of growing to the full chunk size
+                            // and shifting the old bytes out again.
+                            self.capture.bytes.clear();
+                            self.capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+                        } else {
+                            self.capture.bytes.extend_from_slice(bytes);
+                            // Let the buffer grow to 2x cap before trimming so a
+                            // long flood pays one memmove per cap bytes instead of
+                            // one per read chunk.
+                            let len = self.capture.bytes.len();
+                            if len > cap.saturating_mul(2) {
+                                let excess = len - cap;
+                                self.capture.bytes.drain(..excess);
+                            }
+                        }
+                    } else {
+                        self.capture.bytes.extend_from_slice(bytes);
                     }
                 }
                 Stream::Consume => {}
@@ -338,6 +362,16 @@ impl Accumulator {
             if drained >= 1024 * 1024 {
                 return Ok((true, false));
             }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Stream::Tail { cap } = self.stream
+            && self.capture.bytes.len() > cap
+        {
+            let excess = self.capture.bytes.len() - cap;
+            self.capture.bytes.drain(..excess);
+            self.capture.truncated = true;
         }
     }
 }
@@ -485,6 +519,8 @@ thread_local! {
 struct LivenessScan {
     #[cfg(target_os = "linux")]
     global: Option<(PathBuf, libc::pid_t, Instant, bool)>,
+    #[cfg(target_os = "linux")]
+    owner: Option<(PathBuf, libc::pid_t, Instant, Option<bool>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -555,6 +591,8 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
 
 #[cfg(target_os = "linux")]
 fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
+    #[cfg(test)]
+    GLOBAL_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let entries = proc_read_dir(proc_root).ok()?;
     for entry in entries {
         let entry = entry.ok()?;
@@ -585,7 +623,7 @@ fn owner_identity_is_pinned(guard: &Guard) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn owner_group_empty(guard: &Guard) -> Option<bool> {
+fn owner_group_empty(guard: &Guard, liveness: &mut LivenessScan) -> Option<bool> {
     #[cfg(test)]
     if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
         return Some(false);
@@ -597,12 +635,13 @@ fn owner_group_empty(guard: &Guard) -> Option<bool> {
     match leader_exited(guard.pid) {
         Ok(false) => Some(false),
         Err(_) => None,
-        Ok(true) => owner_group_scan(Path::new("/proc"), guard.pid).map(|live| !live),
+        Ok(true) => cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness)
+            .map(|live| !live),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn owner_group_empty(guard: &Guard) -> Option<bool> {
+fn owner_group_empty(guard: &Guard, _liveness: &mut LivenessScan) -> Option<bool> {
     #[cfg(test)]
     if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
         return Some(false);
@@ -622,8 +661,26 @@ fn owner_group_empty(guard: &Guard) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn owner_group_empty(_guard: &Guard) -> Option<bool> {
+fn owner_group_empty(_guard: &Guard, _liveness: &mut LivenessScan) -> Option<bool> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn cached_owner_group_scan(
+    proc_root: &Path,
+    pid: libc::pid_t,
+    scan: &mut LivenessScan,
+) -> Option<bool> {
+    if let Some((root, cached_pid, at, result)) = &scan.owner
+        && root == proc_root
+        && *cached_pid == pid
+        && at.elapsed() <= GLOBAL_SCAN_CACHE
+    {
+        return *result;
+    }
+    let result = owner_group_scan(proc_root, pid);
+    scan.owner = Some((proc_root.to_path_buf(), pid, Instant::now(), result));
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -931,8 +988,13 @@ fn own_group_live(
 #[cfg(target_os = "linux")]
 fn reaped_group_live(proc_root: &Path, pid: libc::pid_t, liveness: &mut LivenessScan) -> bool {
     // A failed reap can leave the leader pinned as a zombie; the scan handles
-    // that case and ignores zombie-only group membership too.
-    group_live_with_scan(proc_root, pid, liveness)
+    // that case and ignores zombie-only group membership too. The leader has
+    // already exited here, so skip a separate leader-stat probe that would only
+    // re-read (or fail to open) /proc/<pid>/stat before scanning the group.
+    if !group_exists(pid) {
+        return false;
+    }
+    cached_global_group_scan(proc_root, pid, liveness)
 }
 
 fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<Option<bool>> {
@@ -1657,6 +1719,8 @@ fn run_inner(
     // A reader-grace OutputLimit overrides the end; the flag only ever
     // accompanies TimedOut.
     let idle_expired = idle_expired && matches!(&end, End::TimedOut);
+    out.finish();
+    err.finish();
     let mut run = Run {
         end,
         group,
@@ -1796,6 +1860,61 @@ mod tests {
         assert!(group_live_with_scan(root.path(), pid, &mut scan));
         assert!(reaped_group_live(root.path(), pid, &mut scan));
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reaped_group_live_skips_the_redundant_leader_stat_read() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        PROC_READS.with(|reads| reads.set(0));
+        let mut scan = LivenessScan::default();
+        assert!(reaped_group_live(root.path(), pid, &mut scan));
+        // One directory listing plus the two fixture stat reads; the reaped
+        // leader is not probed separately before the group scan.
+        PROC_READS.with(|reads| assert_eq!(reads.get(), 3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_group_scan_reuses_live_result_within_the_scan_window() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+        let mut scan = LivenessScan::default();
+        assert_eq!(
+            cached_owner_group_scan(root.path(), pid, &mut scan),
+            Some(true)
+        );
+        assert_eq!(
+            cached_owner_group_scan(root.path(), pid, &mut scan),
+            Some(true)
+        );
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+    }
+
+    #[test]
+    fn tail_accumulator_bounds_transient_buffer_growth() {
+        let (read, mut write) = test_pipe();
+        write.write_all(&[7_u8; 512]).unwrap();
+        let mut out = Accumulator {
+            capture: Capture::default(),
+            stream: Stream::Tail { cap: 64 },
+            which: Which::Stdout,
+            consume: false,
+        };
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        assert_eq!(out.read(read.as_raw_fd(), &mut consume).unwrap(), (false, false));
+        assert_eq!(out.capture.bytes, vec![7_u8; 64]);
+        assert!(out.capture.truncated);
+        assert!(
+            out.capture.bytes.capacity() <= 4 * 64,
+            "tail buffer grew to {} bytes for a 64-byte cap",
+            out.capture.bytes.capacity()
+        );
     }
 
     #[cfg(target_os = "linux")]
