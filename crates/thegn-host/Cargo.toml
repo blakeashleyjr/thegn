@@ -66,6 +66,9 @@ iroh = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
 thegn-core.workspace = true
+thegn-ui-core.workspace = true
+# Stream contract state machine (`attach_stream`) shared with every client.
+thegn-proto.workspace = true
 # control-grpc is REQUIRED here, not a preference: daemon/mod.rs serves
 # control::grpc unconditionally and cmd/api.rs registers Surface::Grpc in the
 # capability ledger, neither behind a cfg. See thegn-svc's feature comment.
@@ -103,6 +106,7 @@ tokio = { workspace = true }
 axum = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { workspace = true, features = ["fs"] }
+socket2 = { version = "0.6", features = ["all"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures = { workspace = true }
 portable-pty.workspace = true
@@ -135,7 +139,8 @@ rayon.workspace = true
 # Symbol-declaration regex (search_everywhere symbol sweep) — extracts the
 # identifier from a definition line returned by fff grep.
 regex.workspace = true
-alacritty_terminal = "0.26"
+# Pane emulator seam + alacritty-backed emulator (re-exported as `crate::emulator`).
+thegn-term.workspace = true
 toml_edit = "0.25.21"
 # Display-width math: chrome layout (CJK/wide/emoji-aware truncation, so a line
 # that measures `w` paints exactly `w` columns) and the compositor border clamp

@@ -346,7 +346,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"
@@ -478,7 +478,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"

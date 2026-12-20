@@ -106,8 +106,8 @@ pub(crate) fn visible_with_seq<'a>(
     panel: &'a crate::panel::PanelData,
     ui: &PanelUi,
 ) -> impl Iterator<Item = (u64, &'a ParsedLog)> + 'a {
-    let all = crate::panel::scope::system_all();
-    let active = crate::panel::scope::active_wt_tag();
+    let all = panel.scope.system_all;
+    let active = &panel.scope.active_wt_tag;
     let min = ui.logs_level.map(min_rank);
     let filter = ui.logs_filter.to_lowercase();
     panel
@@ -115,7 +115,7 @@ pub(crate) fn visible_with_seq<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(i, l)| {
-            let visible = row_in_scope(l.worktree.as_deref(), all, &active)
+            let visible = row_in_scope(l.worktree.as_deref(), all, active)
                 && min.is_none_or(|m| rank(&l.level) >= m)
                 && (filter.is_empty()
                     || l.message.to_lowercase().contains(&filter)
@@ -192,7 +192,7 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         ];
     }
 
-    let all = crate::panel::scope::system_all();
+    let all = ctx.model.panel.scope.system_all;
     let items: Vec<&ParsedLog> = visible_lines(&ctx.model.panel, ctx.ui).collect();
 
     if ctx.full() {

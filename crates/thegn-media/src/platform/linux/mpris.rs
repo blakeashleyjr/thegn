@@ -83,6 +83,15 @@ pub struct MprisZbus {
 }
 
 impl MprisZbus {
+    /// Accepted for parity with the other backends' opt-in snapshot pinning.
+    /// This backend already pins every control to the owner its last snapshot
+    /// observed and fails stale when the selection moved (see
+    /// `selected_owner`), so there is nothing further to switch on.
+    #[must_use]
+    pub fn with_pinned_controls(self, _pin: bool) -> Self {
+        self
+    }
+
     /// Open the D-Bus **session** bus. `Err` ⇒ the caller falls back to
     /// `playerctl` (or shows nothing).
     pub async fn connect(priority: Vec<String>) -> Result<Self, MediaError> {

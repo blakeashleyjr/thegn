@@ -19,12 +19,30 @@ use crate::{MediaBackend, MediaCaps, MediaError};
 /// Players probed, in priority order. The first running + non-stopped one wins.
 const APPS: &[&str] = &["Spotify", "Music"];
 
-/// Stateless `osascript` controller.
-pub struct AppleScript;
+/// `osascript` controller for the app selected by the last snapshot.
+pub struct AppleScript {
+    /// Target selected by the most recent snapshot. Control commands in the
+    /// GUI are state-derived, so they must not re-resolve to another app.
+    snapshot_app: std::sync::Mutex<Option<&'static str>>,
+    /// Whether controls use `snapshot_app` (off by default: the TUI's controls
+    /// act on whichever app is active now).
+    pin_controls: bool,
+}
 
 impl AppleScript {
     pub fn new() -> Self {
-        AppleScript
+        AppleScript {
+            snapshot_app: std::sync::Mutex::new(None),
+            pin_controls: false,
+        }
+    }
+
+    /// Send controls to the app the last snapshot read (the GUI's
+    /// read-then-write flow).
+    #[must_use]
+    pub fn with_pinned_controls(mut self, pin: bool) -> Self {
+        self.pin_controls = pin;
+        self
     }
 
     /// Read one app; `Ok(None)` when it isn't running or is stopped.
@@ -53,13 +71,23 @@ impl AppleScript {
     /// Send a control body to the active app (Spotify and Music share most verbs;
     /// the differing ones pass distinct bodies).
     async fn control(&self, spotify_body: &str, music_body: &str) -> Result<(), MediaError> {
-        let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+        let app = self.selected_app().await?;
         let body = if app == "Spotify" {
             spotify_body
         } else {
             music_body
         };
         self.control_app(app, body).await
+    }
+
+    async fn selected_app(&self) -> Result<&'static str, MediaError> {
+        if self.pin_controls
+            && let Some(app) = self.snapshot_app.lock().ok().and_then(|app| *app)
+        {
+            return Ok(app);
+        }
+        let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+        Ok(app)
     }
 
     async fn control_app(&self, app: &str, body: &str) -> Result<(), MediaError> {
@@ -81,8 +109,18 @@ impl MediaBackend for AppleScript {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
             match self.active_app().await? {
-                Some((_, line)) => Ok(Some(crate::applescript_parse::parse_line(&line)?)),
-                None => Ok(None),
+                Some((app, line)) => {
+                    if let Ok(mut selected) = self.snapshot_app.lock() {
+                        *selected = Some(app);
+                    }
+                    Ok(Some(crate::applescript_parse::parse_line(&line)?))
+                }
+                None => {
+                    if let Ok(mut selected) = self.snapshot_app.lock() {
+                        *selected = None;
+                    }
+                    Ok(None)
+                }
             }
         })
     }
@@ -108,7 +146,7 @@ impl MediaBackend for AppleScript {
     }
     fn set_loop(&self, mode: LoopMode) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+            let app = self.selected_app().await?;
             let body = crate::applescript_parse::loop_body(app, mode)?;
             self.control_app(app, body).await
         })

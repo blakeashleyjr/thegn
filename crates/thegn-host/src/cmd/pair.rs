@@ -30,6 +30,9 @@ pub enum PairAction {
         /// Code lifetime in minutes.
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
+        /// Allow a user-level view topic (repeatable; e.g. weather, usage or notifications).
+        #[arg(long = "allow-topic")]
+        allow_topics: Vec<String>,
         /// Host to embed in the printed pairing URL (defaults to
         /// `[serve] advertise_host` or the concrete bind IP). Safe direct mode
         /// accepts only a loopback IP or localhost name.
@@ -120,6 +123,34 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Route a pairing state change through the running service, so its
+/// `Approved` / `Revoked` frame reaches the streams that watch the pairing
+/// (a revoke drops a live stream on the next event). `Ok(true)`: the service did
+/// it. `Ok(false)`: no service is reachable, and the caller writes the database
+/// directly, as pairing management always could. `Err`: the service refused.
+fn route_through_service(cfg: &Config, id: &str, approve: bool) -> Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let Ok(handle) = crate::control_handle::open_for_cli(cfg).await else {
+            return Ok(false);
+        };
+        let done = if approve {
+            handle.pairing_approve(id).await
+        } else {
+            handle.pairing_revoke(id).await
+        };
+        match done {
+            Ok(()) => Ok(true),
+            // The service answered: its refusal is the answer.
+            Err(error @ crate::control_handle::HandleError::Api { .. }) => Err(error.into()),
+            // It did not answer: fall back to the database.
+            Err(crate::control_handle::HandleError::Transport(_)) => Ok(false),
+        }
+    })
+}
+
 pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
     #[cfg(feature = "iroh")]
     let action = match action {
@@ -132,6 +163,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             scope,
             label,
             ttl_mins,
+            allow_topics,
             host,
             port,
         } => {
@@ -154,6 +186,13 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                     "no valid scopes in {scope:?} (use csv of read,write,git,merge_add,exec,admin)"
                 );
             }
+            for topic in &allow_topics {
+                if !is_user_view_topic_allowed(topic) {
+                    anyhow::bail!(
+                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, calendar:<yyyy-mm>)"
+                    );
+                }
+            }
             let now = now_ms();
             let delay_ms = u64::try_from(ttl_mins.max(1))
                 .ok()
@@ -161,7 +200,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             let expires = delay_ms
                 .and_then(|delay| thegn_core::time_policy::deadline_millis(now, delay))
                 .context("pairing lifetime exceeds the supported duration or epoch range")?;
-            let minted = auth::mint(
+            let mut minted = auth::mint(
                 TokenKind::PairingCode,
                 scopes,
                 &label,
@@ -169,6 +208,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 Some(expires),
                 now,
             );
+            minted.row.allow_topics = allow_topics;
             db.put_pairing(&minted.row)?;
             let url = PairingUrl {
                 host: transport.advertise_host.clone(),
@@ -179,6 +219,17 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             };
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
+            outln!(
+                "allow topics: {}",
+                if minted.row.allow_topics.is_empty() {
+                    "(none)".into()
+                } else {
+                    minted.row.allow_topics.join(", ")
+                }
+            );
+            if scopes.allows(thegn_core::control::Scope::Read) {
+                outln!("note       : {}", thegn_svc::control::READ_SCOPE_NOTICE);
+            }
             outln!("expires    : in {} min", ttl_mins.max(1));
             outln!("url        : {}", url.encode());
             outln!("web        : {}", url.web_form());
@@ -206,11 +257,12 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                         "live"
                     };
                     outln!(
-                        "{}  {:5}  {:5}  [{}]  {}  {}",
+                        "{}  {:5}  {:5}  [{}]  topics=[{}]  {}  {}",
                         p.pairing_id,
                         p.kind,
                         device_cell(&p),
                         p.scope,
+                        p.allow_topics.join(","),
                         state,
                         p.label
                     );
@@ -257,10 +309,12 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             if row.approved_at.is_some() {
                 anyhow::bail!("pairing {id} is already approved");
             }
-            anyhow::ensure!(
-                db.approve_pairing(&id, now_ms())?,
-                "pairing {id} is expired or cannot be approved"
-            );
+            if !route_through_service(cfg, &id, true)? {
+                anyhow::ensure!(
+                    db.approve_pairing(&id, now_ms())?,
+                    "pairing {id} is expired or cannot be approved"
+                );
+            }
             outln!("approved {id}");
         }
         #[cfg(feature = "iroh")]
@@ -551,6 +605,7 @@ fn pairing_json(p: &PairingRow) -> serde_json::Value {
         "pairing_id": p.pairing_id,
         "kind": p.kind,
         "scopes": p.scope,
+        "allow_topics": p.allow_topics,
         "label": p.label,
         "parent_id": p.parent_id,
         "created_at": p.created_at,
@@ -768,6 +823,7 @@ mod tests {
             device_kind: None,
             device_policy: None,
             bound_peer: None,
+            allow_topics: Vec::new(),
         }
     }
 
@@ -802,5 +858,44 @@ mod tests {
         assert_eq!(device_cell(&p), "-");
         p.device_kind = Some("phone".into());
         assert_eq!(device_cell(&p), "phone");
+    }
+}
+
+/// The user-level topics a pairing can be granted: the fixed ones, and one
+/// canonical `calendar:<yyyy-mm>` per month (a month is a separate grant).
+fn is_user_view_topic_allowed(topic: &str) -> bool {
+    matches!(
+        topic,
+        "config" | "weather" | "usage" | "notifications" | "shares"
+    ) || matches!(
+        thegn_core::view::TopicId::parse(topic),
+        thegn_core::view::TopicId::Calendar { .. }
+    )
+}
+
+#[cfg(test)]
+mod view_topic_tests {
+    use super::is_user_view_topic_allowed;
+
+    #[test]
+    fn pair_allowlist_accepts_the_user_level_topics() {
+        assert!(is_user_view_topic_allowed("config"));
+        assert!(is_user_view_topic_allowed("weather"));
+        assert!(is_user_view_topic_allowed("usage"));
+        assert!(is_user_view_topic_allowed("notifications"));
+        assert!(is_user_view_topic_allowed("shares"));
+        assert!(is_user_view_topic_allowed("calendar:2026-03"));
+        for bad in [
+            "calendar:2026-3",
+            "calendar:2026-13",
+            "calendar:",
+            "pipeline",
+            "*",
+        ] {
+            assert!(!is_user_view_topic_allowed(bad), "{bad}");
+        }
+        assert!(!is_user_view_topic_allowed(
+            "panel:wt_0123456789abcdef:review"
+        ));
     }
 }

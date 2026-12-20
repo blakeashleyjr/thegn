@@ -1,0 +1,15 @@
+window "thegn"
+  dialog "Git diff" [modal]
+    button "Close" (actionable)
+    button "Stage file" (actionable)
+    button "Fetch" (actionable)
+    button "Pull" (actionable)
+    button "Push" (actionable)
+    button "Commit" (actionable)
+    button "Side by side" (actionable)
+    listbox "Changed files"
+      listboxoption "Modified src/main.rs, 6 added, 3 removed" [selected] (actionable)
+      listboxoption "Added src/view/diff.rs, 120 added, 0 removed" (actionable)
+      listboxoption "Modified README.md, 2 added, 2 removed" (actionable)
+      listboxoption "Deleted Cargo.toml, 0 added, 4 removed" (actionable)
+    textfield "Commit message, subject up to 72 characters" [focused] -- "Keyboard focus: commit editor. Ctrl+G switches focus to the diff." = "feat(gui): improve diff review\n\nKeep the operation visible while the diff is open."

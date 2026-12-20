@@ -6,10 +6,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task;
-
-use termwiz::terminal::TerminalWaker;
 
 use crate::chrome::{FrameModel, LoadStep, StateDbAvailability, ZoneCatalog};
 use crate::glyph_types::GlyphRow;
@@ -500,32 +499,14 @@ pub(crate) enum RefreshKind {
     /// [`crate::detail::apply_calendar`]. Boxed so a page of events doesn't
     /// bloat every `RefreshKind`.
     CalendarMonth(Box<crate::detail::CalendarPayload>),
-    /// Time to re-gather AI-account usage. Emitted by the ticker on `[usage]
-    /// poll_interval_secs` (and once shortly after launch). When usage is off,
-    /// the same slot may remain armed for enabled model-proxy budget alerts;
-    /// the event loop then starts only the budget worker.
-    UsagePoll,
-    /// The result of a usage gather (per-account rate-limit windows). Lands in
-    /// the model — feeding the statusbar badge and the panel section — and is
-    /// also delivered into the usage overlay if it happens to be open.
-    Usage(Box<crate::detail::UsagePayload>),
     /// The Info screen's report, built off the loop when it opens (applied iff
     /// that screen is still open).
     Info(Box<crate::detail::info::InfoPayload>),
     /// A read-only placement plan or recorded decision, built off-loop and
     /// applied only while the same worktree detail remains open.
     Placement(Box<crate::detail::placement::PlacementPayload>),
-    /// Time to consider a weather refresh: read the cache, and fetch if stale.
-    /// Emitted by the ticker on `[weather] refresh_interval_secs` (floored at
-    /// 600) plus a one-shot slot shortly after launch. No slot at all when
-    /// disabled.
-    WeatherPoll,
-    /// A weather reading — from the cache (immediately, at launch) or from a
-    /// successful fetch. Boxed to keep `RefreshKind` small.
-    /// The `String` is the cache key the poll ran for; the loop drops a reading
-    /// whose key no longer matches the live `[weather]` config (a poll in flight
-    /// across a reload, THE-2006).
-    Weather(Box<thegn_core::weather::WeatherSnapshot>, String),
+    /// A setting explanation resolved off-loop for the selected repository.
+    ConfigExplain(Box<crate::detail::info::ConfigExplainPayload>),
     /// Time to consider a fleet read (the masthead `fleet` burn badge).
     /// Emitted by the ticker at [`FLEET_FIRST_SLOT`] and then every five
     /// minutes, only while `fleet` is placed in a bar AND a provider
@@ -535,11 +516,6 @@ pub(crate) enum RefreshKind {
     /// A priced fleet read (`fleet_read::read`), errors folded into
     /// `view.partial`. Boxed to keep `RefreshKind` small.
     Fleet(Box<crate::fleet_read::FleetSnapshot>),
-    /// The host-wide transcript token rollup. A separate slot from [`Self::Usage`]
-    /// because the scan behind it reads thousands of files: sending them
-    /// together meant the windows waited on the rollup, which is the whole
-    /// feature waiting on a footnote.
-    UsageTokens(Box<crate::detail::TokenRollupView>),
     /// A fresh agent-dispatch roster sample for the monitor's Pipeline board,
     /// read off-loop (the roster is a DB table; `Db` is not `Send`, so the read
     /// happens on its own thread and the result is sent here).
@@ -555,10 +531,6 @@ pub(crate) enum RefreshKind {
     /// outside the host. The loop only prunes the already-identified groups;
     /// probing and cache/session persistence stay off-loop.
     VanishedTabs(Box<crate::merge_lifecycle::VanishedTabs>),
-    /// The pane daemon's live session list, fetched over the control socket when
-    /// the status modal opens (`crate::handlers::status::probe_sessions`) and
-    /// delivered into it by `detail::status_modal::refresh_open`.
-    DaemonSessions(Box<crate::detail::DaemonSessions>),
     /// A finished Lead-setup background job (the Lead checks, or the daemon's
     /// live-session count before a restart): the loop reopens the flow's menu.
     LeadSetup(Box<crate::lead::setup::Async>),
@@ -724,42 +696,10 @@ pub(crate) const DISK_PUMP_FLOOR_SECS: u64 = 600;
 /// LOC round-shape cadence. The ticker does not schedule periodic LOC pumps.
 pub(crate) const LOC_PUMP_FLOOR_SECS: u64 = 60;
 
-/// Ticker slot of the one-shot first usage poll — 4s in. Same reasoning as
-/// [`STARTUP_FETCH_SLOT`]: the statusbar badge should fill promptly rather than
-/// after a whole `[usage] poll_interval_secs`, but a live HTTP request must
-/// never sit on the launch→first-frame path.
-const USAGE_FIRST_SLOT: u64 = 8;
-
-/// Ticker slot of the one-shot first weather poll — 5s in. Same reasoning as
-/// [`USAGE_FIRST_SLOT`], with more at stake: the weather cadence is floored at
-/// ten minutes and defaults to thirty, so without a startup slot the widget
-/// would stay empty for half an hour after launch even though the cache could
-/// have filled it instantly. Deliberately **not** tick 0 — nothing
-/// network-shaped is ever on the launch→first-frame path.
-const WEATHER_FIRST_SLOT: u64 = 10;
-
-/// Ticker slot of the one-shot first fleet poll — 15s in. Later than weather:
-/// the read is a provider API round trip per env (20 s budget each), and
+/// Ticker slot of the one-shot first fleet poll — 15s in. A provider API round
+/// trip per env (20 s budget each) rides it: the read is a provider API round trip per env (20 s budget each), and
 /// nothing about a VM bill is urgent in the first seconds of a session.
 const FLEET_FIRST_SLOT: u64 = 30;
-
-/// Ticker slots between weather polls, or `None` when `[weather]` is inert — in
-/// which case no weather slot is emitted at all, which is the 0%-idle contract
-/// for this feature.
-///
-/// `WeatherConfig::refresh_secs` already floors the interval; the `.max()` here
-/// is the same belt-and-braces as [`spawn_refresh_ticker`]'s calendar slot, so
-/// the one place that loops cannot be made to spin from config.
-// Test-only since the scheduler refactor: production now calls the
-// generation-aware form directly, and this wrapper keeps the existing
-// unfenced regressions meaningful.
-#[cfg(test)]
-fn weather_every_slots(poll_secs: Option<u64>) -> Option<u64> {
-    poll_secs.map(|s| {
-        thegn_core::time_policy::cadence_slots(s, thegn_core::config_weather::MIN_REFRESH_SECS, 500)
-            .get()
-    })
-}
 
 /// Background ticker: emits a `Model` refresh every [`model_refresh_interval`]
 /// and a `Pr` refresh every `[watch] pr_interval_secs`, pulsing the waker so an idle loop
@@ -1893,7 +1833,7 @@ pub(crate) fn confirmed_gone_forget(
 /// [`crate::sidebar::is_external`]): string and path-component comparison
 /// only, with the repo's `worktree_roots` expanded once per root. A remote
 /// row (set `location`) is thegn's own by construction and never asks.
-fn row_is_external(
+pub(crate) fn row_is_external(
     repo_root: &str,
     worktree: &str,
     folder_id: Option<i64>,
@@ -2879,10 +2819,11 @@ pub(crate) fn build_initial_model(
 
 /// What the open panel needs from this hydration pass — lets `build_model`
 /// skip work for closed sections (the git log, the file count).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct HydrateHints {
     pub open: crate::panel::Section,
     pub expanded: bool,
+    pub scope: crate::panel::scope::PanelScope,
     /// Active profile slug for per-profile container naming (empty = default).
     pub profile: String,
     /// Pre-warm the active worktree's `git log` commit cache on a switch even
@@ -2897,6 +2838,20 @@ pub(crate) struct HydrateHints {
     pub warm_git_summaries: bool,
     /// Marks cache-seeding hydration that does not publish to the active panel.
     pub background_prefetch: bool,
+}
+
+impl Default for HydrateHints {
+    fn default() -> Self {
+        Self {
+            open: crate::panel::Section::default(),
+            expanded: false,
+            scope: crate::panel::scope::PanelScope::current(String::new()),
+            profile: String::new(),
+            warm_commits: false,
+            warm_git_summaries: false,
+            background_prefetch: false,
+        }
+    }
 }
 
 impl HydrateHints {
@@ -2915,6 +2870,7 @@ impl HydrateHints {
             open: ui.open,
             expanded: ui.width.is_expanded(),
             profile: cfg.profile.clone(),
+            scope: crate::panel::scope::PanelScope::current(String::new()),
             ..Default::default()
         }
     }
@@ -3474,9 +3430,10 @@ pub(crate) fn build_model(
     let t0 = std::time::Instant::now();
     let cwd = active_tab_path(session);
     let loc = git_loc_from_hydration_db(db, &cwd);
-    // Record the active worktree's log tag so the Logs section can filter the
-    // shared thegn.log tail to this worktree's + host-global lines by default.
-    crate::panel::scope::set_active_wt_tag(&thegn_core::log_trace::wt_slug(&cwd));
+    // Keep the worktree tag with this model instead of publishing it through a
+    // process-wide value that another pane's hydration could overwrite.
+    let mut hints = hints;
+    hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
 
     // Single layered-config load reused for notification priority + tasks below
     // (CLI overrides + DB-defined hosts included — see `load_hydration_config`).
@@ -3520,14 +3477,6 @@ pub(crate) fn build_model(
             .map(|(_, _, _, repo)| repo.as_str()),
     );
     let zone_catalog = ZoneCatalog::read(db);
-    // Folders for every workspace shown in the sidebar (not just the active
-    // tab's): the sidebar filters this list per-workspace by `repo_path`, so a
-    // worktree filed into a folder stays visible whichever tab is active.
-    let sidebar_db_folders: Vec<thegn_core::models::FolderRow> = sidebar_workspaces
-        .iter()
-        .filter(|(_, _, _, repo)| !repo.is_empty())
-        .flat_map(|(_, _, _, repo)| db.folders_for_workspace(repo).unwrap_or_default())
-        .collect();
     let sidebar_db_terminals = crate::hydrate_terminal::sidebar_terminals(db);
     // One-shot at process start: collapse any stale running/active activity dot
     // (a session killed mid-run) to a settled state before the sidebar first
@@ -3737,8 +3686,12 @@ pub(crate) fn build_model(
         sidebar_workspaces,
         workspace_envs,
         zone_catalog,
-        sidebar_db_worktrees,
-        sidebar_db_folders,
+        // The view feed owns the sidebar's registry rows and folders. Keep
+        // these tree inputs empty until its first complete daemon snapshot;
+        // the DB rows above remain local hydration inputs for status and
+        // workspace recovery only.
+        sidebar_db_worktrees: Vec::new(),
+        sidebar_db_folders: Vec::new(),
         sidebar_db_terminals,
         disk_warn_threshold_gb: app_cfg.disk.warn_threshold_gb,
         procs_disabled: !app_cfg.monitor.processes,
@@ -4389,6 +4342,7 @@ fn build_panel_with_loc(
     let lists = crate::panel_header_cache::merge_lists(&cache_key, status, log, incoming);
     let mut panel = crate::panel::PanelData {
         branch,
+        scope: hints.scope.clone(),
         ..Default::default()
     };
 
@@ -4825,7 +4779,8 @@ fn build_panel_with_loc(
     // Unified "My Work" feed. Default: the active repo's scoped cache row (keyed
     // by repo root); under the Mine "all repos" toggle: the cross-repo
     // `ALL_SCOPE` row.
-    let my_work_scope = if crate::panel::scope::mine_all() {
+    let mine_all = hints.scope.mine_all;
+    let my_work_scope = if mine_all {
         thegn_core::work::ALL_SCOPE.to_string()
     } else {
         repo_root.to_string_lossy().into_owned()
@@ -4833,11 +4788,11 @@ fn build_panel_with_loc(
     if let Ok(Some((json, _))) = db.get_my_work_cache(&my_work_scope)
         && let Some(feed) = thegn_core::work::MyWorkFeed::from_cache_json(&json)
     {
-        let feed = feed.for_scope(origin_repo.as_ref(), crate::panel::scope::mine_all());
+        let feed = feed.for_scope(origin_repo.as_ref(), mine_all);
         panel.my_work = feed.rows;
         panel.my_work_note = feed.note;
     }
-    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &mut panel);
+    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &hints.scope, &mut panel);
     populate_review_tasks(db, &mut panel);
     // Tasks section: populate task specs from config + auto-discovery (reusing the
     // single layered-config load above). Configured tasks win by name; discovered
@@ -5330,10 +5285,13 @@ pub(crate) fn spawn_model_hydration(
     tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
     generation: u64,
     session: crate::session::Session,
-    waker: Option<TerminalWaker>,
-    hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
+    mut hints: HydrateHints,
     heal_gate: Option<std::sync::Arc<crate::startup_heal::HealGate>>,
 ) {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&active_tab_path(&session));
+    }
     task::spawn_blocking(move || {
         // `Utility`, not `Background`: the user WILL notice this land (it is the
         // sidebar/panel content) but is never blocked on it — the first-frame
@@ -5380,7 +5338,7 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, first)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
 
             // `git log` can be expensive; run it only after the cache-backed model
@@ -5398,7 +5356,7 @@ pub(crate) fn spawn_model_hydration(
                         .is_ok()
                     && let Some(w) = &waker
                 {
-                    let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    w.wake();
                 }
             }
             Some(())
@@ -5422,10 +5380,51 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, fallback)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     });
+}
+
+/// Most background panel prefetches that may hold a state-DB handle at once.
+/// Each holds a connection (a main-file, WAL and shm descriptor) for the whole
+/// of its git reads; with every one of the eight background slots prefetching
+/// on a large roster the descriptor count depended on scheduling (the
+/// `bench-idle` `db_fds` ceiling flaked on it). Prefetch only seeds the switch
+/// cache, so queueing behind three costs warm-up latency, never correctness.
+const PREFETCH_DB_SLOTS: usize = 3;
+
+static PREFETCH_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A held prefetch slot; released on drop.
+struct PrefetchDbSlot;
+
+impl PrefetchDbSlot {
+    /// Wait for a free slot. Runs on a blocking worker, so parking is fine.
+    fn take() -> Self {
+        let (held, free) = &PREFETCH_SLOTS;
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *held >= PREFETCH_DB_SLOTS {
+            held = free
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held += 1;
+        Self
+    }
+}
+
+impl Drop for PrefetchDbSlot {
+    fn drop(&mut self) {
+        let (held, free) = &PREFETCH_SLOTS;
+        *held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        free.notify_one();
+    }
 }
 
 /// Warm a not-yet-focused worktree's panel into the switch cache. Builds only
@@ -5439,9 +5438,12 @@ pub(crate) fn spawn_panel_prefetch(
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     cwd: std::path::PathBuf,
     generation: u64,
-    hints: HydrateHints,
-    waker: Option<TerminalWaker>,
+    mut hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
 ) -> crate::sched::Admission {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
+    }
     // Prefetch is background warming — ride the background lane so it never
     // starves the active worktree's (ungated) interactive hydration.
     crate::sched::spawn_bg(move || {
@@ -5455,6 +5457,11 @@ pub(crate) fn spawn_panel_prefetch(
         if !cwd.is_dir() {
             return;
         }
+        // The prefetch holds its connection across the git reads `build_panel`
+        // does, so the number of prefetches holding one at once is bounded.
+        // Taken before the shared background slot: a prefetch queued here holds
+        // no background slot, so it cannot starve the other background workers.
+        let _slot = PrefetchDbSlot::take();
         let _db_slot = crate::sched::bg_db_slot();
         let Ok(db) = thegn_core::db::Db::open() else {
             return;
@@ -5478,7 +5485,7 @@ pub(crate) fn spawn_panel_prefetch(
         {
             completion.sent = true;
             if let Some(w) = &waker {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     })
@@ -5490,7 +5497,7 @@ struct PanelPrefetchCompletion {
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     path: std::path::PathBuf,
     generation: u64,
-    waker: Option<TerminalWaker>,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
     sent: bool,
 }
 
@@ -5513,7 +5520,7 @@ impl Drop for PanelPrefetchCompletion {
             .is_ok()
             && let Some(waker) = &self.waker
         {
-            let _ = waker.wake(); // best-effort: the loop may already be shutting down
+            waker.wake();
         }
     }
 }
@@ -7441,7 +7448,7 @@ pub(crate) fn toggle_system_scope(
         tx.clone(),
         generation,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -7481,7 +7488,7 @@ pub(crate) fn toggle_across_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -7511,7 +7518,7 @@ pub(crate) fn toggle_merge_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -7686,3 +7693,36 @@ fn across_from_rows(
 #[cfg(test)]
 #[path = "hydrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prefetch_slot_tests {
+    use super::{PREFETCH_DB_SLOTS, PrefetchDbSlot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn at_most_the_configured_number_of_prefetches_hold_a_slot() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _slot = PrefetchDbSlot::take();
+                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                    PEAK.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker finished");
+        }
+        assert!(PEAK.load(Ordering::SeqCst) <= PREFETCH_DB_SLOTS);
+        assert!(PEAK.load(Ordering::SeqCst) >= 1);
+        // Every slot was released: a full set can be taken again at once.
+        let held: Vec<_> = (0..PREFETCH_DB_SLOTS)
+            .map(|_| PrefetchDbSlot::take())
+            .collect();
+        assert_eq!(held.len(), PREFETCH_DB_SLOTS);
+    }
+}

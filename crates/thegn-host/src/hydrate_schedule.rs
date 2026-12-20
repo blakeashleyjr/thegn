@@ -118,8 +118,6 @@ pub(crate) struct ScheduleConfig {
     pub(crate) calendar_reminders: bool,
     pub(crate) disk_every_slots: u64,
     pub(crate) loc_every_slots: Option<u64>,
-    pub(crate) usage_every_slots: Option<u64>,
-    pub(crate) weather_every_slots: Option<u64>,
     /// Masthead `fleet` badge reads. `None` (no slot at all — the 0%-idle
     /// contract) unless `fleet` is placed in a bar AND at least one `[env.*]`
     /// names an API provider. See [`fleet_every_slots`].
@@ -215,22 +213,6 @@ impl ScheduleConfig {
                     500,
                 )
             }),
-            // Proxy budget alerts share the off-loop usage poll cadence but do
-            // not require account tracking to be enabled.
-            usage_every_slots: (cfg.usage.enabled
-                || (cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled))
-                .then(|| {
-                    thegn_core::time_policy::cadence_slots(cfg.usage.effective_poll_secs(), 60, 500)
-                        .get()
-                }),
-            weather_every_slots: cfg.weather.poll_secs().map(|secs| {
-                thegn_core::time_policy::cadence_slots(
-                    secs,
-                    thegn_core::config_weather::MIN_REFRESH_SECS,
-                    500,
-                )
-                .get()
-            }),
             fleet_every_slots: fleet_every_slots(cfg),
             pr_every_slots: thegn_core::time_policy::cadence_slots(
                 cfg.watch.pr_interval_secs,
@@ -259,8 +241,6 @@ impl ScheduleConfig {
         slot!("calendar_reminders", calendar_reminders);
         slot!("disk", disk_every_slots);
         slot!("loc", loc_every_slots);
-        slot!("usage", usage_every_slots);
-        slot!("weather", weather_every_slots);
         slot!("fleet", fleet_every_slots);
         slot!("pr", pr_every_slots);
         changed
@@ -430,8 +410,8 @@ mod tests {
         let mut b = a.clone();
         b.ci_every_slots = b.ci_every_slots.saturating_add(5);
         b.loc_every_slots = Some(120);
-        b.weather_every_slots = Some(600);
-        assert_eq!(a.changed_slots(&b), ["ci", "loc", "weather"]);
+        b.fleet_every_slots = Some(601);
+        assert_eq!(a.changed_slots(&b), ["ci", "loc", "fleet"]);
         a = b;
         assert!(a.changed_slots(&a).is_empty());
     }
@@ -448,8 +428,6 @@ mod tests {
         next.calendar_reminders = !next.calendar_reminders;
         next.disk_every_slots += 1;
         next.loc_every_slots = Some(1);
-        next.usage_every_slots = Some(1);
-        next.weather_every_slots = Some(1);
         next.fleet_every_slots = Some(1);
         next.pr_every_slots += 1;
 
@@ -464,8 +442,6 @@ mod tests {
                 "calendar_reminders",
                 "disk",
                 "loc",
-                "usage",
-                "weather",
                 "fleet",
                 "pr",
             ]
@@ -485,21 +461,9 @@ mod tests {
             projected.calendar_reminders,
             projected.disk_every_slots,
             projected.loc_every_slots,
-            projected.usage_every_slots,
-            projected.weather_every_slots,
             projected.fleet_every_slots,
             projected.pr_every_slots,
         );
-    }
-
-    #[test]
-    fn proxy_budget_poll_remains_armed_when_usage_tracking_is_off() {
-        let mut cfg = Config::default();
-        cfg.usage.enabled = false;
-        cfg.model_proxy.enabled = true;
-        cfg.model_proxy.budget.enabled = true;
-        let schedule = ScheduleConfig::from_config(&cfg);
-        assert!(schedule.usage_every_slots.is_some());
     }
 
     #[test]

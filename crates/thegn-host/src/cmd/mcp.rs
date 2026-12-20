@@ -796,7 +796,7 @@ fn routed_params(
     }
     if cap == "dispatches.set_status" {
         let id = params.get("id").ok_or("missing `id`")?;
-        if !id.as_i64().is_some_and(|n| n > 0) {
+        if id.as_i64().is_none_or(|n| n <= 0) {
             return Err("`id` must be a positive integer".into());
         }
     }
@@ -1332,6 +1332,8 @@ async fn fetch_state(
                 issue: str_arg(args, "issue").map(str::to_string),
                 branch: str_arg(args, "branch").map(str::to_string),
                 env_name: create_env.map(str::to_string),
+                base: None,
+                template: None,
             };
             let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
@@ -1924,6 +1926,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         automation_origin: None,
         pane_request_id: None,
         secret_env_file_path: None,
+        program: None,
+        parent_session: None,
     })
 }
 

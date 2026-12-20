@@ -7,13 +7,20 @@ publish = false
 license.workspace = true
 description = "thegn wire protocol and control-plane model, shared by every frontend"
 
+# The portable heart of the control plane: frame codec, scopes and verbs, the
+# capability catalog, error taxonomy and terminal snapshots. A LEAF crate with
+# no database, no async runtime, no process spawning and no C build deps, so it
+# compiles for native targets, `wasm32-unknown-unknown`, iOS and Android — the
+# TUI, the daemon and the graphical client all link the same definitions.
+# `thegn-core` re-exports every module here, so existing paths keep working.
+# Keep heavy deps out; `crate_boundaries.rs` enforces the list.
+
 [lints]
 workspace = true
 
 [dependencies]
 schemars = "1.2"
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+# `theme::agent_glyph` keeps only single-cell first characters (main's fix).
 unicode-width.workspace = true

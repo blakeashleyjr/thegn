@@ -124,11 +124,21 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
         inputs: &[(String, String)],
     ) -> Result<(), CiError>;
 
-    /// Re-run a run (all jobs or only the failed ones). Phase B.
-    fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError>;
+    /// Re-run a run. The default is the seam's unsupported optional operation;
+    /// providers set the matching `CiCaps` flags only when they override it.
+    fn rerun(&self, _loc: &GitLoc, _run_id: &str, _scope: RerunScope) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support rerun".to_owned(),
+        ))
+    }
 
-    /// Cancel an in-flight run. Phase B.
-    fn cancel(&self, loc: &GitLoc, run_id: &str) -> Result<(), CiError>;
+    /// Cancel an in-flight run. Providers without the matching cap inherit an
+    /// explicit unsupported response.
+    fn cancel(&self, _loc: &GitLoc, _run_id: &str) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support cancel".to_owned(),
+        ))
+    }
 
     fn caps(&self) -> CiCaps;
 }

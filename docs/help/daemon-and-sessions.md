@@ -219,8 +219,12 @@ credential environment are never loaded into the source process. The git
 worktree directory, branch, and git objects stay where they are.
 
 The persisted worktree registration, every matching current group and tab,
-sidebar collapse/pin keys, and the dispatch ledger (including notes) are
-imported. Active dispatch rows (queued, spawning, running, waiting for a
+the sidebar collapse and pin marks, and the dispatch ledger (including notes)
+are imported. The sidebar marks live in each profile's `client-prefs.json`:
+they are merged into the target's file once the target rows are confirmed (the
+source's copies are removed after its rows are), and are left where they are,
+with a warning in the audit, when the target profile has a running instance,
+because that instance would rewrite its file over the merge. Active dispatch rows (queued, spawning, running, waiting for a
 human, or PR open) arrive as `abandoned` with a `migrated while <status>: not
 resumed` note. Every row's artifact and chunk paths are dropped, so work is
 neither resumed nor re-dispatched under the target profile. Current layout groups/tabs are moved;
@@ -482,6 +486,28 @@ recording paths and fork lineage are hidden.
 
 A device token works only from the Iroh endpoint it is bound to, so a copied
 token is refused from any other connection.
+
+> **Read scope is not harmless.** A `read` pairing, including the default link
+> `thegn serve` prints, includes the live contents of every terminal: screen,
+> scrollback and output, secrets typed or echoed there included. Treat a pairing
+> link like a screen-share, mint `read` only for people you would let watch, and
+> use `thegn pair revoke` if one leaks.
+
+An attach is either interactive or an observer. An interactive attach needs a
+**write**-scoped token: it can type into the session and resize it. An
+observer attach needs only **read**. It receives the same `hello`, snapshot and
+deltas, but it never resizes the PTY or keeps a detached session's lease open,
+and any input or resize it sends is refused with a `no_scope` error frame while
+the view carries on. A client that reconnects with the same client id replaces
+its earlier subscription; when the earlier connection closes afterwards, it
+detaches only its own subscription, so the reconnected view keeps streaming.
+Client ids are scoped to the token that chose them, so one pairing cannot
+replace or detach another client's attach by guessing its id, and each pairing
+(and each session) is limited to a bounded number of attaches.
+
+Over the attach connection, `input` is raw keystrokes. A client that pastes
+clipboard text should send it as a `paste` message, which the daemon brackets
+and sanitises for the session's current mode; see the control API spec.
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,

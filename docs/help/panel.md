@@ -98,6 +98,18 @@ when the Help tab is active, so they do not take space from section content.
   item as it moves beyond the rows currently shown. Binary-only changes show
   `bin` in their summary instead of zero line counts.
 
+**The native GUI client** draws the panel as one scrolling column — changes,
+pull request, CI — rather than an accordion. `Alt-.` focuses it. `F6` and
+`Shift-F6` move between the sidebar, the panes and the panel (with no pane open,
+between the sidebar and the panel); so does `Tab` from the sidebar and from the
+panel, which browsers always deliver, and so does **Focus next region** in the
+command palette. A panel with nothing to walk yet shows the keyboard as a ring
+around the whole panel. `↑` `↓` walk its items: the
+**Open full diff** button, Fetch / Pull / Push, each changed file, the pull
+request, each CI run; `PgUp` `PgDn` jump a section and `↵` does what a click on
+the item does. The column scrolls to keep the focused item on screen, and the
+mouse wheel scrolls it too.
+
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
 
@@ -393,6 +405,16 @@ and attempt budget off-loop, and fails closed if any check no longer holds.
 In the section and in its popup, **r** reruns failed jobs, **R** reruns all
 jobs, and **c** cancels after a second press. On GitLab, **r** retries failed
 and canceled jobs together, while **R** is refused because GitLab has no full rerun.
+The checks surface also offers trigger, rerun and cancel actions, and the
+searchable palette has matching trigger, rerun and cancel commands. The
+selected worktree is shown in the surface title and mutation notices name the
+run or workflow before dispatch. Trigger uses the selected row's workflow and
+currently sends no workflow inputs; the control API applies the shared
+workflow/input validation and provider capability check.
+The checks surface also offers a trigger action for the selected workflow and
+searchable palette actions for trigger, rerun and cancel. Trigger currently
+sends the workflow with no inputs; the control API applies the same workflow,
+input and provider capability validation as the CLI.
 
 The daemon serves a cached CI run list only while it is younger than
 `[ci] ttl_secs` and recorded for the worktree's current branch; otherwise it

@@ -434,7 +434,7 @@ fn apply_mode_status(
 
 /// Yank `text` into register `name` (in memory) and, when `persist` is set
 /// (`[clipboard] persist_registers`, default off), persist the affected
-/// registers to the DB so they survive a restart. `name` defaults to `"`; the
+/// registers to the client preferences so they survive a restart. `name` defaults to `"`; the
 /// yank also updates the default register (vim semantics), so an unnamed
 /// `PasteRegister` retrieves the most recent copy. The volatile `"+` clipboard
 /// register is never persisted (the caller writes the OS clipboard separately).
@@ -454,13 +454,13 @@ fn store_yank(
         return;
     }
     // The in-memory register is already updated (same-session paste works now);
-    // persist off the event loop so the Db::open + write never blocks the loop.
-    crate::db_task::persist(move |db| {
+    // the client-preferences store coalesces the file write off the loop.
+    crate::client_prefs::update(|prefs| {
         if is_persistent(name) {
-            let _ = db.put_register(name, &text); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            prefs.registers.set(name, &text);
         }
         if name != DEFAULT {
-            let _ = db.put_register(DEFAULT, &text); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            prefs.registers.set(DEFAULT, &text);
         }
     });
 }
@@ -560,6 +560,30 @@ fn toggle_recorder(
             }
         }
     }
+}
+
+/// Record a composed frame from either terminal renderer. A writer that fell
+/// behind ends the recording with a warning; dropping the recorder lets the
+/// writer finalize and report. Returns whether the warning toast needs a redraw.
+fn record_composed_frame(
+    recorder: &mut Option<Recorder>,
+    bytes: &[u8],
+    toasts: &mut crate::toast::Toasts,
+) -> bool {
+    let Some(active) = recorder.as_mut() else {
+        return false;
+    };
+    let Ok(frame) = std::str::from_utf8(bytes) else {
+        // A non-UTF-8 frame cannot be stored as asciicast text; stop recording.
+        recorder.take();
+        return false;
+    };
+    let Err(error) = active.write_frame(frame) else {
+        return false;
+    };
+    recorder.take();
+    error == crate::recorder::FrameError::FellBehind
+        && push_recorder_overflow_warning(toasts, std::time::Instant::now())
 }
 
 pub(crate) fn push_recorder_overflow_warning(
@@ -1179,7 +1203,7 @@ pub async fn main(
         model_tx.clone(),
         0,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         // The panel is shown by default at launch, so warm the git-family
         // summaries on the first hydration — they populate on first paint
         // instead of reading `—` until the user opens each section.
@@ -1316,15 +1340,16 @@ pub async fn main(
             let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
         }
     });
-    // Latest-value metrics state: each scrape replaces the last; dropping the
-    // inbox (the loop ending) stops the supervisor.
-    let (metrics_outbox, metrics_inbox) = crate::metrics::metrics_slot({
-        let waker = waker.clone();
-        move || {
-            let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
-        }
-    });
-    crate::metrics::spawn_metrics_supervisor(cfg.metrics.clone(), metrics_outbox);
+    // The service's view stream: masthead/statusbar widgets draw from it. It
+    // connects (on the runtime, off this thread) only when the config wants a
+    // topic, and wakes the loop through the same terminal waker as every other
+    // producer.
+    let view_feed = crate::view_feed::ViewFeed::new(
+        &cfg,
+        std::sync::Arc::new(crate::ui_waker::TermWaker(waker.clone())),
+        tokio::runtime::Handle::current(),
+        cli.connect.clone(),
+    );
     // The stats cadence is user-cyclable at runtime (click the top-right
     // stats block); the ticker thread reads it per tick.
     let stats_interval_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
@@ -1486,7 +1511,7 @@ pub async fn main(
         stats_rx,
         container_slot,
         daemon_status_slot,
-        metrics_inbox,
+        view_feed,
         sandbox_event_counter,
         stats_interval_ms,
         stats_live,
@@ -1802,7 +1827,7 @@ pub(crate) use crate::handlers::switch::refresh_tab_model;
 // (`rebuild`/`sync`/`effective_cols`) stay in the impl block below.
 pub(crate) use crate::handlers::sidebar_keys::NewWorktreeTarget;
 pub(crate) use crate::handlers::sidebar_keys::SidebarOutcome;
-pub(crate) use crate::handlers::sidebar_persist::{SIDEBAR_SCOPE, SidebarState};
+pub(crate) use crate::handlers::sidebar_persist::SidebarState;
 
 impl SidebarState {
     /// Effective sidebar width in columns: the slim rail's fixed width when in
@@ -2448,7 +2473,7 @@ pub(crate) fn forget_worktree_group(
     // Segment-anchored (audit run.rs:1457): delete the exact `pin:{name}` key +
     // everything under `pin:{name}/`, NOT the bare `pin:{name}` prefix — a raw
     // `LIKE 'pin:myrepo/fix%'` also wipes an unrelated sibling `myrepo/fixup`.
-    crate::handlers::workspace_remove::del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", &group.name);
+    crate::handlers::workspace_remove::clear_sidebar_segment("pin", &group.name);
     // A lifecycle destroy transaction already performed runtime teardown before
     // it called this cache-prune helper. Only the non-destructive close path
     // needs the legacy background cleanup here; never run it twice after a
@@ -3319,7 +3344,7 @@ fn open_panel_section(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -3388,7 +3413,7 @@ fn cycle_panel_width(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -3804,29 +3829,51 @@ fn spawn_env_remove_with(
     });
 }
 
+/// THE ONE-TIME MIGRATION READ of the client-preferences store (slice 2 of
+/// add-native-client): the legacy `ui_state` rows the frontend used to keep its
+/// presentation state in, handed to [`crate::client_prefs::migrate_legacy`] on
+/// a first run. Nothing else reads those rows afterwards. Slice 20 deletes
+/// this with the import.
+struct LegacyUiStateRows<'a>(&'a thegn_core::db::Db);
+
+impl crate::client_prefs::LegacyUiState for LegacyUiStateRows<'_> {
+    fn scope_rows(&self, scope: &str) -> Vec<(String, String)> {
+        use thegn_core::store::WorkspaceStore;
+        self.0.ui_state_in_scope(scope).unwrap_or_default()
+    }
+
+    fn value(&self, scope: &str, key: &str) -> Option<String> {
+        use thegn_core::store::WorkspaceStore;
+        self.0.get_ui_state(scope, key).ok().flatten()
+    }
+
+    fn palette_usage(&self) -> Vec<(String, i64, i64)> {
+        self.0.palette_usage().unwrap_or_default()
+    }
+
+    fn registers(&self) -> Vec<(char, String)> {
+        self.0.all_registers().unwrap_or_default()
+    }
+}
+
 fn load_loop_startup_prefs(
-    db: Option<&thegn_core::db::Db>,
     cfg: &thegn_core::config::Config,
 ) -> (
     thegn_core::registers::Registers,
     crate::monitor::MonitorPrefs,
 ) {
     // Yank retention is opt-in: when off, rows an earlier build left behind are
-    // deleted and nothing is loaded.
+    // dropped from the client preferences and nothing is loaded.
     let registers = if cfg.clipboard.persist_registers {
-        db.and_then(|db| db.all_registers().ok())
-            .map(thegn_core::registers::Registers::from_pairs)
-            .unwrap_or_default()
+        thegn_core::registers::Registers::from_pairs(crate::client_prefs::read(|prefs| {
+            prefs.registers.pairs()
+        }))
     } else {
-        if let Some(db) = db {
-            let _ = db.clear_registers(); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        }
+        // A no-op (no write) when nothing was stored.
+        crate::client_prefs::update(|prefs| prefs.registers.values.clear());
         thegn_core::registers::Registers::default()
     };
-    let monitor = match db {
-        Some(db) => crate::monitor::state::load(db, &cfg.monitor),
-        None => crate::monitor::MonitorPrefs::from_config(&cfg.monitor),
-    };
+    let monitor = crate::monitor::state::load(&cfg.monitor);
     (registers, monitor)
 }
 
@@ -4307,6 +4354,8 @@ enum GitInputKind {
 pub(crate) enum HostInputKind {
     /// Create/comment/label/move a Kaneo task from the selected Issues row.
     KaneoTaskAction(crate::handlers::tracker::KaneoPanelAction),
+    /// Explain one setting key in the captured repository context.
+    ExplainConfig { repo: String },
     /// Add a `[host.*]` machine from typed input (the wizard's "+ add host…"
     /// row); re-opens the worktree wizard for `repo_root` on success.
     NewHost { repo_root: std::path::PathBuf },
@@ -6563,9 +6612,6 @@ fn drain_drag_events(
     }
 }
 
-/// How often the open status modal re-probes the daemon's session list.
-const SESSION_REPROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Run the detected test command off-thread; results (parsed indicator
 /// lines + summary) ride the channel back to the loop with a waker pulse.
 /// Run a test task off the loop, capped + single-flight (see `crate::task`),
@@ -7326,7 +7372,10 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn bundle_scope_slug(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<Option<String>> {
     let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -8285,7 +8334,7 @@ async fn event_loop<T: Terminal>(
     mut stats_rx: tokio_mpsc::UnboundedReceiver<crate::hydrate::StatsTick>,
     container_slot: crate::snapshot_slot::SnapshotSlot<crate::hydrate::ContainerRefresh>,
     daemon_status_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
-    mut metrics_inbox: crate::metrics::MetricsInbox,
+    mut view_feed: crate::view_feed::ViewFeed,
     sandbox_event_counter: std::sync::Arc<crate::sandbox_events::SandboxEventCounter>,
     stats_interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8346,7 +8395,7 @@ async fn event_loop<T: Terminal>(
     tracing::debug!(target: "thegn::frame", seeded, center_dormant, "dormant init");
     // One-shot startup milestone: logged after the first diff-flush below.
     let mut first_frame_logged = false;
-    let mut want_sidebar = true;
+    let mut want_sidebar;
     let mut want_panel = true;
     // Plain-terminal visibility is context-local for this UI lifetime. An
     // explicit toggle wins over the config default when returning to a cwd.
@@ -8755,85 +8804,31 @@ async fn event_loop<T: Terminal>(
     sb.freeze_sort = keymap.config().ui.sidebar_freeze_sort;
     sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(keymap.config());
     let mut panel_ui = crate::panel::PanelUi::default();
-    // The drag-set Normal width, restored below; takes precedence over the
-    // `[panel] width` config value.
-    let mut panel_cols_pref: Option<usize> = None;
-    let mut help_persisted: Option<(String, usize)> = None;
+    // Client preferences: one small file read before the first frame. The
+    // startup handle only feeds the one-time import of the rows this client
+    // used to keep in the workspace state (`LegacyUiStateRows`).
+    let legacy_rows = startup_db.as_ref().map(LegacyUiStateRows);
+    let client_prefs = crate::client_prefs::init(
+        legacy_rows
+            .as_ref()
+            .map(|rows| rows as &dyn crate::client_prefs::LegacyUiState),
+    );
+    sb.load(&client_prefs.sidebar);
+    // The persisted sidebar mode (full/rail/hidden) survives restart.
+    want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+    let restored_panel = crate::panel_util::restore_panel_state(&client_prefs.panel, &mut panel_ui);
+    // The drag-set Normal width; takes precedence over the `[panel] width`
+    // config value.
+    let mut panel_cols_pref: Option<usize> = restored_panel.cols_pref;
+    let mut help_persisted: Option<(String, usize)> = restored_panel.help_persisted;
+    // Per-context panel visibility for plain terminals, still kept in the
+    // workspace state by `panel_util::persist_plain_panel_visibility`.
     if let Some(db) = startup_db.as_ref() {
-        sb.load(db, SIDEBAR_SCOPE);
-        // The persisted sidebar mode (full/rail/hidden) survives restart.
-        want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
-        for (key, value) in db.ui_state_in_scope("panel").unwrap_or_default() {
-            match key.as_str() {
-                "open" => {
-                    if let Some(s) = crate::panel::Section::from_key(&value) {
-                        panel_ui.open = s;
-                    }
-                }
-                // The separator-drag width preference.
-                "cols" => panel_cols_pref = value.parse().ok(),
-                // Back-compat: older builds stored a boolean "expanded".
-                "expanded" if value == "1" => {
-                    panel_ui.width = layout::PanelWidth::Half;
-                }
-                "width" => {
-                    panel_ui.width = layout::PanelWidth::from_key(&value);
-                }
-                "tab" => {
-                    if let Some(t) = crate::panel::PanelTab::from_key(&value) {
-                        panel_ui.tab = t;
-                    }
-                }
-                _ => {}
-            }
-        }
         for (path, value) in db.ui_state_in_scope("panel.plain").unwrap_or_default() {
             if value == "0" || value == "1" {
                 plain_panel_visibility.insert(std::path::PathBuf::from(path), value == "1");
             }
         }
-        // Restore collapsed directories in the Files tree.
-        for (key, _) in db.ui_state_in_scope("panel.files.col").unwrap_or_default() {
-            panel_ui.files_collapsed.insert(key);
-        }
-        let mut help_page = None;
-        let mut help_scroll = None;
-        for (key, value) in db.ui_state_in_scope("panel.help").unwrap_or_default() {
-            match key.as_str() {
-                "page" => help_page = Some(value),
-                "scroll" => help_scroll = value.parse::<usize>().ok(),
-                _ => {}
-            }
-        }
-        if let Some(page) = help_page {
-            panel_ui.help.page = page;
-        }
-        if panel_ui.open == crate::panel::Section::Help
-            && let Some(scroll) = help_scroll
-        {
-            panel_ui.scroll = scroll;
-            help_persisted = Some((
-                if panel_ui.help.page.is_empty() {
-                    "index".to_string()
-                } else {
-                    panel_ui.help.page.clone()
-                },
-                scroll,
-            ));
-        }
-        // Restore the per-section width memory; the restored global width is
-        // authoritative for the restored OPEN section (it was written by the
-        // same persist), so seed it last for coherence.
-        for (key, value) in db.ui_state_in_scope("panel.width").unwrap_or_default() {
-            if let Some(s) = crate::panel::Section::from_key(&key) {
-                panel_ui
-                    .section_widths
-                    .insert(s, layout::PanelWidth::from_key(&value));
-            }
-        }
-        panel_ui
-            .section_widths
-            .insert(panel_ui.open, panel_ui.width);
     }
     // `[panel] sections` reorders/hides accordions; a persisted open section
     // the config hid snaps to the first visible one. The keys section renders
@@ -9114,6 +9109,8 @@ async fn event_loop<T: Terminal>(
     // A bar-item detail popup/modal (CPU history graph, notifications list, …),
     // opened by Enter or a click on a focused masthead/statusbar item.
     let mut bar_detail: Option<crate::detail::DetailOverlay> = None;
+    let mut config_explain_request_id = 0_u64;
+    let mut config_explain_repo: Option<String> = None;
     // The tabbed system monitor. Its own slot (not `bar_detail`) so its scroll
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
@@ -9480,8 +9477,7 @@ async fn event_loop<T: Terminal>(
     // Persisted vim-style registers (`"a`–`"z`/`"0`–`"9`, `"` default, `"+`
     // clipboard). Loaded from the DB; a yank persists back. `PasteRegister` arms
     // `pending_paste_register` so the next key names the register to paste.
-    let (mut registers, mut monitor_prefs) =
-        load_loop_startup_prefs(startup_db.as_ref(), keymap.config());
+    let (mut registers, mut monitor_prefs) = load_loop_startup_prefs(keymap.config());
     let mut pending_paste_register = false;
     let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(PANE_EVENT_CHANNEL_CAPACITY);
     let mut panes = Panes::with_waker(tx, waker.clone());
@@ -10260,7 +10256,7 @@ async fn event_loop<T: Terminal>(
                             path.clone(),
                             prefetch_generation,
                             hints,
-                            Some(waker.clone()),
+                            Some(crate::ui_waker::shared(waker.clone())),
                         );
                         prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
                     }
@@ -10909,7 +10905,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -10936,7 +10932,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -11770,7 +11766,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -11798,7 +11794,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -15001,9 +14997,9 @@ async fn event_loop<T: Terminal>(
             next_model.panel.media = model.panel.media.take();
             // Loop-owned watcher health follows its now-playing snapshot.
             next_model.media_stale = model.media_stale;
-            // Same contract for AI-account usage: loop-owned (the usage poller
-            // pushes it), so hydration must carry it or the badge blanks on
-            // every 2s tick and reappears only on the next poll.
+            // Same contract for AI-account usage: loop-owned (the `usage` view
+            // topic pushes it), so hydration must carry it or the badge blanks
+            // on every 2s tick and reappears only on the next poll.
             next_model.usage = std::mem::take(&mut model.usage);
             // Recomputed (not carried) on every hydration: the store's health
             // also changes outside the config channel — an in-process daemon
@@ -15014,7 +15010,7 @@ async fn event_loop<T: Terminal>(
             next_model.usage_history = std::mem::take(&mut model.usage_history);
             next_model.usage_tokens = model.usage_tokens.take();
             // And the weather reading, for the same reason with a much longer
-            // recovery: it is pushed by the weather task, never by hydration,
+            // recovery: it is pushed by the `weather` view topic, never by hydration,
             // and the next push is up to `[weather] refresh_interval_secs`
             // (default 30 min) away. Without this line the widget and the popup
             // block blank on the very next hydration tick and effectively never
@@ -15918,28 +15914,6 @@ async fn event_loop<T: Terminal>(
         if status_data_moved
             && (crate::detail::status_modal::is_open(bar_detail.as_ref()) || monitor.is_some())
         {
-            // Re-run the session probe on the stats cadence while the modal is
-            // open, so the table tracks sessions opening/closing instead of
-            // freezing at the one-shot taken on open. Monitor-only opens keep
-            // whatever the cache holds — this probe is the modal's contract.
-            if crate::detail::status_modal::is_open(bar_detail.as_ref())
-                && panel_ui
-                    .docs
-                    .daemon_sessions_at
-                    .is_none_or(|t| t.elapsed() >= SESSION_REPROBE_EVERY)
-                && !matches!(
-                    panel_ui.docs.daemon_sessions,
-                    crate::detail::DaemonSessions::Probing
-                )
-            {
-                crate::handlers::status::probe_sessions(
-                    &BarItemId::Badge(BarBadge::Persist),
-                    &current_config.daemon,
-                    &mut panel_ui.docs.daemon_sessions,
-                    &refresh_tx,
-                    &waker,
-                );
-            }
             // Built once and shared: both refreshers want the same context, and
             // constructing it twice would re-read the clock mid-frame.
             let sctx = crate::detail::StatusCtx::new(
@@ -16045,12 +16019,73 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
 
-        // Fresh metrics readings from the scrape supervisor (sidebar section).
-        while let Some((_, state)) = metrics_inbox.take() {
-            loop_perf.tick(crate::perf::WakeSource::Metrics);
-            if model.metrics != state {
-                model.metrics = state;
-                dirty = true;
+        // Topics from the service's view stream (weather, metrics). A frame
+        // wakes the loop through the stream's own pump; nothing here polls.
+        // `apply_pending` folds each updated topic into the model and says
+        // which narrowest damage channel its widget needs, so a weather change
+        // is a bars frame and a metrics value a sidebar frame, never a chrome
+        // recompose.
+        {
+            let applied = view_feed.apply_pending(&mut model);
+            if applied != crate::view_feed::Applied::default() {
+                loop_perf.tick(crate::perf::WakeSource::Refresh);
+                bars_dirty |= applied.bars;
+                sidebar_dirty |= applied.sidebar;
+                dirty |= applied.chrome || applied.statusbar;
+                if applied.tree {
+                    sb.rebuild(&mut model, &session);
+                    sidebar_dirty = true;
+                    dirty |= view_feed.apply_cached_sidebar_metadata(&mut model);
+                }
+                if applied.weather {
+                    // An open calendar popup carries the same reading — handed
+                    // the model's field, so the block and the bar can never
+                    // disagree.
+                    dirty |= crate::detail::retick_open(&mut bar_detail, model.weather.as_ref());
+                }
+                if applied.usage_polled {
+                    // Every poll, not only ones whose numbers moved: a standing
+                    // alert's periodic reminder is driven by elapsed time. The
+                    // alert (toast, inbox row) is this client's act, fed from
+                    // the topic's data; the service only publishes the numbers.
+                    dirty |= crate::handlers::usage_alert::observe_and_route(
+                        &mut usage_alert_state,
+                        &model.usage,
+                        &current_config.usage.effective_alerts(),
+                        &mut toasts,
+                        &notify_state,
+                    );
+                    // An overlay showing its loading shell is waiting on
+                    // exactly this, so it re-renders even for an unchanged
+                    // payload — that turns "gathering…" into numbers on a cold
+                    // open. It reads the model, so a rollup that already
+                    // landed is not dropped.
+                    dirty |= crate::detail::apply_usage(
+                        &mut bar_detail,
+                        &model.usage,
+                        &model.usage_history,
+                        model.usage_tokens.as_ref(),
+                        model.model_proxy_spend.as_ref(),
+                        &model.usage_cfg,
+                        show_hidden_usage,
+                        cols,
+                        rows,
+                    );
+                }
+                if let Some(sessions) = applied.sessions {
+                    panel_ui.docs.daemon_sessions = sessions;
+                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
+                    dirty |= crate::detail::status_modal::refresh_open(
+                        &mut bar_detail,
+                        &model,
+                        &crate::detail::StatusCtx::new(
+                            &panel_ui.docs,
+                            start.elapsed().as_secs(),
+                            Rect::full(cols, rows),
+                            &current_config.daemon,
+                        ),
+                    );
+                }
             }
         }
 
@@ -16640,7 +16675,7 @@ async fn event_loop<T: Terminal>(
                         model_tx.clone(),
                         hydration_gen,
                         session.clone_for_hydrate(),
-                        Some(waker.clone()),
+                        Some(crate::ui_waker::shared(waker.clone())),
                         crate::hydrate::HydrateHints {
                             open: panel_ui.open,
                             expanded: panel_ui.width.is_expanded(),
@@ -16978,16 +17013,10 @@ async fn event_loop<T: Terminal>(
                     bars_dirty |= reload_outcome.bars_dirty;
                     // `reload_outcome.dirty` is implied: every reload ends in
                     // an unconditional `dirty = true` below.
-                    if let Some(poll) = reload_outcome.weather_poll {
-                        // One-shot spawn_blocking, off the loop.
-                        crate::hydrate_weather::spawn_poll_with_generation(
-                            poll.cfg,
-                            poll.locale,
-                            refresh_tx.clone(),
-                            waker.clone(),
-                            None,
-                        );
-                    }
+                    // Which service topics the new config draws widgets for:
+                    // subscribe or unsubscribe on the live stream (or connect,
+                    // or release it). The service's own config is unchanged.
+                    view_feed.set_wanted(crate::view_feed::wanted_topics(&new_cfg));
                     // Live fullscreen-bar reload: recompute the chrome now if the
                     // user is currently in full-window zoom so the kept/dropped
                     // bars apply immediately (the reload relayouts below anyway).
@@ -17092,23 +17121,16 @@ async fn event_loop<T: Terminal>(
                     if reload_outcome.monitor {
                         monitor_prefs.reapply_config(&current_config.monitor, &new_cfg.monitor);
                     }
-                    // Metrics hook: re-arm the supervisor on a fresh slot. The
-                    // old inbox drops here, so the old slot is detached from
-                    // the loop. Its supervisor wakes from an interval wait or
-                    // exits after an in-flight collection returns; an
-                    // already-started publish can still finish on that slot.
-                    if let Some(metrics_cfg) = reload_outcome.metrics {
-                        let (outbox, inbox) = crate::metrics::metrics_slot({
-                            let waker = waker.clone();
-                            move || {
-                                let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
-                            }
-                        });
-                        metrics_inbox = inbox;
-                        if metrics_cfg.targets.is_empty() {
-                            model.metrics = Default::default();
-                        }
-                        crate::metrics::spawn_metrics_supervisor(metrics_cfg, outbox);
+                    // Metrics hook: the scrape is the SERVICE's (`daemon::
+                    // view_metrics`); its own config watcher (`daemon::
+                    // view_config`) re-arms the `metrics` topic when `[metrics]`
+                    // moves, so this client starts no supervisor. All that is
+                    // left here is dropping a stale readout at once when the
+                    // last target was removed.
+                    if let Some(metrics_cfg) = reload_outcome.metrics
+                        && metrics_cfg.targets.is_empty()
+                    {
+                        model.metrics = Default::default();
                     }
                     // Schedule hook: re-arm only the effective hydration
                     // schedule (a no-op when the cadences did not move). This
@@ -17241,8 +17263,6 @@ async fn event_loop<T: Terminal>(
         let mut scheduled_reminder_generation = RefreshGeneration::default();
         let mut scheduled_ci_generation = RefreshGeneration::default();
         let mut scheduled_loc_generation = RefreshGeneration::default();
-        let mut scheduled_usage_generation = RefreshGeneration::default();
-        let mut scheduled_weather_generation = RefreshGeneration::default();
         let mut scheduled_fleet_generation = RefreshGeneration::default();
         // Fold-actor results (batch fold + agent-driven drain): toast outcomes,
         // patch queue rows in place, route settled transitions to the inbox, and
@@ -17401,10 +17421,6 @@ async fn event_loop<T: Terminal>(
                         }
                         RefreshKind::Ci { .. } => scheduled_ci_generation.scheduled(generation),
                         RefreshKind::Loc { .. } => scheduled_loc_generation.scheduled(generation),
-                        RefreshKind::UsagePoll => scheduled_usage_generation.scheduled(generation),
-                        RefreshKind::WeatherPoll => {
-                            scheduled_weather_generation.scheduled(generation)
-                        }
                         RefreshKind::FleetPoll => scheduled_fleet_generation.scheduled(generation),
                         _ => {}
                     }
@@ -17417,8 +17433,6 @@ async fn event_loop<T: Terminal>(
                         RefreshKind::CalendarReminders => scheduled_reminder_generation.untagged(),
                         RefreshKind::Ci { .. } => scheduled_ci_generation.untagged(),
                         RefreshKind::Loc { .. } => scheduled_loc_generation.untagged(),
-                        RefreshKind::UsagePoll => scheduled_usage_generation.untagged(),
-                        RefreshKind::WeatherPoll => scheduled_weather_generation.untagged(),
                         RefreshKind::FleetPoll => scheduled_fleet_generation.untagged(),
                         _ => {}
                     }
@@ -17602,150 +17616,33 @@ async fn event_loop<T: Terminal>(
                         crate::compositor::Rect::full(cols, rows),
                     )
                 }
+                RefreshKind::ConfigExplain(p) => {
+                    let selected = focus
+                        .sidebar()
+                        .then(|| sb.selected_row(&model))
+                        .flatten()
+                        .and_then(|row| row.worktree_path.clone());
+                    let active = session
+                        .active_group()
+                        .map(|group| group.path.clone())
+                        .filter(|path| !path.is_empty());
+                    let current_repo = selected.or(active);
+                    if crate::detail::info::config_explain_is_current(
+                        &p,
+                        config_explain_request_id,
+                        config_explain_repo.as_deref(),
+                        current_repo.as_deref(),
+                    ) {
+                        dirty |= crate::detail::info::apply_config_explain(
+                            &mut bar_detail,
+                            *p,
+                            crate::compositor::Rect::full(cols, rows),
+                        );
+                    }
+                }
                 RefreshKind::Onboarding(r) => {
                     dirty |=
                         crate::handlers::onboarding::apply_probe(&mut onboarding, *r, &mut model)
-                }
-                RefreshKind::UsagePoll => {
-                    if current_config.usage.enabled {
-                        crate::actions::spawn_usage_with_generation(
-                            &refresh_tx,
-                            &waker,
-                            current_config.usage.clone(),
-                            false,
-                            current_config.model_proxy.enabled,
-                            current_config.model_proxy.budget.clone(),
-                            scheduled_usage_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    } else if current_config.model_proxy.enabled
-                        && current_config.model_proxy.budget.enabled
-                    {
-                        crate::actions::spawn_proxy_budget_notifications(
-                            current_config.model_proxy.budget.clone(),
-                            scheduled_usage_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    }
-                }
-                RefreshKind::Usage(p) => {
-                    let p = *p;
-                    let accounts = thegn_core::usage::merge_last_good(
-                        &model.usage,
-                        p.accounts,
-                        thegn_core::util::now(),
-                    );
-                    // A poll that returns identical numbers must leave the frame
-                    // alone, or a five-minute cadence becomes a five-minute
-                    // repaint source on an idle machine. `tokens: None` means
-                    // this poll skipped the (hourly) transcript scan — keep the
-                    // last rollup rather than blanking the block.
-                    let accounts_moved = model.usage.len() != accounts.len()
-                        || model.usage.iter().zip(&accounts).any(|(old, new)| {
-                            old.provider != new.provider
-                                || old.account_label != new.account_label
-                                || old.plan != new.plan
-                                || old.windows != new.windows
-                                || old.state != new.state
-                                || old.stale != new.stale
-                                || old.note != new.note
-                                || old.key != new.key
-                                || old.email != new.email
-                                || old.org != new.org
-                                || old.seat_tier != new.seat_tier
-                                || old.rate_limit_tier != new.rate_limit_tier
-                                || old.home != new.home
-                                || old.tokens != new.tokens
-                        });
-                    let history_moved = model.usage_history != p.history;
-                    // Every poll, not only ones whose numbers moved: a standing
-                    // alert's periodic reminder is driven by elapsed time.
-                    let alerted = crate::handlers::usage_alert::observe_and_route(
-                        &mut usage_alert_state,
-                        &accounts,
-                        &current_config.usage.effective_alerts(),
-                        &mut toasts,
-                        &notify_state,
-                    );
-                    model.usage = accounts;
-                    model.usage_history = p.history;
-                    if accounts_moved || history_moved {
-                        dirty = true;
-                    }
-                    // Proxy spend moves independently of account quota; apply it
-                    // whenever it changed so the spend block repaints on its own.
-                    let proxy_spend = crate::detail::usage_dash::proxy_spend_if_enabled(
-                        current_config.model_proxy.enabled,
-                        p.proxy_spend,
-                    );
-                    if model.model_proxy_spend != proxy_spend {
-                        model.model_proxy_spend = proxy_spend;
-                        dirty = true;
-                    }
-                    tracing::debug!(
-                        target: "thegn::usage",
-                        rows = model.usage.len(),
-                        moved = accounts_moved,
-                        "usage payload applied"
-                    );
-                    // The overlay is showing a loading shell and is waiting on
-                    // exactly this, so it re-renders even for an unchanged
-                    // payload — that is what turns "gathering…" into numbers on
-                    // a cold open. It reads the model, so a rollup that already
-                    // landed is not dropped.
-                    dirty |= crate::detail::apply_usage(
-                        &mut bar_detail,
-                        &model.usage,
-                        &model.usage_history,
-                        model.usage_tokens.as_ref(),
-                        model.model_proxy_spend.as_ref(),
-                        &model.usage_cfg,
-                        show_hidden_usage,
-                        cols,
-                        rows,
-                    );
-                    if alerted {
-                        dirty = true;
-                    }
-                }
-                // Consider a weather refresh. The task delivers the cached
-                // reading first and only then decides whether to fetch, so this
-                // is cheap and idempotent.
-                //
-                // `should_skip_refresh` deliberately does NOT list
-                // `WeatherPoll`, so this guard never fires — and it must not be
-                // made to. Gating the poll on connectivity would also suppress
-                // the *cache* delivery that precedes the fetch, blanking the
-                // widget on an offline machine that has a perfectly good
-                // reading on disk. Offline is decided one layer down, by
-                // `hydrate_weather::should_fetch`, which suppresses the round
-                // trip and nothing else.
-                RefreshKind::WeatherPoll => {
-                    if !skip_net {
-                        crate::hydrate_weather::spawn_poll_with_generation(
-                            current_config.weather.clone(),
-                            crate::calendar_docs::CalendarDocs::env_locale(),
-                            refresh_tx.clone(),
-                            waker.clone(),
-                            scheduled_weather_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    }
-                }
-                RefreshKind::Weather(snap, key) => {
-                    let (changed, popup_changed) = apply_weather_result(
-                        &mut model,
-                        &mut bar_detail,
-                        &current_config.weather,
-                        crate::calendar_docs::CalendarDocs::env_locale().as_deref(),
-                        &key,
-                        *snap,
-                    );
-                    bars_dirty |= changed;
-                    dirty |= popup_changed;
                 }
                 // Consider a fleet read for the `fleet` burn badge. The slot
                 // exists only while the widget is placed and a provider env is
@@ -17800,23 +17697,6 @@ async fn event_loop<T: Terminal>(
                         );
                     }
                 }
-                RefreshKind::UsageTokens(t) => {
-                    if model.usage_tokens.as_ref() != Some(&*t) {
-                        model.usage_tokens = Some(*t);
-                        dirty = true;
-                        crate::detail::apply_usage(
-                            &mut bar_detail,
-                            &model.usage,
-                            &model.usage_history,
-                            model.usage_tokens.as_ref(),
-                            model.model_proxy_spend.as_ref(),
-                            &model.usage_cfg,
-                            show_hidden_usage,
-                            cols,
-                            rows,
-                        );
-                    }
-                }
                 // A Lead-setup background job finished: reopen the flow's menu.
                 RefreshKind::LeadSetup(done) => {
                     match *done {
@@ -17852,31 +17732,6 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                     dirty = true;
-                }
-                // The daemon's answer to the status modal's session probe.
-                RefreshKind::DaemonSessions(p) => {
-                    // The live probe is the truth: a registry row whose
-                    // daemon no longer answers is dropped here rather than
-                    // showing "healthy · heartbeat 45s ago" beside "no
-                    // daemon" for the rest of the heartbeat TTL.
-                    if matches!(*p, crate::detail::DaemonSessions::NoDaemon)
-                        && panel_ui.docs.daemon.present
-                    {
-                        panel_ui.docs.daemon = crate::chrome::DaemonStatus::default();
-                        bars_dirty = true;
-                    }
-                    panel_ui.docs.daemon_sessions = *p;
-                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
-                    dirty |= crate::detail::status_modal::refresh_open(
-                        &mut bar_detail,
-                        &model,
-                        &crate::detail::StatusCtx::new(
-                            &panel_ui.docs,
-                            start.elapsed().as_secs(),
-                            Rect::full(cols, rows),
-                            &current_config.daemon,
-                        ),
-                    );
                 }
                 // Branch ref moved: heal the checkout off-loop + drop the cache.
                 RefreshKind::MainRefMoved => crate::branch_cache::ref_moved_unless_unchanged(
@@ -18099,10 +17954,13 @@ async fn event_loop<T: Terminal>(
                 model_tx.clone(),
                 hydration_gen,
                 session.clone_for_hydrate(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
                 crate::hydrate::HydrateHints {
                     open: panel_ui.open,
                     expanded: panel_ui.width.is_expanded(),
+                    // Snapshot the TUI toggles on the loop; `spawn_model_hydration`
+                    // fills the empty active-worktree tag from the active tab.
+                    scope: crate::panel::scope::PanelScope::current(String::new()),
                     profile: current_config.profile.clone(),
                     // One-shot: a worktree switch pre-warms the commit cache; the
                     // periodic ticker (which shares this spawn) leaves it false.
@@ -20264,7 +20122,9 @@ async fn event_loop<T: Terminal>(
                             let row = (cur_row as usize).min(rect.rows.saturating_sub(1));
                             (
                                 Some((rect.x + col, rect.y + row)),
-                                p.emulator().snapshot_cursor_shape(),
+                                crate::wire::termwiz_cursor_shape(
+                                    p.emulator().snapshot_cursor_shape(),
+                                ),
                             )
                         }
                         _ => (None, termwiz::surface::CursorShape::Default),
@@ -20311,6 +20171,7 @@ async fn event_loop<T: Terminal>(
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -20326,18 +20187,7 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
-                if let Some(error) = recorder
-                    .as_mut()
-                    .and_then(|rec| rec.write_frame(recorded).err())
-                {
-                    // Dropping the recorder lets the writer finalize and report.
-                    recorder.take();
-                    if error == crate::recorder::FrameError::FellBehind {
-                        recorder_warning_damage =
-                            push_recorder_overflow_warning(&mut toasts, std::time::Instant::now());
-                    }
-                }
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -21121,9 +20971,8 @@ async fn event_loop<T: Terminal>(
                     mouse_left_down = false;
                     if moved {
                         if let Some(w) = panel_cols_pref {
-                            let w = w.to_string();
-                            crate::db_task::persist(move |db| {
-                                let _ = db.set_ui_state("panel", "cols", &w); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                            crate::client_prefs::update(|prefs| {
+                                prefs.panel.cols = u32::try_from(w).ok();
                             });
                         }
                         model.status = format!("panel width: {} cols", layout::panel_normal_cols());
@@ -21190,10 +21039,7 @@ async fn event_loop<T: Terminal>(
                     mouse_left_down = false;
                     if moved {
                         if let Some(w) = sb.width {
-                            let value = w.to_string();
-                            crate::db_task::persist(move |db| {
-                                let _ = db.set_ui_state(SIDEBAR_SCOPE, "sidebar_cols", &value); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                            });
+                            sb.persist("sidebar_cols", &w.to_string());
                         }
                         model.status = format!("sidebar width: {sidebar_cols} cols");
                     } else {
@@ -21795,13 +21641,6 @@ async fn event_loop<T: Terminal>(
                                     ),
                                 ));
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -21909,13 +21748,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -23364,6 +23196,15 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                         crate::detail::DetailOutcome::Act(
+                            crate::detail::DetailAction::ExplainConfig { repo },
+                        ) => {
+                            bar_detail = None;
+                            host_input = Some((
+                                menu::InputOverlay::new("configuration key", ""),
+                                HostInputKind::ExplainConfig { repo },
+                            ));
+                        }
+                        crate::detail::DetailOutcome::Act(
                             crate::detail::DetailAction::CiCancel { run_id },
                         ) => {
                             match crate::actions::ci_cancel_gate(
@@ -23990,6 +23831,27 @@ async fn event_loop<T: Terminal>(
                                         );
                                         model.status = "Kaneo task action running…".into();
                                     }
+                                    HostInputKind::ExplainConfig { repo } => {
+                                        config_explain_request_id =
+                                            config_explain_request_id.wrapping_add(1);
+                                        config_explain_repo = Some(repo.clone());
+                                        let title =
+                                            crate::detail::info::config_explain_title(&text);
+                                        // A fresh ticket: no Info report can match this popup.
+                                        bar_detail = Some(crate::detail::info::loading(
+                                            &title,
+                                            crate::detail::info::next_ticket(),
+                                            Rect::full(cols, rows),
+                                        ));
+                                        crate::detail::info::spawn_config_explain(
+                                            refresh_tx.clone(),
+                                            waker.clone(),
+                                            current_config.clone(),
+                                            text,
+                                            repo,
+                                            config_explain_request_id,
+                                        );
+                                    }
                                     HostInputKind::NewHost { repo_root } => {
                                         match crate::handlers::wizard::add_host_from_input(
                                             &text,
@@ -24542,13 +24404,7 @@ async fn event_loop<T: Terminal>(
                             // 621) counts as choosing the defaults — persist so
                             // it never reappears.
                             if m.tag == menu::MenuKindTag::KeymapPicker {
-                                crate::db_task::persist(|db| {
-                                    if let Err(error) =
-                                        db.set_ui_state("", "keymap_preset", "default")
-                                    {
-                                        tracing::debug!(target: "thegn::db", error = %error, "keymap state persist failed");
-                                    }
-                                });
+                                crate::handlers::remember_keymap_preset("default");
                             }
                             // Esc on the sandbox-halt modal is a dismissal:
                             // suppress it for this key (the row's error dot
@@ -24627,28 +24483,17 @@ async fn event_loop<T: Terminal>(
                             } = &choice
                             {
                                 let path = thegn_core::config::Config::path();
-                                let tx = refresh_tx.clone();
-                                let wake = waker.clone();
-                                let mut cfg = current_config.usage.clone();
-                                cfg.allow_network = true;
-                                let proxy_enabled = current_config.model_proxy.enabled;
-                                let proxy_budget = current_config.model_proxy.budget.clone();
                                 model.status = "Saving live usage consent and refreshing…".into();
                                 tokio::spawn(async move {
                                     let result = tokio::task::spawn_blocking(move || {
+                                        // The usage gather is the service's: its
+                                        // config watcher (`daemon::view_config`)
+                                        // re-arms the `usage` topic when the
+                                        // written `[usage]` moves.
                                         crate::detail::usage_dash::enable_live_fetch_then(
                                             &path,
                                             true,
-                                            || {
-                                                crate::actions::spawn_usage(
-                                                    &tx,
-                                                    &wake,
-                                                    cfg,
-                                                    true,
-                                                    proxy_enabled,
-                                                    proxy_budget,
-                                                );
-                                            },
+                                            || {},
                                         )
                                     })
                                     .await;
@@ -25014,7 +24859,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -25043,7 +24888,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -26154,14 +25999,8 @@ async fn event_loop<T: Terminal>(
                         KeyCode::Enter => {
                             if let Some(key) = p.selected_key() {
                                 // Record frecency so the choice floats up next time.
-                                if !key.starts_with("atuin-history:") {
-                                    let saved_key = key.clone();
-                                    crate::db_task::persist(move |db| {
-                                        if let Err(error) = db.bump_palette_usage(&saved_key) {
-                                            tracing::debug!(target: "thegn::db", error = %error, "palette usage persist failed");
-                                        }
-                                    });
-                                }
+                                let now = thegn_core::util::now();
+                                crate::client_prefs::update(|prefs| prefs.palette.bump(&key, now));
                                 // --- new: file/git/symbol dispatch prefixes ---
                                 if let Some(index) = key
                                     .strip_prefix("atuin-history:")
@@ -26750,7 +26589,7 @@ async fn event_loop<T: Terminal>(
                                         model_tx.clone(),
                                         hydration_gen,
                                         session.clone_for_hydrate(),
-                                        Some(waker.clone()),
+                                        Some(crate::ui_waker::shared(waker.clone())),
                                         crate::hydrate::HydrateHints {
                                             open: panel_ui.open,
                                             expanded: panel_ui.width.is_expanded(),
@@ -27087,13 +26926,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -28114,7 +27946,9 @@ async fn event_loop<T: Terminal>(
                                                         model_tx.clone(),
                                                         hydration_gen,
                                                         session.clone_for_hydrate(),
-                                                        Some(waker.clone()),
+                                                        Some(crate::ui_waker::shared(
+                                                            waker.clone(),
+                                                        )),
                                                         crate::hydrate::HydrateHints {
                                                             open: panel_ui.open,
                                                             expanded: panel_ui.width.is_expanded(),
@@ -30452,14 +30286,7 @@ async fn event_loop<T: Terminal>(
                         // out the rest of `[usage] poll_interval_secs`.
                         (Section::Usage, KeyCode::Char('r')) => {
                             if current_config.usage.enabled {
-                                crate::actions::spawn_usage(
-                                    &refresh_tx,
-                                    &waker,
-                                    current_config.usage.clone(),
-                                    true,
-                                    current_config.model_proxy.enabled,
-                                    current_config.model_proxy.budget.clone(),
-                                );
+                                view_feed.refresh(&thegn_core::view::TopicId::Usage);
                                 model.status = "Refreshing AI account usage\u{2026}".into();
                             } else {
                                 model.status = "Usage is off ([usage] enabled = false)".into();
@@ -31573,13 +31400,6 @@ async fn event_loop<T: Terminal>(
                                         cols: 0,
                                         rows: 0,
                                     });
-                                    crate::handlers::status::probe_sessions(
-                                        &id,
-                                        &current_config.daemon,
-                                        &mut panel_ui.docs.daemon_sessions,
-                                        &refresh_tx,
-                                        &waker,
-                                    );
                                     bar_detail = crate::detail::open_detail_for(
                                         &id,
                                         rect,
@@ -31913,14 +31733,10 @@ async fn event_loop<T: Terminal>(
                                 );
                                 bar_detail = Some(overlay);
                                 if should_poll {
-                                    crate::actions::spawn_usage(
-                                        &refresh_tx,
-                                        &waker,
-                                        current_config.usage.clone(),
-                                        true,
-                                        current_config.model_proxy.enabled,
-                                        current_config.model_proxy.budget.clone(),
-                                    );
+                                    // Refresh underneath: the service rebuilds
+                                    // the topic (paced) and the overlay
+                                    // re-renders when the new body lands.
+                                    view_feed.refresh(&thegn_core::view::TopicId::Usage);
                                 }
                             }
                             Action::OpenInfo => {
@@ -32002,6 +31818,31 @@ async fn event_loop<T: Terminal>(
                                     session.active_group().map(|g| g.name.clone())
                                 {
                                     let _ = sb.mark_unread_tabs(vec![name], &mut model, &session);
+                                }
+                            }
+                            Action::ExplainConfig => {
+                                let row =
+                                    focus.sidebar().then(|| sb.selected_row(&model)).flatten();
+                                let repo = row
+                                    .and_then(|row| {
+                                        (row.kind.is_worktree()
+                                            || row.kind == crate::sidebar::RowKind::Workspace)
+                                            .then(|| row.worktree_path.clone())
+                                            .flatten()
+                                    })
+                                    .or_else(|| {
+                                        session
+                                            .active_group()
+                                            .map(|group| group.path.clone())
+                                            .filter(|path| !path.is_empty())
+                                    });
+                                if let Some(repo) = repo {
+                                    host_input = Some((
+                                        menu::InputOverlay::new("configuration key", ""),
+                                        HostInputKind::ExplainConfig { repo },
+                                    ));
+                                } else {
+                                    model.status = "select a project or worktree first".into();
                                 }
                             }
                             Action::OpenShares => {
@@ -34733,30 +34574,6 @@ async fn event_loop<T: Terminal>(
             Ok(_) => {}
         }
     }
-}
-
-pub(crate) fn apply_weather_result(
-    model: &mut crate::chrome::FrameModel,
-    bar_detail: &mut Option<crate::detail::DetailOverlay>,
-    cfg: &thegn_core::config_weather::WeatherConfig,
-    locale: Option<&str>,
-    key: &str,
-    snap: thegn_core::weather::WeatherSnapshot,
-) -> (bool, bool) {
-    // Only a CHANGED reading repaints. A cached redelivery (every restart, and
-    // every poll inside the interval) is byte-identical, and a half-hourly datum
-    // must not become a half-hourly repaint source.
-    // Compare against the live config: a one-shot location poll can outlive a
-    // reload that disables weather without changing its cache key.
-    if !cfg.is_active()
-        || key != crate::hydrate_weather::live_key(cfg, locale)
-        || model.weather.as_ref() == Some(&snap)
-    {
-        return (false, false);
-    }
-    model.weather = Some(snap);
-    let popup_changed = crate::detail::retick_open(bar_detail, model.weather.as_ref());
-    (true, popup_changed)
 }
 
 /// Compose the only content allowed on a terminal below the supported frame size.

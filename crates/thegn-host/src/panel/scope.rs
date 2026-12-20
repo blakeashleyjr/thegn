@@ -1,16 +1,30 @@
-//! Panel view scopes — global render-time state for the "show everything"
-//! escape hatches and the selected pipeline lane in the right-hand panel.
+//! Panel view-scope values, legacy TUI toggle storage, and the selected
+//! pipeline lane in the right-hand panel.
 //!
-//! By default the panel is scoped to the **active worktree's repo**: the "My
-//! Work" (Mine) feed shows only that repo's issues/PRs, and the System tab shows
-//! only that repo's notifications / containers. A one-key toggle flips each back
-//! to the platform-wide view. There is exactly one panel per session, so — like
-//! the render-cap holder (`caps.rs`) and the chrome palette — the flags live in
-//! process-global atomics read at hydrate time rather than threaded through
-//! every `HydrateHints` / `build_panel` call site.
+//! `PanelScope` is copied into panel hydration so filtering belongs to that
+//! panel's selected worktree. The atomics remain the TUI's toggle storage; a
+//! hydration snapshots them before dispatch and never reads them on its worker.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Scope values captured by one hydration and carried with its panel data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PanelScope {
+    pub mine_all: bool,
+    pub system_all: bool,
+    pub active_wt_tag: String,
+}
+
+impl PanelScope {
+    /// Capture the legacy TUI toggles at the call boundary.
+    pub(crate) fn current(active_wt_tag: String) -> Self {
+        Self {
+            mine_all: mine_all(),
+            system_all: system_all(),
+            active_wt_tag,
+        }
+    }
+}
 
 /// "My Work" (Mine): when set, load the cross-repo `ALL_SCOPE` feed instead of
 /// the active repo's scoped feed.
@@ -171,27 +185,6 @@ pub fn set_system_all(on: bool) -> bool {
 /// Flip the System-tab all toggle; returns the new value.
 pub fn toggle_system_all() -> bool {
     set_system_all(!system_all())
-}
-
-/// The active worktree's log tag (`log_trace::wt_slug` of its path). Set once per
-/// active-model hydration (`build_model`) and read by the Logs section to keep
-/// only this worktree's + host-global lines by default. There is one active
-/// worktree, so — like the toggles above — it lives in a process-global holder
-/// rather than threading through every `FrameModel` construction site.
-static ACTIVE_WT_TAG: Mutex<String> = Mutex::new(String::new());
-
-/// Record the active worktree's log tag (no-op if unchanged).
-pub fn set_active_wt_tag(tag: &str) {
-    if let Ok(mut g) = ACTIVE_WT_TAG.lock()
-        && *g != tag
-    {
-        *g = tag.to_string();
-    }
-}
-
-/// The active worktree's log tag, or empty when none is set.
-pub fn active_wt_tag() -> String {
-    ACTIVE_WT_TAG.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]

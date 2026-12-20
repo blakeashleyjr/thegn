@@ -45,7 +45,7 @@ mod caps;
 mod caret;
 #[cfg(test)]
 mod caret_ratchet_tests;
-mod center;
+use thegn_ui_core::center;
 mod channel_state;
 mod chrome;
 mod chrome_text;
@@ -53,6 +53,7 @@ mod ci_flight;
 mod ci_refresh;
 mod cli_help;
 mod client_caps;
+mod client_prefs;
 mod clipboard;
 mod close_teardown;
 mod cmd;
@@ -74,6 +75,7 @@ mod config_capture;
 mod config_source;
 mod config_startup;
 mod connectivity_gate;
+mod control_handle;
 mod copymode;
 mod cpu_attrib_index;
 mod daemon;
@@ -92,7 +94,8 @@ mod drawer_state;
 mod e2e_freeze;
 mod egress_admit;
 mod element;
-mod emulator;
+// Moved to `thegn-term`; the import keeps every `crate::emulator::…` path.
+use thegn_term::emulator;
 mod env_halt;
 mod env_ui;
 mod env_wizard;
@@ -134,12 +137,11 @@ mod hydrate_semantic;
 mod hydrate_terminal;
 mod hydrate_tracker;
 mod hydrate_tuning;
-mod hydrate_weather;
 mod i18n_surface;
 mod ide_handoff;
-mod idle_poll;
 #[allow(dead_code)] // Consumed by the comparison preview integration follow-up.
 mod image_baseline;
+use thegn_ui_core::idle_poll;
 mod ingress_budget;
 mod input;
 mod integrate;
@@ -283,7 +285,7 @@ mod remote_poll;
 mod remote_session_reaper;
 mod remote_sync;
 mod remote_term;
-mod render_plan;
+use thegn_ui_core::render_plan;
 mod replay;
 mod replay_overlay;
 mod repo_index;
@@ -370,11 +372,13 @@ mod theme_store;
 mod toast;
 mod toolchain_ui;
 mod update_notice;
+mod ui_waker;
 mod usage_budget;
 mod vercel_bridge;
 mod vercel_login;
 mod vercel_pull_marker;
 mod vercel_reaper;
+mod view_feed;
 mod voice;
 mod voice_worker;
 mod vps_bridge;
@@ -426,6 +430,10 @@ pub struct Cli {
     /// to `THEGN_PROFILE`; absent / `default` keeps today's shared paths.
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
+
+    /// Connect the interactive TUI to a remote daemon at this origin.
+    #[arg(long, global = true, value_name = "ORIGIN")]
+    pub connect: Option<String>,
 
     /// A non-interactive subcommand. With none, launch the compositor.
     #[command(subcommand)]
@@ -885,6 +893,12 @@ pub enum Command {
     Events {
         #[command(subcommand)]
         action: cmd::events::Action,
+    },
+    /// Follow the daemon's view topics: sessions, worktrees, panels, status
+    /// (`views tail`).
+    Views {
+        #[command(subcommand)]
+        action: cmd::views::Action,
     },
     /// Attach to a running local session over the pane daemon's unix socket —
     /// the local thin client. With no argument, lists live sessions to pick
@@ -2482,6 +2496,11 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
     // catches every quit path with one call.
+    // Client preferences (sidebar/monitor/keymap layout) are written by their
+    // own debounced writer; force any change still inside its window to disk.
+    if !client_prefs::flush(std::time::Duration::from_secs(2)) {
+        tracing::warn!("client preferences did not flush at shutdown");
+    }
     let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
     if let Some(notice) = db_task::shutdown_notice(&db_flush) {
         tracing::warn!(%notice, "database writes did not all flush at shutdown");
@@ -3084,6 +3103,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         ),
         Command::Session { action } => cmd::session::run(&cfg, action),
         Command::Events { action } => cmd::events::run(&cfg, action),
+        Command::Views { action } => cmd::views::run(&cfg, action),
         Command::Attach { session } => cmd::attach::run(&cfg, session),
         Command::Pair { action } => cmd::pair::run(&cfg, action),
         Command::Daemon { socket, action } => match action {
@@ -3406,3 +3426,108 @@ mod bridge_revtunnel_tests {
 }
 
 const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);
+
+#[cfg(test)]
+mod cli_ui_inventory_tests {
+    use clap::CommandFactory;
+
+    // Each visible root command is either connected to an in-app operation or
+    // explicitly retained as a CLI/integration surface. New commands must be
+    // classified here before they can silently miss the UI inventory.
+    const UI_ROUTES: &[&str] = &[
+        "agent",
+        "attach",
+        "ci",
+        "config",
+        "env",
+        "forward",
+        "host",
+        "inbox",
+        "integrate",
+        "issue",
+        "keys",
+        "land",
+        "lead",
+        "merge",
+        "mcp",
+        "notify",
+        "open",
+        "plugin",
+        "pr",
+        "program",
+        "repo",
+        "search",
+        "serve",
+        "setup",
+        "share",
+        "skills",
+        "theme",
+        "usage",
+        "voice",
+        "wt",
+        "zone",
+    ];
+
+    const CLI_OR_INTEGRATION_ONLY: &[&str] = &[
+        "api",
+        "automations",
+        "autopilot",
+        "browser",
+        "builder",
+        "completions",
+        "db",
+        "debug",
+        "dispatch",
+        "doctor",
+        "events",
+        "fleet",
+        "info",
+        "instance",
+        "job",
+        "kaneo",
+        "logs",
+        "map",
+        "pair",
+        "placement",
+        "proxy",
+        "release",
+        "sandbox",
+        "sandbox-argv",
+        "scrub",
+        "secret",
+        "session",
+        "stop",
+        "supervise",
+        "views",
+        "worker",
+    ];
+
+    #[test]
+    fn every_visible_public_command_has_an_inventory_decision() {
+        let mut command = <crate::Cli as CommandFactory>::command();
+        command.build();
+        let visible: std::collections::BTreeSet<&str> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+            .map(|subcommand| subcommand.get_name())
+            .collect();
+        let decisions: std::collections::BTreeSet<&str> = UI_ROUTES
+            .iter()
+            .chain(CLI_OR_INTEGRATION_ONLY)
+            .copied()
+            .collect();
+
+        for name in visible.iter().copied() {
+            assert!(
+                decisions.contains(name),
+                "public command {name} lacks a UI or CLI-only decision"
+            );
+        }
+        for name in decisions.iter().copied() {
+            assert!(
+                visible.contains(name),
+                "stale CLI/UI inventory entry {name}"
+            );
+        }
+    }
+}

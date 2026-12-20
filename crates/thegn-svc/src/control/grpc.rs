@@ -156,6 +156,7 @@ impl From<ControlError> for Status {
             ControlError::ResourceExhausted(_) => Status::resource_exhausted(e.to_string()),
             ControlError::Unavailable(_) => Status::unavailable(e.to_string()),
             ControlError::Unimplemented(_) => Status::unimplemented(e.to_string()),
+            ControlError::ActionRouteRefused { .. } => Status::unimplemented(e.to_string()),
             ControlError::Internal(error) => {
                 let request_id = super::http::log_internal_error(error);
                 Status::internal(format!("{} [request id: {request_id}]", e))
@@ -215,23 +216,32 @@ impl GrpcControl {
             let store = Arc::clone(&self.store);
             let lead_listener = self.lead_listener;
             let lead_token_ttl_secs = self.lead_token_ttl_secs;
-            let verified = tokio::task::spawn_blocking(move || -> Result<Option<AuthCtx>, ()> {
-                let store = store.lock().map_err(|_| ())?;
-                let now = now_ms();
-                Ok(auth::verify(&*store, &token, now).map(|ctx| {
-                    let ctx = ctx.on_listener(lead_listener);
-                    if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                        auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                    }
-                    ctx
-                }))
-            })
+            let verified = tokio::task::spawn_blocking(
+                move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
+                    let store = store.lock().map_err(|_| ())?;
+                    let now = now_ms();
+                    Ok(auth::verify_detailed(&*store, &token, now).map(|ctx| {
+                        let ctx = ctx.on_listener(lead_listener);
+                        if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                            auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
+                        }
+                        ctx
+                    }))
+                },
+            )
             .await;
             match verified {
-                Ok(Ok(Some(ctx))) => ctx,
-                Ok(Ok(None)) => {
+                Ok(Ok(Ok(ctx))) => ctx,
+                Ok(Ok(Err(failure))) => {
                     grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
-                    return Err(Status::unauthenticated("invalid or revoked token"));
+                    return Err(Status::unauthenticated(match failure {
+                        // gRPC has no body code; the stable identifier leads
+                        // the message so a client can match it.
+                        auth::AuthFailure::PendingApproval => {
+                            "pending_approval: this token is awaiting operator approval"
+                        }
+                        auth::AuthFailure::Invalid => "invalid or revoked token",
+                    }));
                 }
                 Ok(Err(())) => {
                     let error =
@@ -310,6 +320,20 @@ impl GrpcControl {
         target: &str,
     ) -> Result<AuthCtx, Status> {
         let ctx = self.checked_auth(req, verb, target).await?;
+        // gRPC does not implement `Idempotency-Key` (the HTTP adapter owns the
+        // key store and replays stored HTTP replies). A key sent here for a
+        // keyed verb is REFUSED, after authentication, instead of being
+        // ignored: silently running a mutation the caller believed protected is
+        // the one outcome a retrying client cannot detect. The greeting does
+        // not advertise `idempotency.v1` on this transport either.
+        if req.metadata().contains_key("idempotency-key")
+            && super::routes::verb_idempotent_by_key(verb)
+        {
+            return Err(Status::unimplemented(
+                "idempotency_unsupported: gRPC does not honour idempotency-key; \
+                 use the HTTP API, or omit the key",
+            ));
+        }
         if is_audited(verb) {
             grpc_audit(&ctx.pairing_id, &ctx.label, verb, target, AuditOutcome::Ok);
         }
@@ -365,6 +389,17 @@ fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: 
 }
 
 /// Default program for a `split` with no argv: the daemon's login shell.
+/// Greeting features on this transport: what the daemon advertises minus the
+/// two features whose protocol exists only over HTTP (`idempotency.v1` keys,
+/// `input-ack.v1` attach acknowledgements).
+fn grpc_features(api: &dyn super::ControlApi) -> Vec<String> {
+    let mut features = api.features();
+    features.retain(|feature| {
+        feature != "idempotency.v1" && feature != thegn_core::control_wire::FEATURE_INPUT_ACK_V1
+    });
+    features
+}
+
 fn scopes_csv(ctx: &AuthCtx) -> String {
     ctx.scopes.to_csv()
 }
@@ -432,6 +467,7 @@ pub fn frame_to_proto(frame: &EventFrame) -> proto::Event {
                 LeaseEventKind::Refreshed => "refreshed",
                 LeaseEventKind::Released => "released",
                 LeaseEventKind::Reaped => "reaped",
+                LeaseEventKind::Unknown => "unknown",
             }
             .to_string(),
             expires_at: *expires_at,
@@ -449,6 +485,7 @@ pub fn frame_to_proto(frame: &EventFrame) -> proto::Event {
                 PairingState::Requested => "requested",
                 PairingState::Approved => "approved",
                 PairingState::Revoked => "revoked",
+                PairingState::Unknown => "unknown",
             }
             .to_string(),
         }),
@@ -462,6 +499,18 @@ pub fn frame_to_proto(frame: &EventFrame) -> proto::Event {
             kind: kind.as_str().to_string(),
             json: json.clone(),
         }),
+        // The view stream is HTTP/WebSocket only (`views.subscribe` does not
+        // claim the gRPC surface), so no gRPC stream ever produces one; an
+        // empty event is the safe answer if one is mapped anyway.
+        // A frame this build cannot decode is decoder-only; it is never one a
+        // daemon produces, so it maps to the same empty event.
+        EventFrame::ViewSnapshot { .. }
+        | EventFrame::ViewDelta { .. }
+        | EventFrame::ViewGone { .. }
+        | EventFrame::InputAck { .. }
+        | EventFrame::Unknown { .. } => {
+            return proto::Event { seq: 0, kind: None };
+        }
     };
     proto::Event {
         seq: match frame {
@@ -610,9 +659,19 @@ impl Control for GrpcControl {
         } else {
             r.client_id.clone()
         };
+        // Bound what one pairing can hold open; the slot lives as long as the
+        // stream task below and is released when it ends.
+        let slot = self
+            .api
+            .attach_admission()
+            .map(|admission| admission.admit(&ctx))
+            .transpose()
+            .map_err(Status::from)?;
+        let principal = ctx.principal();
         let reply = self
             .api
-            .attach(
+            .attach_as(
+                &principal,
                 &client_id,
                 &r.session,
                 kind,
@@ -629,6 +688,7 @@ impl Control for GrpcControl {
         let mut frames = reply.frames;
         let api = Arc::clone(&self.api);
         let stream = async_stream(move |tx| async move {
+            let _slot = slot;
             // A failed snapshot send means the client is gone: skip the loop
             // and fall through to the detach below.
             let live = tx.send(Ok(snapshot)).await.is_ok();
@@ -666,7 +726,7 @@ impl Control for GrpcControl {
             // lease) until the session next prints. An observer unregisters
             // its private subscription id (THE-3213).
             let _ = api
-                .detach_attachment(&client_id, &r.session, attachment_id)
+                .detach_attachment_as(&principal, &client_id, &r.session, attachment_id)
                 .await; // best-effort: nothing to report to a closed stream
             if let Some(admission) = admission.as_mut() {
                 admission.release().await;
@@ -679,10 +739,11 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::DetachRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::Detach).await?;
+        let ctx = self.authed(&req, Verb::Detach).await?;
         let r = req.into_inner();
+        // Only this caller's own subscription: a client id is not a capability.
         self.api
-            .detach(&r.client_id, &r.session)
+            .detach_as(&ctx.principal(), &r.client_id, &r.session)
             .await
             .map_err(Status::from)?;
         Ok(Response::new(proto::Empty {}))
@@ -1095,11 +1156,20 @@ impl Control for GrpcControl {
         req: Request<proto::EventsRequest>,
     ) -> Result<Response<Self::EventsStream>, Status> {
         let ctx = self.authed(&req, Verb::Events).await?;
+        let slot = self
+            .api
+            .feed_admission()
+            .map(|admission| admission.admit(&ctx))
+            .transpose()
+            .map_err(Status::from)?;
         let store = self.store.clone();
         let filter = observer_filter(req.into_inner()).map_err(|status| *status)?;
         let hello = frame_to_proto(&EventFrame::Hello(thegn_core::control_wire::Hello {
             proto: thegn_core::control_wire::PROTO_VERSION,
+            proto_min: thegn_core::control_wire::PROTO_VERSION,
+            proto_max: thegn_core::control_wire::PROTO_VERSION,
             server: self.server_label.clone(),
+            features: grpc_features(&*self.api),
             scopes: [
                 Scope::Read,
                 Scope::Write,
@@ -1115,6 +1185,7 @@ impl Control for GrpcControl {
         let mut rx = self.api.subscribe();
         let shutdown = self.shutdown.clone();
         let stream = async_stream(move |tx| async move {
+            let _slot = slot;
             if tx.send(Ok(hello)).await.is_err() {
                 return; // client already gone
             }
@@ -1588,6 +1659,7 @@ impl Control for GrpcControl {
                 issue: bounded_optional(request.issue, "issue")?,
                 branch: bounded_optional(request.branch, "branch")?,
                 env_name: None,
+                ..Default::default()
             })
             .await
             .map_err(Status::from)?;
@@ -1917,7 +1989,10 @@ mod tests {
         match e.kind.as_ref().expect("kind") {
             Kind::Hello(h) => EventFrame::Hello(Hello {
                 proto: h.proto,
+                proto_min: 0,
+                proto_max: 0,
                 server: h.server.clone(),
+                features: Vec::new(),
                 scopes: h
                     .scopes
                     .split(',')
@@ -2008,7 +2083,10 @@ mod tests {
         let frames = vec![
             EventFrame::Hello(Hello {
                 proto: 1,
+                proto_min: 0,
+                proto_max: 0,
                 server: "h thegn 0.1".into(),
+                features: Vec::new(),
                 scopes: vec![Scope::Read, Scope::Git],
             }),
             EventFrame::SessionModel(thegn_core::control_wire::SessionModel {

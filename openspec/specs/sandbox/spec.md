@@ -2428,6 +2428,13 @@ replace the trusted list.
 The system SHALL provide `thegn config explain <key>` reporting the effective
 value, the trust layer that set it, and — for `sandbox.*` keys with a repo path
 — the clamp trace (which requests were denied or are pending, and why).
+The project/worktree Info popup and command palette SHALL expose the same
+read-only explanation for a supplied key in the active or explicitly selected
+repository. The display SHALL preserve the CLI's redaction for the effective
+value and every contributing layer, and SHALL show reload or clamp status plus a
+clear result for invalid or unavailable keys. The lookup MUST run off the UI
+event loop, and a result MUST be discarded if its request or selected repository
+is no longer current.
 
 #### Scenario: Explain shows why egress was clamped
 
@@ -2435,6 +2442,31 @@ value, the trust layer that set it, and — for `sandbox.*` keys with a repo pat
   a repo whose overlay requested `network = "host"`
 - **THEN** the output shows the effective value, its origin layer, and the denial
   reason for the repo request
+
+#### Scenario: Explain a key from project Info
+
+- **WHEN** the user opens Info for a project or worktree, presses `c`, and enters
+  a setting key
+- **THEN** the popup shows its effective value, contributing layers, and
+  applicable reload or clamp status
+
+#### Scenario: Explain a key from the command palette
+
+- **WHEN** the user selects Explain configuration key from the palette and
+  enters a setting key
+- **THEN** the explanation uses the active worktree or the explicitly selected
+  project/worktree as its repository context
+
+#### Scenario: A stale explanation is discarded
+
+- **WHEN** a repository-aware explanation finishes after the selected repository
+  changes
+- **THEN** the old result does not replace the current popup
+
+#### Scenario: A secret stays masked in every layer
+
+- **WHEN** an explained setting or one of its parent keys is sensitive
+- **THEN** the effective value and every displayed layer mask the secret
 
 ### Requirement: Backends are described by one profile table
 

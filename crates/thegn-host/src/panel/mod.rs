@@ -777,6 +777,9 @@ pub struct PanelData {
     /// Local cwd classification from hydration. Git read errors inside a repo
     /// remain represented by the per-field unavailable flags below.
     pub repo_presence: RepoPresence,
+    /// Scope captured for this panel hydration; renderers must not consult a
+    /// process-wide active-worktree value while filtering these rows.
+    pub(crate) scope: crate::panel::scope::PanelScope,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).

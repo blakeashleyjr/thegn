@@ -465,7 +465,7 @@ pub struct PluginSpec {
     /// `exec` / `admin`). Write, Git, and Exec are independent; Admin implies
     /// all of them. Plugin `merge.add` is currently refused because the daemon
     /// cannot bind the plugin session to its canonical worktree and branch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_plugin_scopes")]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]
     pub mode: PluginMode,
@@ -489,6 +489,25 @@ pub enum NativeTrust {
     Ungated,
     Trusted,
     Refused { gated_by: Vec<String> },
+}
+
+/// A manifest is user-authored, so a scope it names that this build does not
+/// know is an error, not a silently empty grant. (On the wire `Scope` decodes
+/// an unknown value to `Scope::Unknown`, which grants nothing; that tolerance
+/// is for a newer daemon's reply, not for a typo in a plugin's `scopes`.)
+fn deserialize_plugin_scopes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::control::Scope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scopes = Vec::<crate::control::Scope>::deserialize(deserializer)?;
+    if scopes.contains(&crate::control::Scope::Unknown) {
+        return Err(serde::de::Error::custom(
+            "unknown scope (expected read, write, git, merge_add, exec or admin)",
+        ));
+    }
+    Ok(scopes)
 }
 
 impl PluginSpec {
@@ -3320,6 +3339,23 @@ command = ["true"]
                 "{api}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_plugin_manifest_with_an_unknown_scope_is_refused_not_emptied() {
+        let error = toml::from_str::<PluginSpec>(
+            r#"
+id = "p"
+name = "P"
+version = "1"
+api = "0.2.0"
+command = ["p"]
+scopes = ["read", "wirte"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown scope"), "{error}");
     }
 
     #[test]

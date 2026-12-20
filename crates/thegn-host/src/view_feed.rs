@@ -1,0 +1,954 @@
+//! The terminal UI's consumer of the service's view stream.
+//!
+//! This is the first place the TUI draws chrome from topics instead of from its
+//! own hydration, and it fixes the pattern every later slice copies
+//! (`docs/superpowers/specs/control-api.md`, "How the TUI consumes topics"):
+//!
+//! 1. **The handle.** [`ViewFeed`] obtains a [`ControlHandle`] with
+//!    [`open_for_tui`] — the local daemon's socket when `[daemon] enabled`, the
+//!    service hosted in this process otherwise — on a runtime task, never on the
+//!    UI thread and never before the first frame. It connects only once some
+//!    topic is wanted, so a configuration that draws none of these widgets opens
+//!    no connection or daemon is started when neither the sidebar nor any
+//!    configured service-backed widget is wanted.
+//! 2. **The pump.** The stream's own pump wakes the loop through the
+//!    [`Waker`](thegn_ui_core::Waker) the handle was built with — once per burst,
+//!    only when a frame was queued (`ControlStream::try_next`). There is no
+//!    polling task and no timer on this side: the loop still blocks with no
+//!    timeout. On a wake the loop calls [`ViewFeed::drain`], which empties the
+//!    stream into the [`ViewCache`] and reports which topics changed.
+//! 3. **The damage.** [`channel`] maps a topic to the narrowest damage channel
+//!    its widget needs (`bars` for the masthead/statusbar widgets), so a view
+//!    delta never costs a chrome repaint. `render_plan`'s tests pin that those
+//!    channels plan `Incremental`, not `Full`.
+//! 4. **The cache.** The wire cache ([`ViewCache`]) lives here, owned by the
+//!    loop. A widget's data is copied into the model by an `apply_*` function
+//!    that returns whether anything changed, and an unchanged body repaints
+//!    nothing (the service already publishes only on change; this is the second
+//!    guard against a redelivered snapshot after a reconnect).
+//!
+//! **Seat versus workspace.** Topics carry *workspace* facts only: they come
+//! from the service's configuration and state, and a remote TUI sees the
+//! service's values. Seat facts (the local clock, battery, this machine's CPU
+//! when the TUI is remote) stay client-side and are never topics; see the table
+//! in `control-api.md`.
+//!
+//! **Config reload.** What a widget *draws* from a section (staleness
+//! thresholds, which widgets exist) reloads in the client. What the service
+//! *produces* (a weather location, a metrics target, the usage accounts)
+//! reloads in the service: it watches its own configuration and re-points the
+//! affected topics (`daemon::view_config`), for a daemon and for the hosted
+//! service alike, so this side only has to resubscribe when the *set* of wanted
+//! topics changes ([`ViewFeed::set_wanted`]).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use thegn_core::config::Config;
+use thegn_core::view::{
+    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SessionsView, SidebarView,
+    TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
+};
+use thegn_core::weather::WeatherSnapshot;
+use thegn_ui_core::Waker;
+
+use crate::control_handle::{
+    ControlHandle, ControlStream, Next, Skew, StreamCommand, StreamEnded, open_for_tui,
+};
+
+/// Connection attempts before the feed gives up until something asks again (a
+/// config reload that changes what is wanted). With [`reconnect_delay`] this
+/// spans about fifteen seconds; a daemon that cannot start in that time is
+/// reported and the widgets stay as they were, rather than a retry loop that
+/// never ends.
+const MAX_CONNECT_ATTEMPTS: u32 = 5;
+const VIEW_OFFLINE_BANNER: &str = "views offline; retrying automatically";
+const VIEW_CONNECT_ERROR_PREFIX: &str = "views connection failed; retrying automatically: ";
+const REQUIRED_VIEW_FEATURES: &[&str] = &[FEATURE_VIEWS_V1, FEATURE_SIDEBAR_V1];
+
+/// The damage channel a topic's update needs. Maps onto
+/// `thegn_ui_core::render_plan::Damage`: `Bars` is the masthead and statusbar
+/// rects, `Statusbar` only the statusbar row, `Chrome` a full chrome recompose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    Bars,
+    /// Only the sidebar rect (the metrics section lives there).
+    Sidebar,
+    #[allow(dead_code)] // the plugin-segment topic (a later slice) is statusbar-only
+    Statusbar,
+    Chrome,
+}
+
+/// The narrowest channel that repaints what `topic` draws. A topic with no
+/// entry is `Chrome`: correct, if not cheap, until its slice says otherwise.
+pub(crate) fn channel(topic: &TopicId) -> Channel {
+    match topic {
+        // Masthead and statusbar widgets, every one of them.
+        TopicId::Weather => Channel::Bars,
+        // The metrics section of the sidebar.
+        TopicId::Metrics => Channel::Sidebar,
+        TopicId::Sidebar | TopicId::Worktrees => Channel::Sidebar,
+        // The daemon's session registry is shown by the status modal.
+        TopicId::Sessions => Channel::Chrome,
+        // The badge is a bars widget, but the usage panel section and the
+        // overlay read the same data and no narrower channel covers the panel.
+        // The topic changes once per poll interval, so the cost is nil.
+        TopicId::Usage => Channel::Chrome,
+        _ => Channel::Chrome,
+    }
+}
+
+/// Sidebar and sessions topics feed required TUI surfaces; other topics are
+/// subscribed only when the configuration draws their widgets. A topic that
+/// is not wanted is never subscribed, so the service builds nothing for it.
+pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
+    // Sidebar rows and the status modal's session roster are daemon-owned.
+    // Sidebar interaction state (selection, scroll, filters, collapse marks
+    // and pins) remains in the TUI.
+    let mut wanted = vec![TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
+    if cfg.weather.is_active() {
+        wanted.push(TopicId::Weather);
+    }
+    if !cfg.metrics.targets.is_empty() {
+        wanted.push(TopicId::Metrics);
+    }
+    if cfg.usage.enabled {
+        wanted.push(TopicId::Usage);
+    }
+    wanted
+}
+
+/// What [`ViewFeed::apply_pending`] changed in the model, as the damage the loop
+/// must raise. Each flag is the narrowest channel that repaints what changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Applied {
+    pub bars: bool,
+    pub sidebar: bool,
+    pub statusbar: bool,
+    pub chrome: bool,
+    /// The weather reading changed: an open calendar popup carries the same
+    /// reading and must be handed the model's field.
+    pub weather: bool,
+    /// A usage gather landed, whether or not its numbers moved. The alert state
+    /// machine is driven by elapsed time (a standing alert's reminder), and an
+    /// open usage overlay showing its loading shell is waiting on exactly this.
+    pub usage_polled: bool,
+    /// The usage numbers in the model changed.
+    pub usage: bool,
+    /// A session registry snapshot or delta landed for the open status modal.
+    pub sessions: Option<crate::detail::DaemonSessions>,
+    /// The daemon-owned tree inputs changed and the sidebar controller must
+    /// rebuild rows from them before rendering.
+    pub tree: bool,
+}
+
+/// Replace the modal's roster from the latest complete topic body. Session
+/// view deltas carry complete replacement bodies, so the cache remains the
+/// only place that folds revisions.
+fn apply_sessions(slot: &mut crate::detail::DaemonSessions, view: Option<&SessionsView>) -> bool {
+    let next = view.map_or(crate::detail::DaemonSessions::Unknown, |view| {
+        crate::detail::DaemonSessions::Live(view.sessions.clone())
+    });
+    if *slot == next {
+        return false;
+    }
+    *slot = next;
+    true
+}
+
+impl Applied {
+    fn raise(&mut self, channel: Channel) {
+        match channel {
+            Channel::Bars => self.bars = true,
+            Channel::Sidebar => self.sidebar = true,
+            Channel::Statusbar => self.statusbar = true,
+            Channel::Chrome => self.chrome = true,
+        }
+    }
+}
+
+/// Wait before connection attempt `attempt + 1`: 0.5 s doubling to 30 s.
+pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_millis(500u64.saturating_mul(1u64 << attempt.min(6)))
+        .min(Duration::from_secs(30))
+}
+
+/// What one [`ViewFeed::drain`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Drained {
+    /// Topics whose body changed (read them from the cache).
+    pub updated: Vec<TopicId>,
+}
+
+/// A connection the connect task hands the loop.
+struct Connected {
+    /// Keeps a hosted service alive: the view builder holds the service weakly,
+    /// so dropping the handle would end every topic. (It also owns the socket
+    /// client for a daemon.)
+    handle: ControlHandle,
+    stream: ControlStream,
+    skew: Skew,
+}
+
+enum Msg {
+    Connected(Box<Connected>),
+    RestartDaemon(Vec<String>),
+    GaveUp(String),
+    Retry,
+}
+
+enum Link {
+    /// Nothing is wanted: no connection exists.
+    Idle,
+    /// A connect task is running; its answer arrives on the inbox.
+    Connecting,
+    Live(Box<Live>),
+    /// The connect task exhausted its attempts. A bounded-delay retry is
+    /// armed while topics remain wanted.
+    GaveUp,
+}
+
+struct Live {
+    _service: ControlHandle,
+    stream: ControlStream,
+}
+
+/// The loop's end of the view stream. See the module docs.
+pub(crate) struct ViewFeed {
+    cfg: Arc<Config>,
+    connect_flag: Option<String>,
+    waker: Arc<dyn Waker>,
+    rt: tokio::runtime::Handle,
+    link: Link,
+    cache: ViewCache,
+    wanted: Vec<TopicId>,
+    /// Topics the live stream has been told to deliver.
+    subscribed: HashSet<TopicId>,
+    tx: Sender<Msg>,
+    inbox: Receiver<Msg>,
+    restart_banner: Option<String>,
+    offline: bool,
+    offline_reason: Option<String>,
+    degraded_logged: bool,
+}
+
+impl ViewFeed {
+    /// A feed for `cfg`'s widgets. Connects (on `rt`) only if something is
+    /// wanted. `waker` is the UI loop's; it must be pulsed by whatever delivers
+    /// a frame or a connection.
+    pub(crate) fn new(
+        cfg: &Config,
+        waker: Arc<dyn Waker>,
+        rt: tokio::runtime::Handle,
+        connect_flag: Option<String>,
+    ) -> Self {
+        let (tx, inbox) = std::sync::mpsc::channel();
+        let mut feed = Self {
+            cfg: Arc::new(cfg.clone()),
+            connect_flag,
+            waker,
+            rt,
+            link: Link::Idle,
+            cache: ViewCache::new(),
+            wanted: Vec::new(),
+            subscribed: HashSet::new(),
+            tx,
+            inbox,
+            restart_banner: None,
+            offline: false,
+            offline_reason: None,
+            degraded_logged: false,
+        };
+        feed.set_wanted(wanted_topics(cfg));
+        feed
+    }
+
+    /// The cache the `apply_*` functions read.
+    #[cfg(test)]
+    pub(crate) fn cache(&self) -> &ViewCache {
+        &self.cache
+    }
+
+    /// Change what is wanted (a config reload). Starts the connection when the
+    /// first topic is wanted, drops it when the last one goes, and otherwise
+    /// subscribes or unsubscribes on the live stream at the next drain.
+    pub(crate) fn set_wanted(&mut self, topics: Vec<TopicId>) {
+        if self.wanted == topics && !matches!(self.link, Link::GaveUp) {
+            return;
+        }
+        self.wanted = topics;
+        match self.link {
+            Link::Idle | Link::GaveUp if !self.wanted.is_empty() => self.connect(),
+            Link::Live(_) | Link::Connecting if self.wanted.is_empty() => {
+                // Nothing left to draw: release the service (and with it every
+                // topic task and, in-process, the hosted service itself).
+                self.link = Link::Idle;
+                self.subscribed.clear();
+                self.cache.clear();
+            }
+            _ => {}
+        }
+        // A live stream is brought in line at once; a connecting one when it
+        // arrives. Failure to queue (a full command queue) retries at the next
+        // drain, which every wake runs.
+        self.sync_subscriptions();
+    }
+
+    /// Start a connect task. Exists only while disconnected.
+    fn connect(&mut self) {
+        self.link = Link::Connecting;
+        let cfg = self.cfg.clone();
+        let connect_flag = self.connect_flag.clone();
+        let waker = self.waker.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let mut last_error = None;
+            for attempt in 0..MAX_CONNECT_ATTEMPTS {
+                match connect_once(&cfg, waker.clone(), connect_flag.as_deref()).await {
+                    Ok(ConnectResult::Ready(connected)) => {
+                        send(&tx, &waker, Msg::Connected(Box::new(connected)));
+                        return;
+                    }
+                    Ok(ConnectResult::Restart(missing)) => {
+                        send(&tx, &waker, Msg::RestartDaemon(missing));
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(target: "thegn::views", attempt, %error, "view stream connect failed");
+                        last_error = Some(error);
+                        tokio::time::sleep(reconnect_delay(attempt)).await;
+                    }
+                }
+            }
+            let error = last_error.unwrap_or_else(|| "unknown connection error".into());
+            tracing::warn!(target: "thegn::views", %error, "the service did not answer; masthead and statusbar widgets keep what they show");
+            send(&tx, &waker, Msg::GaveUp(error));
+        });
+    }
+
+    /// Retry an exhausted connection while this feed still has consumers.
+    fn arm_retry(&self) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            send(&tx, &waker, Msg::Retry);
+        });
+    }
+
+    /// Bring the live stream's topic set in line with what is wanted.
+    fn sync_subscriptions(&mut self) {
+        let Link::Live(live) = &self.link else {
+            return;
+        };
+        let control = live.stream.control();
+        let add: Vec<TopicId> = self
+            .wanted
+            .iter()
+            .filter(|topic| !self.subscribed.contains(*topic))
+            .cloned()
+            .collect();
+        let remove: Vec<TopicId> = self
+            .subscribed
+            .iter()
+            .filter(|topic| !self.wanted.contains(topic))
+            .cloned()
+            .collect();
+        if !add.is_empty() {
+            match control.try_send(StreamCommand::Views(ViewCommand::Subscribe {
+                topics: add.clone(),
+            })) {
+                Ok(()) => self.subscribed.extend(add),
+                Err(refused) => {
+                    tracing::debug!(target: "thegn::views", ?refused, "subscribe not queued; retried at the next drain");
+                }
+            }
+        }
+        if !remove.is_empty() {
+            match control.try_send(StreamCommand::Views(ViewCommand::Unsubscribe {
+                topics: remove.clone(),
+            })) {
+                Ok(()) => {
+                    for topic in &remove {
+                        self.subscribed.remove(topic);
+                    }
+                }
+                Err(refused) => {
+                    tracing::debug!(target: "thegn::views", ?refused, "unsubscribe not queued; retried at the next drain");
+                }
+            }
+        }
+    }
+
+    /// Empty the stream into the cache. Called by the loop after a wake; never
+    /// blocks. Returns the topics whose body changed.
+    pub(crate) fn drain(&mut self) -> Drained {
+        let mut drained = Drained::default();
+        self.take_connection();
+        self.sync_subscriptions();
+        let mut resubscribe: Vec<TopicId> = Vec::new();
+        let mut ended = None;
+        if let Link::Live(live) = &mut self.link {
+            loop {
+                match live.stream.try_next() {
+                    Next::Frame(frame) => match self.cache.apply(&frame) {
+                        ViewOutcome::Updated(topic) => {
+                            if !drained.updated.contains(&topic) {
+                                drained.updated.push(topic);
+                            }
+                        }
+                        ViewOutcome::NeedsResubscribe(topic) | ViewOutcome::Malformed(topic) => {
+                            resubscribe.push(topic);
+                        }
+                        // A topic the service ended (or refused): nothing more
+                        // will arrive for it, and its widget keeps its last data.
+                        ViewOutcome::Removed(_)
+                        | ViewOutcome::MalformedHeld(_)
+                        | ViewOutcome::Ignored => {}
+                    },
+                    Next::Empty => break,
+                    Next::Ended(why) => {
+                        ended = Some(why);
+                        break;
+                    }
+                }
+            }
+            if !resubscribe.is_empty() {
+                let topics = std::mem::take(&mut resubscribe);
+                if let Err(refused) = live
+                    .stream
+                    .control()
+                    .try_send(StreamCommand::Views(ViewCommand::Subscribe { topics }))
+                {
+                    tracing::debug!(target: "thegn::views", ?refused, "resubscribe not queued");
+                }
+            }
+        }
+        if let Some(why) = ended {
+            self.on_ended(&why);
+        }
+        drained
+    }
+
+    /// The loop's one call: drain the stream, fold every updated topic into
+    /// `model`, and say which damage to raise. Everything the loop does with the
+    /// feed is this method, `set_wanted` and construction, so swapping the
+    /// plumbing (a shared handle driver) touches no other call site.
+    pub(crate) fn apply_pending(&mut self, model: &mut crate::chrome::FrameModel) -> Applied {
+        let mut applied = Applied::default();
+        let updated = self.drain().updated;
+        let offline_banner = self
+            .offline_reason
+            .as_deref()
+            .map(|reason| format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
+        let banner = self
+            .restart_banner
+            .as_deref()
+            .or(offline_banner.as_deref())
+            .or_else(|| self.offline.then_some(VIEW_OFFLINE_BANNER));
+        match banner {
+            Some(message) if model.config_banner.as_deref() != Some(message) => {
+                model.config_banner = Some(message.to_string());
+                applied.raise(Channel::Statusbar);
+            }
+            None if model.config_banner.as_deref().is_some_and(|banner| {
+                banner == VIEW_OFFLINE_BANNER || banner.starts_with(VIEW_CONNECT_ERROR_PREFIX)
+            }) =>
+            {
+                model.config_banner = None;
+                applied.raise(Channel::Statusbar);
+            }
+            _ => {}
+        }
+        for topic in updated {
+            match topic {
+                TopicId::Weather => {
+                    if apply_weather(&mut model.weather, self.cache.weather()) {
+                        applied.raise(channel(&topic));
+                        applied.weather = true;
+                    }
+                }
+                TopicId::Metrics => {
+                    // Rows appearing or vanishing move the sidebar's layout (the
+                    // section reserves space), which is chrome; a value change
+                    // inside an existing section is the sidebar rect only.
+                    let was_empty = model.metrics.targets.is_empty();
+                    if apply_metrics(&mut model.metrics, self.cache.metrics()) {
+                        let now_empty = model.metrics.targets.is_empty();
+                        applied.raise(if was_empty != now_empty {
+                            Channel::Chrome
+                        } else {
+                            channel(&topic)
+                        });
+                    }
+                }
+                TopicId::Usage => {
+                    if let Some(view) = self.cache.usage() {
+                        applied.usage_polled = true;
+                        if apply_usage(model, view) {
+                            applied.raise(channel(&topic));
+                            applied.usage = true;
+                        }
+                    }
+                }
+                TopicId::Sessions => {
+                    let mut sessions = crate::detail::DaemonSessions::Unknown;
+                    apply_sessions(&mut sessions, self.cache.sessions());
+                    applied.sessions = Some(sessions);
+                }
+                TopicId::Sidebar => {
+                    if let Some(view) = self.cache.sidebar() {
+                        let old_worktree_count = model.sidebar_db_worktrees.len();
+                        let tree_changed = apply_cached_tree_inputs(model, &self.cache);
+                        let new_worktree_count = model.sidebar_db_worktrees.len();
+                        let rows_changed = apply_sidebar(&mut model.sidebar_rows, view);
+                        let layout_changed =
+                            !view.truncated && old_worktree_count != new_worktree_count;
+                        if tree_changed {
+                            applied.tree = true;
+                        }
+                        if rows_changed || layout_changed || tree_changed {
+                            applied.raise(if layout_changed {
+                                Channel::Chrome
+                            } else {
+                                channel(&topic)
+                            });
+                        }
+                    }
+                }
+                TopicId::Worktrees => {
+                    let old_worktree_count = model.sidebar_db_worktrees.len();
+                    if apply_cached_tree_inputs(model, &self.cache) {
+                        let layout_changed = old_worktree_count != model.sidebar_db_worktrees.len();
+                        applied.tree = true;
+                        applied.raise(if layout_changed {
+                            Channel::Chrome
+                        } else {
+                            channel(&topic)
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Hydration results can land between daemon frames. Reassert the
+        // last-good daemon snapshot on every loop pass so a local model swap
+        // cannot silently restore stale worktree membership.
+        if apply_cached_tree_inputs(model, &self.cache) {
+            applied.tree = true;
+            applied.raise(Channel::Sidebar);
+        }
+        applied
+    }
+
+    /// Apply daemon-owned provider fields after the controller has rebuilt the
+    /// rows from the registry-shaped tree inputs.
+    pub(crate) fn apply_cached_sidebar_metadata(
+        &self,
+        model: &mut crate::chrome::FrameModel,
+    ) -> bool {
+        self.cache
+            .sidebar()
+            .is_some_and(|view| apply_sidebar(&mut model.sidebar_rows, view))
+    }
+
+    /// Ask the service for a fresh build of a time-driven topic: an explicit
+    /// `refresh` view command, still paced by the topic's registry row
+    /// (`daemon::views`), so it works the same over a socket as in-process.
+    /// A no-op while the topic is not subscribed or the link is not live.
+    pub(crate) fn refresh(&mut self, topic: &TopicId) {
+        if !self.subscribed.contains(topic) {
+            return;
+        }
+        let Link::Live(live) = &self.link else {
+            return;
+        };
+        if let Err(refused) =
+            live.stream
+                .control()
+                .try_send(StreamCommand::Views(ViewCommand::Refresh {
+                    topics: vec![topic.clone()],
+                }))
+        {
+            tracing::debug!(target: "thegn::views", ?refused, %topic, "refresh not queued");
+        }
+    }
+
+    /// Adopt a connection the connect task delivered.
+    fn take_connection(&mut self) {
+        loop {
+            match self.inbox.try_recv() {
+                Ok(Msg::Connected(connected)) => {
+                    if self.wanted.is_empty() {
+                        // Nothing is wanted any more: let it drop.
+                        continue;
+                    }
+                    let Connected {
+                        handle,
+                        stream,
+                        skew,
+                    } = *connected;
+                    match skew {
+                        Skew::Degraded { missing } if !self.degraded_logged => {
+                            tracing::warn!(target: "thegn::views", ?missing, "daemon is missing optional features; view feed is degraded");
+                            self.degraded_logged = true;
+                        }
+                        Skew::Ok | Skew::Degraded { .. } | Skew::RestartDaemon { .. } => {}
+                    }
+                    self.cache.clear();
+                    self.subscribed.clear();
+                    self.offline = false;
+                    self.offline_reason = None;
+                    self.restart_banner = None;
+                    self.link = Link::Live(Box::new(Live {
+                        _service: handle,
+                        stream,
+                    }));
+                }
+                Ok(Msg::RestartDaemon(missing)) => {
+                    let message = restart_daemon_status(&missing);
+                    tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
+                    self.restart_banner = Some(message);
+                    self.link = Link::GaveUp;
+                }
+                Ok(Msg::GaveUp(reason)) => {
+                    if matches!(self.link, Link::Connecting) {
+                        self.link = Link::GaveUp;
+                        self.offline = true;
+                        self.offline_reason = Some(reason);
+                        if !self.wanted.is_empty() {
+                            self.arm_retry();
+                        }
+                    }
+                }
+                Ok(Msg::Retry) => {
+                    if matches!(self.link, Link::GaveUp) && !self.wanted.is_empty() {
+                        self.connect();
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn on_ended(&mut self, why: &StreamEnded) {
+        tracing::debug!(target: "thegn::views", ?why, "view stream ended");
+        self.subscribed.clear();
+        self.link = Link::Idle;
+        if why.reconnects() && !self.wanted.is_empty() {
+            self.connect();
+        }
+    }
+}
+
+/// Replace the tree's registry-shaped inputs from one complete daemon sidebar
+/// snapshot. The row builder remains the sole owner of filtering, collapse,
+/// ordering and row identity; this only replaces its source data.
+fn apply_sidebar_tree_inputs(model: &mut crate::chrome::FrameModel, view: &SidebarView) -> bool {
+    if view.truncated {
+        return false;
+    }
+    let folders: Vec<thegn_core::models::FolderRow> = view
+        .folders
+        .iter()
+        .map(|folder| thegn_core::models::FolderRow {
+            folder_id: folder.folder_id,
+            repo_path: folder.repo_root.clone(),
+            name: folder.name.clone(),
+            position: folder.position,
+            created_at: 0,
+        })
+        .collect();
+    let worktrees: Vec<crate::sidebar::DbWorktree> = view
+        .worktrees
+        .iter()
+        .map(|wire| crate::sidebar::DbWorktree {
+            slug: wire.workspace_slug.clone(),
+            branch: wire.branch.clone(),
+            repo_path: wire.repo_root.clone(),
+            tab_name: wire.tab_name.clone(),
+            path: wire.path.clone(),
+            folder_id: wire.folder.as_deref().and_then(|name| {
+                view.folders
+                    .iter()
+                    .find(|folder| folder.repo_root == wire.repo_root && folder.name == name)
+                    .map(|folder| folder.folder_id)
+            }),
+            sandbox_backend: wire.sandbox_backend.clone(),
+            env_name: wire.env_name.clone(),
+            sandbox_profile: wire.sandbox_profile.clone(),
+            env_degraded: wire.env_degraded,
+            external: wire.external,
+            // The daemon snapshot carries no checkout-presence fact; a row it
+            // lists is registered, so it renders as present.
+            folder_gone: false,
+        })
+        .collect();
+    let changed = model.sidebar_db_worktrees != worktrees || model.sidebar_db_folders != folders;
+    if changed {
+        model.sidebar_db_worktrees = worktrees;
+        model.sidebar_db_folders = folders;
+    }
+    changed
+}
+
+/// Use the composed sidebar rows for their rich tree data, gated by the
+/// registry topic when it has a complete body. A gap or truncated sidebar
+/// leaves the previous model untouched.
+fn apply_cached_tree_inputs(model: &mut crate::chrome::FrameModel, cache: &ViewCache) -> bool {
+    let Some(sidebar) = cache.sidebar().filter(|view| !view.truncated) else {
+        return false;
+    };
+    if let Some(worktrees) = cache.worktrees().filter(|view| !view.truncated) {
+        let allowed: std::collections::HashSet<&str> = worktrees
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.as_str())
+            .collect();
+        let mut membership = sidebar.clone();
+        membership
+            .worktrees
+            .retain(|row| allowed.contains(row.path.as_str()));
+        apply_sidebar_tree_inputs(model, &membership)
+    } else {
+        apply_sidebar_tree_inputs(model, sidebar)
+    }
+}
+
+/// Fold provider and git facts onto existing renderer rows. Complete tree
+/// membership is handled separately by `apply_sidebar_tree_inputs`; this
+/// metadata fold leaves client-owned row and interaction state intact.
+pub(crate) fn apply_sidebar(rows: &mut [crate::sidebar::SidebarRow], view: &SidebarView) -> bool {
+    if view.truncated || view.worktrees.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
+    {
+        let Some(path) = row.worktree_path.as_deref() else {
+            continue;
+        };
+        let Some(wire) = view.worktrees.iter().find(|wire| wire.path == path) else {
+            continue;
+        };
+        let before = (
+            row.workspace_slug.clone(),
+            row.git,
+            row.pr_number,
+            row.ci_state,
+            row.env_name.clone(),
+            row.sandbox_backend.clone(),
+            row.sandbox_profile.clone(),
+            row.env_degraded,
+        );
+        row.workspace_slug.clone_from(&wire.workspace_slug);
+        let glyphs = row
+            .git
+            .get_or_insert_with(crate::sidebar::GitGlyphs::default);
+        glyphs.dirty = wire.dirty > 0;
+        glyphs.ahead = wire.ahead as usize;
+        glyphs.behind = wire.behind as usize;
+        row.pr_number = wire.pr.as_ref().map(|pr| pr.number);
+        row.ci_state = wire.ci.as_deref().and_then(|ci| match ci {
+            "pass" => Some(crate::sidebar::CiBadge::Pass),
+            "fail" => Some(crate::sidebar::CiBadge::Fail),
+            "running" => Some(crate::sidebar::CiBadge::Running),
+            "pending" => Some(crate::sidebar::CiBadge::Pending),
+            _ => None,
+        });
+        row.env_name.clone_from(&wire.env_name);
+        row.sandbox_backend.clone_from(&wire.sandbox_backend);
+        row.sandbox_profile.clone_from(&wire.sandbox_profile);
+        row.env_degraded = wire.env_degraded;
+        changed |= before
+            != (
+                row.workspace_slug.clone(),
+                row.git,
+                row.pr_number,
+                row.ci_state,
+                row.env_name.clone(),
+                row.sandbox_backend.clone(),
+                row.sandbox_profile.clone(),
+                row.env_degraded,
+            );
+    }
+    changed
+}
+
+/// Hand the loop a message and wake it.
+fn send(tx: &Sender<Msg>, waker: &Arc<dyn Waker>, msg: Msg) {
+    if tx.send(msg).is_ok() {
+        waker.wake();
+    }
+}
+
+/// One attempt: build the handle and open an (initially empty) view stream.
+/// Topics are chosen afterwards by [`ViewFeed::sync_subscriptions`], so the
+/// subscription logic exists once, for the first connection and every later
+/// config change alike.
+enum ConnectResult {
+    Ready(Connected),
+    Restart(Vec<String>),
+}
+
+async fn connect_once(
+    cfg: &Config,
+    waker: Arc<dyn Waker>,
+    connect_flag: Option<&str>,
+) -> Result<ConnectResult, String> {
+    let handle = open_for_tui(cfg, waker, connect_flag)
+        .await
+        .map_err(|error| error.to_string())?;
+    let skew = handle
+        .skew(REQUIRED_VIEW_FEATURES)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Skew::RestartDaemon { missing } = skew {
+        return Ok(ConnectResult::Restart(missing));
+    }
+    let stream = handle.views(&[]).await.map_err(|error| error.to_string())?;
+    Ok(ConnectResult::Ready(Connected {
+        handle,
+        stream,
+        skew,
+    }))
+}
+
+fn restart_daemon_status(missing: &[String]) -> String {
+    let feature = missing.first().map(String::as_str).unwrap_or("views.v1");
+    format!(
+        "daemon is too old for views ({feature} missing); restart the daemon (sessions migrate)"
+    )
+}
+
+// --- folding topics into the model ---------------------------------------------------
+
+/// Fold the cached `weather` topic into the model's reading. `true` when the
+/// reading changed.
+///
+/// A body with no reading never clears the one on screen: weather is
+/// last-good by design (a failed fetch, an offline start with a cold cache),
+/// and a service that has nothing to say must not blank a widget that has
+/// something.
+pub(crate) fn apply_weather(
+    slot: &mut Option<WeatherSnapshot>,
+    view: Option<&WeatherView>,
+) -> bool {
+    let Some(next) = view
+        .and_then(|view| view.reading.as_ref())
+        .map(thegn_core::weather::from_reading)
+    else {
+        return false;
+    };
+    if slot.as_ref() == Some(&next) {
+        return false;
+    }
+    *slot = Some(next);
+    true
+}
+
+/// Fold the cached `usage` topic into the model. `true` when something the
+/// model holds changed.
+///
+/// The accounts and their history move together. The transcript rollup is only
+/// replaced by a body that carries one: the service scans hourly and keeps the
+/// last result, so a body without one means "not yet", never "blank it". The
+/// proxy spend follows the body exactly (a disabled proxy clears the block).
+pub(crate) fn apply_usage(model: &mut crate::chrome::FrameModel, view: &UsageView) -> bool {
+    let snapshot = thegn_core::usage_wire::from_view(view);
+    // A failed fetch keeps the account's last good windows (marked stale)
+    // rather than blanking them.
+    let accounts = thegn_core::usage::merge_last_good(
+        &model.usage,
+        snapshot.accounts,
+        thegn_core::util::now(),
+    );
+    // A poll that returns identical numbers must leave the frame alone, or a
+    // five-minute cadence becomes a five-minute repaint source on an idle
+    // machine: the fetch timestamps are stored but never count as a change.
+    let accounts_moved = model.usage.len() != accounts.len()
+        || model.usage.iter().zip(&accounts).any(|(old, new)| {
+            old.provider != new.provider
+                || old.account_label != new.account_label
+                || old.plan != new.plan
+                || old.windows != new.windows
+                || old.state != new.state
+                || old.stale != new.stale
+                || old.note != new.note
+                || old.key != new.key
+                || old.email != new.email
+                || old.org != new.org
+                || old.seat_tier != new.seat_tier
+                || old.rate_limit_tier != new.rate_limit_tier
+                || old.home != new.home
+                || old.tokens != new.tokens
+        });
+    let mut changed = accounts_moved || model.usage_history != snapshot.history;
+    model.usage = accounts;
+    model.usage_history = snapshot.history;
+    if let Some((rollup, skipped)) = snapshot.tokens {
+        let next = crate::detail::TokenRollupView { rollup, skipped };
+        if model.usage_tokens.as_ref() != Some(&next) {
+            model.usage_tokens = Some(next);
+            changed = true;
+        }
+    }
+    if model.model_proxy_spend != snapshot.proxy_spend {
+        model.model_proxy_spend = snapshot.proxy_spend;
+        changed = true;
+    }
+    changed
+}
+
+/// Fold the cached `metrics` topic into the model. `true` when it changed.
+///
+/// No body (the topic has not arrived) changes nothing; an explicit empty
+/// target list (the service has none configured) clears the section.
+pub(crate) fn apply_metrics(
+    state: &mut crate::metrics::MetricsState,
+    view: Option<&MetricsView>,
+) -> bool {
+    use crate::metrics::{MetricHealth, MetricTargetState, MetricsState};
+    use thegn_core::metrics::MetricSample;
+    let Some(view) = view else {
+        return false;
+    };
+    let next = MetricsState {
+        targets: view
+            .targets
+            .iter()
+            .map(|target| MetricTargetState {
+                name: target.name.clone(),
+                url: target.url.clone(),
+                samples: target
+                    .samples
+                    .iter()
+                    .map(|sample| MetricSample {
+                        name: sample.name.clone(),
+                        value: sample.value,
+                        labels: sample.labels.clone(),
+                    })
+                    .collect(),
+                health: match target.health {
+                    MetricHealthView::Up => MetricHealth::Up,
+                    MetricHealthView::Stale => MetricHealth::Stale,
+                    MetricHealthView::Error => MetricHealth::Error,
+                },
+                error: target.error.clone(),
+            })
+            .collect(),
+    };
+    if *state == next {
+        return false;
+    }
+    *state = next;
+    true
+}
+
+#[cfg(test)]
+#[path = "view_feed_tests.rs"]
+mod tests;

@@ -289,8 +289,9 @@ impl ControlRequestError {
     }
 
     /// The server's stable error code, when supplied by a current server.
-    /// `None` means the response came from an older server (or used an
-    /// unrecognized future code) and remains readable via status/message.
+    /// `None` means the response came from an older server that sent none.
+    /// `Some(ControlErrorCode::Unknown)` is a code a newer server added; both
+    /// remain readable via status/message.
     pub fn code(&self) -> Option<ControlErrorCode> {
         self.code
     }
@@ -544,7 +545,12 @@ where
 /// Control messages for an attached session stream.
 pub enum AttachControl {
     Input(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    /// A JSON text command: how a view stream chooses its topics.
+    Command(String),
     Close,
 }
 
@@ -584,6 +590,7 @@ enum StreamMode {
     Events { filter: FeedFilter },
     Attach { session: String },
     Layout { session: String },
+    Views,
 }
 
 struct StreamGuard {
@@ -607,10 +614,26 @@ impl StreamGuard {
             return Err(StreamEnd::Protocol("duplicate Hello".into()));
         }
         match (mode, frame) {
+            (_, EventFrame::Unknown { .. }) => Ok(()),
             (
                 StreamMode::Events { .. },
                 EventFrame::PaneSnapshot { .. } | EventFrame::PaneDelta { .. },
             ) => Err(StreamEnd::Protocol("pane frame on events stream".into())),
+            (
+                StreamMode::Views,
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Ok(()),
+            (StreamMode::Views, _) => {
+                Err(StreamEnd::Protocol("non-view frame on view stream".into()))
+            }
+            (
+                StreamMode::Events { .. },
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Err(StreamEnd::Protocol("view frame on events stream".into())),
             (StreamMode::Events { .. }, EventFrame::Lagged { .. }) => Ok(()),
             (StreamMode::Events { filter }, frame) if filter.matches(frame) => Ok(()),
             (StreamMode::Events { filter }, frame) => {
@@ -667,6 +690,9 @@ impl StreamGuard {
             (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
                 "frame outside semantic layout stream vocabulary".into(),
             )),
+            (StreamMode::Attach { .. }, EventFrame::InputAck { .. }) if self.last_seq.is_some() => {
+                Ok(())
+            }
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
                 self.check_identity(session)?;
                 let Some(last_seq) = self.last_seq else {
@@ -699,7 +725,7 @@ impl StreamGuard {
     fn check_identity(&self, got: &str) -> Result<(), StreamEnd> {
         let expected = match &self.mode {
             StreamMode::Attach { session } | StreamMode::Layout { session } => session,
-            StreamMode::Events { .. } => return Ok(()),
+            StreamMode::Events { .. } | StreamMode::Views => return Ok(()),
         };
         self.check_identity_for(expected, got)
     }
@@ -734,7 +760,8 @@ const REMOTE_LIVENESS: Liveness = Liveness {
 pub fn frame_json(frame: &EventFrame) -> Value {
     let mut value = match frame {
         EventFrame::Hello(h) => json!({
-            "proto": h.proto, "server": h.server, "scopes": h.scopes,
+            "proto": h.proto, "proto_min": h.proto_min, "proto_max": h.proto_max,
+            "server": h.server, "scopes": h.scopes, "features": h.features,
         }),
         EventFrame::SessionModel(model) => json!({
             "session_id": model.session_id, "revision": model.revision, "model": model.model,
@@ -793,11 +820,68 @@ pub fn frame_json(frame: &EventFrame) -> Value {
             "event": serde_json::from_str::<Value>(j)
                 .unwrap_or_else(|_| Value::String(j.clone())),
         }),
+        EventFrame::InputAck { seq } => json!({ "seq": seq }),
+        EventFrame::ViewSnapshot {
+            topic,
+            epoch,
+            incarnation,
+            rev,
+            schema,
+            stale,
+            stale_since_ms,
+            body,
+        } => {
+            let mut frame = json!({
+                "topic": topic, "epoch": epoch, "incarnation": incarnation, "rev": rev,
+                "schema": schema, "stale": stale, "body": view_body_json(body),
+            });
+            if let Some(since) = stale_since_ms {
+                frame["stale_since_ms"] = json!(since);
+            }
+            frame
+        }
+        EventFrame::ViewDelta {
+            topic,
+            epoch,
+            incarnation,
+            base_rev,
+            rev,
+            body,
+        } => json!({
+            "topic": topic, "epoch": epoch, "incarnation": incarnation,
+            "base_rev": base_rev, "rev": rev, "body": view_body_json(body),
+        }),
+        EventFrame::ViewGone {
+            topic,
+            epoch,
+            incarnation,
+        } => json!({ "topic": topic, "epoch": epoch, "incarnation": incarnation }),
+        EventFrame::Unknown { tag, len } => json!({ "tag": tag, "len": len }),
     };
     if let Value::Object(fields) = &mut value {
         fields.insert("kind".into(), Value::String(frame.kind().into()));
     }
     value
+}
+
+/// A view body as embedded JSON (falling back to the raw text if it is not).
+/// A topic's wire form as one URL path segment. The wire form already
+/// percent-encodes an embedded worktree path, so its `%` is encoded again here:
+/// the router decodes the segment once and must recover the wire form.
+fn topic_path_segment(topic: &thegn_core::view::TopicId) -> String {
+    let mut out = String::new();
+    for byte in topic.wire().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn view_body_json(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
 }
 
 fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
@@ -928,7 +1012,12 @@ impl ControlClient {
                         .with_context(|| format!("connect control endpoint {}", ep.display()))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // The unix listener has no Host policy; any fixed name will do.
+                let peer = RequestPeer {
+                    host: "thegn-daemon",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::Tcp { addr, .. } => {
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -937,7 +1026,15 @@ impl ControlClient {
                         .with_context(|| format!("connect control addr {addr}"))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // Name what was dialled, like any HTTP client: the TCP
+                // listener's Host policy (DNS-rebinding defence) admits an IP
+                // literal, `localhost`, or the host the daemon advertises, and
+                // refuses a Host it does not serve.
+                let peer = RequestPeer {
+                    host: addr,
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::HttpOrigin { origin, token } => {
                 let client = self
@@ -1059,6 +1156,21 @@ impl ControlClient {
         })
     }
 
+    /// `GET /v1/hello` — the greeting a stream opens with (protocol version,
+    /// server label, features, the caller's scopes) as one call. A daemon that
+    /// predates the route answers `404`, which callers treat as "ask a stream".
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails: transport failure, a connect or request deadline
+    /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
+    /// ([`ControlRequestError`]; redirects are refused); or the reply does not decode as a
+    /// greeting.
+    pub async fn hello(&self) -> Result<Hello> {
+        let v = self.request("GET", "/v1/hello", None).await?;
+        serde_json::from_value(v).context("decode the daemon's hello")
+    }
+
     /// `GET /v1/sessions` — the session roster.
     ///
     /// # Errors
@@ -1146,7 +1258,8 @@ impl ControlClient {
             .request_long("POST", "/v1/sessions", Some(serde_json::to_value(spec)?))
             .await?;
         let info: SessionInfo = serde_json::from_value(v)?;
-        self.refuse_on_skew(&spec.security_fields(), info).await
+        let sent = super::open_fields::OpenSpecSecurity::security_fields(spec);
+        self.refuse_on_skew(&sent, info).await
     }
 
     /// Return `info` when the daemon echoed every field in `sent`; otherwise
@@ -1942,6 +2055,47 @@ impl ControlClient {
         .await
     }
 
+    /// Follow view topics (`GET /v1/views`): the daemon greets with `Hello`,
+    /// then every topic arrives as a `ViewSnapshot` followed by `ViewDelta`s.
+    /// Further topics are chosen with [`Self::view_command`] on the returned
+    /// stream's `control`. Read scope.
+    pub async fn subscribe_views(
+        &self,
+        topics: &[thegn_core::view::TopicId],
+    ) -> Result<AttachStream> {
+        let stream = self
+            .subscribe_path("/v1/views".to_owned(), StreamMode::Views)
+            .await?;
+        if !topics.is_empty() {
+            stream
+                .control
+                .send(AttachControl::Command(Self::view_command(
+                    &thegn_core::view::ViewCommand::Subscribe {
+                        topics: topics.to_vec(),
+                    },
+                )))
+                .await
+                .context("send view subscribe")?;
+        }
+        Ok(stream)
+    }
+
+    /// The control message that carries `command` on a view stream.
+    pub fn view_command(command: &thegn_core::view::ViewCommand) -> String {
+        serde_json::to_string(command).expect("view command serializes")
+    }
+
+    /// `GET /v1/views/{topic}` — one topic's current body.
+    pub async fn view_get(
+        &self,
+        topic: &thegn_core::view::TopicId,
+    ) -> Result<thegn_core::view::ViewReply> {
+        let path = format!("/v1/views/{}", topic_path_segment(topic));
+        Ok(serde_json::from_value(
+            self.request("GET", &path, None).await?,
+        )?)
+    }
+
     async fn subscribe_path(&self, path: String, mode: StreamMode) -> Result<AttachStream> {
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
@@ -2116,8 +2270,10 @@ impl ControlClient {
         observer: bool,
         include_history: bool,
     ) -> Result<AttachStream> {
+        // A reconnect (no history) must not resize the shared PTY.
+        let keep = if include_history { "" } else { "&resize=keep" };
         let path = format!(
-            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}{keep}",
             session_path(session, "/attach")?,
             percent_encode(client_id),
         );
@@ -2463,6 +2619,59 @@ impl ByteBudget {
     }
 }
 
+/// The HTTP status a [`ControlErrorCode`] is served with, so an attach refusal
+/// received as a socket text frame (which carries no status) classifies the
+/// same as the same refusal from an HTTP route.
+fn status_for_code(code: ControlErrorCode) -> u16 {
+    match code {
+        ControlErrorCode::NotFound => 404,
+        ControlErrorCode::NoScope => 403,
+        ControlErrorCode::ForbiddenTopic => 403,
+        ControlErrorCode::Conflict => 409,
+        ControlErrorCode::InProgress | ControlErrorCode::AlreadyApplied => 409,
+        ControlErrorCode::Gone => 410,
+        ControlErrorCode::RateLimited => 429,
+        ControlErrorCode::Unimplemented
+        | ControlErrorCode::ActionLocal
+        | ControlErrorCode::ActionHostOnly
+        | ControlErrorCode::ActionCatalogMissing => 501,
+        ControlErrorCode::Internal => 500,
+        ControlErrorCode::Unknown => 500,
+        ControlErrorCode::Unauthorized | ControlErrorCode::PendingApproval => 401,
+        ControlErrorCode::BadRequest => 400,
+        ControlErrorCode::FailedPrecondition => 412,
+        ControlErrorCode::ResourceExhausted => 413,
+        ControlErrorCode::Unavailable => 503,
+        ControlErrorCode::OutcomeUnknown => 503,
+    }
+}
+
+/// The error for the server's attach-failure envelope (a JSON text frame sent
+/// instead of the greeting). A current server sends `{"error","code"}` and the
+/// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
+/// produces, so the in-process and socket transports agree. An older server
+/// sends `{"error"}` alone; that stays an untyped error.
+fn attach_refusal(text: &str) -> anyhow::Error {
+    // best-effort: malformed refusal envelopes stay readable as raw text.
+    let body = serde_json::from_str::<Value>(text).ok();
+    let message = body
+        .as_ref()
+        .and_then(|v| v.get("error").and_then(Value::as_str))
+        .map_or_else(|| text.to_string(), str::to_string);
+    let code = body
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|c| serde_json::from_value::<ControlErrorCode>(c.clone()).ok());
+    match code {
+        Some(code) => anyhow::Error::new(ControlRequestError::with_code(
+            status_for_code(code),
+            message,
+            Some(code),
+        )),
+        None => anyhow!("attach refused: {message}"),
+    }
+}
+
 /// Read the daemon's greeting, enforce protocol compatibility, forward the
 /// initial frame(s), then hand the socket to the long-lived pump.
 ///
@@ -2498,27 +2707,25 @@ where
                          quit stale daemons"
                     )))
                 })?;
-                let EventFrame::Hello(hello) = frame else {
-                    return Err(anyhow::Error::new(BootstrapError::Protocol(
-                        "expected Hello as the first control frame from the pane daemon".into(),
-                    )));
-                };
-                break hello;
+                match frame {
+                    EventFrame::Unknown { .. } => continue,
+                    EventFrame::Hello(hello) => break hello,
+                    _ => {
+                        return Err(anyhow::Error::new(BootstrapError::Protocol(
+                            "expected Hello as the first control frame from the pane daemon".into(),
+                        )));
+                    }
+                }
             }
             // The server's attach-failure envelope (a JSON text frame).
-            Some(Ok(Message::Text(text))) => {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_else(|| text.to_string());
-                return Err(anyhow!("attach refused: {msg}"));
-            }
+            Some(Ok(Message::Text(text))) => return Err(attach_refusal(&text)),
             Some(Ok(_)) => continue, // ping/pong
             Some(Err(e)) => return Err(anyhow!("attach websocket error: {e}")),
             None => return Err(anyhow!("attach stream closed before the daemon's greeting")),
         }
     };
-    if hello.proto != PROTO_VERSION {
+    let (proto_min, proto_max) = hello.version_range();
+    if !(proto_min..=proto_max).contains(&PROTO_VERSION) {
         return Err(anyhow::Error::new(BootstrapError::VersionSkew {
             server: hello.server,
             daemon_proto: hello.proto,
@@ -2578,6 +2785,7 @@ where
                     let charge = bytes.len();
                     match EventDecoder::decode_message(&bytes) {
                         Ok(frame) => {
+                            if matches!(&frame, EventFrame::Unknown { .. }) { continue; }
                             if let Err(end) = guard.admit(&frame) { return end; }
                             match send_frame_while_servicing_control(
                                 frames,
@@ -2701,6 +2909,7 @@ where
                 .await
                 .is_ok()
         }
+        Some(AttachControl::Command(text)) => ws.send(Message::Text(text.into())).await.is_ok(),
         Some(AttachControl::Close) | None => {
             let _ = ws.send(Message::Close(None)).await; // best-effort: peer may be gone
             false
@@ -2858,6 +3067,13 @@ async fn send_origin_request(
     Ok((status, value))
 }
 
+/// Who one raw request is addressed to: the `Host` it names and the bearer
+/// token it carries.
+struct RequestPeer<'a> {
+    host: &'a str,
+    token: Option<&'a str>,
+}
+
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 #[cfg(feature = "iroh")]
 async fn iroh_control_stream(
@@ -3012,7 +3228,7 @@ async fn send_request<S>(
     stream: S,
     method: &str,
     path: &str,
-    token: Option<&str>,
+    peer: RequestPeer<'_>,
     body: Option<Value>,
     handshake_timeout: Duration,
     max_body: usize,
@@ -3040,8 +3256,8 @@ where
     let mut req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header(hyper::header::HOST, "thegn-daemon");
-    if let Some(t) = token {
+        .header(hyper::header::HOST, peer.host);
+    if let Some(t) = peer.token {
         req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {t}"));
     }
     let req = match body {
@@ -3115,6 +3331,39 @@ mod tests {
         assert!(path.contains("label=Dogfood%2Cneeds%20review"), "{path}");
     }
 
+    /// The attach-failure envelope keeps its stable code across the socket, and
+    /// an older server's code-less envelope stays untyped.
+    #[test]
+    fn attach_refusal_envelope_is_typed_when_it_carries_a_code() {
+        let typed = attach_refusal(r#"{"error":"not found: session nope","code":"not_found"}"#);
+        let refusal = typed
+            .downcast_ref::<ControlRequestError>()
+            .expect("a coded envelope is a typed refusal");
+        assert_eq!(refusal.code(), Some(ControlErrorCode::NotFound));
+        assert_eq!(refusal.status(), 404);
+        assert_eq!(
+            refusal.to_string(),
+            "not found: session nope (http 404)",
+            "the message is the server's, unprefixed"
+        );
+        for code in ControlErrorCode::ALL {
+            let body = serde_json::json!({ "error": "x", "code": code }).to_string();
+            let err = attach_refusal(&body);
+            assert_eq!(
+                err.downcast_ref::<ControlRequestError>().unwrap().code(),
+                Some(*code)
+            );
+        }
+        let future = attach_refusal(r#"{"error":"future refusal","code":"future_code"}"#);
+        let future = future.downcast_ref::<ControlRequestError>().unwrap();
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
+        assert_eq!(future.status(), 500);
+        let old = attach_refusal(r#"{"error":"no such session"}"#);
+        assert!(old.downcast_ref::<ControlRequestError>().is_none());
+        assert_eq!(old.to_string(), "attach refused: no such session");
+        assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
     #[tokio::test]
     async fn start_attach_publishes_hello_before_buffered_snapshot() {
         use tokio_tungstenite::tungstenite::Message;
@@ -3126,7 +3375,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let snapshot = EventFrame::PaneSnapshot {
@@ -3180,7 +3432,10 @@ mod tests {
         let (frames, mut receiver) = tokio_mpsc::channel(1);
         let hello = Hello {
             proto: PROTO_VERSION,
+            proto_min: PROTO_VERSION,
+            proto_max: PROTO_VERSION,
             server: "test daemon".into(),
+            features: Vec::new(),
             scopes: vec![],
         };
         let publisher_tx = frames.clone();
@@ -3416,7 +3671,10 @@ mod tests {
         assert!(matches!(
             attach.admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "d".into(),
+                features: Vec::new(),
                 scopes: vec![]
             })),
             Err(StreamEnd::Protocol(_))
@@ -3557,7 +3815,10 @@ mod tests {
         let end = events
             .admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             }))
             .unwrap_err();
@@ -3622,7 +3883,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::Lease {
@@ -3711,7 +3975,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 largest,
@@ -3767,7 +4034,10 @@ mod tests {
             ws.send(Message::Binary(
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 })
                 .encode()
@@ -3845,7 +4115,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             ws.send(Message::Binary(hello.encode().into()))
@@ -3897,7 +4170,10 @@ mod tests {
             let frames = [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::PaneSnapshot {
@@ -4966,7 +5242,9 @@ mod tests {
             500,
             &serde_json::json!({ "error": "failure", "code": "future_code" }),
         );
-        assert_eq!(future.code(), None);
+        // A code a newer server added is "supplied but not understood", which
+        // is different from no code at all.
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
     }
 
     #[test]
@@ -5392,7 +5670,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(thegn_core::control_wire::Hello {
                 proto: PROTO_VERSION + 1,
+                proto_min: PROTO_VERSION + 1,
+                proto_max: PROTO_VERSION + 1,
                 server: "oldhost thegn 0.0".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let _ = ws.send(Message::Binary(hello.encode().into())).await; // best-effort: test fixture; client may be gone
@@ -5562,7 +5843,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             task.await.unwrap(),
-            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false HTTP/1.1"
+            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false&resize=keep HTTP/1.1"
         );
     }
 

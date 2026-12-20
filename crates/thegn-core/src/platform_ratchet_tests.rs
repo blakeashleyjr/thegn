@@ -1,6 +1,7 @@
 //! Platform-cfg ratchet for `thegn-core` (see `test_support::ratchet`).
-//! The `sandbox*` family is a platform table by design and is excluded;
-//! everything else pins in `test/platform-cfg-core-ratchet.txt`.
+//! The `sandbox*` family are platform *tables* by design and are excluded
+//! (`termcaps`, the other table, now lives in `thegn-proto`); everything else
+//! pins in `test/platform-cfg-core-ratchet.txt`.
 
 use crate::test_support::ratchet::{
     file_ratchet, has_platform_cfg, sets_state_env_directly, state_env_test_body,
@@ -72,6 +73,7 @@ fn thread_builders_go_through_spawn_named_ratchet() {
     file_ratchet(
         env!("CARGO_MANIFEST_DIR"),
         "thread-builder-core-ratchet.txt",
+        // The chokepoint itself (`thread_name.rs`) moved to `thegn-proto`.
         &[],
         |key, body| {
             !crate::test_support::thread_spawn::is_test_module_file(key)

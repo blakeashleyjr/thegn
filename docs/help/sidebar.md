@@ -10,11 +10,13 @@ actions:
     move-item-up,
     move-item-down,
     move-worktree-to-folder,
+    close-worktree,
     toggle-region,
     sidebar-narrower,
     sidebar-wider,
     open-info,
     mark-unread,
+    explain-config,
   ]
 ---
 
@@ -25,7 +27,9 @@ terminals. `Alt-s` (or `Ctrl-←` from the leftmost pane) focuses it;
 `Ctrl-Alt-s` cycles it through three states: **full → rail → hidden**. The
 rail is a slim strip that keeps each row's activity dot and initial visible
 while reclaiming the columns; press `Alt-s` to grow it back into the full
-tree. `q` or `Esc` returns to the terminal.
+tree. `q` or `Esc` returns to the terminal. In the Info screen, press `c` to
+explain a configuration key for that project or worktree. The command palette
+also finds **Explain configuration key…**.
 
 Workspace headers show the workspace's zone after its name (`zone work`).
 `zone ?` means the zone catalog could not be read; a trailing `!` (amber)
@@ -107,6 +111,10 @@ menu, **Forget all gone worktrees** clears every such local row in that repo;
 both actions leave files and branches alone.
 
 ## Navigate
+
+The command palette finds **Move worktree to folder** with `wt folder` and
+**Remove worktree** with `wt rm`. Both actions use the selected worktree; the
+remove action keeps the existing close/delete confirmation choices.
 
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
@@ -570,7 +578,9 @@ three sorts never move on their own, so it does nothing there.
 
 ## Width
 
-Four ways to set it, all persisted, all writing the same width:
+Four ways to set it, all persisted (with the rest of the sidebar's view
+state, in `client-prefs.json` under your state directory), all writing the same
+width:
 
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can

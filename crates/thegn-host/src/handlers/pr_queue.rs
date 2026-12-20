@@ -367,6 +367,181 @@ pub(crate) fn drive_blocking(
     }
 }
 
+/// What [`queue_pr`] queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedPr {
+    /// The repository root the queue row is filed under.
+    pub repo_root: String,
+    pub number: u64,
+    /// The pull request's head branch.
+    pub head: String,
+    /// The pull request's base branch.
+    pub base: String,
+}
+
+/// Why [`queue_pr`] queued nothing. The variants are the classes a caller
+/// maps to its own error vocabulary (a status line, a control error code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuePrError {
+    /// The worktree is not inside a git repository.
+    NotARepo,
+    /// The forge has no pull request for the request.
+    NoPr(String),
+    /// The forge could not answer (unreachable, failed); asking again later
+    /// can succeed.
+    Forge(String),
+    /// The forge is rate limiting; asking again shortly can succeed.
+    RateLimited(String),
+    /// The forge is not set up for this repository (not installed, not
+    /// configured, not authenticated, or unable to do this): asking again
+    /// changes nothing until the operator fixes it.
+    NotReady(String),
+    /// The forge answered, and what it answered cannot be queued as asked.
+    Refused(String),
+    /// The state database failed.
+    Db(String),
+}
+
+impl QueuePrError {
+    /// The one-line text the status line shows. These are the strings the
+    /// TUI's own add has always produced.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NotARepo => "not inside a git repository".into(),
+            Self::NoPr(text)
+            | Self::Forge(text)
+            | Self::RateLimited(text)
+            | Self::NotReady(text)
+            | Self::Refused(text)
+            | Self::Db(text) => text.clone(),
+        }
+    }
+}
+
+/// Classify a forge failure for [`queue_pr`]. Pure.
+fn classify_forge_error(error: &thegn_core::forge::ForgeError) -> QueuePrError {
+    use thegn_core::forge::ForgeError as E;
+    let text = error.describe();
+    match error {
+        E::NoPr => QueuePrError::NoPr(text),
+        E::RateLimited => QueuePrError::RateLimited(text),
+        E::NotInstalled | E::NotConfigured(_) | E::NotAuthenticated | E::Unsupported(_) => {
+            QueuePrError::NotReady(text)
+        }
+        E::Offline | E::Other(_) => QueuePrError::Forge(text),
+    }
+}
+
+/// Which checkout a queue row is bound to. Pure.
+///
+/// Without an explicit pull request number the forge resolved the pull request
+/// from the worktree's own branch, so the worktree is bound, as the TUI has
+/// always done. With a number the worktree is bound only when it is on that
+/// pull request's head branch; a worktree on any other branch is refused rather
+/// than left silently unbound or bound to the wrong code.
+fn bind_worktree(
+    explicit_pr: bool,
+    worktree: &str,
+    worktree_branch: Option<&str>,
+    pr_head: &str,
+) -> Result<String, QueuePrError> {
+    if !explicit_pr || worktree_branch == Some(pr_head) {
+        return Ok(worktree.to_string());
+    }
+    Err(QueuePrError::Refused(format!(
+        "worktree {worktree} is on branch {}, but the pull request's head is {pr_head}",
+        worktree_branch.unwrap_or("unknown")
+    )))
+}
+
+/// With an explicit pull request number the worktree must hold the pull
+/// request's code, not merely share its branch name: the worktree's `HEAD`
+/// commit has to be the pull request's head commit. An unknown commit on either
+/// side is a refusal. Pure.
+fn head_matches(pr_head_oid: &str, worktree_head: Option<&str>) -> Result<(), QueuePrError> {
+    let pr = pr_head_oid.trim();
+    match worktree_head.map(str::trim) {
+        Some(head) if !pr.is_empty() && head.eq_ignore_ascii_case(pr) => Ok(()),
+        Some(head) if !pr.is_empty() && !head.is_empty() => Err(QueuePrError::Refused(
+            "the worktree is not at the pull request's head commit".into(),
+        )),
+        _ => Err(QueuePrError::Refused(
+            "could not verify that the worktree holds the pull request's head commit".into(),
+        )),
+    }
+}
+
+/// Queue a pull request for `worktree`'s repository. **Blocking** (forge, git
+/// and DB): run it off the loop. The one implementation behind the TUI's
+/// "PR queue: watch this PR" and the daemon's `pr_queue.add`.
+///
+/// `pr` is `None` for the pull request open for the worktree's branch. An
+/// explicit number is the remote-caller shape and is held to more: the worktree
+/// must be on the pull request's head branch AND at its head commit. Either
+/// way, when `own_prs_only` is set the forge account must have authored the
+/// pull request and the repository must be the worktree's own (the same proof
+/// every own-PR automation takes, [`crate::pr_authorship::acquire`]).
+pub(crate) fn queue_pr(
+    worktree: &std::path::Path,
+    pr: Option<u64>,
+    own_prs_only: bool,
+) -> Result<QueuedPr, QueuePrError> {
+    let root = crate::integrate::main_checkout(worktree).ok_or(QueuePrError::NotARepo)?;
+    let wt = worktree.to_string_lossy().into_owned();
+    let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
+    let forges = crate::forge_handle::get();
+    let forge = forges.for_loc(&loc);
+    let status = forge
+        .pr_status(&loc, thegn_core::forge::PrRef::from(pr))
+        .map_err(|e| classify_forge_error(&e))?;
+    if thegn_core::forge::model::repo_identity_from_pr_url(&status.url).is_none() {
+        return Err(QueuePrError::Refused(format!(
+            "could not bind PR #{}: forge returned an invalid PR URL",
+            status.number
+        )));
+    }
+    let db = Db::open().map_err(|e| QueuePrError::Db(format!("db: {e}")))?;
+    if pr.is_some() {
+        let branch = loc
+            .git_text(&["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .filter(|branch| !branch.is_empty());
+        bind_worktree(true, &wt, branch.as_deref(), &status.head_ref_name)?;
+        let head = loc.git_text(&["rev-parse", "HEAD"]).ok();
+        head_matches(&status.head_ref_oid, head.as_deref())?;
+    }
+    // Under `own_prs_only` the forge account must have authored the pull
+    // request and the repository must be the worktree's own: the one proof
+    // every own-PR automation takes. It is a no-op when the policy is off.
+    crate::pr_authorship::acquire(
+        own_prs_only,
+        &db,
+        forge,
+        &loc,
+        forge.id(),
+        status.number,
+        &status,
+    )
+    .map_err(|reason| QueuePrError::Refused(reason.to_string()))?;
+    let repo_root = root.to_string_lossy().into_owned();
+    db.enqueue_bound_pr(
+        &repo_root,
+        status.number,
+        Some(&wt),
+        &status.head_ref_name,
+        &status.base_ref_name,
+        forge.id(),
+        &status.url,
+    )
+    .map_err(|e| QueuePrError::Db(format!("could not queue: {e}")))?;
+    Ok(QueuedPr {
+        repo_root,
+        number: status.number,
+        head: status.head_ref_name,
+        base: status.base_ref_name,
+    })
+}
+
 /// Queue the current worktree's pull request, off the loop (it asks the forge).
 pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, worktree: PathBuf) {
     let tx = tx.clone();
@@ -1135,6 +1310,93 @@ pub(crate) fn selected_review_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_number_the_worktree_is_always_the_bound_checkout() {
+        // The forge resolved the pull request from the worktree's own branch.
+        assert_eq!(
+            bind_worktree(false, "/r/wt", None, "feature").as_deref(),
+            Ok("/r/wt")
+        );
+        assert_eq!(
+            bind_worktree(false, "/r/wt", Some("other"), "feature").as_deref(),
+            Ok("/r/wt")
+        );
+    }
+
+    #[test]
+    fn with_a_number_only_the_pull_requests_own_branch_binds() {
+        assert_eq!(
+            bind_worktree(true, "/r/wt", Some("feature"), "feature").as_deref(),
+            Ok("/r/wt")
+        );
+        let refused = bind_worktree(true, "/r/wt", Some("main"), "feature").unwrap_err();
+        assert!(matches!(&refused, QueuePrError::Refused(text)
+            if text.contains("on branch main") && text.contains("head is feature")));
+        let unknown = bind_worktree(true, "/r/wt", None, "feature").unwrap_err();
+        assert!(matches!(&unknown, QueuePrError::Refused(text) if text.contains("unknown")));
+    }
+
+    #[test]
+    fn forge_failures_classify_by_what_a_retry_could_change() {
+        use thegn_core::forge::ForgeError as E;
+        assert!(matches!(
+            classify_forge_error(&E::NoPr),
+            QueuePrError::NoPr(_)
+        ));
+        assert!(matches!(
+            classify_forge_error(&E::RateLimited),
+            QueuePrError::RateLimited(_)
+        ));
+        for error in [E::Offline, E::Other("boom".into())] {
+            assert_eq!(
+                classify_forge_error(&error),
+                QueuePrError::Forge(error.describe())
+            );
+        }
+        // A forge that is not set up stays not set up: never a retry class.
+        for error in [
+            E::NotInstalled,
+            E::NotAuthenticated,
+            E::NotConfigured("no token".into()),
+            E::Unsupported("pr_status"),
+        ] {
+            assert_eq!(
+                classify_forge_error(&error),
+                QueuePrError::NotReady(error.describe())
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_pull_request_needs_the_worktree_at_its_head_commit() {
+        assert_eq!(head_matches("abc123", Some("abc123")), Ok(()));
+        assert_eq!(head_matches("ABC123", Some("abc123\n")), Ok(()));
+        let moved = head_matches("abc123", Some("def456")).unwrap_err();
+        assert!(
+            matches!(&moved, QueuePrError::Refused(t) if t.contains("not at the pull request's head"))
+        );
+        // Either side unknown is a refusal, never a pass.
+        assert!(head_matches("", Some("abc123")).is_err());
+        assert!(head_matches("abc123", None).is_err());
+        assert!(head_matches("abc123", Some("")).is_err());
+    }
+
+    #[test]
+    fn queue_errors_keep_the_status_line_texts_the_tui_always_showed() {
+        assert_eq!(
+            QueuePrError::NotARepo.message(),
+            "not inside a git repository"
+        );
+        assert_eq!(
+            QueuePrError::Db("db: locked".into()).message(),
+            "db: locked"
+        );
+        assert_eq!(
+            QueuePrError::NoPr("no PR for this branch".into()).message(),
+            "no PR for this branch"
+        );
+    }
 
     #[test]
     fn record_settled_step_writes_the_inbox_row_and_skips_transient_states() {

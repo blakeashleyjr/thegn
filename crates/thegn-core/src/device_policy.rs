@@ -150,7 +150,40 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::WorkersInterrupt
         | Verb::WorkersCollect
         | Verb::WorkersCancel
-        | Verb::WorkersApprove => DeviceRule::CapabilityOnly,
+        | Verb::WorkersApprove
+        // The native-client verbs: held to the device capability allowlist.
+        | Verb::LaunchCatalog
+        | Verb::LaunchOpen
+        | Verb::ViewsSubscribe
+        | Verb::ViewsGet
+        | Verb::Hello
+        | Verb::ActionsList
+        | Verb::ActionsInvoke
+        | Verb::WsTicket
+        | Verb::PrQueueList
+        | Verb::CiRerun
+        | Verb::CiCancel
+        | Verb::CiTrigger
+        | Verb::PlacementInspect
+        | Verb::GitSync
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines
+        | Verb::BindingsList
+        | Verb::BindingsSet
+        | Verb::WorkspacesList
+        | Verb::WorkspacesAdd
+        | Verb::WorkspacesRemove
+        | Verb::WorktreeRemove
+        | Verb::WorktreeRename
+        | Verb::SidebarReorder
+        | Verb::PoolTargetAdjust
+        | Verb::NotifyMarkRead
+        | Verb::NotifyMarkAllRead
+        | Verb::InfoGet
+        | Verb::PrQueueAdd
+        | Verb::PrQueueRefresh => DeviceRule::CapabilityOnly,
     }
 }
 

@@ -128,25 +128,29 @@ impl SequenceMatcher {
     }
 
     pub fn feed(&mut self, key: Key) -> MatchResult {
-        self.current.push(key);
-
-        let mut pending = false;
-        for (sequence, action) in &self.sequences {
-            if sequence.starts_with(&self.current) {
-                if sequence.len() == self.current.len() {
-                    let action = action.clone();
-                    self.current.clear();
-                    return MatchResult::Matched(action);
+        let (current, result) =
+            thegn_ui_core::key_sequence::decode(&self.current, key, |candidate| {
+                if let Some((_, action)) = self
+                    .sequences
+                    .iter()
+                    .find(|(sequence, _)| sequence == candidate)
+                {
+                    thegn_ui_core::key_sequence::Resolution::Matched(action.clone())
+                } else if self.sequences.iter().any(|(sequence, _)| {
+                    sequence.len() > candidate.len() && sequence.starts_with(candidate)
+                }) {
+                    thegn_ui_core::key_sequence::Resolution::Pending
+                } else {
+                    thegn_ui_core::key_sequence::Resolution::None
                 }
-                pending = true;
+            });
+        self.current = current;
+        match result {
+            thegn_ui_core::key_sequence::Resolution::None => MatchResult::None,
+            thegn_ui_core::key_sequence::Resolution::Pending => MatchResult::Pending,
+            thegn_ui_core::key_sequence::Resolution::Matched(action) => {
+                MatchResult::Matched(action)
             }
-        }
-
-        if pending {
-            MatchResult::Pending
-        } else {
-            self.current.clear();
-            MatchResult::None
         }
     }
 }

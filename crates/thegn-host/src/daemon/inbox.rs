@@ -197,17 +197,15 @@ async fn execute_loop(
             continue;
         }
 
-        // Dispatch through the SAME control router the API serves. The catalog
-        // id → (method, path, body) mapping is the shared `build_call` spine.
-        let params = acc.params.as_object().cloned().unwrap_or_default();
-        let (method, path, body) = match build_call(&acc.cap, params) {
-            Ok(t) => t,
+        // Dispatch through the SAME control router the API serves, as an
+        // ADMITTED caller (never the local owner): see `execute_admitted`.
+        let (status, result) = match execute_admitted(&state, &acc).await {
+            Ok(done) => done,
             Err(e) => {
                 tracing::warn!(target: "thegn::push", cap = %acc.cap, error = %e, "inbox dispatch build failed");
                 continue;
             }
         };
-        let (status, result) = dispatch_local(state.clone(), &acc.cap, method, &path, body).await;
         tracing::info!(
             target: "thegn::push",
             cap = %acc.cap,
@@ -244,6 +242,23 @@ async fn execute_loop(
     );
 }
 
+/// Run one admitted envelope through the control router. This is the ONLY
+/// place the inbox dispatches, and it dispatches with `dispatch_local`: the
+/// envelope came from a REMOTE sender, so the handlers must see
+/// `AuthCtx::admitted` (the one capability, at its scope, no user-level
+/// topics, never the whole report). `dispatch_owner` is the local owner's own
+/// handle and must never be used here; `inbox_dispatch_is_admitted_only` pins
+/// that, and so does the `control-locality` ratchet. The catalog id →
+/// (method, path, body) mapping is the shared `build_call` spine.
+pub(super) async fn execute_admitted(
+    state: &ControlState,
+    acc: &push_inbox::Accepted,
+) -> Result<(axum::http::StatusCode, Value), String> {
+    let params = acc.params.as_object().cloned().unwrap_or_default();
+    let (method, path, body) = build_call(&acc.cap, params)?;
+    Ok(dispatch_local(state.clone(), &acc.cap, method, &path, body).await)
+}
+
 /// Record a phone-initiated command in the notification inbox for auditability.
 /// Best-effort: a failure here must never disrupt the inbox.
 async fn record_audit(state: &ControlState, cap: &str, ok: bool) {
@@ -273,4 +288,46 @@ async fn publish_reply(provider: &dyn PushProvider, body: String) {
     };
     // best-effort: a failed reply publish never affects command execution.
     let _ = provider.publish(&msg).await;
+}
+
+#[cfg(test)]
+mod tests {
+    /// The production text of this file, without this test module.
+    fn production() -> &'static str {
+        include_str!("inbox.rs")
+            .split_once("\n#[cfg(test)]")
+            .expect("a test module follows the production code")
+            .0
+    }
+
+    /// The inbox runs a remote sender's envelope: it dispatches as an admitted
+    /// caller through `execute_admitted` and never as the local owner. A
+    /// refactor that reads `dispatch_owner` as "the daemon's own call" would
+    /// turn every HMAC-valid envelope back into the owner.
+    #[test]
+    fn inbox_dispatch_is_admitted_only() {
+        let code: String = production()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("dispatch_owner"),
+            "the push inbox must never dispatch as the local owner"
+        );
+        assert_eq!(
+            code.matches("dispatch_local(").count(),
+            1,
+            "exactly one dispatch site, inside execute_admitted"
+        );
+        let helper = code
+            .split_once("async fn execute_admitted")
+            .expect("execute_admitted exists")
+            .1;
+        assert!(helper.contains("dispatch_local("));
+        assert!(
+            code.contains("execute_admitted(&state, &acc)"),
+            "the executor loop must dispatch through execute_admitted"
+        );
+    }
 }

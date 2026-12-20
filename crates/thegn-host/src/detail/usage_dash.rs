@@ -5,10 +5,10 @@
 //! fields.
 //!
 //! Opened by `Action::OpenUsage`: the loop paints a loading shell instantly,
-//! `crate::actions::spawn_usage` gathers each harness's local state off-loop
-//! (`thegn_svc::usage::gather`), and [`apply_usage`] fills the live overlay when
-//! the payload lands on the refresh channel — file reads / live fetches never
-//! touch the loop.
+//! the service's `usage` topic gathers each harness's local state off-loop
+//! (`daemon::view_usage`, `thegn_svc::usage::gather`), and [`apply_usage`] fills
+//! the live overlay when the topic's body lands (`view_feed`) — file reads and
+//! live fetches never touch the loop.
 
 use super::{
     Cell, DetailContent, DetailOverlay, Placement, RowActs, Section, SectionsDetail, TableSection,
@@ -28,12 +28,13 @@ const TITLE: &str = "Usage";
 /// Bar width (cells) for each window's usage gauge.
 const BAR_W: usize = 8;
 
-/// The off-loop-gathered usage data, carried (boxed) over the loop's refresh
-/// channel.
-#[derive(Debug, Clone, Default)]
+/// The usage data the overlay lays out: what the `usage` topic carries, in the
+/// model's types.
 ///
-/// Carries no token rollup: that arrives on its own `RefreshKind`, because the
-/// scan behind it is far slower than a gather and must never delay one.
+/// Carries no token rollup: the overlay takes that from [`TokenRollupView`]
+/// separately, because the scan behind it is far slower than a gather and its
+/// result arrives on its own schedule.
+#[derive(Debug, Clone, Default)]
 pub struct UsagePayload {
     /// One entry per tracked account, in display order.
     pub accounts: Vec<AccountUsage>,
@@ -41,17 +42,6 @@ pub struct UsagePayload {
     /// first — the sparkline and the exhaustion forecast. Read back off-loop
     /// after the samples are written, so the loop never touches the DB.
     pub history: std::collections::BTreeMap<String, Vec<(i64, f32)>>,
-    /// Model-proxy spend rollup, computed off-loop from the audit tables during
-    /// the same poll (only when `[model_proxy]` is enabled). `None` otherwise.
-    pub proxy_spend: Option<thegn_core::proxy::stats::Rollup>,
-}
-
-/// Discard a spend result if the proxy was disabled while its poll was in flight.
-pub(crate) fn proxy_spend_if_enabled(
-    enabled: bool,
-    spend: Option<thegn_core::proxy::stats::Rollup>,
-) -> Option<thegn_core::proxy::stats::Rollup> {
-    if enabled { spend } else { None }
 }
 
 /// A rollup plus how many transcripts contain omitted data. The count travels
@@ -122,6 +112,7 @@ fn shell(content: DetailContent, cols: usize, rows: usize) -> DetailOverlay {
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     };
     ov.rows = ov
         .content_rows()
@@ -214,7 +205,6 @@ pub fn usage_overlay(
     let payload = UsagePayload {
         accounts: accounts.to_vec(),
         history: history.clone(),
-        proxy_spend: proxy_spend.cloned(),
     };
     let (mut sections, actions) = usage_sections_width(
         &payload,
@@ -223,7 +213,7 @@ pub fn usage_overlay(
         cols.saturating_sub(4).min(BOX_COLS),
     );
     if cfg.enabled {
-        proxy_spend_sections(payload.proxy_spend.as_ref(), &mut sections);
+        proxy_spend_sections(proxy_spend, &mut sections);
     }
     shell(
         DetailContent::Sections(SectionsDetail {
@@ -942,19 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_proxy_discards_a_spend_result_from_an_in_flight_poll() {
-        let spend = thegn_core::proxy::stats::Rollup {
-            totals: thegn_core::proxy::stats::Agg {
-                requests: 1,
-                cost_usd: 0.25,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(proxy_spend_if_enabled(false, Some(spend)).is_none());
-    }
-
-    #[test]
     fn disabling_proxy_refresh_clears_spend_from_open_overlay() {
         let spend = thegn_core::proxy::stats::Rollup {
             totals: thegn_core::proxy::stats::Agg {
@@ -974,7 +951,8 @@ mod tests {
             120,
             40,
         ));
-        let spend = proxy_spend_if_enabled(false, Some(spend));
+        // The proxy was disabled: the refresh carries no spend.
+        let spend: Option<thegn_core::proxy::stats::Rollup> = None;
         assert!(apply_usage(
             &mut slot,
             &[],
@@ -1325,7 +1303,7 @@ mod usage_actions_regressions {
             &p.accounts,
             &p.history,
             None,
-            p.proxy_spend.as_ref(),
+            None,
             &cfg(),
             false,
             120,

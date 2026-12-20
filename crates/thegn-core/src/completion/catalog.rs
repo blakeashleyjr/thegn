@@ -806,6 +806,8 @@ pub const CATALOG: &[Slot] = &[
     // A `global = true` arg: classified once at the root, and clap propagates
     // the binding into every subcommand with the arg itself.
     slot("", "profile", SourceKind::Profile),
+    // `--connect ORIGIN`: a remote daemon URL, typed or pasted; no local source.
+    slot("", "connect", SourceKind::Reserved(Reserved::Freeform)),
     slot("session move", "to_profile", SourceKind::Profile),
     // --- agent (`[[agents]]`) ----------------------------------------------
     // Both slots also accept an `[[tools]]` name or a bare provider id; the
@@ -1083,6 +1085,10 @@ pub const CATALOG: &[Slot] = &[
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
+    slot("views tail", "topics", SourceKind::Structural),
+    // View topic names are a small closed registry (`usage`, `weather`, ...);
+    // like `views tail --topic` there is no shell-side source for them yet.
+    slot("pair new", "allow_topics", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

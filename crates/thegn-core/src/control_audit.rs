@@ -16,6 +16,9 @@ use crate::control::{Scope, Verb, required_scope};
 pub enum AuditOutcome {
     /// The call was authorized and dispatched.
     Ok,
+    /// A previously completed idempotent request was returned without
+    /// dispatching the action again.
+    Replayed,
     /// The caller's token lacked the capability's required scope.
     NoScope,
     /// No credential, or an invalid/revoked/expired one.
@@ -33,6 +36,7 @@ impl AuditOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             AuditOutcome::Ok => "ok",
+            AuditOutcome::Replayed => "replayed",
             AuditOutcome::NoScope => "no_scope",
             AuditOutcome::Unauthorized => "unauthorized",
             AuditOutcome::Error => "error",
@@ -128,6 +132,7 @@ mod tests {
     #[test]
     fn outcome_strings_are_stable() {
         assert_eq!(AuditOutcome::Ok.as_str(), "ok");
+        assert_eq!(AuditOutcome::Replayed.as_str(), "replayed");
         assert_eq!(AuditOutcome::NoScope.as_str(), "no_scope");
         assert_eq!(AuditOutcome::Unauthorized.as_str(), "unauthorized");
         assert_eq!(AuditOutcome::Error.as_str(), "error");
