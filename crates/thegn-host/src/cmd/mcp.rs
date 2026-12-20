@@ -2334,6 +2334,8 @@ mod tests {
 
     #[test]
     fn readonly_wal_failure_is_a_safe_jsonrpc_state_error() {
+        // The sandbox-specific recovery wording is keyed on the sandbox marker.
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
         let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
             path: std::path::PathBuf::from("/private/state/thegn.db"),
         });

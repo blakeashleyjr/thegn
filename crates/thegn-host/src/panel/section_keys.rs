@@ -783,6 +783,7 @@ mod tests {
             include_str!("sections/symbols.rs"),
             include_str!("sections/stash.rs"),
             include_str!("sections/problems.rs"),
+            include_str!("sections/pipeline.rs"),
             include_str!("sections/pr_queue.rs"),
             include_str!("sections/notifications.rs"),
             include_str!("sections/my_work.rs"),

@@ -304,3 +304,12 @@ cmd/ci.rs
 # process and to verify the command leader was reaped; producer logic is
 # platform-free.
 daemon/producers/inbox.rs
+# monitor/tabs/cpu/cpu_view_tests.rs (THE-844): TEST-ONLY cfg(not(linux))
+# proves the unsupported frequency collector reports NotOnThisOs through
+# coverage and both renderers; the renderer itself is platform-free.
+monitor/tabs/cpu/cpu_view_tests.rs
+# repo_index.rs (THE-376): TEST-ONLY cfg(unix) fixtures build non-UTF-8 and
+# newline/tab-bearing file names, which need std::os::unix::ffi or are not
+# legal Windows names. Production validation adds one cfg!(windows) rule
+# (backslash/drive-letter paths) evaluated as data, not a #[cfg] arm.
+repo_index.rs

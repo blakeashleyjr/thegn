@@ -4830,7 +4830,7 @@ mod tests {
     fn parse_worktree_branches_pairs_paths_with_their_branch() {
         // Deliberately use Git's NUL-framed `-z` form, including empty record
         // separators; `branch` is absent on a detached or bare entry.
-        let porc = "worktree /repo\0HEAD aaaa\0branch refs/heads/main\0\0worktree /wt/feature\0HEAD bbbb\0branch refs/heads/ba/rearch\0\0worktree /wt/detached\0HEAD cccc\0detached\0\0worktree /repo/bare\0bare\0\0";
+        let porc = "worktree /repo\0HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0branch refs/heads/main\0\0worktree /wt/feature\0HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0branch refs/heads/ba/rearch\0\0worktree /wt/detached\0HEAD cccccccccccccccccccccccccccccccccccccccc\0detached\0\0worktree /repo/bare\0bare\0\0";
         let pairs = parse_worktree_branches(porc).unwrap();
         assert_eq!(
             pairs,
@@ -4842,18 +4842,20 @@ mod tests {
             ]
         );
         assert!(parse_worktree_branches("").unwrap().is_empty());
+        // THE-376: the -z grammar is strict, so a field this parser does not
+        // know is malformed input (fail closed) rather than silently skipped.
         assert_eq!(
             parse_worktree_branches(
-                "worktree /a\0HEAD aa\0branch refs/heads/x\0future-field v\0\0"
+                "worktree /a\0HEAD eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\0branch refs/heads/x\0future-field v\0\0"
             ),
-            Some(vec![("/a".to_string(), Some("x".to_string()))])
+            None
         );
     }
 
     #[test]
     fn checkouts_of_branch_finds_linked_worktrees_not_just_the_main_one() {
         let pairs = parse_worktree_branches(
-            "worktree /repo\0HEAD aaaa\0branch refs/heads/main\0\0worktree /wt/x\0HEAD bbbb\0branch refs/heads/ba/rearch\0\0",
+            "worktree /repo\0HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0branch refs/heads/main\0\0worktree /wt/x\0HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0branch refs/heads/ba/rearch\0\0",
         )
         .unwrap();
         // The regression this exists for: the target branch is checked out in a
@@ -4868,7 +4870,7 @@ mod tests {
     #[test]
     fn parse_worktree_branches_keeps_exact_paths() {
         let pairs = parse_worktree_branches(
-            "worktree /wt/a\nb \0HEAD deadbeef\0branch refs/heads/feat\0\0",
+            "worktree /wt/a\nb \0HEAD dddddddddddddddddddddddddddddddddddddddd\0branch refs/heads/feat\0\0",
         )
         .unwrap();
         assert_eq!(

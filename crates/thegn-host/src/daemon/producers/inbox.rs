@@ -601,6 +601,9 @@ mod tests {
             open: crate::panel::Section::Notifications,
             ..Default::default()
         };
+        // Work's row was marked read, so render with read rows shown to see
+        // both account chips; the default (unread-only) view is checked below.
+        ui.notifications_show_read = true;
         let rendered =
             crate::panel::sections::notifications::content(&crate::panel::sections::SectionCtx {
                 model: &model,
@@ -625,6 +628,7 @@ mod tests {
         assert!(rendered_text.contains("[work]"));
         assert!(rendered_text.contains("item 0"));
         assert!(!rendered_text.contains("[empty]"));
+        ui.notifications_show_read = false;
 
         let mut rows = rows(&reopened);
         rows.sort_by(|a, b| a.source_ref.cmp(&b.source_ref));
@@ -634,11 +638,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["inbox:personal:m0", "inbox:work:m0"]
         );
+        // Sorted by source ref: rows[0] is personal (failed), rows[1] is work.
         assert!(
-            rows[0].read,
+            rows[1].read,
             "work's read state survives refresh and reopen"
         );
-        assert!(!rows[1].read, "the failed account's row stays unread");
+        assert!(!rows[0].read, "the failed account's row stays unread");
         assert!(empty_state.seen.is_empty());
 
         let unread = crate::panel::sections::notifications::visible_indices(&model.panel, &ui);

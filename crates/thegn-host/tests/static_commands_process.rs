@@ -325,9 +325,15 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
             "--chdir",
         ])
         .arg(cwd)
+        // Keep every fixture directory the CLI may write (app, runtime, cache,
+        // TMPDIR, state) writable, and make only the handoff mount read-only,
+        // so the failure under test is the handoff path and nothing earlier.
         .arg("--bind")
-        .arg(fixture.path("state"))
-        .arg(fixture.path("state"))
+        .arg(fixture.path(""))
+        .arg(fixture.path(""))
+        .arg("--ro-bind")
+        .arg(&state_home)
+        .arg(&state_home)
         .arg("--")
         .arg(fixture.binary())
         .args(args);

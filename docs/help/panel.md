@@ -105,18 +105,6 @@ keymap, including section tables under `Panel · <section>` headings.
 the built-in order is the default. Naming a gated section there shows its
 off banner when its feature is unavailable.
 
-The `pipeline` section shows lane and per-stage counts at Normal width (44
-columns), the active row for each lane at Half width, and row, worktree,
-artifact, and verdict details at Full width. At Half or Full width, press
-`Enter` on a lane to scope the composed My Work, merge queue, CI, and tasks
-bodies to it; press `Enter` on the selected lane again, or choose **clear
-scope**, to return to the repo view. Task runs have no lane identity in the
-roster, so the scoped task body says when no task run is linked to that lane.
-The Pipeline section is an accordion section, so selecting a lane leaves the
-one-open-section rule intact. Its roster refresh follows the existing slow
-sampler only while Pipeline is open; roster changes use the panel's existing
-full chrome recomposition path.
-
 ## What each section shows
 
 **git**
@@ -296,6 +284,20 @@ rather than presenting a short tree as the whole repository. See
 {{keys:files}}
 
 ## The work tab, section by section
+
+### pipeline — agent lanes
+
+The `pipeline` section shows lane and per-stage counts at Normal width (44
+columns), the active row for each lane at Half width, and row, worktree,
+artifact, and verdict details at Full width. At Half or Full width, press
+`Enter` on a lane to scope the composed My Work, merge queue, CI, and tasks
+bodies to it; press `Enter` on the selected lane again, or choose **clear
+scope**, to return to the repo view. Task runs have no lane identity in the
+roster, so the scoped task body says when no task run is linked to that lane.
+The Pipeline section is an accordion section, so selecting a lane leaves the
+one-open-section rule intact. Its roster refresh follows the existing slow
+sampler only while Pipeline is open; roster changes use the panel's existing
+full chrome recomposition path.
 
 ### mine — your unified work feed
 

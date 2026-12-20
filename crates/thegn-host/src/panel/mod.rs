@@ -2182,10 +2182,11 @@ mod tests {
         ui.width = PanelWidth::Normal;
         ui.recall_width();
         assert_eq!(ui.width, PanelWidth::Half);
-        // A section with no memory keeps the current width.
+        // A section with no memory keeps the current width (Half, just
+        // recalled for Pipeline).
         ui.open = Section::Jobs;
         ui.recall_width();
-        assert_eq!(ui.width, PanelWidth::Normal);
+        assert_eq!(ui.width, PanelWidth::Half);
         // E (shrink) walks the cycle backwards; e forwards — round trip.
         assert_eq!(PanelWidth::Full.cycle_back(), PanelWidth::Half);
         assert_eq!(PanelWidth::Half.cycle_back(), PanelWidth::Normal);

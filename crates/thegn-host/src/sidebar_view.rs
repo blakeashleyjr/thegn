@@ -3830,7 +3830,9 @@ mod tests {
         );
         assert!(
             left.iter()
-                .any(|segment| segment.fg == Tok::Hue(theme::Hue::Red)),
+                // A blocked marker takes the waiting slot (`activity_dot_tok`);
+                // red is reserved for Failed.
+                .any(|segment| segment.fg == Tok::Slot(S::ActivityWaiting)),
             "blocked urgency marker survives clipping"
         );
         assert!(right_text.contains(crate::caps::active_glyphs().flag));

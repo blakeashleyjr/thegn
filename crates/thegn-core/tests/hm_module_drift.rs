@@ -559,6 +559,7 @@ fn rendered_paths(src: &str) -> BTreeSet<String> {
 /// Nix enum options whose destination is a `String` validated by
 /// `Priority::parse` (no schema enum exists for them).
 const PRIORITY_ENUM_OPTIONS: &[&str] = &[
+    "notificationsPriority",
     "notificationsDndAllowPriority",
     "notificationsSoundMinPriority",
     "notificationRuleSubmodule.min_priority",
@@ -1368,7 +1369,9 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         );
     }
     assert!(rendered.contains("notifications.modes.*.label"));
-    assert!(src.contains("boundedAttrsOf (configBudget.maxTables - 2) notificationModeSubmodule"));
+    assert!(src.contains(
+        "boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule"
+    ));
     let enums = enum_lists(&src);
     let route = enums
         .iter()
@@ -1914,6 +1917,12 @@ fn every_nix_enum_is_a_subset_of_a_config_enum() {
                 vals.iter().all(|v| canonical.contains(&v.as_str())),
                 "`{opt}` offers non-priority values: {vals:?}"
             );
+            continue;
+        }
+        if opt == "notificationRuleSubmodule.route" {
+            // A list of local channel names, not a schema enum; its exact
+            // value set is pinned against the Rust channel implementation in
+            // `hm_notification_rules_and_modes_cover_safe_fields`.
             continue;
         }
         let ok = enums
@@ -2585,6 +2594,7 @@ fn every_nix_enum_matches_its_destination_enum() {
         ("mediaDefaultAction", "media.default_action"),
         ("mediaBackend", "media.backend"),
         ("notificationsSoundMode", "notifications.sound.mode"),
+        ("notificationsPriority", "notifications.priority"),
         (
             "notificationsDndAllowPriority",
             "notifications.dnd.allow_priority",

@@ -1659,6 +1659,15 @@ mod spec {
             kind: "network".into(),
             detail: "connect 1.2.3.4:443".into(),
         }];
+        // One pipeline lane so the Pipeline section's half (lane + stage)
+        // and full (lane + rows) views have content to differ on.
+        m.dispatches.lanes = vec![crate::sidebar_pipeline::Lane {
+            key: "THE-1".into(),
+            label: "THE-1".into(),
+            finished: false,
+            last_ms: 0,
+            worktrees: Vec::new(),
+        }];
         m
     }
 

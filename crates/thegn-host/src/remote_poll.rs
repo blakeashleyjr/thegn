@@ -1130,10 +1130,12 @@ mod tests {
 
     #[test]
     fn remote_worktree_parser_preserves_newlines_in_paths() {
-        let framed =
-            "worktree /remote/path\nwith-newline\0HEAD aaaa\0branch refs/heads/feature\0\0";
+        let framed = format!(
+            "worktree /remote/path\nwith-newline\0HEAD {}\0branch refs/heads/feature\0\0",
+            "a".repeat(40)
+        );
         assert_eq!(
-            parse_remote_worktree_branches(framed),
+            parse_remote_worktree_branches(&framed),
             Some(vec![(
                 "/remote/path\nwith-newline".to_string(),
                 Some("feature".to_string()),

@@ -364,6 +364,9 @@ async fn process_event(
 ) -> anyhow::Result<()> {
     let cfg_for_budget = Arc::clone(&cfg);
     let audit_retention_per_rule = settings.audit_retention_per_rule;
+    // Read the headless capability on the caller's thread: it is a platform
+    // property, and the test override is thread-local.
+    let pickup_hold = crate::autopilot_driver::autopilot_pickup_hold();
     let (event, admissions) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let db = thegn_core::db::Db::open()?;
         let mut event = event;
@@ -375,7 +378,7 @@ async fn process_event(
         let now = thegn_core::util::now();
         let mut held_autopilot = None;
         if let Some(rule) = synthesized_autopilot_rule(&cfg_for_budget, &event) {
-            if let Some(reason) = crate::autopilot_driver::autopilot_pickup_hold() {
+            if let Some(reason) = pickup_hold {
                 let state = db
                     .automation_state(&rule.id)?
                     .map(|row| {

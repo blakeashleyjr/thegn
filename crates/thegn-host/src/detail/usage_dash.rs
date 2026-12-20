@@ -495,7 +495,10 @@ fn usage_sections_width(
             a.note.clone()
         };
         let row = if width <= 40 {
-            let identity = compact_text(&format!("{}:{label}", provider), 8);
+            // A 40-column overlay leaves 34 interior cells (margin, border and
+            // padding on each side). Gutter + six columns + their separators
+            // must fit, or the reset countdown in the last column is clipped.
+            let identity = compact_text(&format!("{}:{label}", provider), 7);
             let note = compact_text(&note, 3);
             let (window, bar, percent, reset) = peak.map_or_else(
                 || {
@@ -507,7 +510,7 @@ fn usage_sections_width(
                     )
                 },
                 |peak| {
-                    let window = compact_text(window_name_cell(&peak.name).trim(), 7);
+                    let window = compact_text(window_name_cell(&peak.name).trim(), 6);
                     let reset = peak
                         .resets
                         .strip_prefix("resets in ")
@@ -829,7 +832,7 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::write(
             sessions.join("rollout-1.jsonl"),
-            br#"{"timestamp":1800000000,"type":"event_msg","payload":{"type":"token_count","text":"SESSION_CONTENT_SENTINEL","info":{},"rate_limits":{"primary":{"used_percent":12.5,"resets_at":1800001000}}}}"#,
+            br#"{"timestamp":1800000000,"type":"event_msg","payload":{"type":"token_count","text":"SESSION_CONTENT_SENTINEL","info":{},"rate_limits":{"primary":{"used_percent":12.6,"resets_at":1800001000}}}}"#,
         )
         .unwrap();
         let _env = thegn_core::testenv::IsolatedState::with_env(&[
@@ -1248,7 +1251,8 @@ mod tests {
         else {
             panic!("expected compact account row");
         };
-        assert!(crate::sections::table_cols(table) <= 36);
+        // 40 columns minus margin, border and padding on both sides.
+        assert!(crate::sections::table_cols(table) <= 34);
         assert!(matches!(&table.rows[0][4], Cell::Text(percent, _) if percent.trim() == "95%"));
         assert!(matches!(&table.rows[0][2], Cell::Text(name, _) if name.trim() == "7-day"));
 
