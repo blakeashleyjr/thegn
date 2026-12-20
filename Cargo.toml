@@ -164,7 +164,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 # Reqwest 0.13 still needs 0.6.x on native targets; keep direct users aligned
 # until reqwest moves its own requirement to 0.7.
-tower-http = { version = "0.6", default-features = false }
+tower-http = { version = "0.7", default-features = false }
 # Native provider exec: PTY-over-WebSocket to a managed sandbox (Sprites WSS exec
 # API), so interactive panes need no vendor CLI. Uses the same ring-enabled
 # rustls and WebPKI roots configured by the shared reqwest client builders.
