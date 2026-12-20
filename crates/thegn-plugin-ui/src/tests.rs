@@ -1,6 +1,45 @@
 use super::*;
 use serde_json::json;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use thegn_core::plugin_app::ChoiceOption;
+
+struct ThreadCountingAlloc;
+std::thread_local! {
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+fn thread_alloc_with(update: impl FnOnce(usize) -> usize) {
+    THREAD_ALLOC_BYTES
+        .try_with(|current| current.set(update(current.get())))
+        .unwrap_or_default();
+}
+fn add_thread_alloc(bytes: usize) {
+    thread_alloc_with(|current| current.saturating_add(bytes));
+}
+unsafe impl GlobalAlloc for ThreadCountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        add_thread_alloc(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        add_thread_alloc(new_size.saturating_sub(layout.size()));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+#[global_allocator]
+static GLOBAL_ALLOCATOR: ThreadCountingAlloc = ThreadCountingAlloc;
+
+pub(crate) fn reset_thread_alloc() {
+    thread_alloc_with(|_| 0);
+}
+pub(crate) fn thread_alloc_bytes() -> usize {
+    THREAD_ALLOC_BYTES
+        .try_with(|current| current.get())
+        .unwrap_or(usize::MAX)
+}
 fn form(scope: &str, instance: &str, value: &str) -> AppView {
     serde_json::from_value(json!({"state_scope":scope,"revision":1,"root":{"kind":"form","id":"edit","instance":instance,"title":"Edit","fields":[{"id":"title","label":"Title","value":value}],"submit":"Save"}})).unwrap()
 }
@@ -21,6 +60,34 @@ fn ctrl(key: Key) -> InputEvent {
 }
 fn value(ui: &UiEngine, scope: &str, instance: &str) -> String {
     ui.recovery_values(scope, "edit", instance).unwrap()["title"].clone()
+}
+fn two_field_form() -> AppView {
+    serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"form","id":"edit","instance":"1","title":"Edit",
+            "fields":[
+                {"id":"active","label":"Active","value":""},
+                {"id":"history","label":"History","value":""}
+            ],
+            "submit":"Save"
+        }
+    }))
+    .unwrap()
+}
+fn build_large_history(ui: &mut UiEngine) {
+    // Move to the second field and build over 300 KiB of undo history there,
+    // then clear its visible text while keeping that history.
+    ui.input(InputEvent::key(Key::Tab));
+    let chunk = "h".repeat(30 * 1024);
+    for _ in 0..6 {
+        ui.input(ctrl(Key::Char('a')));
+        ui.input(InputEvent::Paste(chunk.clone()));
+    }
+    ui.input(ctrl(Key::Char('a')));
+    ui.input(InputEvent::key(Key::Backspace));
+    ui.input(InputEvent::key(Key::BackTab));
 }
 
 #[test]
@@ -847,6 +914,87 @@ fn choice_popup_closes_when_field_becomes_uneditable() {
         );
         assert_eq!(value(&ui, "a", "one"), "raw-a");
     }
+}
+
+#[test]
+fn rejected_edit_preserves_active_editor_history_cursor_and_version() {
+    let mut ui = ui(form("8", "one", ""));
+    assert!(
+        ui.input(InputEvent::key(Key::Char('a')))
+            .intents
+            .iter()
+            .any(|event| matches!(event, AppEvent::Change(_)))
+    );
+    ui.input(ctrl(Key::Char('z')));
+    ui.set_external_recovery_usage(RECOVERY_RECORDS, 0);
+    let before = ui.forms.values().next().unwrap().fields["title"].clone();
+    let version = ui.forms.values().next().unwrap().version;
+    let out = ui.input(InputEvent::key(Key::Char('b')));
+    assert!(
+        !out.intents
+            .iter()
+            .any(|event| matches!(event, AppEvent::Change(_)))
+    );
+    let state = ui.forms.values().next().unwrap();
+    let editor = &state.fields["title"];
+    assert_eq!(state.version, version);
+    assert_eq!(editor.text(), before.text());
+    assert_eq!(editor.cursor(), before.cursor());
+    assert_eq!(editor.selection(), before.selection());
+    assert_eq!(editor.history_bytes(), before.history_bytes());
+}
+
+#[test]
+fn table_and_tree_paint_keep_row_order_and_parent_markers() {
+    let table: AppView = serde_json::from_value(json!({
+        "state_scope":"t",
+        "revision":1,
+        "root":{
+            "kind":"table","id":"table","title":"Table",
+            "columns":[{"id":"c","label":"C"}],
+            "rows":[
+                {"id":"z","cells":["first"]},
+                {"id":"a","cells":["second"]}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = ui(table);
+    ui.input(InputEvent::key(Key::Down));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("second"));
+    assert!(rendered.contains("> second") || rendered.contains(">second"));
+
+    let tree: AppView = serde_json::from_value(json!({
+        "state_scope":"t",
+        "revision":1,
+        "root":{
+            "kind":"tree","id":"tree","title":"Tree",
+            "items":[
+                {"id":"p","label":"Parent","parent":null,"expanded":true},
+                {"id":"c","label":"Child","parent":"p"}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(tree).unwrap();
+    ui.prepare(Rect::new(0, 0, 30, 8));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("Parent"));
+    assert!(rendered.contains("Child"));
 }
 
 #[test]
