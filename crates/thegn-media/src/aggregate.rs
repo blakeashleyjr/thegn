@@ -160,8 +160,7 @@ impl MediaBackend for Aggregate {
                     if out.len() == crate::model::PLAYER_LIST_LIMIT {
                         break;
                     }
-                    if !seen.contains(&p) {
-                        seen.insert(p.clone());
+                    if seen.insert(p.clone()) {
                         out.push(p);
                     }
                 }

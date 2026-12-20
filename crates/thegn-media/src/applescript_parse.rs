@@ -367,21 +367,17 @@ mod tests {
 
     #[tokio::test]
     async fn active_reads_run_concurrently_and_keep_priority_order() {
+        async fn read(
+            barrier: std::sync::Arc<tokio::sync::Barrier>,
+            response: &'static str,
+        ) -> Result<Option<String>, MediaError> {
+            barrier.wait().await;
+            Ok(Some(response.to_owned()))
+        }
+
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let spotify = {
-            let barrier = barrier.clone();
-            async move {
-                barrier.wait().await;
-                Ok::<_, MediaError>(Some("Spotify\u{1f}playing".to_owned()))
-            }
-        };
-        let music = {
-            let barrier = barrier.clone();
-            async move {
-                barrier.wait().await;
-                Ok::<_, MediaError>(Some("Music\u{1f}playing".to_owned()))
-            }
-        };
+        let spotify = read(barrier.clone(), "Spotify\u{1f}playing");
+        let music = read(barrier.clone(), "Music\u{1f}playing");
         let picked = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             pick_active_concurrent(vec![("Spotify", spotify), ("Music", music)]),

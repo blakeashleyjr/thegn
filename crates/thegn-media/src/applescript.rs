@@ -36,7 +36,7 @@ impl AppleScript {
 
     /// The first running + non-stopped player (the control target).
     async fn active_app(&self) -> Result<Option<(&'static str, String)>, MediaError> {
-        let reads = APPS.iter().map(|app| (*app, self.read_one(*app))).collect();
+        let reads = APPS.iter().map(|&app| (app, self.read_one(app))).collect();
         crate::applescript_parse::pick_active_concurrent(reads).await
     }
 
