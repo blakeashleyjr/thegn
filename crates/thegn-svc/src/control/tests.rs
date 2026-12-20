@@ -2154,9 +2154,109 @@ async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
             ));
         }
         let status = grpc.me(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            status.message(),
+            "device-policy: device tokens are HTTP-only"
+        );
     }
     assert!(r.api.calls().is_empty());
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn device_token_is_refused_on_every_grpc_method() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    let grpc = grpc_rig(&r);
+
+    fn request<T>(token: &str, body: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    }
+
+    let expected_message = "device-policy: device tokens are HTTP-only";
+    let statuses = [
+        grpc.list_sessions(request(&token, proto::ListSessionsRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.send_input(request(&token, proto::SendInputRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.open_session(request(&token, proto::OpenSessionRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.me(request(&token, proto::MeRequest {}))
+            .await
+            .unwrap_err(),
+    ];
+    for status in statuses {
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.message(), expected_message);
+    }
+
+    assert!(r.api.calls().is_empty());
+    let records = captured.records();
+    assert_eq!(records.len(), 4, "{records:?}");
+    let mut capabilities = records
+        .iter()
+        .map(|record| {
+            assert_eq!(
+                record.get("outcome").map(String::as_str),
+                Some("device_policy"),
+                "{record:?}"
+            );
+            assert_eq!(
+                record.get("pairing_id").map(String::as_str),
+                Some(pairing_id.as_str()),
+                "{record:?}"
+            );
+            record
+                .get("capability")
+                .expect("capability is recorded")
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    capabilities.sort_unstable();
+    assert_eq!(
+        capabilities,
+        ["me", "sessions.input", "sessions.list", "sessions.open"]
+    );
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn ordinary_token_still_works_on_grpc() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+
+    grpc.list_sessions(grpc_request(
+        &r,
+        "read",
+        proto::ListSessionsRequest::default(),
+    ))
+    .await
+    .unwrap();
+    grpc.me(grpc_request(&r, "read", proto::MeRequest {}))
+        .await
+        .unwrap();
+
+    assert_eq!(r.api.calls(), ["list_sessions"]);
 }
 
 /// A syntactically valid body per POST route (contents don't matter — the

@@ -256,10 +256,10 @@ impl GrpcControl {
                 &ctx.label,
                 verb,
                 target,
-                AuditOutcome::Unauthorized,
+                AuditOutcome::DevicePolicy,
             );
-            return Err(Status::unauthenticated(
-                "device credentials are not accepted on gRPC",
+            return Err(Status::permission_denied(
+                "device-policy: device tokens are HTTP-only",
             ));
         }
         if let Err(e) = ctx.require(need) {

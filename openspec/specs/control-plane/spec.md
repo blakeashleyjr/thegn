@@ -1533,9 +1533,12 @@ A policy refusal SHALL return HTTP 403 with the policy refusal text and emit
 an audit record with outcome `device_policy` before any handler action. A
 missing scope SHALL retain the existing `no_scope` outcome. Device policy
 checks the routed verb and the decoded request shape; PTY input length SHALL
-include the appended Enter byte. The separately mounted gRPC adapter SHALL
-reject device credentials before scope or implicit Admin is granted. Session
-and worktree target restrictions are specified by M-POL-6.
+include the appended Enter byte. The gRPC adapter SHALL refuse every call that
+presents a device credential with `PERMISSION_DENIED` and the text
+`device-policy: device tokens are HTTP-only`, emitting one audit record with
+outcome `device_policy` before scope is checked, implicit Admin is granted, or
+any handler action runs. Ordinary and Lead tokens are unaffected. Session and
+worktree target restrictions are specified by M-POL-6.
 
 #### Scenario: Device policy permits an in-scope HTTP verb
 
@@ -1587,7 +1590,8 @@ and worktree target restrictions are specified by M-POL-6.
 
 - **WHEN** a device bearer is presented with a matching local peer or to gRPC
 - **THEN** the bearer is evaluated as a credential, never as implicit Admin,
-  and gRPC rejects it before granting scope
+  and gRPC refuses it with `PERMISSION_DENIED` and a `device_policy` audit
+  record before granting scope
 
 #### Scenario: Tokenless same-UID local access remains available
 
