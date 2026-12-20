@@ -566,8 +566,9 @@ pub fn prepare_sandbox_env(
     choice_is_explicit: bool,
     selected_env: Option<&str>,
 ) -> anyhow::Result<SandboxOutcome> {
+    let db = Db::open()?;
     let mut selection =
-        Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+        db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
     if let Some(name) = selected_env {
         selection.name = Some(name.to_string());
     }
@@ -579,7 +580,7 @@ pub fn prepare_sandbox_env(
         backend_choice,
         choice_is_explicit,
         &selection,
-        None,
+        Some(&db),
     )
 }
 
@@ -2499,10 +2500,7 @@ pub fn provider_proxy_target(
 /// itself only reaches tracing, which has no sink in a ProxyCommand child);
 /// otherwise the generic reasons stand.
 pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
-    if let Err(error) = GitLoc::for_worktree_op(Path::new(worktree), "provider proxy target") {
-        return format!("sprite-proxy: {error}");
-    }
-    let read = Db::open().and_then(|db| {
+    let read_env = |db: &Db| -> anyhow::Result<Option<String>> {
         let repo_root: PathBuf = db
             .repo_root_for(worktree)?
             .filter(|s| !s.is_empty())
@@ -2510,8 +2508,14 @@ pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
             .or_else(|| repo::main_worktree(Path::new(worktree)))
             .unwrap_or_else(|| PathBuf::from(worktree));
         db.effective_env_checked(worktree, &repo_root.to_string_lossy())
-    });
-    proxy_refusal_reason(worktree, read)
+    };
+    match GitLoc::for_worktree_op_shared(Path::new(worktree), "provider proxy target") {
+        Err(error) => format!("sprite-proxy: {error}"),
+        Ok((_, Some(db))) => proxy_refusal_reason(worktree, read_env(&db)),
+        Ok((_, None)) => {
+            proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db)))
+        }
+    }
 }
 
 fn proxy_refusal_reason(worktree: &str, read: anyhow::Result<Option<String>>) -> String {
@@ -3415,29 +3419,9 @@ pub enum ProvisionCheck {
 
 /// [`provision_pending`] with the parked-Vercel case split out.
 pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "provision check") {
-        Ok(loc) => loc,
-        Err(error) => {
-            tracing::warn!(target: "thegn::provider", worktree, %error, "provision check skipped");
-            return ProvisionCheck::Ready;
-        }
-    };
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
-        .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
-    let Some(selected_env) = env_selection_or_refuse(worktree, "provision check", read) else {
+    let Some(environment) = resolve_provider_env(cfg, worktree, "provision check") else {
         return ProvisionCheck::Ready;
     };
-    let Some(selection) = selection_with_profile(worktree, &repo_root, selected_env.clone()) else {
-        return ProvisionCheck::Ready;
-    };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     if !matches!(
         environment.placement,
         thegn_core::placement::Placement::Provider(_)
@@ -3561,33 +3545,11 @@ pub fn clear_force_host(worktree: &str) {
 /// would re-halt immediately on the stale cooldown). No-op for non-provider
 /// envs; the token check in `env_halt_reason` still gates a tokenless retry.
 pub fn clear_native_exec_cooldown(cfg: &Config, worktree: &str) {
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "native exec cooldown clear") {
-        Ok(loc) => loc,
-        Err(error) => {
-            tracing::warn!(target: "thegn::provider", worktree, %error, "native exec cooldown clear skipped");
-            clear_configured_provider_cooldowns(cfg);
-            return;
-        }
-    };
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
-        .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
-    let Some(selected_env) = env_selection_or_refuse(worktree, "native exec cooldown clear", read)
+    let Some(environment) = resolve_provider_env(cfg, worktree, "native exec cooldown clear")
     else {
         clear_configured_provider_cooldowns(cfg);
         return;
     };
-    let Some(selection) = selection_with_profile(worktree, &repo_root, selected_env.clone()) else {
-        clear_configured_provider_cooldowns(cfg);
-        return;
-    };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     if let thegn_core::placement::Placement::Provider(_) = &environment.placement
         && let Some(envc) = cfg.env.get(&environment.name)
     {

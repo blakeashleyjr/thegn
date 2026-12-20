@@ -5306,6 +5306,40 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn provision_check_opens_the_state_database_once() {
+    use thegn_core::config::PlacementMode;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provision_check(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "provision check must resolve the location, repo root, selection and profile over one handle"
+    );
+}
+
+#[test]
+fn clear_native_exec_cooldown_opens_the_state_database_once() {
+    use thegn_core::config::PlacementMode;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    clear_native_exec_cooldown(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "clearing the cooldown must resolve the location, repo root, selection and profile over one handle"
+    );
+}
+
+#[test]
 fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
     let _env = crate::testenv::EnvVarGuard::set(&[
         ("CODEX_HOME", "/home/example/.codex"),
@@ -5361,6 +5395,20 @@ fn provider_proxy_refusal_names_an_unreadable_location() {
     assert!(
         refusal.contains("unrecognised worktree location"),
         "{refusal}"
+    );
+}
+
+#[test]
+fn provider_proxy_refusal_reuses_the_location_handle() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provider_proxy_refusal(&wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "the location error and selection reads must share one handle"
     );
 }
 
@@ -5495,6 +5543,34 @@ fn launch_spec_full_opens_the_state_database_once() {
     assert_eq!(
         opens, 1,
         "the location read, the state reads and the sandbox trust resolution must share one handle"
+    );
+}
+
+#[test]
+fn prepare_sandbox_env_opens_the_state_database_once() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().into_owned();
+    let cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let loc = GitLoc::Local(std::path::PathBuf::from(&wt));
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = prepare_sandbox_env(&cfg, Path::new("/repo"), &wt, &loc, None, false, None)
+        .expect("a local host shell resolves");
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "prepare_sandbox_env must pass its handle into trust resolution"
     );
 }
 
