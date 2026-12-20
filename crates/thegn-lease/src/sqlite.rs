@@ -81,7 +81,9 @@ impl CommandQueue {
               id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL,
               payload TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS command_ready ON command_queue(state, run_id);
-            CREATE INDEX IF NOT EXISTS command_outbox_ready ON command_outbox(delivered, id);",
+            CREATE INDEX IF NOT EXISTS command_outbox_ready ON command_outbox(delivered, id);
+            CREATE INDEX IF NOT EXISTS command_attempt_expired ON command_attempt(expires_ms) WHERE state='leased';
+            CREATE INDEX IF NOT EXISTS command_queue_queued_deadline ON command_queue(deadline_ms) WHERE state='queued';",
         )?;
         Ok(Self {
             conn,
@@ -103,6 +105,24 @@ impl CommandQueue {
             .any(|s| s.is_empty())
         {
             return Err(QueueError::Invalid);
+        }
+        // An identical retry only needs a snapshot of the immutable
+        // submit-key mapping; avoid taking the writer lock that claims and
+        // transitions wait behind.
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT run_id, request_digest FROM command_queue WHERE submit_key=?1",
+                [submit_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, digest)) = existing {
+            return if digest == request_digest {
+                Ok(id)
+            } else {
+                Err(QueueError::Conflict)
+            };
         }
         let tx = self
             .conn
@@ -207,12 +227,12 @@ impl CommandQueue {
         // close it here; otherwise it would sit in 'queued' with no event.
         tx.execute(
             "INSERT INTO command_outbox(run_id,kind,payload)
-             SELECT run_id,'timed_out','{}' FROM command_queue
+             SELECT run_id,'timed_out','{}' FROM command_queue INDEXED BY command_queue_queued_deadline
              WHERE state='queued' AND deadline_ms<=?1",
             [now_ms],
         )?;
         tx.execute(
-            "UPDATE command_queue SET state='timed_out'
+            "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
              WHERE state='queued' AND deadline_ms<=?1",
             [now_ms],
         )?;
@@ -387,12 +407,18 @@ impl CommandQueue {
     }
 
     pub fn wake_scan(&mut self, limit: usize) -> Result<Vec<String>, QueueError> {
-        self.reap_expired()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = sqlite_integer((self.clock)())?;
-        let mut stmt = self.conn.prepare("SELECT run_id FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
-        Ok(stmt
-            .query_map(params![now, limit.min(MAX_CLAIMS) as i64], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?)
+        Self::sweep_expired(&tx, now)?;
+        let run_ids = {
+            let mut stmt = tx.prepare("SELECT run_id FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
+            stmt.query_map(params![now, limit.min(MAX_CLAIMS) as i64], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(run_ids)
     }
 
     /// Read the durable logical command state, including an ambiguous-effect hold.
@@ -1150,5 +1176,93 @@ mod tests {
             store.admit("run", "key-b", "body", 100),
             Err(QueueError::Conflict)
         ));
+    }
+
+    #[test]
+    fn expiry_sweeps_use_partial_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = queue(&dir.path().join("queue.db"), Arc::new(AtomicU64::new(1)));
+        let plan = |sql: &str| -> String {
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([10i64], |row| row.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.join("\n")
+        };
+
+        let expired_attempts = plan(
+            "EXPLAIN QUERY PLAN UPDATE command_attempt SET state='expired', failure='lease expired' WHERE state='leased' AND expires_ms<=?1",
+        );
+        assert!(
+            expired_attempts.contains("command_attempt_expired"),
+            "{expired_attempts}"
+        );
+        assert!(
+            !expired_attempts.contains("SCAN command_attempt"),
+            "{expired_attempts}"
+        );
+
+        let timed_out = plan(
+            "EXPLAIN QUERY PLAN UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out' WHERE state='queued' AND deadline_ms<=?1",
+        );
+        assert!(
+            timed_out.contains("command_queue_queued_deadline"),
+            "{timed_out}"
+        );
+
+        let claimed = plan(
+            "EXPLAIN QUERY PLAN SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT 10",
+        );
+        assert!(claimed.contains("USING INDEX command_ready"), "{claimed}");
+        assert!(!claimed.contains("TEMP B-TREE"), "{claimed}");
+    }
+
+    #[test]
+    fn idempotent_admit_retry_does_not_wait_for_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let mut seed = queue(&path, now.clone());
+        seed.admit("run", "submit", "digest", 100).unwrap();
+        drop(seed);
+
+        let mut store = queue(&path, now);
+        store.conn.busy_handler(Some(|_| false)).unwrap();
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        assert_eq!(
+            store.admit("other", "submit", "digest", 100).unwrap(),
+            "run"
+        );
+        assert!(matches!(
+            store.admit("other", "submit", "other-digest", 100),
+            Err(QueueError::Conflict)
+        ));
+        blocker.execute_batch("COMMIT;").unwrap();
+        assert_eq!(store.admit("new", "new-key", "body", 100).unwrap(), "new");
+    }
+
+    #[test]
+    fn wake_scan_reads_clock_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut seed = queue(&path, now.clone());
+        seed.admit("run", "key", "body", 100).unwrap();
+        drop(seed);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let clock_calls = calls.clone();
+        let clock_now = now.clone();
+        let mut store = CommandQueue::open_with_clock(&path, move || {
+            clock_calls.fetch_add(1, Ordering::SeqCst);
+            clock_now.load(Ordering::SeqCst)
+        })
+        .unwrap();
+        assert_eq!(store.wake_scan(10).unwrap(), vec!["run".to_owned()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
