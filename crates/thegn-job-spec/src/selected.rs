@@ -416,7 +416,7 @@ fn bound_log_tail(mut result: SelectedJobResult) -> SelectedJobResult {
         while !result.log_tail.is_char_boundary(start) {
             start += 1;
         }
-        result.log_tail.drain(..start);
+        result.log_tail = result.log_tail.split_off(start);
         result.truncated = true;
     }
     result

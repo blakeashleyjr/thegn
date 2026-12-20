@@ -528,6 +528,28 @@ fn selected_readback_reports_a_bounded_and_truncated_log_tail() {
 }
 
 #[test]
+fn selected_readback_does_not_retain_the_unbounded_log_allocation() {
+    let oversized = "x".repeat(MAX_SELECTED_LOG_BYTES * 8);
+    let result = SelectedJobResult {
+        attempt_id: None,
+        runner: "fixture-linux".into(),
+        recipe: Recipe::CargoBuild,
+        source: Digest::of(b""),
+        completion: SelectedCompletion::Exited(0),
+        log_tail: oversized,
+        truncated: false,
+    };
+    let readback = selected_job_readback("job-oversized", Ok(result));
+    assert!(readback.truncated.log_tail);
+    assert_eq!(readback.log_tail.len(), MAX_SELECTED_LOG_BYTES);
+    assert!(
+        readback.log_tail.capacity() < MAX_SELECTED_LOG_BYTES * 2,
+        "truncated log tail retained {} bytes of capacity",
+        readback.log_tail.capacity()
+    );
+}
+
+#[test]
 fn a_cancel_before_dispatch_reads_back_as_cancelled_without_calling_the_runner() {
     struct Panicking;
     impl SelectedRunner for Panicking {
