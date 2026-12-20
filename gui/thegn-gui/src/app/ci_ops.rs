@@ -171,9 +171,10 @@ impl App {
                 .map(|(worktree, _)| worktree.clone()),
             _ => None,
         };
-        let Some(target_worktree) = target_worktree else {
-            return;
-        };
+        // The awaited request decides whether the reply counts; the pending
+        // target only decides whether the open list may be refreshed. A reply
+        // that lands after the surface closed still records its outcome, so a
+        // lost one keeps the CI controls off until a fresh panel.
         if !self.surfaces.reqs.accepts(ReqKind::Ci, req) {
             return;
         }
@@ -235,6 +236,7 @@ impl App {
         };
         if refetch
             && matches!(self.surfaces.overlay, Some(Overlay::Checks(_)))
+            && let Some(target_worktree) = target_worktree
         {
             if let Some(Overlay::Checks(s)) = &mut self.surfaces.overlay {
                 s.refresh_run_id = Some(run_id.to_owned());
