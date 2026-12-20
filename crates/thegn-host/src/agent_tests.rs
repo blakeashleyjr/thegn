@@ -3402,6 +3402,92 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
+fn host_shell_pane_ignores_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let mut sb = outcome_for(None, false, None);
+    sb.shell = "/bin/zsh; touch /tmp/thegn-shell-injection".into();
+    let spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "shell",
+        &loc,
+        &sb,
+        LaunchExtras::default(),
+    )
+    .expect("host shell composes");
+    let joined = spec.argv.join(" ");
+    assert!(
+        !joined.contains("touch"),
+        "host shell must ignore the sandbox override: {joined}"
+    );
+    assert!(
+        joined.contains(&shell_inner(false)),
+        "host shell uses the host login shell: {joined}"
+    );
+}
+
+#[test]
+fn shell_inner_override_quotes_one_program_token() {
+    assert_eq!(shell_inner_override("/bin/zsh"), "exec /bin/zsh -l");
+    assert_eq!(
+        shell_inner_override("/bin/zsh; touch /tmp/x"),
+        "exec '/bin/zsh; touch /tmp/x' -l"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_home_dirs_are_created_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("fresh-codex-home");
+    ensure_credential_home_dirs(&[("CODEX_HOME".into(), dir.to_string_lossy().into_owned())]);
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_creates_a_bundle_credential_home_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    use thegn_core::config::{Bundle, SandboxBackend};
+    use thegn_core::store::WorkspaceStore;
+
+    with_temp_state("bundle-cred-home-mode", || {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let home = root.path().join("bundle-home");
+        let wt = worktree.to_string_lossy().into_owned();
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.sandbox.backend = SandboxBackend::None;
+        cfg.sandbox.inject_devshell = false;
+        let mut bundle = Bundle::default();
+        bundle.home = home.to_string_lossy().into_owned();
+        cfg.bundle.insert("home-mode".into(), bundle);
+        let db = Db::open().unwrap();
+        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+            .unwrap();
+        thegn_core::bundle::set_active(
+            &db,
+            thegn_core::bundle::Bind::Worktree,
+            &wt,
+            None,
+            "home-mode",
+        )
+        .unwrap();
+        drop(db);
+        launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
+            .expect("host launch with bundle home");
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
+    });
+}
+
+#[test]
 fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.

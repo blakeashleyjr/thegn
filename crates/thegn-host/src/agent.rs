@@ -166,7 +166,10 @@ pub(crate) fn shell_inner(in_oci: bool) -> String {
 /// Carries its own `exec` (like every branch of [`shell_inner`]'s probe chain)
 /// so the composer can drop it in verbatim — never prefixed with another `exec`.
 fn shell_inner_override(shell_override: &str) -> String {
-    format!("exec {shell_override} -l")
+    // The config documents this as a shell name or absolute path, never a
+    // shell snippet. Quote it as one program token so a repository overlay
+    // cannot append operators or arguments to the login-shell command.
+    format!("exec {} -l", thegn_core::util::sh_quote(shell_override))
 }
 
 /// The `inner` script for a **clean fallback shell**: a plain interactive shell
@@ -1374,9 +1377,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             let mut compose_container_id: Option<String> = None;
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
                 if spec.placement.is_local() {
-                    for (host, _) in provider_home_mounts_from_env(provider_env) {
-                        let _ = std::fs::create_dir_all(host); // best-effort: mount reports the real failure
-                    }
+                    ensure_credential_home_dirs(provider_env);
                 }
                 upload_provider_sync_once(
                     cfg,
@@ -7930,6 +7931,14 @@ pub fn compose_spec(
         .into());
     }
     let in_oci = sb.spec.is_some() || provider_session.is_some();
+    // `[sandbox] shell` is an in-sandbox preference (and a repo overlay may set
+    // it without approval), so honor it only when a containing backend is
+    // actually in force — never on a bare host or uncontained SSH fallback.
+    let sandbox_shell_override = provider_session.is_some()
+        || sb
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.backend != sandbox::Backend::None);
     let cmd = if let Some(over) = extras.cmd_override {
         // An agent launched on a task: the caller already rendered the command.
         over.to_string()
@@ -7937,7 +7946,7 @@ pub fn compose_spec(
         // Watchdog fallback: a plain rc-free shell. Ignores any `[sandbox] shell`
         // override on purpose — the override is part of what may be hanging.
         clean_shell_inner()
-    } else if choice == "shell" && !sb_shell.is_empty() {
+    } else if choice == "shell" && !sb_shell.is_empty() && sandbox_shell_override {
         shell_inner_override(&sb_shell)
     } else if choice == "shell" {
         shell_inner(in_oci)
@@ -8751,7 +8760,7 @@ fn launch_spec_full_with_db_impl(
         let prepared = if bundle::is_managed_home_path(std::path::Path::new(dir)) {
             bundle::prepare_managed_home(std::path::Path::new(dir))
         } else {
-            std::fs::create_dir_all(dir)
+            crate::platform::private_fs::create_private_dir_all(std::path::Path::new(dir))
         };
         if let Err(error) = prepared {
             if bundle::is_managed_home_path(std::path::Path::new(dir)) {
@@ -9176,6 +9185,15 @@ fn provider_home_mounts_from_env(env: &[(String, String)]) -> Vec<(String, Strin
         })
         .map(|(_, value)| (value.clone(), value.clone()))
         .collect()
+}
+
+/// Create missing provider credential home directories at owner-only mode so a
+/// fresh dir never starts world-readable before the agent writes tokens there.
+/// Best-effort: the mount reports the real failure if creation did not work.
+fn ensure_credential_home_dirs(provider_env: &[(String, String)]) {
+    for (host, _) in provider_home_mounts_from_env(provider_env) {
+        let _ = crate::platform::private_fs::create_private_dir_all(Path::new(&host));
+    }
 }
 
 fn apply_agent_provider_home_env(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
