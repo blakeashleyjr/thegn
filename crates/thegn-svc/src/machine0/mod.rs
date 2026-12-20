@@ -3489,8 +3489,11 @@ mod tests {
     async fn destroy_does_not_treat_json_rpc_method_not_found_as_vm_absence() {
         let _state = thegn_core::testenv::IsolatedState::new();
         const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let (endpoint, _server) = mcp::tests::fault_server(|_| {
-            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+            );
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -3551,7 +3554,10 @@ mod tests {
         const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
         let (endpoint, _server) = mcp::tests::fault_server(|request| {
             if request.contains("vm_get_by_name") {
-                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}"#;
+                let id = mcp::tests::request_rpc_id(request);
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}}}}"#
+                );
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

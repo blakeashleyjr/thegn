@@ -218,7 +218,8 @@ fn rejects_a_checked_out_gitlink_instead_of_classifying_it_as_a_deletion() {
             "--add",
             "--cacheinfo",
             "160000",
-            "0000000000000000000000000000000000000000",
+            // Git refuses a null gitlink OID; the commit need not exist.
+            "1111111111111111111111111111111111111111",
             "module",
         ],
     );

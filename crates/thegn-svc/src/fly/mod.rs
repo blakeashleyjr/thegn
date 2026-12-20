@@ -2317,9 +2317,13 @@ mod tests {
             .await
             .unwrap();
         let seen = hits.lock().unwrap();
+        // App-status polls only: the pre-delete identity proof reads the
+        // app's Machine list, which is not a confirmation poll.
         assert_eq!(
             seen.iter()
-                .filter(|hit| hit.starts_with("GET ") && hit.contains("/apps/"))
+                .filter(|hit| {
+                    hit.starts_with("GET ") && hit.contains("/apps/") && !hit.contains("/machines")
+                })
                 .count(),
             3
         );
@@ -2922,11 +2926,13 @@ mod tests {
         let replacement = std::sync::Arc::new(Mutex::new(None));
         let replacement_hook = replacement.clone();
         let controller = crate::vps::controller::controller_id().unwrap();
+        let account = std::sync::Arc::new(Mutex::new(String::new()));
+        let owner_account = account.clone();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (base, _server) = routed_fly_server(hits, move |method, path, _| {
             if method == "GET" && path.contains("/machines") {
-                (200, format!(r#"[{{"id":"machine-1","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"{}"}}}}}}]"#,
-                    crate::vps::CONTROLLER_KEY, controller))
+                (200, format!(r#"[{{"id":"machine-1","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"{}","{}":"{}"}}}}}}]"#,
+                    crate::vps::CONTROLLER_KEY, controller, FLY_ACCOUNT_KEY, owner_account.lock().unwrap()))
             } else if method == "DELETE" {
                 (200, "{}".into())
             } else if method == "GET" && path.contains("/apps/") {
@@ -2945,6 +2951,7 @@ mod tests {
             ..spec()
         })
         .with_destroy_confirm(Duration::from_secs(1), Duration::from_millis(5));
+        *account.lock().unwrap() = provider.account().unwrap();
         let original = install_scoped_ready(&provider, "destroy-race").await;
         let mut next = original.clone();
         next.record.instance_id = "replacement-machine".into();
@@ -3627,28 +3634,43 @@ mod tests {
     }
 
     /// A 409/422 counts as "already exists" only once a follow-up GET sees the
-    /// app (a concurrent create won the race).
+    /// app (a concurrent create won the race) and its Machine proves this
+    /// controller and account own it.
     #[tokio::test]
     async fn ensure_app_conflict_is_success_only_when_the_app_is_confirmed() {
         for (confirmed, expect_ok) in [(true, true), (false, false)] {
             let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
             let counter = gets.clone();
-            let (base, _srv) = routed_fly_server(hits.clone(), move |method, _, _| match method {
-                "GET" => {
-                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if n > 0 && confirmed {
-                        (200, r#"{"name":"tg-test-app"}"#.into())
-                    } else {
-                        (404, r#"{"error":"not found"}"#.into())
+            let account = std::sync::Arc::new(Mutex::new(String::new()));
+            let owner_account = account.clone();
+            let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
+                match method {
+                    "GET" if path.contains("/machines") => (
+                        200,
+                        format!(
+                            r#"[{{"id":"machine-1","name":"tg-test-app","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"controller-a","{}":"{}"}}}}}}]"#,
+                            crate::vps::CONTROLLER_KEY,
+                            FLY_ACCOUNT_KEY,
+                            owner_account.lock().unwrap()
+                        ),
+                    ),
+                    "GET" => {
+                        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n > 0 && confirmed {
+                            (200, r#"{"name":"tg-test-app"}"#.into())
+                        } else {
+                            (404, r#"{"error":"not found"}"#.into())
+                        }
                     }
+                    _ => (409, r#"{"error":"conflict"}"#.into()),
                 }
-                _ => (409, r#"{"error":"conflict"}"#.into()),
             })
             .await;
             let mut fly_spec = spec();
             fly_spec.api_base = base;
             let provider = FlyProvider::new(fly_spec);
+            *account.lock().unwrap() = provider.account().unwrap();
             let result = provider
                 .ensure_app("tg-test-app", "org", "controller-a")
                 .await;

@@ -159,7 +159,7 @@ The affected host verb support rows are:
 
 | Verb         | State    | Authority                                             | Permitted modes |
 | ------------ | -------- | ----------------------------------------------------- | --------------- |
-| `subscribe`  | wired    | accepted `WorktreeField` contribution with valid caps | resident        |
+| `subscribe`  | wired    | accepted WorktreeField contribution with valid caps   | resident        |
 | `io`         | reserved | none                                                  | —               |
 | `emit`       | reserved | none                                                  | —               |
 | `host.value` | reserved | none                                                  | —               |

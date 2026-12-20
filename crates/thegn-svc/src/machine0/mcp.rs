@@ -927,7 +927,7 @@ pub(super) mod tests {
     }
 
     /// The JSON-RPC `id` of a lower-cased request body.
-    fn request_rpc_id(request: &str) -> u64 {
+    pub(in crate::machine0) fn request_rpc_id(request: &str) -> u64 {
         let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
         serde_json::from_str::<Value>(body).unwrap()["id"]
             .as_u64()
@@ -1305,8 +1305,8 @@ pub(super) mod tests {
     async fn call_tool_releases_its_control_permit_after_a_response() {
         // Positive control: this succeeds without the change too; it checks that
         // the newly acquired permit is released after the response is consumed.
-        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true}}}"#;
-        let (endpoint, server) = fault_server(move |_| {
+        let (endpoint, server) = fault_server(move |request| {
+            let body = ok_result(request_rpc_id(request));
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -1694,7 +1694,7 @@ pub(super) mod tests {
             .await
             .expect_err("a response for another JSON-RPC request must not be accepted");
 
-        assert!(error.to_string().contains("response id did not match"));
+        assert!(format!("{error:#}").contains("response id did not match"));
         assert!(!is_definite_refusal(&error), "mismatches remain ambiguous");
         assert_eq!(server.await.unwrap(), 1);
     }

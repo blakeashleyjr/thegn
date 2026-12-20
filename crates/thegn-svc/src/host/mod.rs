@@ -1654,8 +1654,8 @@ fn sha256_file_local(path: &std::path::Path) -> Result<Digest, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("{label}: spawn: {error}"))?;
-    let stdout = PipeDrain::spawn("thegn-sha256-out", child.stdout.take());
-    let stderr = PipeDrain::spawn("thegn-sha256-err", child.stderr.take());
+    let stdout = PipeDrain::spawn("thegn-sha-out", child.stdout.take());
+    let stderr = PipeDrain::spawn("thegn-sha-err", child.stderr.take());
     let deadline = Instant::now() + Duration::from_secs(600);
     let status = loop {
         match child.try_wait() {
