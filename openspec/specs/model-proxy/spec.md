@@ -204,7 +204,10 @@ SHALL derive from that single registry. `kind` MUST be either implemented
 local runtimes such as Ollama/vLLM) or `reserved`, producing the standard
 implemented-or-reserved diagnostic for anything else. Upstream dispatch SHALL
 be an object-safe seam trait with capability bits, and vendor-specific request
-shaping MUST live only inside the adapter implementation files.
+shaping MUST live only inside the adapter implementation files. Upstream
+dispatch MUST NOT follow HTTP redirects, and a provider `base_url` with embedded
+credentials, a query string, or a fragment MUST be refused before any request
+is sent.
 
 Recognized reserved provider kinds SHALL remain available through config
 admission so the proxy can omit their lanes while routing implemented providers.
@@ -223,6 +226,13 @@ SHALL retain the named reserved-kind diagnostic.
   route lists it after a cloud provider
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
+
+#### Scenario: Redirects and credential-bearing base URLs are refused
+
+- **WHEN** a provider base URL embeds credentials, a query string, or a
+  fragment, or an upstream answers with an HTTP redirect
+- **THEN** dispatch fails without sending the request or provider credentials to
+  another URL
 
 ### Requirement: Configured context limits apply independently to every route lane
 
@@ -417,7 +427,9 @@ has crossed the warn threshold are deprioritized, and lanes past the critical
 threshold are skipped — except that at least one lane per request MUST always
 remain eligible, degrading to plain strategy order when every lane is
 throttled. The proxy MUST NOT fetch quota state itself; it consumes snapshots
-the shell already gathers.
+the shell already gathers. Pushed usage snapshots MUST reject non-finite or
+out-of-range percentages (outside 0–100) without replacing the previous
+snapshot.
 
 #### Scenario: A nearly-exhausted subscription account yields to a fresh one
 
@@ -429,6 +441,13 @@ the shell already gathers.
 
 - **WHEN** every lane's account is past the critical threshold
 - **THEN** the request is still routed using plain strategy order
+
+#### Scenario: Out-of-range usage push is refused
+
+- **WHEN** a signed usage push reports a provider percentage below 0 or above
+  100
+- **THEN** the proxy rejects the push and lane ordering keeps the previous
+  snapshot
 
 ### Requirement: Protocol translation preserves caller instructions and disabled tools
 

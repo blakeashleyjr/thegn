@@ -76,6 +76,12 @@ impl AppState {
             metrics: Arc::new(Metrics::new()),
             client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(deadlines.connect)
+                // Upstream credentials travel in provider headers (`Authorization`,
+                // `x-api-key`, `api-key`); following a redirect could replay them to
+                // another host, so every redirect is refused as a dispatch error.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    attempt.error("upstream redirects are refused")
+                }))
                 .build()
                 .expect("upstream deadline policy builds a reqwest client"),
             deadlines,

@@ -170,6 +170,22 @@ impl Upstreams {
 
 // ── OpenAI-compatible surface ───────────────────────────────────────────────
 
+/// Builds a provider endpoint URL from a base URL and a fixed API suffix.
+/// Credentials, query strings, and fragments in the base are refused: a secret
+/// embedded there would be sent upstream and echoed by request errors into logs.
+fn upstream_endpoint_url(base: &str, suffix: &str, label: &str) -> Result<reqwest::Url> {
+    let raw = format!("{}{}", base.trim().trim_end_matches('/'), suffix);
+    let url = reqwest::Url::parse(&raw).with_context(|| format!("parse {label} endpoint"))?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "{label} base_url must not contain credentials, query, or fragment"
+    );
+    Ok(url)
+}
+
 /// `/v1/chat/completions` — OpenAI and every openai-compatible endpoint
 /// (OpenRouter, DeepSeek, Groq, Ollama, vLLM, …).
 #[derive(Default)]
@@ -194,11 +210,12 @@ impl ModelUpstream for OpenAiCompatUpstream {
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
-            let url = format!(
-                "{}/chat/completions",
-                backend.base_url.trim_end_matches('/')
-            );
-            let req = openai_compat_request(client, backend, &url, body);
+            let url = upstream_endpoint_url(
+                &backend.base_url,
+                "/chat/completions",
+                "OpenAI-compatible",
+            )?;
+            let req = openai_compat_request(client, backend, url.as_str(), body);
             let resp = tokio::time::timeout(deadlines.first_byte, req.send())
                 .await
                 .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
@@ -227,11 +244,12 @@ impl ModelUpstream for OpenAiCompatUpstream {
         body: &'a [u8],
     ) -> BoxFuture<'a, Result<reqwest::Response>> {
         Box::pin(async move {
-            let url = format!(
-                "{}/chat/completions",
-                backend.base_url.trim_end_matches('/')
-            );
-            openai_compat_request(client, backend, &url, body)
+            let url = upstream_endpoint_url(
+                &backend.base_url,
+                "/chat/completions",
+                "OpenAI-compatible",
+            )?;
+            openai_compat_request(client, backend, url.as_str(), body)
                 .send()
                 .await
                 .with_context(|| format!("POST {url}"))
@@ -449,9 +467,9 @@ impl ModelUpstream for AnthropicUpstream {
                     }
                 }
             }
-            let url = format!("{}/messages", backend.base_url.trim_end_matches('/'));
+            let url = upstream_endpoint_url(&backend.base_url, "/messages", "Anthropic")?;
             let req = client
-                .post(&url)
+                .post(url.as_str())
                 .header("content-type", "application/json")
                 .header("x-api-key", &backend.api_key)
                 .header("anthropic-version", ANTHROPIC_VERSION)
@@ -1054,6 +1072,100 @@ mod tests {
         )
         .expect_err("unresolved Azure credentials must fail closed");
         assert!(error.to_string().contains("API key could not be resolved"));
+    }
+
+    #[tokio::test]
+    async fn openai_and_anthropic_endpoints_reject_credential_or_query_base_urls() {
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        for base in [
+            "http://user:secret@127.0.0.1:1/v1",
+            "http://127.0.0.1:1/v1?api-key=secret",
+            "http://127.0.0.1:1/v1#secret",
+        ] {
+            for wire in [Wire::OpenAi, Wire::Anthropic] {
+                let backend = test_backend(base.into(), wire);
+                let upstreams = Upstreams::new();
+                let error = upstreams
+                    .for_backend(&backend)
+                    .dispatch(&thegn_svc::reqwest_client(), &backend, body, quick_deadlines())
+                    .await
+                    .err()
+                    .expect("base_url with credentials, query, or fragment must be refused");
+                let rendered = error.to_string();
+                assert!(
+                    rendered.contains("must not contain credentials, query, or fragment"),
+                    "{base} {wire:?}: {rendered}"
+                );
+                assert!(!rendered.contains("secret"), "{base} {wire:?}: {rendered}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_client_refuses_redirects_without_replaying_credentials() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            if let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), target.accept()).await
+            {
+                hits.fetch_add(1, Ordering::SeqCst);
+                if socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source.local_addr().unwrap();
+        let source_task = tokio::spawn(async move {
+            let (mut socket, _) = source.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            if socket.read(&mut scratch).await.is_err() {
+                return;
+            }
+            let location = format!("http://{target_addr}/steal");
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+            );
+            assert!(socket.write_all(response.as_bytes()).await.is_ok());
+        });
+        let config = crate::config::build(&thegn_core::config_model_proxy::ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(
+            config,
+            Arc::new(std::sync::Mutex::new(
+                thegn_core::db::Db::open_memory().unwrap(),
+            )),
+            crate::shared::now_ms(),
+        );
+        let sent = state
+            .client
+            .post(format!("http://{source_addr}/v1/messages"))
+            .header("x-api-key", "fixture-secret")
+            .body("{}")
+            .send()
+            .await;
+        source_task.abort();
+        target_task.abort();
+        assert!(sent.is_err(), "upstream redirect must fail dispatch");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must not receive the request or credentials"
+        );
     }
 
     #[test]
