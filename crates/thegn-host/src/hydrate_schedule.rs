@@ -77,6 +77,24 @@ pub(crate) fn generation_is_current(generation: Option<&ScheduleFence>) -> bool 
     generation.is_none_or(|(current, expected)| current.load(Ordering::Acquire) == *expected)
 }
 
+fn wrap_scheduled<T>(
+    generation: Option<&ScheduleFence>,
+    kind: T,
+    into_refresh: impl FnOnce(T) -> crate::hydrate::RefreshKind,
+) -> Option<crate::hydrate::RefreshKind> {
+    if !generation_is_current(generation) {
+        return None;
+    }
+    let kind = into_refresh(kind);
+    Some(match generation {
+        Some((_, generation)) => crate::hydrate::RefreshKind::Scheduled {
+            generation: *generation,
+            kind: Box::new(kind),
+        },
+        None => kind,
+    })
+}
+
 /// Admit a scheduled child result only while its parent schedule is current.
 /// Untagged work passes through unchanged, preserving manual/event-driven
 /// refreshes. The event-loop envelope repeats the generation check on receipt.
@@ -84,15 +102,7 @@ pub(crate) fn scheduled_delivery(
     generation: Option<&ScheduleFence>,
     kind: crate::hydrate::RefreshKind,
 ) -> Option<crate::hydrate::RefreshKind> {
-    if !generation_is_current(generation) {
-        return None;
-    }
-    Some(generation.map_or(kind.clone(), |(_, generation)| {
-        crate::hydrate::RefreshKind::Scheduled {
-            generation: *generation,
-            kind: Box::new(kind),
-        }
-    }))
+    wrap_scheduled(generation, kind, std::convert::identity)
 }
 
 /// The configuration that actually changes the shared hydration schedule.
@@ -560,6 +570,52 @@ mod tests {
 
         old.profile_roots.push("/synthetic/usage-root".into());
         assert!(usage_config_changed(&same, &old));
+    }
+
+    #[test]
+    fn scheduled_delivery_does_not_clone_the_payload() {
+        let current = Arc::new(AtomicU64::new(7));
+        let fence = (current.clone(), 7);
+
+        let payload = Box::new(crate::detail::UsagePayload::default());
+        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
+        let delivered = scheduled_delivery(None, crate::hydrate::RefreshKind::Usage(payload))
+            .expect("untagged delivery");
+        match delivered {
+            crate::hydrate::RefreshKind::Usage(after) => {
+                assert!(std::ptr::eq(payload_ptr, &*after));
+            }
+            other => panic!("unexpected untagged delivery: {other:?}"),
+        }
+
+        let payload = Box::new(crate::detail::UsagePayload::default());
+        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
+        let delivered = scheduled_delivery(
+            Some(&fence),
+            crate::hydrate::RefreshKind::Usage(payload),
+        )
+        .expect("current tagged delivery");
+        match delivered {
+            crate::hydrate::RefreshKind::Scheduled { generation, kind } => {
+                assert_eq!(generation, 7);
+                match *kind {
+                    crate::hydrate::RefreshKind::Usage(after) => {
+                        assert!(std::ptr::eq(payload_ptr, &*after));
+                    }
+                    other => panic!("unexpected tagged payload: {other:?}"),
+                }
+            }
+            other => panic!("unexpected tagged delivery: {other:?}"),
+        }
+
+        current.store(8, Ordering::Release);
+        assert!(
+            scheduled_delivery(
+                Some(&fence),
+                crate::hydrate::RefreshKind::Usage(Box::default()),
+            )
+            .is_none()
+        );
     }
 
     #[test]
