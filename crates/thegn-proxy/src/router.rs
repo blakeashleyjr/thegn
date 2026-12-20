@@ -288,7 +288,7 @@ pub async fn route_nonstreaming(
     {
         return r;
     }
-    if state.config.last_resort {
+    if route.last_resort || state.config.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
@@ -491,7 +491,7 @@ pub async fn route_streaming(
     {
         return StreamOutcome::Body(b);
     }
-    if state.config.last_resort {
+    if route.last_resort || state.config.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged (stream)");
@@ -1061,6 +1061,9 @@ fn apply_transforms(backend: &Backend, parsed: &Value, original: &[u8]) -> Vec<u
         }
         transform::ensure_max_tokens(&mut body);
         transform::apply_backend_defaults(&mut body, &backend.defaults);
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            transform::ensure_stream_usage(&mut body);
+        }
         serde_json::to_vec(&body).unwrap_or_else(|_| original.to_vec())
     } else {
         original.to_vec()
@@ -1710,6 +1713,99 @@ mod tests {
         let lanes = last_resort_lanes(&cfg, "standard", &tried);
         let names: Vec<&str> = lanes.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn per_route_last_resort_does_not_enable_fallback_for_other_routes() {
+        use thegn_core::config_model_proxy::{
+            ModelProviderKind, ModelProxyConfig, ProviderEntry, RouteBackend, RouteEntry,
+        };
+
+        let healthy_url = completion_server().await;
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken.local_addr().unwrap();
+        drop(broken);
+        let raw = ModelProxyConfig {
+            enabled: true,
+            providers: vec![
+                ProviderEntry {
+                    name: "healthy".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: healthy_url,
+                    subscription: true,
+                    ..Default::default()
+                },
+                ProviderEntry {
+                    name: "broken".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: format!("http://{broken_addr}"),
+                    subscription: true,
+                    ..Default::default()
+                },
+            ],
+            routes: vec![
+                RouteEntry {
+                    name: "primary".into(),
+                    last_resort: true,
+                    backends: vec![RouteBackend {
+                        provider: "healthy".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+                RouteEntry {
+                    name: "other".into(),
+                    backends: vec![RouteBackend {
+                        provider: "broken".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let config = crate::config::build(&raw).unwrap();
+        assert!(!config.last_resort);
+        let other = config
+            .routes
+            .iter()
+            .find(|route| route.name == "other")
+            .unwrap()
+            .clone();
+        let state = crate::state::AppState::new(
+            config,
+            Arc::new(Mutex::new(Db::open_memory().unwrap())),
+            0,
+        );
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &other,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.served_by, "none");
+        assert_eq!(result.status, 503);
+    }
+
+    #[test]
+    fn apply_transforms_requests_usage_on_streaming_bodies() {
+        let backend = lane("openai", "", None);
+        let streaming = br#"{"model":"client","stream":true,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(streaming).unwrap();
+        let transformed = apply_transforms(&backend, &parsed, streaming);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert_eq!(sent["stream_options"]["include_usage"], Value::Bool(true));
+
+        let buffered = br#"{"model":"client","stream":false,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(buffered).unwrap();
+        let transformed = apply_transforms(&backend, &parsed, buffered);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert!(sent.get("stream_options").is_none());
     }
 
     #[test]

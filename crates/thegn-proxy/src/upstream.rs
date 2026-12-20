@@ -80,9 +80,19 @@ async fn read_buffered_body(
     let mut bytes = Vec::new();
     loop {
         match tokio::time::timeout(idle, stream.next()).await {
-            Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
+            Err(_) => {
+                if success {
+                    return Err(anyhow::Error::new(DispatchTimeout::Idle));
+                }
+                break;
+            }
             Ok(None) => break,
-            Ok(Some(Err(error))) => return Err(error).context(what),
+            Ok(Some(Err(error))) => {
+                if success {
+                    return Err(error).context(what);
+                }
+                break;
+            }
             Ok(Some(Ok(chunk))) => {
                 let remaining = cap - bytes.len();
                 if chunk.len() > remaining {
@@ -929,10 +939,57 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Sends HTTP error headers and then stalls without the promised body.
+    async fn stalled_error_body_server(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 128\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_ok() {
+                std::future::pending::<()>().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
     fn quick_deadlines() -> DispatchDeadlines {
         DispatchDeadlines {
             first_byte: std::time::Duration::from_secs(5),
             idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn error_status_survives_a_stalled_error_body() {
+        for wire in [Wire::OpenAi, Wire::Anthropic] {
+            let backend = test_backend(
+                stalled_error_body_server("429 Too Many Requests").await,
+                wire,
+            );
+            let upstreams = Upstreams::new();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                upstreams.for_backend(&backend).dispatch(
+                    &thegn_svc::reqwest_client(),
+                    &backend,
+                    br#"{"model":"m","messages":[]}"#,
+                    DispatchDeadlines {
+                        first_byte: std::time::Duration::from_secs(2),
+                        idle: std::time::Duration::from_millis(50),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{wire:?}: {error:#}"));
+            assert_eq!(response.status, 429);
+            assert!(response.body.is_empty());
         }
     }
 
@@ -973,7 +1030,12 @@ mod tests {
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
-            .dispatch(&thegn_svc::reqwest_client(), &backend, b"{}", quick_deadlines())
+            .dispatch(
+                &thegn_svc::reqwest_client(),
+                &backend,
+                b"{}",
+                quick_deadlines(),
+            )
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);

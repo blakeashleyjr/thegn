@@ -86,7 +86,7 @@ pub fn build(cfg: &ModelProxyConfig) -> Result<ProxyConfig> {
             .collect(),
     };
 
-    let last_resort = cfg.last_resort || cfg.routes.iter().any(|r| r.last_resort);
+    let last_resort = cfg.last_resort;
 
     Ok(ProxyConfig {
         listen,
