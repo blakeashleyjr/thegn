@@ -1364,7 +1364,10 @@ fn parking_a_drawer_group_detaches_without_killing_its_shared_session() {
     a.finish(out, &mut fx);
 
     assert!(
-        !has(&fx, |cmd| matches!(cmd, NetCmd::Kill { session } if session == "shared-drawer-session")),
+        !has(
+            &fx,
+            |cmd| matches!(cmd, NetCmd::Kill { session } if session == "shared-drawer-session")
+        ),
         "parking a client must leave the shared drawer PTY available"
     );
 }

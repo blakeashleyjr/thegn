@@ -1127,13 +1127,15 @@ impl HubInner {
     fn refresh_watch(&self, topics: &HashMap<TopicId, TopicState>) {
         let want = self.watch_interest(topics);
         let me = self.me.clone();
-        let newly_watched = self.git_watch.reconcile_and_report(want, move || -> OnChange {
-            Arc::new(move |path: &str| {
-                if let Some(hub) = me.upgrade() {
-                    hub.git_changed(path);
-                }
-            })
-        });
+        let newly_watched = self
+            .git_watch
+            .reconcile_and_report(want, move || -> OnChange {
+                Arc::new(move |path: &str| {
+                    if let Some(hub) = me.upgrade() {
+                        hub.git_changed(path);
+                    }
+                })
+            });
         if !newly_watched.is_empty() {
             let mut glyphs = self.glyphs.lock().unwrap_or_else(|p| p.into_inner());
             for path in newly_watched {
@@ -2207,12 +2209,11 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             }
         };
         let current = svc.views.store_glyph_facts_if_current(
-            read.iter()
-                .filter_map(|(path, facts)| {
-                    generations
-                        .get(path)
-                        .map(|generation| (path.clone(), *generation, *facts))
-                }),
+            read.iter().filter_map(|(path, facts)| {
+                generations
+                    .get(path)
+                    .map(|generation| (path.clone(), *generation, *facts))
+            }),
             rows.iter().map(|row| row.worktree.as_str()),
         );
         git_facts.extend(current);

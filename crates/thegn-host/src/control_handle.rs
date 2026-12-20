@@ -74,11 +74,11 @@ use thegn_proto::attach_stream::StreamState;
 use thegn_svc::control::client::{ControlAddr, ControlClient, ControlRequestError};
 use thegn_svc::control::{
     AttachKind, BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq,
-    CiRerunReply, CiRerunReq, CiTriggerReply, CiTriggerReq, ControlError, ControlErrorCode, GitDiffQuery, GitDiffReply,
-    GitDiscardReply, GitDiscardReq, GitStageLinesReply, GitStageLinesReq, GitSyncReply, GitSyncReq,
-    GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogReply, LaunchOpenReply,
-    LaunchOpenReq, NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PoolTargetReply,
-    PlacementInspectQuery, PlacementInspectReply,
+    CiRerunReply, CiRerunReq, CiTriggerReply, CiTriggerReq, ControlError, ControlErrorCode,
+    GitDiffQuery, GitDiffReply, GitDiscardReply, GitDiscardReq, GitStageLinesReply,
+    GitStageLinesReq, GitSyncReply, GitSyncReq, GitUnstageReply, GitUnstageReq, InfoQuery,
+    InfoReply, LaunchCatalogReply, LaunchOpenReply, LaunchOpenReq, NotifyMarkAllReadReq,
+    NotifyMarkReadReq, OpenSpec, PlacementInspectQuery, PlacementInspectReply, PoolTargetReply,
     PoolTargetReq, PrQueueAddReply, PrQueueAddReq, PrQueueListReply, PrQueueRefreshReply,
     PrQueueRefreshReq, SessionInfo, SidebarReorderReq, WaitCondition, WaitOutcome, WorkspaceAddReq,
     WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq, WorktreeInfo, WorktreeRemoveReply,

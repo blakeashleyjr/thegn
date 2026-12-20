@@ -82,11 +82,15 @@ fn all_audited_media_ids_resolve_to_native_actions_and_worker_commands() {
     let effects = app.update(UiEvent::Action(
         UiAction::from_id("media-open-panel").expect("panel action is registered"),
     ));
-    assert!(matches!(app.surfaces.overlay, Some(crate::surfaces::Overlay::Media(_))));
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Media(MediaCommand::Refresh)
-    )));
+    assert!(matches!(
+        app.surfaces.overlay,
+        Some(crate::surfaces::Overlay::Media(_))
+    ));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Media(MediaCommand::Refresh)))
+    );
 }
 
 #[test]
@@ -94,7 +98,11 @@ fn media_adapter_failure_is_shown_in_the_panel_and_status_notice() {
     let mut app = app();
     app.update(UiEvent::Action(UiAction::MediaOpenPanel));
     app.update(UiEvent::MediaSnapshot(Err("permission denied".into())));
-    assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("permission denied")));
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("permission denied"))
+    );
     let Some(crate::surfaces::Overlay::Media(state)) = app.surfaces.overlay.as_ref() else {
         panic!("media panel remains open after a control failure");
     };
@@ -1675,15 +1683,19 @@ fn singleton_font_picker_can_replace_an_unavailable_saved_family() {
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    assert!(a.notice.is_none(), "the fallback loads before discovery finishes");
+    assert!(
+        a.notice.is_none(),
+        "the fallback loads before discovery finishes"
+    );
     a.update(UiEvent::SystemFontsReady {
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    assert!(a
-        .notice
-        .as_deref()
-        .is_some_and(|notice| notice.contains("Unavailable Mono")));
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Unavailable Mono"))
+    );
     a.update(key('p', cs()));
     for ch in "Switch font".chars() {
         a.update(key(ch, Mods::NONE));
@@ -1715,7 +1727,10 @@ fn bundled_font_can_be_selected_from_the_normal_palette_before_discovery_finishe
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    assert!(a.notice.is_none(), "unavailable saved-font notice is deferred");
+    assert!(
+        a.notice.is_none(),
+        "unavailable saved-font notice is deferred"
+    );
 
     a.update(key('p', cs()));
     for ch in "Switch font".chars() {
@@ -1765,20 +1780,25 @@ fn font_picker_discovery_keeps_the_unavailable_saved_family_notice_visible() {
         selected: "DejaVu Sans Mono".into(),
     });
     a.update(UiEvent::Action(UiAction::SwitchFont));
-    assert!(a
-        .notice
-        .as_deref()
-        .is_some_and(|notice| notice.contains("loading")));
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("loading"))
+    );
 
     a.update(UiEvent::SystemFontsReady {
         families: vec!["DejaVu Sans Mono".into()],
         selected: "DejaVu Sans Mono".into(),
     });
-    assert!(a
-        .notice
-        .as_deref()
-        .is_some_and(|notice| notice.contains("Unavailable Mono")));
-    assert!(a.palette.is_some(), "the picker remains open after discovery");
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Unavailable Mono"))
+    );
+    assert!(
+        a.palette.is_some(),
+        "the picker remains open after discovery"
+    );
 }
 
 #[test]

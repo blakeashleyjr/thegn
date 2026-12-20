@@ -28,13 +28,12 @@ use thegn_core::models::{FolderRow, WorktreeRow};
 use thegn_core::store::{NotificationStore, WorkspaceStore, WorktreeAuxStore};
 use thegn_svc::control::{
     AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus, BindingKind,
-    BindingSetReq, BindingsQuery, BindingsReply,
-    ControlApi, ControlError, ControlResult, GitDiffAgainst, GitDiffFile, GitDiffFileBody,
-    GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply, GitSyncOp, GitSyncReply,
-    GitSyncReq, NamedBindings, NotifyMarkAllReadReq, NotifyMarkReadReq, PoolTargetReply,
-    PoolTargetReq, ReorderDirection, SidebarReorderReq, WorkspaceAddReq, WorkspaceInfo,
-    WorkspaceRemoveReply, WorkspaceRemoveReq, WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq,
-    WorktreeRenameReq,
+    BindingSetReq, BindingsQuery, BindingsReply, ControlApi, ControlError, ControlResult,
+    GitDiffAgainst, GitDiffFile, GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind,
+    GitDiffQuery, GitDiffReply, GitSyncOp, GitSyncReply, GitSyncReq, NamedBindings,
+    NotifyMarkAllReadReq, NotifyMarkReadReq, PoolTargetReply, PoolTargetReq, ReorderDirection,
+    SidebarReorderReq, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
+    WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 
 use super::service::DaemonService;
@@ -652,10 +651,10 @@ impl DaemonService {
                 Err(thegn_svc::issue::IssueError::PermissionDenied(_)) => {
                     AccountVerificationStatus::PermissionDenied
                 }
-                Err(thegn_svc::issue::IssueError::Network(_)
-                | thegn_svc::issue::IssueError::Timeout(_)) => {
-                    AccountVerificationStatus::NetworkFailure
-                }
+                Err(
+                    thegn_svc::issue::IssueError::Network(_)
+                    | thegn_svc::issue::IssueError::Timeout(_),
+                ) => AccountVerificationStatus::NetworkFailure,
                 Err(_) => AccountVerificationStatus::Unknown,
             };
             let checked_at_ms = std::time::SystemTime::now()
@@ -2011,7 +2010,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(before.bundles.active, None);
-        assert_eq!(before.verification, None, "inventory reads do not verify accounts");
+        assert_eq!(
+            before.verification, None,
+            "inventory reads do not verify accounts"
+        );
         assert_eq!(before.bundles.names, ["work"]);
         assert!(!before.accounts.is_empty(), "every provider is listed");
 

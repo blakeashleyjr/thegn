@@ -127,25 +127,27 @@ pub fn fit(items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemId, V
             Item {
                 id,
                 content,
-                kind: if is_widget { ItemKind::Widget } else { ItemKind::Badge },
+                kind: if is_widget {
+                    ItemKind::Widget
+                } else {
+                    ItemKind::Badge
+                },
                 shed_priority: (rank != KEEP).then_some(rank),
                 clip_to_fit,
             }
         })
         .collect();
-    let mut items: Vec<(BarItemId, Vec<Seg>)> = thegn_ui_core::statusbar_fit::fit(
-        semantic,
-        avail,
-        STATUS_MIN_COLS,
-        &TerminalTextMeasure,
-    )
-    .into_iter()
-    .map(|item| (item.id, item.content))
-    .collect();
+    let mut items: Vec<(BarItemId, Vec<Seg>)> =
+        thegn_ui_core::statusbar_fit::fit(semantic, avail, STATUS_MIN_COLS, &TerminalTextMeasure)
+            .into_iter()
+            .map(|item| (item.id, item.content))
+            .collect();
     // At the smallest useful widths keep both persistent affordances visible:
     // shorten LOCKED to its lock glyph while retaining its padded chip.
     if cluster_width(&items) > avail
-        && items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
+        && items
+            .iter()
+            .any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
         && let Some((_, segs)) = items
             .iter_mut()
             .find(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock))

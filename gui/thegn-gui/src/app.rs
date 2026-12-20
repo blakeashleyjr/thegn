@@ -29,12 +29,12 @@ use thegn_ui_core::center::{CenterTree, Dir, Grow, Move};
 use thegn_ui_core::render_plan::{Damage, Overlays};
 use thegn_ui_core::session::{GroupId, TabId};
 
+use self::reqs::ReqKind;
 use crate::actions::{IN_BROWSER, UiAction, fuzzy, hints};
 use crate::hit::{self, Hit, PaneButton};
 use crate::layout::{self, Layout, LayoutInput, PaletteGeom, Splitter};
 use crate::model::{RowKey, RowKind, SidebarOpts, SidebarRow, build_sidebar_with, session_label};
 use crate::net::{ConnState, NetCmd, NetEvent, PaneStatus, PaneTerm, PanelData, ToolKind, Topic};
-use self::reqs::ReqKind;
 use crate::surfaces::stale::Stale;
 use crate::theme::Theme;
 use crate::ui::hit_map::SharedHitMap;
@@ -1407,11 +1407,7 @@ impl App {
     }
 
     /// Take the renderer's picker list and the family it is using.
-    fn apply_font_families(
-        &mut self,
-        families: Vec<String>,
-        selected: String,
-    ) -> bool {
+    fn apply_font_families(&mut self, families: Vec<String>, selected: String) -> bool {
         self.font_families = families;
         let unavailable = self
             .surfaces
@@ -3475,10 +3471,10 @@ impl App {
                     fuzzy(&p.query, &it.label)
                         .or_else(|| fuzzy(&p.query, &it.search))
                         .map(|s| {
-                        let safe_default =
-                            matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
-                        (s - if safe_default { 10_000 } else { 0 }, i)
-                    })
+                            let safe_default =
+                                matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
+                            (s - if safe_default { 10_000 } else { 0 }, i)
+                        })
                 })
                 .collect();
             // Stable: equal scores keep the catalog order.

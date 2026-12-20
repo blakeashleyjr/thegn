@@ -196,7 +196,9 @@ impl App {
                             .into_iter()
                             .filter(|check| check.run_id.as_deref() == Some(run_id.as_str()))
                             .collect::<Vec<_>>();
-                        state.checks.retain(|check| check.run_id.as_deref() != Some(run_id.as_str()));
+                        state
+                            .checks
+                            .retain(|check| check.run_id.as_deref() != Some(run_id.as_str()));
                         state.checks.append(&mut refreshed);
                     } else {
                         state.checks = checks;

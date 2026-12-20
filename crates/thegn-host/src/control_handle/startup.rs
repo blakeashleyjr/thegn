@@ -52,7 +52,10 @@ pub(crate) async fn open_for_tui(
             Some(token)
         } else if let Some(path) = std::env::var_os("THEGN_CONNECT_TOKEN_FILE") {
             tokio::task::spawn_blocking(move || {
-                crate::secret::resolve(&format!("file:{}", std::path::PathBuf::from(path).display()))
+                crate::secret::resolve(&format!(
+                    "file:{}",
+                    std::path::PathBuf::from(path).display()
+                ))
             })
             .await
             .map_err(|error| HandleError::Transport(error.into()))?

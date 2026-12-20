@@ -607,9 +607,24 @@ fn placement_inspection_is_searchable_and_shows_plan_history_and_candidate_reaso
     }));
     let dialog = a.dialog.as_ref().expect("inspection report");
     assert!(dialog.lines.iter().any(|line| line.contains("Fresh plan")));
-    assert!(dialog.lines.iter().any(|line| line.contains("Last recorded decision")));
-    assert!(dialog.lines.iter().any(|line| line.contains("build-host-1: eligible")));
-    assert!(dialog.lines.iter().any(|line| line.contains("example-host: excluded — unknown_spec")));
+    assert!(
+        dialog
+            .lines
+            .iter()
+            .any(|line| line.contains("Last recorded decision"))
+    );
+    assert!(
+        dialog
+            .lines
+            .iter()
+            .any(|line| line.contains("build-host-1: eligible"))
+    );
+    assert!(
+        dialog
+            .lines
+            .iter()
+            .any(|line| line.contains("example-host: excluded — unknown_spec"))
+    );
 }
 
 #[test]
@@ -635,8 +650,18 @@ fn placement_inspection_reports_unavailable_and_empty_history_and_drops_stale_re
         }),
     }));
     let dialog = a.dialog.as_ref().expect("unavailable report");
-    assert!(dialog.lines.iter().any(|line| line.contains("Fresh plan unavailable")));
-    assert!(dialog.lines.iter().any(|line| line.contains("no decisions recorded")));
+    assert!(
+        dialog
+            .lines
+            .iter()
+            .any(|line| line.contains("Fresh plan unavailable"))
+    );
+    assert!(
+        dialog
+            .lines
+            .iter()
+            .any(|line| line.contains("no decisions recorded"))
+    );
 
     a.dialog = None;
     let old = a.panel_worktree().expect("selected worktree");
@@ -659,7 +684,10 @@ fn placement_inspection_reports_unavailable_and_empty_history_and_drops_stale_re
             last_decision: None,
         }),
     }));
-    assert!(a.dialog.is_none(), "a reply for the old selection is discarded");
+    assert!(
+        a.dialog.is_none(),
+        "a reply for the old selection is discarded"
+    );
 }
 
 #[test]

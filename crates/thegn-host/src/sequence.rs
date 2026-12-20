@@ -128,10 +128,8 @@ impl SequenceMatcher {
     }
 
     pub fn feed(&mut self, key: Key) -> MatchResult {
-        let (current, result) = thegn_ui_core::key_sequence::decode(
-            &self.current,
-            key,
-            |candidate| {
+        let (current, result) =
+            thegn_ui_core::key_sequence::decode(&self.current, key, |candidate| {
                 if let Some((_, action)) = self
                     .sequences
                     .iter()
@@ -145,8 +143,7 @@ impl SequenceMatcher {
                 } else {
                     thegn_ui_core::key_sequence::Resolution::None
                 }
-            },
-        );
+            });
         self.current = current;
         match result {
             thegn_ui_core::key_sequence::Resolution::None => MatchResult::None,

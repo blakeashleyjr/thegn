@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use thegn_core::control_wire::EventFrame;
 use thegn_core::config::Config;
 use thegn_core::config::MetricsTarget;
+use thegn_core::control_wire::EventFrame;
 use thegn_core::store::WorkspaceStore;
 use thegn_core::view::{
     MetricHealthView, MetricSampleView, MetricTargetView, MetricsView, SessionsView,
@@ -87,7 +87,12 @@ fn nothing_is_wanted_until_a_widget_needs_a_topic() {
     assert_eq!(wanted_topics(&Config::default()), sidebar);
     assert_eq!(
         wanted_topics(&weather_cfg()),
-        [TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions, TopicId::Weather]
+        [
+            TopicId::Sidebar,
+            TopicId::Worktrees,
+            TopicId::Sessions,
+            TopicId::Weather
+        ]
     );
     let mut off = weather_cfg();
     off.weather.enabled = false;
@@ -225,12 +230,7 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
 #[test]
 fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() {
     let mut model = crate::chrome::FrameModel {
-        sidebar_workspaces: vec![(
-            "app".into(),
-            "repo".into(),
-            "repo".into(),
-            "/repo".into(),
-        )],
+        sidebar_workspaces: vec![("app".into(), "repo".into(), "repo".into(), "/repo".into())],
         ..crate::chrome::FrameModel::default()
     };
     let first = SidebarView {
@@ -257,12 +257,7 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
         &model.sidebar_db_folders,
         &model.sidebar_db_terminals,
     );
-    assert_eq!(
-        rows.iter()
-            .filter(registered)
-            .count(),
-        2
-    );
+    assert_eq!(rows.iter().filter(registered).count(), 2);
 
     view.collapsed.insert("app".into());
     rows = crate::sidebar::build_rows(
@@ -274,9 +269,10 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
         &model.sidebar_db_folders,
         &model.sidebar_db_terminals,
     );
-    assert!(rows
-        .iter()
-        .any(|row| row.kind == crate::sidebar::RowKind::Worktree && !row.visible));
+    assert!(
+        rows.iter()
+            .any(|row| row.kind == crate::sidebar::RowKind::Worktree && !row.visible)
+    );
 
     let updated = SidebarView {
         worktrees: vec![sidebar_worktree("/repo/b", "renamed")],
@@ -293,18 +289,9 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
         &model.sidebar_db_folders,
         &model.sidebar_db_terminals,
     );
+    assert_eq!(rows.iter().filter(registered).count(), 1);
     assert_eq!(
-        rows.iter()
-            .filter(registered)
-            .count(),
-        1
-    );
-    assert_eq!(
-        rows.iter()
-            .find(registered)
-            .unwrap()
-            .branch
-            .as_deref(),
+        rows.iter().find(registered).unwrap().branch.as_deref(),
         Some("renamed")
     );
 
@@ -351,7 +338,10 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
     assert!(model.sidebar_db_worktrees[0].external);
     assert!(model.sidebar_db_worktrees[0].env_degraded);
 
-    assert!(apply_sidebar_tree_inputs(&mut model, &SidebarView::default()));
+    assert!(apply_sidebar_tree_inputs(
+        &mut model,
+        &SidebarView::default()
+    ));
     assert!(
         model.sidebar_db_worktrees.is_empty(),
         "a complete empty snapshot removes the final row"

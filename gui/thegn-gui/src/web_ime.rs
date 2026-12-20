@@ -446,17 +446,19 @@ pub(crate) fn input_commit(
         .then_some(UserEvent::ImeCommit { session, text })
 }
 
-pub(crate) fn css_anchor(
-    area: (f32, f32, f32, f32),
-    scale: f32,
-) -> (f32, f32, f32, f32) {
+pub(crate) fn css_anchor(area: (f32, f32, f32, f32), scale: f32) -> (f32, f32, f32, f32) {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
     let (x, y, w, h) = area;
-    (x / scale, y / scale, (w / scale).max(1.0), (h / scale).max(1.0))
+    (
+        x / scale,
+        y / scale,
+        (w / scale).max(1.0),
+        (h / scale).max(1.0),
+    )
 }
 
 fn advance_session(session: &Cell<u64>) -> u64 {

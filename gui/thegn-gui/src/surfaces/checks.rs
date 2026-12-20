@@ -132,9 +132,14 @@ impl CiButton {
 
     /// The button a hit code names.
     pub fn from_code(code: u8) -> Option<Self> {
-        [Self::RerunAll, Self::Cancel, Self::RerunFailed, Self::Trigger]
-            .into_iter()
-            .find(|b| b.code() == code)
+        [
+            Self::RerunAll,
+            Self::Cancel,
+            Self::RerunFailed,
+            Self::Trigger,
+        ]
+        .into_iter()
+        .find(|b| b.code() == code)
     }
 
     /// What it says.

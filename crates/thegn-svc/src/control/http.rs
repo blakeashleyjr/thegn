@@ -39,8 +39,8 @@ use super::stream_guard::{PairingWatch, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
-    ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery, PreviewFetchRequest, RecordSpec,
-    SessionModel, SplitDir, WaitCondition,
+    ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery,
+    PreviewFetchRequest, RecordSpec, SessionModel, SplitDir, WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
@@ -4028,8 +4028,7 @@ pub(super) async fn placement_inspect(
     headers: HeaderMap,
     axum::Json(query): axum::Json<PlacementInspectQuery>,
 ) -> Response {
-    let _ctx = match authed_target(&state, &headers, Verb::PlacementInspect, &query.worktree)
-        .await
+    let _ctx = match authed_target(&state, &headers, Verb::PlacementInspect, &query.worktree).await
     {
         Ok(ctx) => ctx,
         Err(r) => return r,

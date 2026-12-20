@@ -1045,17 +1045,16 @@ impl Keymap {
         let continuing = st.is_pending();
         // A literal chord wins; otherwise Cmd reads as Ctrl.
         for variant in [Some(press), press.super_as_ctrl()].into_iter().flatten() {
-            let (prefix, resolution) = thegn_ui_core::key_sequence::decode(
-                &st.pending,
-                variant,
-                |candidate| match self.lookup(candidate, q, super_in, continuing, mode) {
-                    Some(Found::Done(action)) => {
-                        thegn_ui_core::key_sequence::Resolution::Matched(action.clone())
+            let (prefix, resolution) =
+                thegn_ui_core::key_sequence::decode(&st.pending, variant, |candidate| {
+                    match self.lookup(candidate, q, super_in, continuing, mode) {
+                        Some(Found::Done(action)) => {
+                            thegn_ui_core::key_sequence::Resolution::Matched(action.clone())
+                        }
+                        Some(Found::Prefix) => thegn_ui_core::key_sequence::Resolution::Pending,
+                        None => thegn_ui_core::key_sequence::Resolution::None,
                     }
-                    Some(Found::Prefix) => thegn_ui_core::key_sequence::Resolution::Pending,
-                    None => thegn_ui_core::key_sequence::Resolution::None,
-                },
-            );
+                });
             match resolution {
                 thegn_ui_core::key_sequence::Resolution::Matched(action) => {
                     st.clear();

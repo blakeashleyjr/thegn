@@ -4788,13 +4788,7 @@ fn build_panel_with_loc(
         panel.my_work = feed.rows;
         panel.my_work_note = feed.note;
     }
-    crate::hydrate_feed::populate_notifications(
-        db,
-        &repo_root,
-        app_cfg,
-        &hints.scope,
-        &mut panel,
-    );
+    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &hints.scope, &mut panel);
     populate_review_tasks(db, &mut panel);
     // Tasks section: populate task specs from config + auto-discovery (reusing the
     // single layered-config load above). Configured tasks win by name; discovered

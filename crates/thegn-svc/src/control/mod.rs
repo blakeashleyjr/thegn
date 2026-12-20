@@ -65,25 +65,24 @@ pub mod ws_ticket;
 
 pub use thegn_core::control_dto::{
     AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus,
-    ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry,
-    ActionRouteKind, ActionsListReply, AgentLaunch, AttachKind, AutomationOrigin, BindingKind,
-    BindingSetReq, BindingsQuery, BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps,
-    CiRerunReply, CiRerunReq, CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile, GitDiffFileBody,
-    GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply, GitDiscardFile,
-    GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk, GitStageLinesReply,
-    GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq, GitUnstageReply,
-    GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply, LaunchOpenReply,
-    LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings, NotifyMarkAllReadReq,
-    NotifyMarkReadReq, OpenSpec, PoolTargetReply, PoolTargetReq, PrQueueAddReply, PrQueueAddReq,
-    PlacementCandidate, PlacementDecisionTrace, PlacementInspectQuery, PlacementInspectReply,
-    PlacementPlan,
-    PrQueueChecks, PrQueueListReply, PrQueueListRow, PrQueueRefreshReply, PrQueueRefreshReq,
-    PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, ReorderDirection,
-    SESSION_PROGRAM_ENV_ALLOWLIST, SearchApplyFile, SearchQueryReply, SearchQueryReq,
-    SearchReplaceReply, SearchReplaceReq, SearchResultRow, SessionActivityEvent, SessionInfo,
-    SessionProgram, SidebarReorderReq, SplitDir, WaitCondition, WaitOutcome, WorkspaceAddReq,
-    WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq, WorktreeInfo, WorktreeRemoveReply,
-    WorktreeRemoveReq, WorktreeRenameReq,
+    ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry, ActionRouteKind, ActionsListReply,
+    AgentLaunch, AttachKind, AutomationOrigin, BindingKind, BindingSetReq, BindingsQuery,
+    BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps, CiRerunReply, CiRerunReq,
+    CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile,
+    GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply,
+    GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
+    GitStageLinesReply, GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq,
+    GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply,
+    LaunchOpenReply, LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings,
+    NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PlacementCandidate, PlacementDecisionTrace,
+    PlacementInspectQuery, PlacementInspectReply, PlacementPlan, PoolTargetReply, PoolTargetReq,
+    PrQueueAddReply, PrQueueAddReq, PrQueueChecks, PrQueueListReply, PrQueueListRow,
+    PrQueueRefreshReply, PrQueueRefreshReq, PreviewFetchReply, PreviewFetchRequest, RecordSpec,
+    RecordStatus, ReorderDirection, SESSION_PROGRAM_ENV_ALLOWLIST, SearchApplyFile,
+    SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq, SearchResultRow,
+    SessionActivityEvent, SessionInfo, SessionProgram, SidebarReorderReq, SplitDir, WaitCondition,
+    WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
+    WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
@@ -1714,7 +1713,11 @@ pub trait ControlApi: Send + Sync + 'static {
         &self,
         _query: PlacementInspectQuery,
     ) -> BoxFuture<'_, ControlResult<PlacementInspectReply>> {
-        Box::pin(async { Err(ControlError::Unimplemented("placement.inspect is not enabled")) })
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "placement.inspect is not enabled",
+            ))
+        })
     }
 
     /// Cached CI run history, filled from the provider only on a cache miss.

@@ -1039,22 +1039,19 @@ mod tests {
         map.set_zone(
             16,
             ZoneHits {
-                text: [
-                    ("CI", 10.0),
-                    ("not configured", 20.0),
-                ]
-                .into_iter()
-                .map(|(text, y)| TextRun {
-                    text: text.to_string(),
-                    x: 0.0,
-                    y,
-                    color: thegn_gfx::Rgba::TRANSPARENT,
-                    fit: None,
-                    w: 1.0,
-                    band_h: 1.0,
-                    line_h: 1.0,
-                })
-                .collect(),
+                text: [("CI", 10.0), ("not configured", 20.0)]
+                    .into_iter()
+                    .map(|(text, y)| TextRun {
+                        text: text.to_string(),
+                        x: 0.0,
+                        y,
+                        color: thegn_gfx::Rgba::TRANSPARENT,
+                        fit: None,
+                        w: 1.0,
+                        band_h: 1.0,
+                        line_h: 1.0,
+                    })
+                    .collect(),
                 ..ZoneHits::default()
             },
         );

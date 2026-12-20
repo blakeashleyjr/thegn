@@ -684,10 +684,7 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
             .into_iter()
             .find_map(|c| match c {
                 NetCmd::GitDiffFileAgainst {
-                    req,
-                    path,
-                    against,
-                    ..
+                    req, path, against, ..
                 } => {
                     assert_eq!(*against, GitDiffAgainst::Index);
                     Some((*req, path.clone()))
@@ -714,7 +711,10 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
     let mut cancelled = reviewed_app(path, "reviewed-blob");
     let before = diff(&cancelled).files[0].blob.clone();
     feed(&mut cancelled, &letter('d'));
-    assert_eq!(cancelled.dialog.as_ref().unwrap().buttons[0].label, "Cancel");
+    assert_eq!(
+        cancelled.dialog.as_ref().unwrap().buttons[0].label,
+        "Cancel"
+    );
     let fx = feed(&mut cancelled, &chord(Key::Enter, Mods::NONE));
     assert!(discards(&fx).is_empty());
     assert!(cancelled.dialog.is_none());
@@ -726,7 +726,10 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
     feed(&mut accepted, &letter('d'));
     feed(&mut accepted, &chord(Key::Tab, Mods::NONE));
     let fx = feed(&mut accepted, &chord(Key::Enter, Mods::NONE));
-    assert_eq!(discards(&fx), [(path.into(), "reviewed-blob".into(), false)]);
+    assert_eq!(
+        discards(&fx),
+        [(path.into(), "reviewed-blob".into(), false)]
+    );
     let req = nets(&fx)
         .into_iter()
         .find_map(|c| match c {
@@ -754,7 +757,10 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
         req: refresh_req,
         result: Ok(reply(&[])),
     }));
-    assert!(diff(&accepted).files.is_empty(), "the discarded file is gone");
+    assert!(
+        diff(&accepted).files.is_empty(),
+        "the discarded file is gone"
+    );
 
     // A stale reviewed blob is reported with the daemon's refusal reason, then
     // the refreshed list and preview carry the newer content id.
@@ -783,13 +789,15 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
         stale.dialog.as_ref().unwrap().purpose,
         Purpose::DiscardReport
     ));
-    assert!(stale
-        .dialog
-        .as_ref()
-        .unwrap()
-        .lines
-        .join("\n")
-        .contains("content changed since review"));
+    assert!(
+        stale
+            .dialog
+            .as_ref()
+            .unwrap()
+            .lines
+            .join("\n")
+            .contains("content changed since review")
+    );
     let refresh_req = nets(&fx)
         .into_iter()
         .find_map(|c| match c {
@@ -1013,7 +1021,9 @@ fn trigger_palette_action_uses_the_selected_workflow_and_refuses_missing_provide
     let mut unavailable = checks_app(all_caps(), "fail");
     let fx = click_action(&mut unavailable, CiButton::Trigger.code());
     assert!(
-        nets(&fx).iter().all(|command| !matches!(command, NetCmd::CiTrigger { .. })),
+        nets(&fx)
+            .iter()
+            .all(|command| !matches!(command, NetCmd::CiTrigger { .. })),
         "an unavailable provider sends no trigger"
     );
 

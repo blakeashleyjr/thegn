@@ -15,8 +15,7 @@ use crate::ui::painter::Painter;
 use crate::ui::tokens::{Roles, Tone, Type, size, space};
 use crate::ui::widgets::{ButtonKind, Control};
 
-const HINT: &str =
-    "↑/↓ select · type to search the log · Alt+T trigger · Alt+R rerun · Alt+F failed · Alt+X cancel · Esc";
+const HINT: &str = "↑/↓ select · type to search the log · Alt+T trigger · Alt+R rerun · Alt+F failed · Alt+X cancel · Esc";
 
 /// The tone of a check state word, or `None` for one without a verdict.
 fn state_tone(state: &str, roles: &Roles) -> Option<Tone> {
@@ -246,7 +245,12 @@ fn action_bar(p: &mut Painter<'_>, bar: Rect, s: &ChecksState, control_v1: bool)
     let mut reason: Option<String> = None;
     // Trigger goes last: a narrow bar drops it before the run controls, and
     // the caption explains a rerun or cancel before the trigger.
-    for button in [CiButton::RerunAll, CiButton::RerunFailed, CiButton::Cancel, CiButton::Trigger] {
+    for button in [
+        CiButton::RerunAll,
+        CiButton::RerunFailed,
+        CiButton::Cancel,
+        CiButton::Trigger,
+    ] {
         let name = button.label();
         let w = p.measure(name, &label) + 2.0 * pad;
         if x + w > bar.x + bar.w {

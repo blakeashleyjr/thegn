@@ -27,13 +27,13 @@ bin="${1:-}"
 out="${2:-target/gui-shots/native}"
 if [ -n "$bin" ]; then
   case "$bin" in
-    /*) ;;
-    *) bin="$root/$bin" ;;
+  /*) ;;
+  *) bin="$root/$bin" ;;
   esac
 fi
 case "$out" in
-  /*) ;;
-  *) out="$root/$out" ;;
+/*) ;;
+*) out="$root/$out" ;;
 esac
 shift $(($# > 2 ? 2 : $#)) || true
 [ "${1:-}" = "--" ] && shift

@@ -48,8 +48,8 @@ use std::time::Duration;
 
 use thegn_core::config::Config;
 use thegn_core::view::{
-    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SessionsView,
-    SidebarView, TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
+    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SessionsView, SidebarView,
+    TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
 };
 use thegn_core::weather::WeatherSnapshot;
 use thegn_ui_core::Waker;
@@ -147,14 +147,10 @@ pub(crate) struct Applied {
 /// Replace the modal's roster from the latest complete topic body. Session
 /// view deltas carry complete replacement bodies, so the cache remains the
 /// only place that folds revisions.
-fn apply_sessions(
-    slot: &mut crate::detail::DaemonSessions,
-    view: Option<&SessionsView>,
-) -> bool {
-    let next = view.map_or(
-        crate::detail::DaemonSessions::Unknown,
-        |view| crate::detail::DaemonSessions::Live(view.sessions.clone()),
-    );
+fn apply_sessions(slot: &mut crate::detail::DaemonSessions, view: Option<&SessionsView>) -> bool {
+    let next = view.map_or(crate::detail::DaemonSessions::Unknown, |view| {
+        crate::detail::DaemonSessions::Live(view.sessions.clone())
+    });
     if *slot == next {
         return false;
     }
@@ -447,9 +443,11 @@ impl ViewFeed {
             .offline_reason
             .as_deref()
             .map(|reason| format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
-        let banner = self.restart_banner.as_deref().or(offline_banner.as_deref()).or_else(|| {
-            self.offline.then_some(VIEW_OFFLINE_BANNER)
-        });
+        let banner = self
+            .restart_banner
+            .as_deref()
+            .or(offline_banner.as_deref())
+            .or_else(|| self.offline.then_some(VIEW_OFFLINE_BANNER));
         match banner {
             Some(message) if model.config_banner.as_deref() != Some(message) => {
                 model.config_banner = Some(message.to_string());
@@ -457,7 +455,8 @@ impl ViewFeed {
             }
             None if model.config_banner.as_deref().is_some_and(|banner| {
                 banner == VIEW_OFFLINE_BANNER || banner.starts_with(VIEW_CONNECT_ERROR_PREFIX)
-            }) => {
+            }) =>
+            {
                 model.config_banner = None;
                 applied.raise(Channel::Statusbar);
             }
@@ -647,10 +646,7 @@ impl ViewFeed {
 /// Replace the tree's registry-shaped inputs from one complete daemon sidebar
 /// snapshot. The row builder remains the sole owner of filtering, collapse,
 /// ordering and row identity; this only replaces its source data.
-fn apply_sidebar_tree_inputs(
-    model: &mut crate::chrome::FrameModel,
-    view: &SidebarView,
-) -> bool {
+fn apply_sidebar_tree_inputs(model: &mut crate::chrome::FrameModel, view: &SidebarView) -> bool {
     if view.truncated {
         return false;
     }
@@ -701,10 +697,7 @@ fn apply_sidebar_tree_inputs(
 /// Use the composed sidebar rows for their rich tree data, gated by the
 /// registry topic when it has a complete body. A gap or truncated sidebar
 /// leaves the previous model untouched.
-fn apply_cached_tree_inputs(
-    model: &mut crate::chrome::FrameModel,
-    cache: &ViewCache,
-) -> bool {
+fn apply_cached_tree_inputs(model: &mut crate::chrome::FrameModel, cache: &ViewCache) -> bool {
     let Some(sidebar) = cache.sidebar().filter(|view| !view.truncated) else {
         return false;
     };

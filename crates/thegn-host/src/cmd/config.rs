@@ -1223,10 +1223,7 @@ mod tests {
             clippy::disallowed_methods,
             reason = "creates a real Git repository for the repository-override explanation"
         )]
-        let init = util::git_cmd(&repo)
-            .arg("init")
-            .output()
-            .expect("git init");
+        let init = util::git_cmd(&repo).arg("init").output().expect("git init");
         assert!(init.status.success(), "git init failed: {init:?}");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").expect("empty config");
@@ -1246,8 +1243,14 @@ mod tests {
             },
         );
         let shown = explain_for_ui(&cfg, "merge_queue.gate_command", &repo, path);
-        assert!(shown.contains("merge_queue.gate_command = \"pnpm test\""), "{shown}");
-        assert!(shown.contains(&format!("project `[project.{slug}]`")), "{shown}");
+        assert!(
+            shown.contains("merge_queue.gate_command = \"pnpm test\""),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("project `[project.{slug}]`")),
+            "{shown}"
+        );
     }
 
     // ---- secret-leak regression tests (synthetic canaries only) -----------

@@ -223,14 +223,12 @@ pub(crate) fn spawn_config_explain(
             Path::new(&repo),
             crate::hydrate::config_source_path().unwrap_or_else(Config::path),
         );
-        if let Err(error) = tx.send(RefreshKind::ConfigExplain(Box::new(
-            ConfigExplainPayload {
-                request_id,
-                repo,
-                title,
-                text,
-            },
-        ))) {
+        if let Err(error) = tx.send(RefreshKind::ConfigExplain(Box::new(ConfigExplainPayload {
+            request_id,
+            repo,
+            title,
+            text,
+        }))) {
             tracing::debug!(target: "thegn::info", %error, "config explanation receiver is gone");
         }
         if let Err(error) = waker.wake() {
@@ -420,12 +418,8 @@ mod config_explain_tests {
 
     #[test]
     fn info_popup_shortcut_requests_a_key_for_its_repository() {
-        let mut overlay = loading(
-            "Info: project",
-            1,
-            crate::compositor::Rect::full(120, 40),
-        )
-        .with_info_repo("/repo/project".into());
+        let mut overlay = loading("Info: project", 1, crate::compositor::Rect::full(120, 40))
+            .with_info_repo("/repo/project".into());
         assert_eq!(
             overlay.handle_key(
                 &termwiz::input::KeyCode::Char('c'),

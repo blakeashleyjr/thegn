@@ -7739,28 +7739,19 @@ mod statusbar_fit_parity_tests {
     fn terminal_fit_preserves_fitting_rows_and_widget_separators() {
         let items = fixture();
         let fitted = crate::statusbar_fit::fit(items, 80);
-        assert_eq!(
-            row(&fitted),
-            "12.3k LOC │ A界BCDEFGHIJKLMNOPQRSTUVWXYZ  ◆"
-        );
+        assert_eq!(row(&fitted), "12.3k LOC │ A界BCDEFGHIJKLMNOPQRSTUVWXYZ  ◆");
     }
 
     #[test]
     fn terminal_fit_preserves_unicode_and_ascii_clipped_rows() {
         let items = fixture();
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Full,
-            || {
-                let fitted = crate::statusbar_fit::fit(items.clone(), 25);
-                assert_eq!(row(&fitted), "A界BCDEFGHIJKLM…  ◆");
-            },
-        );
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Ascii,
-            || {
-                let fitted = crate::statusbar_fit::fit(items, 25);
-                assert_eq!(row(&fitted), "A界BCDEFGHIJK...  ◆");
-            },
-        );
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let fitted = crate::statusbar_fit::fit(items.clone(), 25);
+            assert_eq!(row(&fitted), "A界BCDEFGHIJKLM…  ◆");
+        });
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+            let fitted = crate::statusbar_fit::fit(items, 25);
+            assert_eq!(row(&fitted), "A界BCDEFGHIJK...  ◆");
+        });
     }
 }

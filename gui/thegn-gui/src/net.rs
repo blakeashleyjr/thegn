@@ -970,10 +970,7 @@ pub enum NetCmd {
         worktree: String,
     },
     /// Read the selected worktree's fresh placement plan and recorded trace.
-    ReadPlacementInspect {
-        req: u64,
-        worktree: String,
-    },
+    ReadPlacementInspect { req: u64, worktree: String },
     /// Detach everything and stop.
     Shutdown,
 }

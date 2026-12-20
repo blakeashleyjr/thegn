@@ -521,26 +521,14 @@ fn shared_decoder_routes_reserved_chords_and_replaced_defaults() {
     let mut km = Keymap::new();
     let mut st = SeqState::default();
     assert_eq!(
-        press(
-            &km,
-            &mut st,
-            Ctx::PaneObserver,
-            Key::Char('k'),
-            Mods::CTRL
-        ),
+        press(&km, &mut st, Ctx::PaneObserver, Key::Char('k'), Mods::CTRL),
         act(UiAction::OpenPalette)
     );
 
     let report = km.apply_overrides(&[("palette", "Ctrl Alt x")]);
     assert!(report.errors.is_empty());
     assert_eq!(
-        press(
-            &km,
-            &mut st,
-            Ctx::PaneObserver,
-            Key::Char('k'),
-            Mods::CTRL
-        ),
+        press(&km, &mut st, Ctx::PaneObserver, Key::Char('k'), Mods::CTRL),
         Feed::Pass,
         "the replaced default chord no longer resolves"
     );

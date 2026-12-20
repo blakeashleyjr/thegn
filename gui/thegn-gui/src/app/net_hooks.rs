@@ -596,13 +596,9 @@ mod tests {
             .expect("compositionstart reaches the app");
         assert!(matches!(start, UserEvent::ImePreedit { session: 41, .. }));
         for preedit in ["に", "にほ"] {
-            let event = crate::web_ime::composition_update(
-                session,
-                Some(session),
-                true,
-                preedit.into(),
-            )
-            .expect("active composition update reaches the app");
+            let event =
+                crate::web_ime::composition_update(session, Some(session), true, preedit.into())
+                    .expect("active composition update reaches the app");
             let UserEvent::ImePreedit { text, .. } = event else {
                 panic!("compositionupdate must produce preedit")
             };
@@ -614,16 +610,17 @@ mod tests {
             assert_eq!(a.preedit().map(|p| p.text.as_str()), Some(preedit));
             assert_eq!(a.ime_cursor_area(), Some(first_area));
         }
-        let UserEvent::ImeCommit { text, .. } = crate::web_ime::composition_end(
-            session,
-            true,
-            "日本".into(),
-        )
-        .expect("compositionend commits text") else {
+        let UserEvent::ImeCommit { text, .. } =
+            crate::web_ime::composition_end(session, true, "日本".into())
+                .expect("compositionend commits text")
+        else {
             panic!("compositionend must produce a commit")
         };
         let effects = a.update(UiEvent::Ime(text));
-        assert_eq!(pane_inputs(&effects), vec![(id, "日本".as_bytes().to_vec())]);
+        assert_eq!(
+            pane_inputs(&effects),
+            vec![(id, "日本".as_bytes().to_vec())]
+        );
 
         // Backgrounding invalidates the old session before its delayed commit
         // can be delivered; the accepted cancellation clears visual preedit.
@@ -633,9 +630,10 @@ mod tests {
             text: "中".into(),
             cursor: Some((3, 3)),
         });
-        let UserEvent::ImeCancel { session: cancel_session } =
-            crate::web_ime::composition_end(current_session, true, String::new())
-                .expect("empty compositionend cancels")
+        let UserEvent::ImeCancel {
+            session: cancel_session,
+        } = crate::web_ime::composition_end(current_session, true, String::new())
+            .expect("empty compositionend cancels")
         else {
             panic!("empty compositionend must cancel")
         };
@@ -644,7 +642,10 @@ mod tests {
             text: String::new(),
             cursor: None,
         });
-        assert!(!crate::web_ime::accepts_session(current_session, old_session));
+        assert!(!crate::web_ime::accepts_session(
+            current_session,
+            old_session
+        ));
         assert_eq!(a.preedit(), None);
 
         a.update(UiEvent::Net(NetEvent::PaneStatus {
@@ -681,33 +682,27 @@ mod tests {
         .expect("new session can compose after resnapshot") else {
             panic!("compositionupdate must produce preedit")
         };
-        assert!(pane_inputs(&a.update(UiEvent::ImePreedit {
-            cursor: Some((text.len(), text.len())),
-            text,
-        }))
-        .is_empty());
-        let UserEvent::ImeCommit { text, .. } = crate::web_ime::input_commit(
-            false,
-            false,
-            true,
-            "仮名".into(),
-            resumed_session,
-        )
-        .expect("mobile input-only edit commits") else {
+        assert!(
+            pane_inputs(&a.update(UiEvent::ImePreedit {
+                cursor: Some((text.len(), text.len())),
+                text,
+            }))
+            .is_empty()
+        );
+        let UserEvent::ImeCommit { text, .. } =
+            crate::web_ime::input_commit(false, false, true, "仮名".into(), resumed_session)
+                .expect("mobile input-only edit commits")
+        else {
             panic!("eligible input event must commit")
         };
         assert_eq!(
             pane_inputs(&a.update(UiEvent::Ime(text))),
             vec![(id, "仮名".as_bytes().to_vec())]
         );
-        assert!(crate::web_ime::input_commit(
-            false,
-            true,
-            true,
-            "stale".into(),
-            resumed_session,
-        )
-        .is_none());
+        assert!(
+            crate::web_ime::input_commit(false, true, true, "stale".into(), resumed_session,)
+                .is_none()
+        );
     }
 
     fn pane_inputs(effects: &[Effect]) -> Vec<(PaneId, Vec<u8>)> {

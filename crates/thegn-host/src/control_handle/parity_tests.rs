@@ -16,15 +16,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use thegn_core::control_wire::{EventFrame, FeedFilter};
 use thegn_core::control::{ScopeSet, TokenKind};
+use thegn_core::control_wire::{EventFrame, FeedFilter};
 use thegn_core::view::TopicId;
 use thegn_svc::control::{
-    ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope, CiTriggerReq,
-    ControlErrorCode, GitDiffQuery, GitDiscardFile, GitDiscardReq, GitStageHunk, GitStageLinesReq,
-    GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, InfoQuery, LaunchOpenReq, OpenSpec,
-    PlacementInspectQuery, PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq, SidebarReorderReq,
-    WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq, WorktreeRenameReq,
+    ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope,
+    CiTriggerReq, ControlErrorCode, GitDiffQuery, GitDiscardFile, GitDiscardReq, GitStageHunk,
+    GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, InfoQuery,
+    LaunchOpenReq, OpenSpec, PlacementInspectQuery, PoolTargetReq, PrQueueAddReq,
+    PrQueueRefreshReq, SidebarReorderReq, WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq,
+    WorktreeRemoveReq, WorktreeRenameReq,
 };
 
 use super::fixture::{CountingWaker, hosted, hosted_with_scopes};
@@ -1139,15 +1140,9 @@ async fn production_tui_startup_uses_local_default_and_scoped_loopback_remote() 
     .unwrap();
     assert!(invalid.sessions().await.is_err());
 
-    let remote = open_for_tui_with_inputs(
-        &cfg,
-        waker,
-        Some(&origin),
-        None,
-        Some(minted.token),
-    )
-    .await
-    .unwrap();
+    let remote = open_for_tui_with_inputs(&cfg, waker, Some(&origin), None, Some(minted.token))
+        .await
+        .unwrap();
     assert_eq!(remote.transport_kind(), TransportKind::Remote);
     assert!(remote.sessions().await.unwrap().is_empty());
 

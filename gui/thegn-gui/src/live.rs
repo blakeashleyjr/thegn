@@ -693,7 +693,11 @@ pub async fn run(
                 inputs,
                 req,
             } => spawn(Box::pin(git::ci_trigger(
-                ctx.clone(), worktree, workflow, inputs, req,
+                ctx.clone(),
+                worktree,
+                workflow,
+                inputs,
+                req,
             ))),
             NetCmd::GitCommit {
                 worktree,
@@ -1085,9 +1089,10 @@ async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
         calls::Budget::Read,
     )
     .await
-    .and_then(|value| serde_json::from_value(value).map_err(|error| {
-        ClientError::InvalidResponse(format!("placement inspection: {error}"))
-    }))
+    .and_then(|value| {
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::InvalidResponse(format!("placement inspection: {error}")))
+    })
     .map_err(|error| describe(&error));
     ctx.sink.send(NetEvent::PlacementInspectRead {
         req,

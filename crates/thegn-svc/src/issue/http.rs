@@ -922,9 +922,7 @@ mod tests {
         drop(auth);
         let mut forbidden = client.operation();
         assert!(matches!(
-            forbidden
-                .get::<serde_json::Value>("/rate-limit")
-                .await,
+            forbidden.get::<serde_json::Value>("/rate-limit").await,
             Err(IssueError::PermissionDenied(_))
         ));
 

@@ -112,7 +112,10 @@ fn provider_error(error: thegn_core::ci::CiError) -> ControlError {
 }
 
 impl DaemonService {
-    pub(crate) async fn native_ci_trigger(&self, req: CiTriggerReq) -> ControlResult<CiTriggerReply> {
+    pub(crate) async fn native_ci_trigger(
+        &self,
+        req: CiTriggerReq,
+    ) -> ControlResult<CiTriggerReply> {
         thegn_svc::ci::validate_workflow_selector(&req.workflow)
             .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
         thegn_svc::ci::validate_trigger_inputs(&req.inputs)
@@ -134,7 +137,9 @@ impl DaemonService {
             perform_trigger(provider.as_ref(), &loc, &workflow, &inputs)
         })
         .await
-        .map_err(|error| ControlError::Internal(anyhow::anyhow!("ci.trigger task join: {error}")))??;
+        .map_err(|error| {
+            ControlError::Internal(anyhow::anyhow!("ci.trigger task join: {error}"))
+        })??;
         self.views
             .poke(&thegn_core::view::TopicId::Panel(req.worktree));
         Ok(CiTriggerReply {
@@ -317,7 +322,13 @@ mod tests {
             require_trigger(&CiCaps::default()),
             Err(ControlError::Unimplemented(_))
         ));
-        assert!(require_trigger(&CiCaps { trigger: true, ..CiCaps::default() }).is_ok());
+        assert!(
+            require_trigger(&CiCaps {
+                trigger: true,
+                ..CiCaps::default()
+            })
+            .is_ok()
+        );
         assert!(matches!(
             require_cancel(&CiCaps::default()),
             Err(ControlError::Unimplemented(_))

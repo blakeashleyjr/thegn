@@ -97,7 +97,10 @@ fn native_connections_display_the_exact_verified_account_and_result() {
         panic!("Connections overlay remains open after its reply")
     };
     let detail = state.verification_detail(1_700_000_001_000).unwrap().0;
-    assert!(detail.contains("linear account work-linear via linear"), "{detail}");
+    assert!(
+        detail.contains("linear account work-linear via linear"),
+        "{detail}"
+    );
     assert!(detail.contains("permission denied"), "{detail}");
 }
 

@@ -740,13 +740,7 @@ pub(super) fn status_detail(
     near: Placement,
 ) -> DetailOverlay {
     let detail = build_sections(model, ctx);
-    super::sections_detail(
-        TITLE,
-        WANT_COLS,
-        detail,
-        near,
-        ctx.screen,
-    )
+    super::sections_detail(TITLE, WANT_COLS, detail, near, ctx.screen)
 }
 
 /// Rebuild the status modal in place, iff the user still has it open. Called
@@ -1014,23 +1008,30 @@ mod session_roster_tests {
         let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
         let mut slot = Some(overlay);
         assert!(refresh_open(&mut slot, &model, &ctx));
-        assert_eq!(selected_id(slot.as_ref().expect("modal remains open")), Some("selected"));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("selected")
+        );
 
         // Removing the selected session clamps the cursor to a remaining row.
-        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![
-            session("three"),
-            session("one"),
-        ]);
+        docs.daemon_sessions =
+            crate::detail::DaemonSessions::Live(vec![session("three"), session("one")]);
         let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
         assert!(refresh_open(&mut slot, &model, &ctx));
-        assert_eq!(selected_id(slot.as_ref().expect("modal remains open")), Some("one"));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("one")
+        );
 
         // A reconnect snapshot replaces stale rows and establishes a new
         // selectable roster.
         docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![session("reconnected")]);
         let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
         assert!(refresh_open(&mut slot, &model, &ctx));
-        assert_eq!(selected_id(slot.as_ref().expect("modal remains open")), Some("reconnected"));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("reconnected")
+        );
     }
 }
 

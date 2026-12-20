@@ -141,11 +141,7 @@ fn desktop_mode_transitions_update_live_status_and_keep_keys_out_of_the_pty() {
         InputMode::VimNormal,
         "Vim normal",
     );
-    transition(
-        key(Key::Escape, Mods::NONE),
-        InputMode::Normal,
-        "Normal",
-    );
+    transition(key(Key::Escape, Mods::NONE), InputMode::Normal, "Normal");
     transition(
         key(Key::Char('e'), Mods::CTRL | Mods::ALT),
         InputMode::Emacs,

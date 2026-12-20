@@ -1,9 +1,9 @@
 //! Desktop-local asciicast recording for the composed GUI state.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
 #[cfg(test)]
 use std::io::Read as _;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

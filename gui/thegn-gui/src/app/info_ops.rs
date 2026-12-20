@@ -21,7 +21,10 @@ impl App {
     /// Ask the daemon for placement inspection bound to the selected worktree.
     pub(super) fn inspect_placement(&mut self, fx: &mut Vec<Effect>) {
         let Some(worktree) = self.panel_worktree() else {
-            self.notify(Level::Warn, "placement unavailable: select a worktree first");
+            self.notify(
+                Level::Warn,
+                "placement unavailable: select a worktree first",
+            );
             return;
         };
         let req = self.surfaces.reqs.issue(ReqKind::Placement);
@@ -57,11 +60,17 @@ impl App {
                         lines.push(format!(
                             "  Decision: {} → {}",
                             plan.decision,
-                            if plan.chosen.is_empty() { "-" } else { &plan.chosen }
+                            if plan.chosen.is_empty() {
+                                "-"
+                            } else {
+                                &plan.chosen
+                            }
                         ));
                         append_candidate_lines(&mut lines, &plan.candidates);
                     }
-                    None => lines.push("Fresh plan unavailable (engine off or not applicable)".into()),
+                    None => {
+                        lines.push("Fresh plan unavailable (engine off or not applicable)".into())
+                    }
                 }
                 lines.push(String::new());
                 match reply.last_decision {
@@ -70,7 +79,11 @@ impl App {
                         lines.push(format!(
                             "  Decision: {} → {}",
                             decision.decision,
-                            if decision.chosen.is_empty() { "-" } else { &decision.chosen }
+                            if decision.chosen.is_empty() {
+                                "-"
+                            } else {
+                                &decision.chosen
+                            }
                         ));
                         append_candidate_lines(&mut lines, &decision.candidates);
                     }

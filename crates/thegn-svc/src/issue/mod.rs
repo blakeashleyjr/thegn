@@ -1036,11 +1036,7 @@ impl IssueRouter {
     /// Verify one exact configured account. Provider and account identity are
     /// both part of the lookup so credentials can never fall through to a
     /// sibling account.
-    pub async fn verify_account(
-        &self,
-        provider: &str,
-        account: &str,
-    ) -> Result<(), IssueError> {
+    pub async fn verify_account(&self, provider: &str, account: &str) -> Result<(), IssueError> {
         let matches: Vec<&AccountBackend> = self
             .inner
             .iter()
@@ -1054,7 +1050,10 @@ impl IssueRouter {
             }),
             backends => Err(IssueError::AmbiguousAccount {
                 provider: provider.to_owned(),
-                accounts: backends.iter().map(|backend| backend.account.clone()).collect(),
+                accounts: backends
+                    .iter()
+                    .map(|backend| backend.account.clone())
+                    .collect(),
             }),
         }
     }
@@ -1622,7 +1621,9 @@ impl IssueRouter {
         let backend = self.kaneo_for_account(account)?;
         let projects = backend.list_projects().await?;
         if !projects.iter().any(|project| project.id == project_id) {
-            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
         }
         backend.board(project_id).await
     }
@@ -1637,14 +1638,18 @@ impl IssueRouter {
         let backend = self.kaneo_for_account(account)?;
         let projects = backend.list_projects().await?;
         if !projects.iter().any(|project| project.id == project_id) {
-            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
         }
         let mut draft = draft.clone();
         draft.project_id = Some(project_id.to_owned());
         let issue = backend.create_issue(&draft).await?;
         validate_issue_identity(&issue)?;
         if issue.provider != "kaneo" || issue.project_ids.iter().all(|id| id != project_id) {
-            return Err(IssueError::Policy("Kaneo created a task outside the selected project"));
+            return Err(IssueError::Policy(
+                "Kaneo created a task outside the selected project",
+            ));
         }
         Ok(stamp_issue(issue, account))
     }
@@ -1699,7 +1704,9 @@ impl IssueRouter {
         {
             Ok(())
         } else {
-            Err(IssueError::Policy("Kaneo task is not in the selected project"))
+            Err(IssueError::Policy(
+                "Kaneo task is not in the selected project",
+            ))
         }
     }
 
@@ -1716,12 +1723,19 @@ impl IssueRouter {
         let backend = self.kaneo_for_account(account)?;
         let projects = backend.list_projects().await?;
         if !projects.iter().any(|project| project.id == source_project)
-            || !projects.iter().any(|project| project.id == destination_project)
+            || !projects
+                .iter()
+                .any(|project| project.id == destination_project)
         {
-            return Err(IssueError::Policy("Kaneo project is not in the selected account"));
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
         }
-        self.verify_kaneo_task(account, source_project, task_id).await?;
-        backend.move_task(task_id, destination_project, destination_status).await
+        self.verify_kaneo_task(account, source_project, task_id)
+            .await?;
+        backend
+            .move_task(task_id, destination_project, destination_status)
+            .await
     }
 
     /// Search across all accounts concurrently with bounded reads, then

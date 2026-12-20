@@ -2763,9 +2763,9 @@ async fn run_media_command(
                 }
                 client.toggle_fullscreen().await
             }
-            Command::ListPlayers | Command::ListPlaylists => {
-                Err(thegn_media::MediaError::Unsupported("media selection".into()))
-            }
+            Command::ListPlayers | Command::ListPlaylists => Err(
+                thegn_media::MediaError::Unsupported("media selection".into()),
+            ),
             Command::Refresh => Ok(()),
         }
     })
@@ -3067,9 +3067,8 @@ mod cast_export_tests {
             .expect("fixture cast"),
         );
 
-        let message =
-            export_message_with(source, |text| recorder::write_export_in(&dir, text))
-                .expect("native export handler writes the cast");
+        let message = export_message_with(source, |text| recorder::write_export_in(&dir, text))
+            .expect("native export handler writes the cast");
         let entries = std::fs::read_dir(&dir)
             .expect("export destination exists")
             .collect::<Result<Vec<_>, _>>()

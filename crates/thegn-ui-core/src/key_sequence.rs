@@ -43,9 +43,10 @@ mod tests {
         let lookup = |prefix: &[char]| {
             if let Some((_, action)) = entries.iter().find(|(seq, _)| seq == prefix) {
                 Resolution::Matched(*action)
-            } else if entries.iter().any(|(seq, _)| {
-                seq.len() > prefix.len() && seq.starts_with(prefix)
-            }) {
+            } else if entries
+                .iter()
+                .any(|(seq, _)| seq.len() > prefix.len() && seq.starts_with(prefix))
+            {
                 Resolution::Pending
             } else {
                 Resolution::None

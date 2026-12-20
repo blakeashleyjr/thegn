@@ -30,8 +30,8 @@ use thegn_gfx::pacing::Instant;
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{CenterTree, Dir, Grow, Move, neighbor};
 use thegn_ui_core::session::{
-    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, ReleaseMode, SessionOp, TabId,
-    smart_split_dir,
+    AuthorityEffect, GroupId, GroupKind, Navigate, OpError, PaneSlot, ReleaseMode, SessionOp,
+    TabId, smart_split_dir,
 };
 use thegn_ui_core::{Rect as CellRect, session};
 

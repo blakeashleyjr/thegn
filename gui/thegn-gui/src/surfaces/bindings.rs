@@ -1,7 +1,7 @@
 //! The account, environment bundle and identity picker.
 
-use thegn_proto::control_dto::{BindingKind, BindingsReply};
 use thegn_proto::control_dto::AccountVerificationStatus;
+use thegn_proto::control_dto::{BindingKind, BindingsReply};
 
 const VERIFICATION_STALE_AFTER_MS: i64 = 5 * 60 * 1000;
 

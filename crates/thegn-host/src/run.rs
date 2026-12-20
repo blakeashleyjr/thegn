@@ -23788,7 +23788,8 @@ async fn event_loop<T: Terminal>(
                                         config_explain_request_id =
                                             config_explain_request_id.wrapping_add(1);
                                         config_explain_repo = Some(repo.clone());
-                                        let title = crate::detail::info::config_explain_title(&text);
+                                        let title =
+                                            crate::detail::info::config_explain_title(&text);
                                         // A fresh ticket: no Info report can match this popup.
                                         bar_detail = Some(crate::detail::info::loading(
                                             &title,
@@ -27864,7 +27865,9 @@ async fn event_loop<T: Terminal>(
                                                         model_tx.clone(),
                                                         hydration_gen,
                                                         session.clone_for_hydrate(),
-                                                        Some(crate::ui_waker::shared(waker.clone())),
+                                                        Some(crate::ui_waker::shared(
+                                                            waker.clone(),
+                                                        )),
                                                         crate::hydrate::HydrateHints {
                                                             open: panel_ui.open,
                                                             expanded: panel_ui.width.is_expanded(),
@@ -31736,16 +31739,14 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::ExplainConfig => {
-                                let row = focus
-                                    .sidebar()
-                                    .then(|| sb.selected_row(&model))
-                                    .flatten();
+                                let row =
+                                    focus.sidebar().then(|| sb.selected_row(&model)).flatten();
                                 let repo = row
                                     .and_then(|row| {
                                         (row.kind.is_worktree()
                                             || row.kind == crate::sidebar::RowKind::Workspace)
-                                        .then(|| row.worktree_path.clone())
-                                        .flatten()
+                                            .then(|| row.worktree_path.clone())
+                                            .flatten()
                                     })
                                     .or_else(|| {
                                         session
