@@ -1045,6 +1045,7 @@ pub(super) async fn authenticate(
         let lead_token_ttl_secs = state.lead_token_ttl_secs;
         let device_token_idle_secs = state.device_token_idle_secs;
         let device_token_max_secs = state.device_token_max_secs;
+        let peer = headers.peer.clone();
         let verified = tokio::task::spawn_blocking(
             move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                 let store = store.lock().map_err(|_| ())?;
@@ -1064,9 +1065,12 @@ pub(super) async fn authenticate(
                     {
                         return Err(auth::AuthFailure::Invalid);
                     }
-                    if ctx.device.is_some()
-                        && device_token_idle_secs > 0
+                    if device_token_idle_secs > 0
                         && device_token_max_secs > 0
+                        && ctx
+                            .device
+                            .as_ref()
+                            .is_some_and(|device| device_peer_matches(device, peer.as_ref()))
                     {
                         auth::slide_device_expiry(
                             &*store,

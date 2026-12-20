@@ -3371,6 +3371,68 @@ async fn device_token_from_other_iroh_peer_is_401() {
 }
 
 #[tokio::test]
+async fn peer_mismatch_does_not_slide_device_expiry() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    let created_at = super::http::now_ms() - 20 * 86_400_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    assert_eq!(
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&minted.token),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        r.db
+            .lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        Some(expires_at),
+        "a foreign transport peer must not slide a bound device token"
+    );
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&minted.token)).await,
+        StatusCode::OK
+    );
+    let slid = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at
+        .unwrap();
+    assert!(slid > expires_at, "matching peer slides the idle expiry");
+}
+
+#[tokio::test]
 async fn device_token_from_bound_peer_is_ok() {
     use thegn_core::store::ControlStore;
 
@@ -6006,10 +6068,17 @@ async fn device_me_reports_expiry_fields() {
     );
     minted.row.device_kind = Some("phone".into());
     minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
     r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
 
-    let (status, body) = get_json(&r, "/v1/me", &minted.token).await;
-    assert_eq!(status, StatusCode::OK);
+    let response = device_call_response(&r, "GET", "/v1/me", Some(&minted.token), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let stored_expiry = r
         .db
         .lock()
