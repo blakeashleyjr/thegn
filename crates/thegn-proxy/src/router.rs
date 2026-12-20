@@ -288,7 +288,7 @@ pub async fn route_nonstreaming(
     {
         return r;
     }
-    if state.config.last_resort {
+    if state.config.last_resort || route.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
@@ -491,7 +491,7 @@ pub async fn route_streaming(
     {
         return StreamOutcome::Body(b);
     }
-    if state.config.last_resort {
+    if state.config.last_resort || route.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged (stream)");
@@ -1710,6 +1710,61 @@ mod tests {
         let lanes = last_resort_lanes(&cfg, "standard", &tried);
         let names: Vec<&str> = lanes.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn route_last_resort_only_borrows_other_routes_when_this_route_enables_it() {
+        for (route_last_resort, expected_status) in [(true, 200), (false, 503)] {
+            let primary_url = status_server(500, b"fail").await;
+            let mut primary = lane("primary", "", None);
+            primary.base_url = primary_url;
+            let mut standard = route_with(vec![primary], RoutingStrategy::Sequential);
+            standard.last_resort = route_last_resort;
+
+            let fallback_url = completion_server().await;
+            let mut fallback = lane("fallback", "", None);
+            fallback.base_url = fallback_url;
+            let fallback_ident = fallback.identity();
+            let free = Route {
+                name: "free".into(),
+                priority: vec![fallback],
+                strategy: RoutingStrategy::Sequential,
+                order_pool: None,
+                last_resort: false,
+            };
+            let config = ProxyConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                routes: vec![standard.clone(), free],
+                relay: crate::relay::RelayConfig::default(),
+                aliases: Default::default(),
+                last_resort: false,
+                usage_aware: false,
+                auto_tiers: Vec::new(),
+                price_table: prices(),
+                budget: crate::model::BudgetSettings::default(),
+            };
+            let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+            let state = crate::state::AppState::with_deadlines(
+                config,
+                db,
+                0,
+                crate::state::UpstreamDeadlines::default(),
+            );
+
+            let result = route_nonstreaming(
+                &state,
+                &Identity::global(),
+                "openai",
+                &standard,
+                br#"{"model":"m","messages":[]}"#,
+                false,
+            )
+            .await;
+            assert_eq!(result.status, expected_status);
+            if expected_status == 200 {
+                assert_eq!(result.served_by, fallback_ident);
+            }
+        }
     }
 
     #[test]
