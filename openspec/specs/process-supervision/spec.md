@@ -6,6 +6,18 @@ Define bounded ownership for long-lived local subprocess trees and their standar
 
 ## Requirements
 
+### Requirement: Empty stdin input is delivered as EOF synchronously
+
+When `run_with_input` receives an empty payload, the process crate SHALL close
+the child's stdin pipe before supervision begins and report complete delivery
+of zero bytes. This outcome SHALL not depend on feeder thread scheduling.
+
+#### Scenario: A child reads empty stdin and exits promptly
+
+- **WHEN** `run_with_input` starts a child with an empty payload
+- **THEN** the child observes EOF and the result reports zero bytes written,
+  complete delivery, and no input error
+
 ### Requirement: Long-lived children have generation-bound tree ownership
 
 The process crate SHALL provide an API that returns requested owned standard
