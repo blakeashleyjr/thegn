@@ -55,17 +55,41 @@ fn virtual_key(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn model_of(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
+#[cfg(test)]
+mod request_parse_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSES: Cell<usize> = Cell::new(0);
+    }
+
+    pub(super) fn record() {
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        PARSES.with(|parses| parses.replace(0))
+    }
+}
+
+fn parse_json(body: &[u8]) -> Value {
+    #[cfg(test)]
+    request_parse_probe::record();
+    serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)
+}
+
+fn model_of(parsed: &Value) -> String {
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(String::from)
         .unwrap_or_default()
 }
 
-fn wants_stream(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("stream").and_then(Value::as_bool))
+fn wants_stream(parsed: &Value) -> bool {
+    parsed
+        .get("stream")
+        .and_then(Value::as_bool)
         .unwrap_or(false)
 }
 
@@ -75,14 +99,15 @@ fn resolve_route<'a>(
     state: &'a SharedState,
     model: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    parsed: &Value,
+    body_len: usize,
+    streaming: bool,
 ) -> Option<&'a Route> {
     if state.config.is_auto(model) {
-        let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let features = RequestFeatures {
-            est_tokens: transform::estimated_request_tokens(body.len()),
-            has_tools: transform::request_has_tools(&parsed),
-            streaming: wants_stream(body),
+            est_tokens: transform::estimated_request_tokens(body_len),
+            has_tools: transform::request_has_tools(parsed),
+            streaming,
             mode_hint: headers
                 .get("x-thegn-mode")
                 .and_then(|v| v.to_str().ok())
@@ -130,17 +155,26 @@ async fn chat_completions(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
-    let model = model_of(&body);
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let parsed = parse_json(&body);
+    let model = model_of(&parsed);
+    let streaming = wants_stream(&parsed);
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed,
+        body.len(),
+        streaming,
+    ) else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         match route_streaming(
             state.clone(),
             identity,
             Surface::OpenAi,
-            &route,
+            route,
             &model,
             &body,
             downgrade,
@@ -151,7 +185,7 @@ async fn chat_completions(
             StreamOutcome::Failed => error_json(503, "all backends failed", "proxy_error"),
         }
     } else {
-        let r = route_nonstreaming(&state, &identity, "openai", &route, &body, downgrade).await;
+        let r = route_nonstreaming(&state, &identity, "openai", route, &body, downgrade).await;
         json_response(r.status, r.body)
     }
 }
@@ -169,6 +203,8 @@ async fn anthropic_messages(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
+    let parsed_raw = parse_json(&body);
+    let streaming = wants_stream(&parsed_raw);
     let mut openai_req = match translate::anthropic_to_openai(&body) {
         Ok(v) => v,
         Err(e) => return anthropic_error(400, &format!("invalid request: {e}")),
@@ -178,18 +214,25 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed_raw,
+        body.len(),
+        streaming,
+    ) else {
         return anthropic_error(400, "no route for model");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         openai_req["stream"] = json!(true);
         let openai_body = serde_json::to_vec(&openai_req).unwrap_or_default();
         return match route_streaming(
             state.clone(),
             identity,
             Surface::Anthropic,
-            &route,
+            route,
             &model,
             &openai_body,
             downgrade,
@@ -206,7 +249,7 @@ async fn anthropic_messages(
         &state,
         &identity,
         "anthropic",
-        &route,
+        route,
         &openai_body,
         downgrade,
     )
@@ -791,6 +834,31 @@ mod tests {
             let status = request_status(&upstream, endpoint, Some(valid), RefusalSetup::None).await;
             assert_eq!(status, StatusCode::OK, "positive control for {endpoint}");
             assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
+        }
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn routing_reads_each_request_body_once() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let (upstream, _accepted, upstream_task) = mock_upstream().await;
+        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            super::request_parse_probe::take();
+            let status = request_status(
+                &upstream,
+                endpoint,
+                Some(valid.clone()),
+                RefusalSetup::None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}");
+            assert_eq!(
+                super::request_parse_probe::take(),
+                1,
+                "{endpoint} should parse the request body once"
+            );
         }
         upstream_task.abort();
     }

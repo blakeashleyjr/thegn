@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use serde_json::Value;
 use thegn_core::config_model_proxy::RoutingStrategy;
@@ -30,6 +30,29 @@ use crate::reset::parse_reset_from_body;
 use crate::shared::{now_ms, now_unix};
 use crate::state::{AppState, SharedState};
 use crate::upstream::{DispatchDeadlines, DispatchTimeout};
+
+#[cfg(test)]
+mod test_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REQUEST_PARSES: Cell<usize> = Cell::new(0);
+    }
+
+    pub(super) fn record_request_parse() {
+        REQUEST_PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    pub(super) fn take_request_parses() -> usize {
+        REQUEST_PARSES.with(|parses| parses.replace(0))
+    }
+}
+
+fn parse_request_body(body: &[u8]) -> Value {
+    #[cfg(test)]
+    test_probe::record_request_parse();
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
 
 /// The client-facing wire surface a streaming request arrived on.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,13 +299,12 @@ pub async fn route_nonstreaming(
     downgrade: bool,
 ) -> RouteResult {
     let started = Instant::now();
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let est_tokens = transform::estimated_request_tokens(body.len());
     let mut tried: HashSet<String> = HashSet::new();
 
     let lanes = attempt_lanes(state, route, identity, downgrade);
     if let Some(r) = try_chain(
-        state, identity, protocol, route, &lanes, &parsed, body, est_tokens, started, &mut tried,
+        state, identity, protocol, route, &lanes, body, est_tokens, started, &mut tried,
     )
     .await
     {
@@ -293,7 +315,7 @@ pub async fn route_nonstreaming(
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
             if let Some(r) = try_chain(
-                state, identity, protocol, route, &fallback, &parsed, body, est_tokens, started,
+                state, identity, protocol, route, &fallback, body, est_tokens, started,
                 &mut tried,
             )
             .await
@@ -320,7 +342,6 @@ async fn try_chain(
     protocol: &str,
     route: &Route,
     lanes: &[Backend],
-    parsed: &Value,
     body: &[u8],
     est_tokens: usize,
     started: Instant,
@@ -378,7 +399,11 @@ async fn try_chain(
                 tracing::debug!(backend = %ident, "rate reservation lost to a concurrent acquire; proceeding as last lane");
             }
         }
-        let backend_body = apply_transforms(backend, parsed, body);
+        let backend_body = Bytes::from(apply_transforms(
+            backend,
+            parse_request_body(body),
+            body,
+        ));
         let attempt = tokio::time::timeout(
             state
                 .deadlines
@@ -387,7 +412,7 @@ async fn try_chain(
             state.upstreams.for_backend(backend).dispatch(
                 &state.client,
                 backend,
-                &backend_body,
+                backend_body,
                 DispatchDeadlines {
                     first_byte: state.config.relay.first_byte,
                     idle: state.config.relay.idle,
@@ -530,7 +555,6 @@ async fn try_stream_chain(
     started: Instant,
     tried: &mut HashSet<String>,
 ) -> Option<Body> {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let est_tokens = transform::estimated_request_tokens(body.len());
     let cfg = state.config.relay;
     let n = lanes.len();
@@ -580,7 +604,11 @@ async fn try_stream_chain(
             }
         }
 
-        let backend_body = apply_transforms(backend, &parsed, body);
+        let backend_body = Bytes::from(apply_transforms(
+            backend,
+            parse_request_body(body),
+            body,
+        ));
 
         if backend.is_anthropic() {
             // Anthropic-surface backend in streaming mode: buffer then synthesize.
@@ -592,7 +620,7 @@ async fn try_stream_chain(
                 state.upstreams.for_backend(backend).dispatch(
                     &state.client,
                     backend,
-                    &backend_body,
+                    backend_body,
                     DispatchDeadlines {
                         first_byte: cfg.first_byte,
                         idle: cfg.idle,
@@ -680,7 +708,7 @@ async fn try_stream_chain(
             state
                 .upstreams
                 .for_backend(backend)
-                .open_stream(&state.client, backend, &backend_body),
+                .open_stream(&state.client, backend, backend_body),
         )
         .await;
         let resp = match opened {
@@ -1053,8 +1081,7 @@ fn synthesize_anthropic_sse(completion: &[u8], client_model: &str, input_est: u6
 /// injected defaults) and re-serializes. Falls back to the original bytes on any
 /// parse failure. (Token-reduction/compression is out of scope for the
 /// resurrection.)
-fn apply_transforms(backend: &Backend, parsed: &Value, original: &[u8]) -> Vec<u8> {
-    let mut body = parsed.clone();
+fn apply_transforms(backend: &Backend, mut body: Value, original: &[u8]) -> Vec<u8> {
     if body.is_object() {
         if !backend.model.is_empty() {
             body["model"] = Value::String(backend.model.clone());
@@ -1719,6 +1746,30 @@ mod tests {
         );
         assert_eq!(u.prompt_tokens, 10);
         assert_eq!(u.cache_read_tokens, 40);
+    }
+
+    #[tokio::test]
+    async fn skipped_only_route_does_not_parse_request_body() {
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
+        let ident = backend.identity();
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let _held = state.inflight.try_acquire(&ident, 1).unwrap();
+        super::test_probe::take_request_parses();
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.served_by, "none");
+        assert_eq!(super::test_probe::take_request_parses(), 0);
     }
 
     #[tokio::test]
