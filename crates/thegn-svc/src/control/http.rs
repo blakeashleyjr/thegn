@@ -666,7 +666,7 @@ async fn authed_with(
                         device_token_max_secs,
                     );
                 }
-                ctx
+                Some(ctx)
             }))
         })
         .await;
