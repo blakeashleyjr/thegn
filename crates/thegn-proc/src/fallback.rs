@@ -773,7 +773,7 @@ fn run_inner(
                     leader_exited_first: false,
                     stdout: Capture::default(),
                     stderr: Capture::default(),
-                    containment: Containment::DirectChildOnly,
+                    containment: active_containment(),
                     idle_expired: false,
                 },
                 InputFeed::default(),
@@ -1378,6 +1378,7 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(result.containment, Containment::ProcessGroup);
     }
 
     #[test]
