@@ -109,6 +109,8 @@ pub fn spawn(
         lead_listener: false,
         // Implicit admin, never a Lead token: nothing to slide.
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
 
     let (raw_tx, raw_rx) = mpsc::channel::<String>(RAW_BUFFER);

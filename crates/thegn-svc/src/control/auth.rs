@@ -301,6 +301,92 @@ pub fn slide_lead_expiry(store: &dyn ControlStore, ctx: &AuthCtx, now_ms: i64, t
     }
 }
 
+/// Slide a paired-device token's idle expiry. The write is due at most once
+/// per half-window; at the creation-based hard cap it stops so the phone must
+/// pair again. Legacy device rows without an expiry are backfilled on use.
+pub fn slide_device_expiry(
+    store: &dyn ControlStore,
+    ctx: &AuthCtx,
+    now_ms: i64,
+    idle_secs: u64,
+    max_secs: u64,
+) {
+    if ctx.device.is_none() || idle_secs == 0 || max_secs == 0 {
+        return;
+    }
+    let row = match store.pairing_for_auth(&ctx.pairing_id, now_ms) {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(pairing_id = %ctx.pairing_id, %error, "device token slide: read failed");
+            return;
+        }
+    };
+    let Some(max_ms) = i64::try_from(max_secs)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1000))
+    else {
+        return;
+    };
+    let cap = row.created_at.saturating_add(max_ms);
+    let next = match row.expires_at {
+        Some(expires_at) if expires_at > cap => Some(cap),
+        Some(expires_at) => {
+            slid_expiry_capped(row.created_at, Some(expires_at), now_ms, idle_secs, max_ms)
+        }
+        None => {
+            let Some(idle_ms) = i64::try_from(idle_secs)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1000))
+            else {
+                return;
+            };
+            Some(
+                now_ms
+                    .saturating_add(idle_ms)
+                    .min(row.created_at.saturating_add(max_ms)),
+            )
+        }
+    };
+    let Some(next) = next else { return };
+    match store.slide_pairing_expiry(&ctx.pairing_id, next) {
+        Ok(true) => {
+            tracing::debug!(pairing_id = %ctx.pairing_id, expires_at = next, "device token slid")
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::debug!(pairing_id = %ctx.pairing_id, %error, "device token slide: write failed")
+        }
+    }
+}
+
+/// Whether a device credential is still before its creation-based hard cap.
+/// The store lookup also confirms that the pairing remains live and approved.
+pub fn device_token_within_hard_cap(
+    store: &dyn ControlStore,
+    ctx: &AuthCtx,
+    now_ms: i64,
+    max_secs: u64,
+) -> bool {
+    if ctx.device.is_none() || max_secs == 0 {
+        return true;
+    }
+    let Some(row) = store
+        .pairing_for_auth(&ctx.pairing_id, now_ms)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(max_ms) = i64::try_from(max_secs)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1000))
+    else {
+        return false;
+    };
+    now_ms < row.created_at.saturating_add(max_ms)
+}
+
 /// The hard ceiling on a Lead token's lifetime, however active it is.
 pub const LEAD_TOKEN_MAX_LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -313,6 +399,23 @@ pub fn slid_expiry(
     now_ms: i64,
     ttl_secs: u64,
 ) -> Option<i64> {
+    slid_expiry_capped(
+        created_at,
+        expires_at,
+        now_ms,
+        ttl_secs,
+        LEAD_TOKEN_MAX_LIFETIME_MS,
+    )
+}
+
+/// Pure sliding-expiry decision with a creation-based hard lifetime cap.
+pub fn slid_expiry_capped(
+    created_at: i64,
+    expires_at: Option<i64>,
+    now_ms: i64,
+    ttl_secs: u64,
+    cap_ms: i64,
+) -> Option<i64> {
     let expires_at = expires_at?;
     if ttl_secs == 0 || expires_at <= now_ms {
         return None;
@@ -321,7 +424,7 @@ pub fn slid_expiry(
     if expires_at.checked_sub(now_ms)? >= ttl_ms / 2 {
         return None;
     }
-    let cap = created_at.saturating_add(LEAD_TOKEN_MAX_LIFETIME_MS);
+    let cap = created_at.saturating_add(cap_ms);
     let next = now_ms.saturating_add(ttl_ms).min(cap);
     (next > expires_at).then_some(next)
 }
@@ -343,6 +446,7 @@ pub fn redeem(
     code: &str,
     label: &str,
     require_approval: bool,
+    device_idle_secs: u64,
     peer: Option<&PeerIdentity>,
     now_ms: i64,
 ) -> anyhow::Result<Option<Minted>> {
@@ -405,6 +509,13 @@ pub fn redeem(
         minted.row.device_kind = code_row.device_kind;
         minted.row.device_policy = code_row.device_policy;
         minted.row.bound_peer = phone_peer;
+        if device_idle_secs > 0
+            && let Some(idle_ms) = i64::try_from(device_idle_secs)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1000))
+        {
+            minted.row.expires_at = Some(now_ms.saturating_add(idle_ms));
+        }
         minted.row.approved_at = None;
         minted.device_policy = device_policy;
     }
@@ -739,12 +850,12 @@ mod tests {
             secret,
         );
         assert!(
-            redeem(&store, &forged, "x", false, None, 2_000)
+            redeem(&store, &forged, "x", false, 0, None, 2_000)
                 .unwrap()
                 .is_none()
         );
 
-        let minted = redeem(&store, &code.token, "phone", false, None, 2_000)
+        let minted = redeem(&store, &code.token, "phone", false, 0, None, 2_000)
             .unwrap()
             .expect("valid code redeems");
         assert!(verify(&store, &minted.token, 3_000).is_some());
@@ -763,7 +874,7 @@ mod tests {
         );
         db.put_pairing(&code.row).unwrap();
 
-        let minted = redeem(&db, &code.token, "my phone", false, None, 2_000)
+        let minted = redeem(&db, &code.token, "my phone", false, 0, None, 2_000)
             .unwrap()
             .expect("valid code redeems");
         // The minted token verifies with the code's scope and parentage.
@@ -777,7 +888,7 @@ mod tests {
 
         // Single-use: a second redeem fails; the first token stays valid.
         assert!(
-            redeem(&db, &code.token, "again", false, None, 2_500)
+            redeem(&db, &code.token, "again", false, 0, None, 2_500)
                 .unwrap()
                 .is_none()
         );
@@ -796,19 +907,19 @@ mod tests {
         let (k, p) = parse_token(&fresh.token).unwrap();
         let forged = format_token(k, &p.id, &"0".repeat(TOKEN_SECRET_HEX));
         assert!(
-            redeem(&db, &forged, "attacker", false, None, 2_000)
+            redeem(&db, &forged, "attacker", false, 0, None, 2_000)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            redeem(&db, &fresh.token, "owner", false, None, 2_100)
+            redeem(&db, &fresh.token, "owner", false, 0, None, 2_100)
                 .unwrap()
                 .is_some(),
             "code survives a forged attempt"
         );
         // A control token is not redeemable.
         assert!(
-            redeem(&db, &minted.token, "x", false, None, 2_200)
+            redeem(&db, &minted.token, "x", false, 0, None, 2_200)
                 .unwrap()
                 .is_none()
         );
@@ -831,13 +942,13 @@ mod tests {
         db.put_pairing(&code.row).unwrap();
         for label in ["lead", "lead:g/0", "route-to-host:{\"worktree\":\"w\"}"] {
             assert!(
-                redeem(&db, &code.token, label, false, None, 2_000)
+                redeem(&db, &code.token, label, false, 0, None, 2_000)
                     .unwrap()
                     .is_none(),
                 "reserved label {label:?} must not redeem"
             );
         }
-        let minted = redeem(&db, &code.token, "phone", false, None, 2_100)
+        let minted = redeem(&db, &code.token, "phone", false, 0, None, 2_100)
             .unwrap()
             .expect("code survives refused attempts");
         let ctx = verify(&db, &minted.token, 3_000).unwrap();
@@ -891,7 +1002,7 @@ mod tests {
         let code = stored_phone_code(&db, &["/work/alpha", "/work/beta"]);
         let peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
 
-        let minted = redeem(&db, &code.token, "my phone", false, Some(&peer), 2_000)
+        let minted = redeem(&db, &code.token, "my phone", false, 0, Some(&peer), 2_000)
             .unwrap()
             .expect("valid phone code redeems over iroh");
         let stored = db
@@ -916,6 +1027,7 @@ mod tests {
                 &code.token,
                 "phone",
                 require_approval,
+                0,
                 Some(&peer),
                 2_000,
             )
@@ -950,7 +1062,7 @@ mod tests {
         ];
         for peer in peers {
             assert!(
-                redeem(&db, &code.token, "phone", false, peer.as_ref(), 2_000)
+                redeem(&db, &code.token, "phone", false, 0, peer.as_ref(), 2_000)
                     .unwrap()
                     .is_none()
             );
@@ -962,14 +1074,14 @@ mod tests {
         let wrong_secret = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
         let iroh_peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
         assert!(
-            redeem(&db, &wrong_secret, "phone", false, Some(&iroh_peer), 2_000,)
+            redeem(&db, &wrong_secret, "phone", false, 0, Some(&iroh_peer), 2_000,)
                 .unwrap()
                 .is_none()
         );
         let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
         assert_eq!(stored.redeemed_at, None);
 
-        let minted = redeem(&db, &code.token, "phone", false, Some(&iroh_peer), 2_100)
+        let minted = redeem(&db, &code.token, "phone", false, 0, Some(&iroh_peer), 2_100)
             .unwrap()
             .expect("refused attempts did not consume the code");
         assert_eq!(
@@ -1001,6 +1113,7 @@ mod tests {
                     &code.token,
                     "browser",
                     require_approval,
+                    0,
                     peer.as_ref(),
                     2_000,
                 )
@@ -1153,7 +1266,7 @@ mod tests {
             1_000,
         );
         db.put_pairing(&code.row).unwrap();
-        let ordinary_paired = redeem(&db, &code.token, "phone", false, None, 2_000)
+        let ordinary_paired = redeem(&db, &code.token, "phone", false, 0, None, 2_000)
             .unwrap()
             .expect("ordinary paired credential is minted");
         assert!(verify(&db, &ordinary_paired.token, 3_000).is_some());
@@ -1195,6 +1308,153 @@ mod tests {
         assert_eq!(slid_expiry(0, Some(100), 200, TTL), None);
         assert_eq!(slid_expiry(0, None, 200, TTL), None);
         assert_eq!(slid_expiry(0, Some(300_000), 200_000, 0), None);
+    }
+
+    #[test]
+    fn slid_expiry_with_cap_respects_custom_cap() {
+        assert_eq!(
+            slid_expiry_capped(0, Some(300_000), 200_000, 400, 450_000),
+            Some(450_000)
+        );
+        assert_eq!(
+            slid_expiry_capped(0, Some(450_000), 300_000, 400, 450_000),
+            None
+        );
+    }
+
+    #[test]
+    fn lead_slide_still_caps_at_seven_days() {
+        let cap = LEAD_TOKEN_MAX_LIFETIME_MS;
+        assert_eq!(
+            slid_expiry(0, Some(cap - 10_000), cap - 20_000, 300),
+            Some(cap)
+        );
+    }
+
+    #[test]
+    fn device_token_minted_with_idle_expiry() {
+        let db = Db::open_memory().unwrap();
+        let code = stored_phone_code(&db, &["/work"]);
+        let peer = PeerIdentity::IrohEndpointId("device-token-peer".into());
+        let idle_secs = 30 * 86_400;
+        let minted = redeem(
+            &db,
+            &code.token,
+            "phone",
+            false,
+            idle_secs,
+            Some(&peer),
+            2_000,
+        )
+        .unwrap()
+        .expect("phone pairing code redeems");
+        assert_eq!(minted.row.expires_at, Some(2_000 + 30_i64 * 86_400_000));
+
+        let ordinary_code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "ordinary",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&ordinary_code.row).unwrap();
+        let ordinary = redeem(
+            &db,
+            &ordinary_code.token,
+            "browser",
+            false,
+            idle_secs,
+            None,
+            2_000,
+        )
+        .unwrap()
+        .expect("ordinary code redeems");
+        assert_eq!(ordinary.row.expires_at, None);
+    }
+
+    fn stored_device_token(
+        db: &Db,
+        created_at: i64,
+        expires_at: Option<i64>,
+    ) -> (Minted, AuthCtx) {
+        let policy =
+            thegn_core::device_policy::DevicePolicy::phone_default(std::iter::empty::<&str>());
+        let mut minted = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            Some("phone-code"),
+            expires_at,
+            created_at,
+        );
+        minted.row.device_kind = Some("phone".into());
+        minted.row.device_policy = Some(policy.to_json().unwrap());
+        minted.row.approved_at = Some(created_at);
+        db.put_pairing(&minted.row).unwrap();
+        let ctx = verify(db, &minted.token, created_at).expect("device token verifies");
+        (minted, ctx)
+    }
+
+    #[test]
+    fn device_token_slides_when_under_half_window() {
+        let db = Db::open_memory().unwrap();
+        let idle_ms = 30_i64 * 86_400_000;
+        let (minted, ctx) = stored_device_token(&db, 0, Some(idle_ms));
+        let now = idle_ms * 6 / 10;
+        slide_device_expiry(&db, &ctx, now, 30 * 86_400, 90 * 86_400);
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(now + idle_ms));
+    }
+
+    #[test]
+    fn device_token_does_not_slide_above_half_window() {
+        let db = Db::open_memory().unwrap();
+        let idle_ms = 30_i64 * 86_400_000;
+        let (minted, ctx) = stored_device_token(&db, 0, Some(idle_ms));
+        let now = idle_ms * 4 / 10;
+        slide_device_expiry(&db, &ctx, now, 30 * 86_400, 90 * 86_400);
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(idle_ms));
+    }
+
+    #[test]
+    fn device_token_never_slides_past_hard_cap() {
+        let db = Db::open_memory().unwrap();
+        let day_ms = 86_400_000_i64;
+        let cap = 90 * day_ms;
+        let (minted, ctx) = stored_device_token(&db, 0, Some(88 * day_ms));
+        slide_device_expiry(&db, &ctx, 85 * day_ms, 30 * 86_400, 90 * 86_400);
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(cap));
+        slide_device_expiry(
+            &db,
+            &ctx,
+            89 * day_ms + day_ms * 9 / 10,
+            30 * 86_400,
+            90 * 86_400,
+        );
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(cap));
+        assert!(verify(&db, &minted.token, cap + 1).is_none());
+    }
+
+    #[test]
+    fn expired_device_token_is_not_revived() {
+        let db = Db::open_memory().unwrap();
+        let (minted, ctx) = stored_device_token(&db, 0, Some(100));
+        slide_device_expiry(&db, &ctx, 101, 30 * 86_400, 90 * 86_400);
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(100));
+        assert!(verify(&db, &minted.token, 101).is_none());
+
+        let (revoked, revoked_ctx) = stored_device_token(&db, 0, Some(10_000));
+        db.revoke_pairing(&revoked.row.pairing_id, 1).unwrap();
+        slide_device_expiry(&db, &revoked_ctx, 2, 30 * 86_400, 90 * 86_400);
+        assert_eq!(expiry_of(&db, &revoked.row.pairing_id), Some(10_000));
+    }
+
+    #[test]
+    fn legacy_device_expiry_is_backfilled_with_hard_cap() {
+        let db = Db::open_memory().unwrap();
+        let (minted, ctx) = stored_device_token(&db, 0, None);
+        slide_device_expiry(&db, &ctx, 80_000, 30, 90);
+        assert_eq!(expiry_of(&db, &minted.row.pairing_id), Some(90_000));
     }
 
     fn lead_ctx(id: &str, confined: bool) -> AuthCtx {

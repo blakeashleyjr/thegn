@@ -4862,6 +4862,10 @@ cors_origins = []
 # makes `thegn serve` fail before it opens the TCP listener. Override with
 # THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI separately.
 browser_bundle_dir = ""
+# Sliding idle expiry for paired-device tokens, in days.
+device_token_idle_days = 30
+# Maximum paired-device token lifetime from creation, in days.
+device_token_max_days = 90
 
 [serve.iroh]
 # Relay for the Iroh listener: "off" (default, no relay), "custom" (your own
