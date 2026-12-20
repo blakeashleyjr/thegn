@@ -539,30 +539,9 @@ fn record_with_facts_and_persistence(
     (decision, id)
 }
 
-/// `record_with_facts` with the cache write's failure returned instead of
-/// logged, so `automation_events::emit` can report a failed write as a
+/// `record_with_facts` with an explicit event subscriber and the cache write's
+/// failure returned instead of logged, so `automation_events::emit` can report a failed write as a
 /// failure rather than as a routing drop. Transient channels still fire.
-pub(crate) fn try_record_with_facts(
-    db: &thegn_core::db::Db,
-    state: &NotifyState,
-    kind: &str,
-    source_ref: &str,
-    message: &str,
-    worktree: &str,
-    facts: crate::automation_events::EventFacts,
-) -> (RouteDecision, anyhow::Result<Option<i64>>) {
-    try_record_with_facts_using(
-        db,
-        state,
-        kind,
-        source_ref,
-        message,
-        worktree,
-        facts,
-        crate::automation_runtime::submit,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "the notification recorder forwards the event subscriber to the canonical store seam"

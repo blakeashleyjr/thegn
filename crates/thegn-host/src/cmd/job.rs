@@ -70,6 +70,10 @@ pub enum Action {
 
 /// The closed set of recipes `job run` can submit.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "variant names are the public `cargo-*` recipe values clap derives"
+)]
 pub enum RecipeArg {
     /// `cargo build` in the pinned snapshot.
     CargoBuild,

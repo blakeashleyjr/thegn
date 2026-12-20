@@ -1952,6 +1952,7 @@ impl ResultStatus {
 }
 
 /// Pure: the session id a `--row` names, from the dispatch table.
+#[cfg(test)]
 pub(crate) fn resolve_row_session(db: &Db, row: i64) -> Result<String> {
     let dispatch = db
         .get_dispatch(row)?

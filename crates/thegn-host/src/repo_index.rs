@@ -142,17 +142,12 @@ fn parse_git_ts_files(stdout: &[u8]) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn valid_git_relative_path(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return false;
-    }
-    #[cfg(windows)]
-    if path.contains('\\') || path.as_bytes().get(1) == Some(&b':') {
-        return false;
-    }
-    true
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && !(cfg!(windows) && (path.contains('\\') || path.as_bytes().get(1) == Some(&b':')))
 }
 
 fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
@@ -289,7 +284,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         let rows: Vec<SemEntityRow> = entities
             .iter()
             .map(|e| SemEntityRow {
-                id: entity_id_at(&root_s, &abs_s, &e.name, e.kind, e.start_line),
+                id: entity_id_at(root_s, &abs_s, &e.name, e.kind, e.start_line),
                 file: abs_s.clone(),
                 name: e.name.clone(),
                 kind: e.kind,
@@ -311,7 +306,7 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         }
     }
     if succeeded {
-        match db.prune_unlisted_semantic_files(&root_s, &whole_listing) {
+        match db.prune_unlisted_semantic_files(root_s, &whole_listing) {
             Ok(pruned) if pruned > 0 => outcome.changed = true,
             Ok(_) => {}
             Err(error) => tracing::debug!(

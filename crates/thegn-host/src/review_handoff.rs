@@ -204,10 +204,10 @@ pub(crate) fn dispatch(
                 if let Err(reason) = &result {
                     thegn_core::msg::warn(reason);
                 }
-                if let Some(status) = headless_result_projection(&result) {
-                    if let Err(error) = refresh_tx.send(status) {
-                        tracing::debug!(%error, "review handoff refusal notification receiver closed");
-                    }
+                if let Some(status) = headless_result_projection(&result)
+                    && let Err(error) = refresh_tx.send(status)
+                {
+                    tracing::debug!(%error, "review handoff refusal notification receiver closed");
                 }
                 if refresh_tx.send(RefreshKind::Pr).is_ok()
                     && let Err(error) = waker.wake()

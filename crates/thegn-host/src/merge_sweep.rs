@@ -3192,6 +3192,10 @@ mod retry_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "hermetic test git: blocking output is fine in a unit test"
+    )]
     fn immediate_remove_and_detach_failures_resume_with_the_recorded_action() {
         for (name, mode, action) in [
             ("retry-immediate-remove", OnLanded::Remove, "remove"),

@@ -94,6 +94,7 @@ pub(crate) fn emit_with_facts_using(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn emit_with_route(
     db: &thegn_core::db::Db,
     kind: &str,

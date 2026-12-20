@@ -4114,13 +4114,13 @@ mod tests {
         let received = runtime.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    if let Ok(event) = events.try_recv() {
-                        if matches!(
+                    if let Ok(event) = events.try_recv()
+                        && matches!(
                             &event,
                             SessionEvent::Message(frame) if frame.method == "on_event"
-                        ) {
-                            break event;
-                        }
+                        )
+                    {
+                        break event;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }

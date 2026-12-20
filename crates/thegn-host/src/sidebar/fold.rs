@@ -231,20 +231,20 @@ pub(crate) fn apply_inactive_workspaces(rows: &mut [SidebarRow], view: &ViewStat
                 .find(|&i| rows[i].kind.is_worktree() && rows[i].label == "home");
             let mut stats = GroupStats::default();
             let mut best = None;
-            for i in workspace + 1..end {
+            for (i, row) in rows.iter_mut().enumerate().take(end).skip(workspace + 1) {
                 if main == Some(i) {
                     continue;
                 }
-                if rows[i].kind.is_worktree() {
+                if row.kind.is_worktree() {
                     stats.lanes += 1;
-                    let (rank, marker, blocked) = hidden_marker_rank(&rows[i]);
+                    let (rank, marker, blocked) = hidden_marker_rank(row);
                     if best.is_none_or(|old| rank > old) {
                         best = Some(rank);
                         stats.marker = marker;
                         stats.marker_blocked = blocked;
                     }
                 }
-                rows[i].visible = false;
+                row.visible = false;
             }
             if let Some(main) = main {
                 rows[main].visible = true;

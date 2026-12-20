@@ -3833,7 +3833,7 @@ mod tests {
                 .any(|segment| segment.fg == Tok::Hue(theme::Hue::Red)),
             "blocked urgency marker survives clipping"
         );
-        assert!(right_text.contains(&crate::caps::active_glyphs().flag));
+        assert!(right_text.contains(crate::caps::active_glyphs().flag));
         assert!(!left_text.contains("a-very-long-workspace-name"));
 
         let Line::Segs(rail) = compose_rail_line(&row) else {

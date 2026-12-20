@@ -402,6 +402,10 @@ fn scope_recovery_race_subprocess_child() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test waits for its own child test processes to report the scope race"
+)]
 fn two_processes_contending_during_pending_recovery_have_one_scope_winner() {
     let Some(fixture) = fixture() else {
         return;
