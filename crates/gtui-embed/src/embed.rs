@@ -587,8 +587,8 @@ impl SeriesCache {
         let entries = &mut self.entries;
         let reductions = &mut self.reductions;
         match entries.entry(id) {
-            Entry::Occupied(mut slot) => {
-                let entry = slot.get_mut();
+            Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
                 entry.last_pass = pass;
                 if entry.key != key {
                     entry.key = key;
@@ -1179,6 +1179,11 @@ mod tests {
             first.visible_targets.as_ptr(),
             second.visible_targets.as_ptr(),
             "series keys must share one visible-target allocation"
+        );
+        assert_eq!(
+            Arc::strong_count(&first.visible_targets),
+            2,
+            "only the two cached keys must retain the shared visible-target list"
         );
     }
 
