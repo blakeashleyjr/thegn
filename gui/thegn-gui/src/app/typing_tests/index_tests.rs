@@ -672,9 +672,13 @@ fn rollback_reviews_confirms_reports_and_refreshes_the_daemon_result() {
                 _ => None,
             })
             .expect("rollback asks the daemon for the unstaged file list");
+        // The list and the preview carry the same content id: discard refuses
+        // a preview that no longer matches the listed file.
+        let mut listed = reply(&[path]);
+        listed.files[0].blob = blob.into();
         let fx = a.update(UiEvent::Net(NetEvent::GitDiffList {
             req: list_req,
-            result: Ok(reply(&[path])),
+            result: Ok(listed),
         }));
         let (file_req, file_path) = nets(&fx)
             .into_iter()
