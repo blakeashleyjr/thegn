@@ -1498,8 +1498,23 @@ fn assert_schema_type(schema: &Value, expected: &str, path: &str) {
     } else {
         schema
     };
-    let actual = match schema["type"].as_str() {
-        Some("array") => format!("array:{}", schema["items"]["type"].as_str().unwrap_or("")),
+    // `Option<T>` renders either as `anyOf` (handled above) or as a
+    // `["T", "null"]` type list; both name the same non-null type.
+    fn non_null_type(ty: &Value) -> Option<&str> {
+        match ty {
+            Value::String(ty) => Some(ty.as_str()),
+            Value::Array(types) => types
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|ty| *ty != "null"),
+            _ => None,
+        }
+    }
+    let actual = match non_null_type(&schema["type"]) {
+        Some("array") => format!(
+            "array:{}",
+            non_null_type(&schema["items"]["type"]).unwrap_or("")
+        ),
         Some(ty) => ty.to_string(),
         None => panic!("Rust schema type missing for {path}: {schema}"),
     };

@@ -587,6 +587,14 @@ mod tests {
     fn workspace_switch_rebuilds_fold_expires_openings_and_moves_cursor_immediately() {
         let mut session = session_two_workspaces();
         let mut model = crate::hydrate::build_initial_model(&session, None);
+        // Without a DB only the session's own workspace gets a live fallback;
+        // the second workspace is registered, as hydration would load it.
+        model.sidebar_workspaces.push((
+            "lib".into(),
+            "lib".into(),
+            "repo".into(),
+            "/tmp/lib".into(),
+        ));
         let mut sb = SidebarState::default();
         sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
         sb.view
