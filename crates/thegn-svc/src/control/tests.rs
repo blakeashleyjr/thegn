@@ -53,7 +53,7 @@ fn session_info_without_state_deserializes() {
 
 /// Records every trait call; returns minimal canned data.
 #[derive(Default)]
-struct FakeApi {
+pub(super) struct FakeApi {
     calls: Mutex<Vec<String>>,
     facts: Mutex<HashMap<String, super::SessionFacts>>,
     wait_timeouts: Mutex<Vec<Option<i64>>>,
@@ -70,7 +70,7 @@ struct FakeApi {
     send_input_started: tokio::sync::Notify,
     release_send_input: tokio::sync::Notify,
     reject_confined_input: std::sync::atomic::AtomicBool,
-    keep_attach_open: std::sync::atomic::AtomicBool,
+    pub(super) keep_attach_open: std::sync::atomic::AtomicBool,
     hold_attach: std::sync::atomic::AtomicBool,
     attach_started: tokio::sync::Notify,
     release_attach: tokio::sync::Notify,
@@ -1086,7 +1086,7 @@ async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope(
 }
 
 pub(super) struct Rig {
-    api: Arc<FakeApi>,
+    pub(super) api: Arc<FakeApi>,
     pub(super) state: ControlState,
     pub(super) db: Arc<Mutex<Db>>,
 }
@@ -1723,7 +1723,7 @@ async fn wait_for_active(metrics: &super::http::EventStreamMetrics, expected: us
 }
 
 /// Mint + persist a token with `scopes`, returning the bearer string.
-fn token(rig: &Rig, scopes: &str) -> String {
+pub(super) fn token(rig: &Rig, scopes: &str) -> String {
     let m = auth::mint(
         TokenKind::Control,
         ScopeSet::parse(scopes),

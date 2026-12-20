@@ -1817,6 +1817,42 @@ transport and existing SSH/dumbpipe host behavior.
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
 
+### Requirement: Direct Iroh control connections multiplex bounded streams
+
+The direct Iroh control listener SHALL accept multiple bidirectional streams
+on each authenticated connection and expose each stream as an independent
+Axum IO with the connection's authenticated peer identity. It SHALL limit each
+endpoint to 32 concurrent connections and each connection to 64 concurrent
+bidi streams. The endpoint SHALL advertise the per-connection bidi limit to
+QUIC peers, and the listener SHALL enforce the same limit before handing a
+stream to Axum. Streams beyond the limit SHALL be refused without delaying the
+acceptance of other streams or consuming capacity on another connection.
+Closing an Axum IO SHALL close only its QUIC stream and SHALL NOT close sibling
+streams on the same connection.
+The listener SHALL close a connection after 30 seconds with no active bidi
+streams, measuring the idle interval from the transition to zero active
+streams without extending it for refused streams, while retaining the existing
+five-second deadline for its first stream.
+
+#### Scenario: Concurrent requests share one connection
+
+- **WHEN** a client opens multiple HTTP or WebSocket streams on one direct Iroh
+  connection, including while another stream is stalled
+- **THEN** the listener accepts each stream independently and preserves the
+  same authenticated peer identity on each Axum IO
+
+#### Scenario: One connection exhausts its bidi stream capacity
+
+- **WHEN** 64 bidi streams are active and a peer opens another bidi stream
+- **THEN** QUIC refuses additional stream admission on that connection while
+  streams on another connection remain admissible
+
+#### Scenario: An unused control connection is closed
+
+- **WHEN** an authenticated connection has no active bidi streams for 30
+  seconds, or opens no first stream within five seconds
+- **THEN** the listener closes the connection and releases its connection slot
+
 ### Requirement: Unsafe or incomplete topology is diagnosable
 
 Config validation, startup, and `thegn doctor` SHALL distinguish safe loopback,
