@@ -11,6 +11,7 @@ window "thegn"
     button "Rerun all" (actionable)
     button "Rerun failed" (actionable)
     button "Cancel run" [disabled] -- "only a pending or running run can be cancelled"
+    button "Trigger workflow" [disabled] -- "this provider cannot trigger workflows"
     log "Log of test" (4 lines)
       | running 692 tests
       | test view::diff::unified_rows ... ok

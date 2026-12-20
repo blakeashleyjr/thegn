@@ -2,7 +2,9 @@ window "thegn"
   dialog "Command palette" [modal]
     combobox "Search commands" [focused, expanded] (actionable) = "spl"
     listbox "Commands"
-      listboxoption "Split right" [selected] (actionable) -- "shortcut Ctrl+Shift+E · Alt+\\"
+      listboxoption "Media: Select player…" [selected] (actionable)
+      listboxoption "Media: Select playlist…" (actionable)
+      listboxoption "Split right" (actionable) -- "shortcut Ctrl+Shift+E · Alt+\\"
       listboxoption "Split down" (actionable) -- "shortcut Ctrl+Shift+O · Alt+-"
       listboxoption "New pane (split the longer side)" (actionable) -- "shortcut Ctrl+Shift+Space D"
       listboxoption "Switch profile" (actionable)
@@ -12,5 +14,3 @@ window "thegn"
       listboxoption "Resize pane left" (actionable) -- "shortcut Ctrl+Shift+Space Shift+Left"
       listboxoption "Search & Replace — workspace-wide find and replace" (actionable)
       listboxoption "Focus right panel" (actionable) -- "shortcut Alt+."
-      listboxoption "Isolation profile for this worktree…" (actionable)
-      listboxoption "Toggle workspaces / terminals" (actionable) -- "shortcut Ctrl+Shift+Space S"

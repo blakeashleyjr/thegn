@@ -11,6 +11,7 @@ window "thegn"
     button "Rerun all" [disabled] -- "this daemon has no CI controls (ci-control.v1)"
     button "Rerun failed" [disabled] -- "this daemon has no CI controls (ci-control.v1)"
     button "Cancel run" [disabled] -- "this daemon has no CI controls (ci-control.v1)"
+    button "Trigger workflow" [disabled] -- "this daemon has no CI controls (ci-control.v1)"
     log "Log of test" (4 lines)
       | running 692 tests
       | test view::diff::unified_rows ... ok

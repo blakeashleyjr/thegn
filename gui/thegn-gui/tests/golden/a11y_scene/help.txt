@@ -29,6 +29,6 @@ window "thegn"
       text "Alt-t — new tab on the same worktree; Alt-T — a standalone terminal tab (no worktree)."
       text "Alt+1..9 selects a top-level app tab; Alt+Shift+] / Alt+Shift+[ cycle them forward / backward."
       text "Alt-←/→ — move to the pane on the left / right (see Splits); at the pane edge, with no pane left in that direction, it switches to the previous / next tab. It never focuses the sidebar / panel — that is Ctrl-←/→."
-      ... 62 more text lines
+      ... 63 more text lines
     link "sidebar" (actionable)
     link "panel" (actionable)
