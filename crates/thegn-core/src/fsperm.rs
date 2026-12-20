@@ -3554,20 +3554,6 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
-/// The permission bits including setuid/setgid/sticky (`mode & 0o7777`), or
-/// `None` on platforms with no mode bits.
-fn full_mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(_metadata.permissions().mode() & 0o7777)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
 fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.len() != after.len()
         || before.modified().ok() != after.modified().ok()
