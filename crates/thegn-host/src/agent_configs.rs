@@ -553,6 +553,90 @@ async fn ship_archive(
     Ok(())
 }
 
+/// Add `path`'s canonical form to `roots` when it exists.
+fn push_canonical_root(roots: &mut Vec<std::path::PathBuf>, path: &Path) {
+    if let Ok(root) = std::fs::canonicalize(path)
+        && !roots.contains(&root)
+    {
+        roots.push(root);
+    }
+}
+
+/// Paths an agent-config read may resolve to: the config directory itself
+/// (or a dedicated login home) and the Nix store, plus explicit roots for
+/// tests that model a store elsewhere.
+fn agent_config_roots(dir: &Path, extra_roots: &[&Path]) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    push_canonical_root(&mut roots, dir);
+    push_canonical_root(&mut roots, Path::new("/nix/store"));
+    for root in extra_roots {
+        push_canonical_root(&mut roots, root);
+    }
+    roots
+}
+
+fn resolved_within_roots(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    roots
+        .iter()
+        .any(|root| resolved.starts_with(root))
+        .then_some(resolved)
+}
+
+/// Open and read one regular file only when its canonical path stays beneath
+/// `roots`. On Linux the final open is anchored beneath the matched root and
+/// verifies file identity, so a path swap cannot redirect the read.
+fn read_confined_regular(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let resolved = std::fs::canonicalize(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(root) = roots.iter().find(|root| resolved.starts_with(root)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source resolves outside allowed roots",
+            ));
+        };
+        let relative = resolved.strip_prefix(root).map_err(std::io::Error::other)?;
+        use std::io::Read as _;
+        let mut file = crate::platform::open_beneath::open_regular_beneath(root, relative)?;
+        let metadata = file.metadata()?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok((data, metadata))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !roots.iter().any(|root| resolved.starts_with(root)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source resolves outside allowed roots",
+            ));
+        }
+        let metadata = std::fs::metadata(&resolved)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let data = std::fs::read(&resolved)?;
+        Ok((data, metadata))
+    }
+}
+
+fn read_confined_config_file(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> std::io::Result<Vec<u8>> {
+    read_confined_regular(path, roots).map(|(data, _)| data)
+}
+
 /// Collect `(absolute, relative)` files under an agent config `dir`, skipping the
 /// bulky-state subdirs in `AGENT_STATE_SKIP_DIRS` and any file over
 /// `AGENT_CONFIG_MAX_BYTES`. Iterative.
@@ -564,19 +648,30 @@ async fn ship_archive(
 /// "`agentmemory-*.sh`: not found" hook errors). `entry.file_type()` reports the
 /// link itself (neither file nor dir), so we resolve the target via
 /// `fs::metadata`; a `seen` set of canonical dirs guards against symlink cycles.
+/// A link resolving outside the config directory and `/nix/store` is skipped.
 fn collect_agent_config_files_for(
     dir: &Path,
     allow_plugins: bool,
 ) -> Vec<(std::path::PathBuf, String, bool)> {
+    collect_agent_config_files_with_roots(dir, allow_plugins, &[])
+}
+
+fn collect_agent_config_files_with_roots(
+    dir: &Path,
+    allow_plugins: bool,
+    extra_roots: &[&Path],
+) -> Vec<(std::path::PathBuf, String, bool)> {
+    let roots = agent_config_roots(dir, extra_roots);
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
-        // (by resolved identity). A canonicalize failure just means we walk it once.
-        if let Ok(canon) = std::fs::canonicalize(&cur)
-            && !seen.insert(canon)
-        {
+        // (by resolved identity), and never walk a directory outside the roots.
+        let Some(canon) = resolved_within_roots(&cur, &roots) else {
+            continue;
+        };
+        if !seen.insert(canon) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -597,9 +692,14 @@ fn collect_agent_config_files_for(
                 {
                     continue;
                 }
-                stack.push(path);
+                if resolved_within_roots(&path, &roots).is_some() {
+                    stack.push(path);
+                }
             } else if md.is_file() {
                 if md.len() > AGENT_CONFIG_MAX_BYTES {
+                    continue;
+                }
+                if resolved_within_roots(&path, &roots).is_none() {
                     continue;
                 }
                 if let Ok(rel) = path.strip_prefix(dir) {

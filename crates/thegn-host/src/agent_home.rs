@@ -83,7 +83,13 @@ fn read_host_setup_script(
             file.read_to_string(&mut body)?;
             Ok(Some(body))
         }
-        Ok(None) => Ok(None),
+        // The host path exists (a directory, symlink to one, or another
+        // non-regular entry) but is not a readable script; report it instead
+        // of falling back to `sh <path>` in the sandbox.
+        Ok(None) => Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "setup script is not a regular file",
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("setup script disappeared after discovery: {error}"),
@@ -256,16 +262,31 @@ fn select_dotfile_source_with_store(
 /// read, through a handle whose identity is verified at open. Missing entries
 /// and non-files are `Ok(None)`; confinement and read failures are errors.
 pub(crate) fn load_dotfile(home_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
-
     if !is_safe_dotfile_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unsafe dotfile name",
         ));
     }
+    load_home_relative(home_dir, name)
+}
+
+/// Read one host file beneath `home_dir` by a validated relative path. Like
+/// [`load_dotfile`], only a regular file whose resolved target lies beneath
+/// the canonical host home or `/nix/store` is read, through a handle whose
+/// identity is verified at open. Missing entries and non-files are `Ok(None)`;
+/// confinement and read failures are errors.
+pub(crate) fn load_home_relative(home_dir: &Path, rel: &str) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    if !is_safe_relative_path(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe relative path",
+        ));
+    }
     let canonical_home = home_dir.canonicalize()?;
-    let selected = match select_dotfile_source(&home_dir.join(name), Some(&canonical_home)) {
+    let selected = match select_dotfile_source(&home_dir.join(rel), Some(&canonical_home)) {
         Ok(Some(selected)) => selected,
         Ok(None) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -286,14 +307,20 @@ pub(crate) fn warn_dotfile_source(name: &str, error: &io::Error) {
 /// a path expression. Reject separators and control characters before any
 /// filesystem join so configuration cannot escape the selected home.
 fn is_safe_dotfile_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.chars().any(char::is_control)
-        && Path::new(name).components().count() == 1
-        && Path::new(name)
+    !name.contains('/') && is_safe_relative_path(name)
+}
+
+/// A relative path made only of plain path components: never absolute, never
+/// `.`/`..`, never backslash-separated, and never containing control bytes.
+fn is_safe_relative_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.chars().any(char::is_control)
+        && rel
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && Path::new(rel)
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
@@ -533,5 +560,57 @@ mod tests {
         assert_eq!(load_dotfile(home.path(), ".absent").unwrap(), None);
         symlink(".loop", home.path().join(".loop")).unwrap();
         assert!(load_dotfile(home.path(), ".loop").is_err());
+    }
+
+    #[test]
+    fn relative_home_file_load_confines_paths_and_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let nested = home.path().join(".local/share/atuin");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("key"), b"encryption-key").unwrap();
+        assert_eq!(
+            load_home_relative(home.path(), ".local/share/atuin/key").unwrap(),
+            Some(b"encryption-key".to_vec())
+        );
+        assert_eq!(
+            load_home_relative(home.path(), ".local/share/atuin/absent").unwrap(),
+            None
+        );
+        for unsafe_rel in [
+            "../outside",
+            ".local/../../x",
+            "/etc/passwd",
+            "a//b",
+            "a/./b",
+            "a\\b",
+        ] {
+            assert!(
+                load_home_relative(home.path(), unsafe_rel).is_err(),
+                "{unsafe_rel}"
+            );
+        }
+        if crate::platform::test_symlink_supported() {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret");
+            std::fs::write(&secret, b"secret").unwrap();
+            crate::platform::test_symlink(&secret, &nested.join("session")).unwrap();
+            assert!(
+                load_home_relative(home.path(), ".local/share/atuin/session").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn setup_script_symlink_to_directory_is_reported_not_fallback() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        crate::platform::test_symlink(target.path(), &home.path().join("guard")).unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let error = resolve_setup_with_home(&setup_config("~/guard"), Some(home_str))
+            .expect_err("a host path that is a symlink to a directory must not fall back");
+        assert!(error.to_string().contains("guard"), "{error}");
     }
 }
