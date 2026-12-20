@@ -31,7 +31,8 @@ histories—including choice-search text—share a one MiB budget. Complete enco
 events reserve four KiB for the bounded RPC envelope. Retained drafts plus
 transport-owned submitted snapshots share an eight-record/eight-MiB limit.
 Rejected edits preserve the original text and display a diagnostic. Diagnostic
-messages strip terminal controls and are limited to eight KiB.
+messages strip terminal controls and are limited to eight KiB; rendered plugin
+text and diagnostics neutralize bidi and invisible formatting controls.
 
 Weighted splits collapse to the focused branch when minimum sizes do not fit.
 Grid viewports report their actual visible region, including zero size when

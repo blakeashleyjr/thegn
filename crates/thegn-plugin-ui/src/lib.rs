@@ -2,6 +2,7 @@
 mod editor;
 mod paint;
 pub use editor::{Editor, FIELD_BYTES};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tg_kit::ratatui::{
     buffer::Buffer,
@@ -156,7 +157,7 @@ impl UiEngine {
                     self.glyphs.middot,
                 ))
             } else {
-                self.view.as_ref().map(|v| v.status.clone())
+                self.view.as_ref().map(|v| diagnostic(&v.status))
             }
         })
     }
@@ -831,6 +832,9 @@ impl UiEngine {
                     },
                 })],
                 InputEvent::Paste(text) => {
+                    // Events reject carriage returns; normalize clipboard line
+                    // endings the same way form and choice-search paste does.
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if text.len() <= FIELD_BYTES {
                         vec![AppEvent::Paste {
                             widget: id.clone(),
@@ -907,7 +911,7 @@ impl UiEngine {
                         state.context = false;
                         return UiOutcome::consumed(vec![event]);
                     }
-                    self.message = Some(a.disabled_reason.clone());
+                    self.message = Some(diagnostic(&a.disabled_reason));
                 }
                 _ => {}
             }
@@ -1642,13 +1646,39 @@ fn visible_values(fields: &[Field], state: &FormState) -> BTreeMap<String, Strin
 }
 fn diagnostic(message: &str) -> String {
     let mut text = String::new();
-    for character in message.chars().filter(|c| !c.is_control()) {
+    for character in message.chars() {
+        if character.is_control() {
+            continue;
+        }
+        let character = if thegn_core::terminal_text::is_format(character) {
+            '\u{FFFD}'
+        } else {
+            character
+        };
         if text.len() + character.len_utf8() > 8192 {
             break;
         }
         text.push(character);
     }
     text
+}
+
+fn display_safe(text: &str) -> Cow<'_, str> {
+    if text.chars().any(thegn_core::terminal_text::is_format) {
+        Cow::Owned(
+            text.chars()
+                .map(|character| {
+                    if thegn_core::terminal_text::is_format(character) {
+                        '\u{FFFD}'
+                    } else {
+                        character
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn field_label_width(field: &Field) -> u16 {

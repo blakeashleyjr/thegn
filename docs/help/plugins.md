@@ -214,7 +214,9 @@ third-party code.
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
 Text widgets stop scrolling when their content ends, and table sort direction
-restarts when you change the selected column.
+restarts when you change the selected column. Plugin text, labels and
+diagnostics are rendered with terminal controls and bidi or invisible
+formatting characters neutralized.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
 unknown. Both actions are rebindable. These chords remain available when focus

@@ -779,3 +779,119 @@ fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
     assert!(rendered.contains("helper text"));
     assert!(!rendered.contains("draft"));
 }
+
+#[test]
+fn status_and_diagnostics_neutralize_bidi_and_invisible_format_controls() {
+    let mut ui = ui(form("a", "1", "safe"));
+    ui.delivery_failed("bad\u{202e}override\u{2066}isolate");
+    let status = ui.status_line().unwrap();
+    assert!(status.contains('\u{FFFD}'));
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    let result = AppEventResult {
+        message: "done\u{202e}".into(),
+        field_errors: std::collections::BTreeMap::from([
+            ("title".into(), "err\u{2066}".into()),
+        ]),
+    };
+    ui.acknowledge("a", "edit", "1", 0, &Default::default(), &result, false);
+    assert!(
+        !ui.status_line()
+            .unwrap()
+            .chars()
+            .any(thegn_core::terminal_text::is_format)
+    );
+    let state = ui.forms.values().next().unwrap();
+    assert!(
+        !state.errors["title"]
+            .chars()
+            .any(thegn_core::terminal_text::is_format)
+    );
+    let mut refreshed = form("a", "1", "safe");
+    refreshed.status = "ready\u{202e}".into();
+    ui.replace_view(refreshed).unwrap();
+    ui.clear_message();
+    let status = ui.status_line().unwrap();
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    assert!(status.contains('\u{FFFD}'));
+}
+
+#[test]
+fn painted_plugin_text_neutralizes_format_controls() {
+    let mut view = form("a", "1", "draft\u{202e}");
+    if let Widget::Form {
+        title,
+        fields,
+        submit,
+        ..
+    } = &mut view.root
+    {
+        *title = "Edit\u{2066}title".into();
+        fields[0].label = "Title\u{200b}".into();
+        fields[0].helper = "help\u{2060}text".into();
+        fields[0].error = "bad\u{202e}".into();
+        *submit = "Save\u{202e}".into();
+    }
+    let mut ui = ui(view);
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains('\u{FFFD}'));
+    assert!(!rendered.chars().any(thegn_core::terminal_text::is_format));
+}
+
+#[test]
+fn disabled_action_status_message_is_bounded_and_sanitized() {
+    let reason = format!("blocked\n\u{202e}{}", "x".repeat(9000));
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"actions",
+            "id":"acts",
+            "actions":[{
+                "id":"go",
+                "label":"Go",
+                "disabled":true,
+                "disabled_reason":reason
+            }]
+        }
+    }))
+    .unwrap();
+    let mut ui = ui(view);
+    ui.input(InputEvent::key(Key::Char(':')));
+    ui.input(InputEvent::key(Key::Enter));
+    let status = ui.status_line().unwrap();
+    assert!(status.len() <= 8192);
+    assert!(!status.chars().any(char::is_control));
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    assert!(status.starts_with("blocked"));
+}
+
+#[test]
+fn grid_paste_normalizes_carriage_returns_like_editors() {
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"grid","id":"grid","width":4,"height":2,"cells":[],"cursor":null}
+    }))
+    .unwrap();
+    let mut ui = ui(view);
+    let out = ui.input(InputEvent::Paste("one\r\ntwo\rthree".into()));
+    let paste = out
+        .intents
+        .into_iter()
+        .find_map(|event| {
+            if let AppEvent::Paste { text, .. } = event {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(paste, "one\ntwo\nthree");
+    assert!(!paste.contains('\r'));
+}
