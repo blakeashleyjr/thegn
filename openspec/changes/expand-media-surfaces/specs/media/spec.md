@@ -26,9 +26,7 @@ not fail a response. MPD greetings, protocol rows, and identity fields MUST
 remain strict UTF-8. Display filtering MUST remove U+FFF9..U+FFFB and
 U+E0000..U+E007F. Now-playing text MUST fall back to the player name when the
 title and artist contain no visible content after filtering, before a
-truncation marker is added. Queue row labels MUST treat invisible-only artist or
-title fields as absent, falling back to the remaining field or the row id
-without a dangling separator.
+truncation marker is added.
 
 #### Scenario: Malformed display metadata does not fail the MPD response
 
@@ -52,24 +50,6 @@ without a dangling separator.
 - **WHEN** title and artist contain no visible content after filtering
 - **THEN** now-playing displays the player name, even if truncation would add
   an ellipsis to the filtered field
-
-#### Scenario: Invisible-only queue fields fall back without a dangling separator
-
-- **WHEN** a queue row has an artist or title containing only invisible
-  formatting characters
-- **THEN** its label uses the other field, or the row id when both are empty,
-  with no leading or trailing separator
-
-### Requirement: MPD loop mode reflects repeat and single flags
-
-MPD `single` mode MUST report repeat-one (`LoopMode::Track`) only when
-`repeat` is also enabled. `single` without `repeat` stops after one song and
-MUST report `LoopMode::None`.
-
-#### Scenario: Single flag without repeat is not repeat-one
-
-- **WHEN** an MPD status reports `repeat: 0` and `single: 1`
-- **THEN** the decoded loop mode is `None`, not `Track`
 
 ### Requirement: The Now-Playing popup docks to the media badge
 

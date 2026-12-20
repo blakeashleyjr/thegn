@@ -80,3 +80,41 @@ succeeds.
   write
 - **THEN** the operation returns an error identifying that the loop mode was
   partially applied
+
+### Requirement: Queue row labels skip invisible-only fields
+
+Queue row labels MUST treat an artist or title containing no visible content
+after display filtering as absent, falling back to the remaining field or the
+row id without a dangling separator.
+
+#### Scenario: Invisible-only queue fields fall back without a dangling separator
+
+- **WHEN** a queue row has an artist or title containing only invisible
+  formatting characters
+- **THEN** its label uses the other field, or the row id when both are empty,
+  with no leading or trailing separator
+
+### Requirement: MPD loop mode reflects repeat and single flags
+
+MPD `single` mode MUST report repeat-one (`LoopMode::Track`) only when
+`repeat` is also enabled. `single` without `repeat` stops after one song and
+MUST report `LoopMode::None`.
+
+#### Scenario: Single flag without repeat is not repeat-one
+
+- **WHEN** an MPD status reports `repeat: 0` and `single: 1`
+- **THEN** the decoded loop mode is `None`, not `Track`
+
+### Requirement: MPD authentication failures do not echo the password
+
+When the MPD `password` command fails with a server ACK, the backend MUST
+replace it with a fixed authentication-failed error that does not include the
+password or any server-supplied ACK text. Non-ACK authentication failures keep
+their existing error classification.
+
+#### Scenario: Authentication ACK does not echo the password
+
+- **WHEN** the server rejects the configured password with an ACK containing
+  that password
+- **THEN** the connection fails with an error that says authentication failed
+  and does not contain the password
