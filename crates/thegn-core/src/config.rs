@@ -3095,12 +3095,17 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl SecretsConfig {
-    /// True when no resolvers are configured (so serialization skips the table).
+    /// True when no resolvers or managed-store key source are configured.
     pub fn is_empty(&self) -> bool {
-        self.resolvers.is_empty()
+        self.resolvers.is_empty() && self.key_source.is_none()
     }
 }
 

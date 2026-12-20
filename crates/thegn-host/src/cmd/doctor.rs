@@ -1410,6 +1410,23 @@ fn secrets_report(cfg: &Config) {
     for note in secret_hard_link_notes(&thegn_core::util::xdg_state_home().join("thegn")) {
         outln!("  note: {note}");
     }
+    if !crate::secret::keyring_available() {
+        match crate::secret::unsealed_file_entries() {
+            Ok(entries) if !entries.is_empty() => {
+                let hint = if cfg.secrets.key_source.is_some() {
+                    "run `thegn secret seal` to encrypt them"
+                } else {
+                    "configure [secrets].key_source, then run `thegn secret seal`"
+                };
+                outln!(
+                    "  finding: {} managed file secret(s) are unsealed and no OS keyring is available; {hint}",
+                    entries.len()
+                );
+            }
+            Err(error) => outln!("  note: could not inspect managed secret sealing state: {error}"),
+            _ => {}
+        }
+    }
 }
 
 /// The host-key policy table: the four connection classes → policy →
