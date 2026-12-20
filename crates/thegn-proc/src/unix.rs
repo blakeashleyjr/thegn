@@ -72,9 +72,7 @@ impl Drop for Guard {
             // The group may already be empty while unwinding; still reap the
             // pinned leader below.
         }
-        // SAFETY: this guard owns the spawned child and is the sole waitpid
-        // caller during unwind.
-        unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+        reap_pid(self.pid);
     }
 }
 
@@ -393,7 +391,15 @@ fn sink_abandoned(file: File) {
     }
 }
 
-fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+fn leader_exited_once(pid: libc::pid_t) -> io::Result<bool> {
+    #[cfg(test)]
+    if LEADER_EXITED_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: waitid initializes siginfo on success. WNOWAIT leaves the leader
     // waitable and pins its pid.
@@ -410,6 +416,43 @@ fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
     } else {
         // SAFETY: successful waitid initialized the siginfo structure.
         Ok(unsafe { info.assume_init().si_pid() } != 0)
+    }
+}
+
+fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+    loop {
+        match leader_exited_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn waitpid_once(pid: libc::pid_t) -> io::Result<()> {
+    #[cfg(test)]
+    if WAITPID_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
+    // SAFETY: the caller owns waiting for this pid, and a null status pointer
+    // discards the status.
+    let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn reap_pid(pid: libc::pid_t) {
+    loop {
+        match waitpid_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        }
     }
 }
 
@@ -430,6 +473,12 @@ thread_local! {
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: interrupt this many upcoming waitid probes.
+    static LEADER_EXITED_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: interrupt this many upcoming waitpid calls.
+    static WAITPID_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: make the next detached reaper thread spawn fail.
+    static FAIL_REAPER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Default)]
@@ -1007,10 +1056,13 @@ fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
             }
             Err(error) => {
                 pipes.poll_errors = POLL_ERROR_LIMIT;
+                let feed_pending = pipes.feed.pending();
                 pipes.out_open = false;
                 pipes.err_open = false;
                 pipes.feed.close();
-                pipes.feed.state.error = Some(error.kind());
+                if feed_pending {
+                    pipes.feed.state.error = Some(error.kind());
+                }
                 std::thread::sleep(backoff);
             }
         }
@@ -1138,18 +1190,19 @@ fn owner_reap_after(child: &mut Child, guard: &mut Guard, budget: Duration) -> L
     }
 }
 
+fn start_reap_thread(pid: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REAPER_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(io::Error::other("injected reaper spawn failure"));
+    }
+    std::thread::Builder::new()
+        .name("thegn-proc-reap".to_owned())
+        .spawn(move || reap_pid(pid as libc::pid_t))
+        .map(drop)
+}
+
 fn detach_bounded(child: &mut Child) -> Leader {
-    let pid = child.id();
-    detach_bounded_with(pid, move |pid| {
-        std::thread::Builder::new()
-            .name("thegn-proc-reap".to_owned())
-            .spawn(move || {
-                // SAFETY: this thread takes sole ownership of waiting for the
-                // detached child process.
-                unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-            })
-            .map(drop)
-    })
+    detach_bounded_with(child.id(), start_reap_thread)
 }
 
 fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()>) -> Leader {
@@ -1162,19 +1215,11 @@ fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()
 }
 
 fn detach(child: &mut Child) -> Leader {
-    let pid = child.id();
-    let result = std::thread::Builder::new()
-        .name("thegn-proc-reap".to_owned())
-        .spawn(move || {
-            // SAFETY: this thread takes sole ownership of waiting for the
-            // detached child process.
-            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-        });
-    match result {
-        Ok(handle) => {
-            drop(handle);
-            Leader::Detached
-        }
+    match start_reap_thread(child.id()) {
+        Ok(()) => Leader::Detached,
+        // Reaper startup failed, so this thread remains the only owner able to
+        // wait for the leader. Blocking here preserves eventual reaping instead
+        // of dropping Child and leaving a zombie.
         Err(_spawn_error) => match child.wait() {
             Ok(status) => Leader::Reaped(status),
             Err(error) => Leader::ReapFailed(error),
@@ -3639,6 +3684,39 @@ mod tests {
     }
 
     #[test]
+    fn nap_does_not_mark_complete_input_as_failed() {
+        let (out_read, _out_write) = test_pipe();
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        let mut pipes = Pipes {
+            stdout: Some(out_read),
+            stderr: None,
+            out_open: true,
+            err_open: false,
+            feed: Feed {
+                stdin: None,
+                input: b"payload",
+                pos: 7,
+                state: InputFeed {
+                    written: 7,
+                    complete: true,
+                    error: None,
+                },
+            },
+            poll_errors: 0,
+            consume: &mut consume,
+        };
+
+        POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT));
+        for _ in 0..POLL_ERROR_LIMIT {
+            nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        }
+        POLL_FAILURES.with(|failures| failures.set(0));
+        assert!(pipes.feed.state.complete);
+        assert_eq!(pipes.feed.state.error, None);
+        assert!(!pipes.out_open);
+    }
+
+    #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spawn_tree_hands_off_requested_live_pipes() {
         use std::io::Read;
@@ -3798,6 +3876,87 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn reap_after_reaps_leader_when_reaper_cannot_start() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.2; exit 0"]);
+        let mut child = cmd.spawn().unwrap();
+        let mut guard = Guard {
+            pid: child.id() as libc::pid_t,
+            active: true,
+            reaped: None,
+            generation_bound: false,
+        };
+        FAIL_REAPER_SPAWN.with(|fail| fail.set(true));
+        let started = Instant::now();
+        let leader = reap_after(&mut child, &mut guard, Duration::from_millis(10), true);
+        FAIL_REAPER_SPAWN.with(|fail| fail.set(false));
+        assert!(
+            matches!(&leader, Leader::Reaped(status) if status.success()),
+            "{leader:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // SAFETY: the fallback already reaped this child; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
+        let again = unsafe { libc::waitpid(guard.pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1, "leader was not collected by the fallback");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        guard.disarm();
+    }
+
+    #[test]
+    fn leader_exited_retries_eintr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        LEADER_EXITED_INTERRUPTS.with(|interrupts| interrupts.set(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match leader_exited(pid) {
+                Ok(true) => break,
+                Ok(false) => {
+                    assert!(Instant::now() < deadline, "leader never exited");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("waitid EINTR was not retried: {error}"),
+            }
+        }
+        LEADER_EXITED_INTERRUPTS.with(|interrupts| assert_eq!(interrupts.get(), 0));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    // The raw waitpid below is deliberately the operation under test; Clippy's
+    // zombie_processes lint cannot see that `reap_pid` is the actual reaper.
+    #[allow(clippy::zombie_processes)]
+    fn reap_pid_retries_eintr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leader_exited(pid).unwrap() {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        WAITPID_INTERRUPTS.with(|interrupts| interrupts.set(1));
+        reap_pid(pid);
+        WAITPID_INTERRUPTS.with(|interrupts| assert_eq!(interrupts.get(), 0));
+        // SAFETY: the child was just reaped by `reap_pid`; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
+        let again = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1, "child was left unreaped");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]
