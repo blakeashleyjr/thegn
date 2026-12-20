@@ -2589,7 +2589,9 @@ fn connect_worktree_bridge(
             let Some(bin) = crate::bridge_sup::bridge_binary_path() else {
                 return;
             };
-            let Some(bridge) = crate::agent::ensure_remote_bridge(&cfg, &env.name, &bin) else {
+            let Some(bridge) =
+                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name, &bin)
+            else {
                 return;
             };
             Some(bridge)

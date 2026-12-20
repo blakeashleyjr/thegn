@@ -2046,6 +2046,10 @@ fn run_with_vpn_rollback_using<T, P: VpnProvider>(
     result
 }
 
+fn vpn_teardown_container_name(path: &str, config_profile: &str) -> String {
+    sandbox::container_name_for_path_with_profile(Path::new(path), Some(config_profile.trim()))
+}
+
 /// Best-effort: run a configured custom teardown hook or de-register a
 /// worktree's ephemeral VPN node before its sidecar container is removed
 /// (e.g. `tailscale logout`). Called from the worktree-close
@@ -2058,12 +2062,10 @@ pub(crate) fn deregister_vpn(path: &str) {
     if !sb.vpn.is_enabled() {
         return;
     }
-    // Profile-aware: the sidecar was created from the same profile-scoped
-    // locator as the container, so teardown must resolve that locator too.
-    let name = sandbox::container_name_for_path_with_profile(
-        std::path::Path::new(path),
-        Some(&thegn_core::profile::name()),
-    );
+    // Profile-aware: the sidecar was created from the same config-profile
+    // container locator as the container, so teardown must resolve that locator
+    // too.
+    let name = vpn_teardown_container_name(path, &cfg.profile);
     let Some(vpn) = sandbox::build_vpn_spec(&sb.vpn, &name, sb.profile) else {
         return;
     };
@@ -6580,10 +6582,11 @@ pub use crate::env_halt::{env_halt_reason, env_halt_reason_off_loop};
 /// means the caller must skip bridge setup and use the per-operation fallback.
 pub fn ensure_remote_bridge(
     cfg: &Config,
+    worktree: &str,
     env_name: &str,
     binary: &Path,
 ) -> Option<crate::bridge_sup::ResidentBridge> {
-    let (provider, id, _) = provider_sync_target(cfg, env_name)?;
+    let (provider, id, _) = provider_sync_target(cfg, worktree, env_name)?;
     // Vercel never runs a resident bridge (exec rides `vercel-exec`), and the
     // install's file calls would resume a stopped sandbox on every switch.
     if matches!(provider, thegn_svc::provider::Provider::Vercel(_)) {
@@ -7132,14 +7135,17 @@ fn local_origin(repo_root: &Path) -> Option<String> {
 /// or `None` (unconfigured / no id / no token / provider can't do files).
 fn provider_sync_target(
     cfg: &Config,
+    worktree: &str,
     env_name: &str,
 ) -> Option<(thegn_svc::provider::Provider, String, String)> {
     let pc = &cfg.env.get(env_name)?.provider;
-    let id = pc.id.trim().to_string();
+    let id = crate::provider_factory::provider_sandbox_name_checked(cfg, worktree, env_name)
+        .ok()
+        .flatten()?;
     if id.is_empty() {
         return None;
     }
-    let provider = provider_for(pc)?;
+    let provider = crate::provider_factory::provider_for_named(pc, &id)?;
     if !provider.caps().files {
         return None;
     }
@@ -7352,7 +7358,7 @@ fn upload_provider_sync_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(worktree.to_string());
-    let Some((provider, id, workdir)) = provider_sync_target(cfg, env_name) else {
+    let Some((provider, id, workdir)) = provider_sync_target(cfg, worktree, env_name) else {
         return;
     };
     match block_on_provider(|| async {
@@ -7513,7 +7519,7 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
             .map(|reason| reason.to_string())
             .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
         }
-        let Some((provider, id, workdir)) = provider_sync_target(cfg, &entry.env_name) else {
+        let Some((provider, id, workdir)) = provider_sync_target(cfg, path, &entry.env_name) else {
             return Err(format!(
                 "provider sync journal entry for {path} names environment {} whose provider sync target is unavailable; keeping the entry",
                 entry.env_name
@@ -7570,6 +7576,11 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
     if let Some(env) = cfg.env.get(&env_name)
         && env.placement == thegn_core::config::PlacementMode::AgentOnly
     {
+        if let Ok(mut registry) = provider_sync_registry().lock()
+            && let Some(record) = registry.get_mut(path)
+        {
+            record.in_flight = false;
+        }
         return Err(thegn_core::placement::Placement::AgentOnly {
             provider: env.provider.provider.clone(),
             environment: env_name,
@@ -7578,7 +7589,7 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
         .map(|reason| reason.to_string())
         .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
     }
-    let result = match provider_sync_target(cfg, &env_name) {
+    let result = match provider_sync_target(cfg, path, &env_name) {
         Some((provider, id, workdir)) => {
             if let Ok(Some(entry)) = thegn_svc::sync_journal::load_at(dir, path)
                 && journal_pull_is_fresh(&entry, thegn_core::util::now_ms())
@@ -7813,6 +7824,57 @@ mod sync_journal_wire_tests {
         forget_provider_sync(&path);
 
         assert_eq!(sync_journal::load_at(&dir, &path).unwrap(), None);
+    }
+
+    #[test]
+    fn agent_only_sync_failure_releases_the_in_flight_record() {
+        let _state = IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut env = EnvConfig {
+            placement: thegn_core::config::PlacementMode::AgentOnly,
+            ..EnvConfig::default()
+        };
+        env.provider.provider = "sprites".into();
+        let cfg = Config {
+            env: BTreeMap::from([("env-a".to_owned(), env)]),
+            ..Config::default()
+        };
+        register_provider_sync(&path, "env-a", None);
+
+        let first = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
+        assert!(first.contains("agent-only"), "{first}");
+        let second = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
+        assert!(second.contains("agent-only"), "{second}");
+        assert!(!second.contains("already in progress"), "{second}");
+        forget_provider_sync(&path);
+    }
+
+    #[test]
+    fn provider_sync_target_uses_the_resolved_per_worktree_id() {
+        let _state = IsolatedState::with_env(&[("TG_TEST_SYNC_SPRITES_TOKEN", "tok")]);
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let mut env = EnvConfig {
+            placement: thegn_core::config::PlacementMode::Provider,
+            ..EnvConfig::default()
+        };
+        env.provider.provider = "sprites".into();
+        env.provider.api_key_env = "TG_TEST_SYNC_SPRITES_TOKEN".into();
+        let cfg = Config {
+            env: BTreeMap::from([("box".to_owned(), env)]),
+            ..Config::default()
+        };
+
+        let expected =
+            crate::provider_factory::provider_sandbox_name_checked(&cfg, &worktree, "box")
+                .expect("resolve provider id")
+                .expect("a provider env resolves an id");
+        let (_, id, workdir) = provider_sync_target(&cfg, &worktree, "box")
+            .expect("a default generated provider id still supports sync");
+        assert_eq!(id, expected);
+        let pc = &cfg.env.get("box").expect("env fixture").provider;
+        assert_eq!(workdir, crate::provider_workdir::resolve(pc, &id));
     }
 }
 
@@ -8616,6 +8678,7 @@ fn launch_spec_full_with_db_impl(
                 .name;
             provision_provider_repo(cfg, &repo_root, worktree, &env_name, &fresh, branch)?;
         }
+        loc = fresh;
     } else if let Some(db) = db
         && should_heal_degraded_location(
             outcome.degraded_from_provider,
@@ -8632,6 +8695,9 @@ fn launch_spec_full_with_db_impl(
         thegn_core::msg::info(&format!(
             "{worktree}: provider unavailable, worktree location healed to local"
         ));
+    }
+    if outcome.degraded_from_provider {
+        loc = GitLoc::Local(PathBuf::from(worktree));
     }
 
     // Never drop a bare shell onto an unprovisioned provider VM (resurrect/split/respawn).
