@@ -487,6 +487,7 @@ where
             });
             return;
         }
+        let mut client_gone = false;
         let mut line_buf = partial_line;
         let total_sleep = tokio::time::sleep_until(total_deadline);
         tokio::pin!(total_sleep);
@@ -495,7 +496,7 @@ where
         hb.tick().await; // consume the immediate first tick
         let mut normal_eof = false;
 
-        'relay: loop {
+        'relay: while !client_gone {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
@@ -523,7 +524,8 @@ where
                             }
                             let line = std::mem::take(&mut line_buf);
                             let out = sink.process(&line);
-                            if !out.is_empty()
+                            if !client_gone
+                                && !out.is_empty()
                                 && !send_before_deadline(
                                     &tx,
                                     Bytes::from(out),
@@ -532,7 +534,9 @@ where
                                 )
                                 .await
                             {
-                                break 'relay;
+                                // Keep parsing the rest of this buffered chunk so
+                                // usage and finish_reason still reach accounting.
+                                client_gone = true;
                             }
                         }
                     }
@@ -542,6 +546,9 @@ where
                         break;
                     }
                 },
+                _ = tx.closed(), if !client_gone => {
+                    client_gone = true;
+                }
                 _ = hb.tick() => {
                     if last_data.elapsed() >= cfg.idle {
                         // Idle watchdog: upstream went silent — terminate.
@@ -549,7 +556,8 @@ where
                         break;
                     }
                     let frame = sink.heartbeat_frame();
-                    if !frame.is_empty()
+                    if !client_gone
+                        && !frame.is_empty()
                         && !send_before_deadline(
                             &tx,
                             Bytes::from(frame),
@@ -558,7 +566,7 @@ where
                         )
                         .await
                     {
-                        break 'relay;
+                        client_gone = true;
                     }
                 }
             }
@@ -681,6 +689,63 @@ mod tests {
                 .expect("deadline should finish the blocked relay")
                 .expect("relay should invoke on_finish");
         }
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_still_parses_buffered_usage() {
+        let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\ndata: [DONE]\n".to_vec();
+        let rest: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok::<_, reqwest::Error>(Bytes::from(chunk))
+        }));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                heartbeat: Duration::from_secs(1),
+            },
+            Duration::from_secs(1),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        let stats = tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("relay should finalize after client disconnect")
+            .expect("on_finish should run");
+        assert_eq!(stats.usage.prompt_tokens, 11);
+        assert_eq!(stats.usage.completion_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn dropping_body_wakes_relay_with_upstream_pending() {
+        let rest: ByteStream = Box::pin(futures::stream::pending());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("body closure must wake the relay before its timers")
+            .expect("on_finish should run");
     }
 
     #[tokio::test]
