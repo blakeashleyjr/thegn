@@ -515,7 +515,7 @@ impl QueueItem {
 
     /// `"Artist — Title"`, falling back to the title/id when fields are missing.
     pub fn label(&self) -> String {
-        match (self.artist.trim(), self.title.trim()) {
+        match (visible_field(&self.artist), visible_field(&self.title)) {
             ("", "") => display_text(&self.id),
             ("", title) => display_text(title),
             (artist, "") => display_text(artist),
@@ -889,6 +889,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(q.label(), "Artist \u{2014} Track Name");
+    }
+
+    #[test]
+    fn queue_item_invisible_fields_fall_back_without_dangling_separator() {
+        let q = QueueItem {
+            id: "q1".into(),
+            artist: "\u{200b}".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.label(), "Title");
+
+        let q = QueueItem {
+            id: "q2".into(),
+            artist: "\u{200b}".into(),
+            title: "\u{202e}\u{feff}".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.label(), "q2");
     }
 
     #[test]
