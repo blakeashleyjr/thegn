@@ -401,6 +401,17 @@ async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: 
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
+            if push
+                .providers
+                .values()
+                .any(|used| !used.is_finite() || !(0.0..=100.0).contains(used))
+            {
+                return error_json(
+                    400,
+                    "invalid usage snapshot: provider percentages must be between 0 and 100",
+                    "invalid_request",
+                );
+            }
             state.set_usage_snapshot(push.providers);
             json_response(200, br#"{"status":"ok"}"#.to_vec())
         }
@@ -907,6 +918,58 @@ mod tests {
         let response = push(Some(valid), 42.0).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn usage_push_rejects_out_of_range_values_without_replacing_snapshot() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let state = bare_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = state.clone();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(served)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let push = |percent: f32| {
+            client
+                .post(format!("http://{address}/usage"))
+                .bearer_auth(test_key(
+                    TEST_ATTRIBUTION_SECRET,
+                    crate::shared::now_ms() + 60_000,
+                ))
+                .json(&json!({"providers": {"anthropic": percent}}))
+                .send()
+        };
+
+        let response = push(42.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for invalid in [-1.0_f32, 101.0_f32] {
+            let response = push(invalid).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        }
+        let overflow = client
+            .post(format!("http://{address}/usage"))
+            .bearer_auth(test_key(
+                TEST_ATTRIBUTION_SECRET,
+                crate::shared::now_ms() + 60_000,
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"providers":{"anthropic":1e39}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for accepted in [0.0_f32, 100.0_f32] {
+            let response = push(accepted).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{accepted}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(accepted));
+        }
         service.abort();
     }
 
