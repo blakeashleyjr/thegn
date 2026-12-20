@@ -552,7 +552,7 @@ mod tests {
         rows.extend([workspace("inactive"), wt("branch-a"), wt("branch-b")]);
         rows[3].workspace_slug = "inactive".into();
         rows[4].workspace_slug = "inactive".into();
-        apply_main(&mut rows, &main_only_view());
+        apply_inactive_workspaces(&mut rows, &main_only_view());
         assert!(rows[2].visible);
         assert!(rows[3..].iter().all(|row| !row.visible));
         assert_eq!(rows[2].child_count, 2);

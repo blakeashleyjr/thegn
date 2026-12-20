@@ -38,10 +38,10 @@ pub(crate) fn display_runs(panel: &crate::panel::PanelData) -> Vec<&thegn_core::
 
 /// The CI list after applying the selected pipeline lane's branch identity.
 /// Both rendering and CI action cursors use this same projection.
-pub(crate) fn display_runs_for_lane(
-    panel: &crate::panel::PanelData,
+pub(crate) fn display_runs_for_lane<'a>(
+    panel: &'a crate::panel::PanelData,
     lane: Option<&str>,
-) -> Vec<&thegn_core::ci::CiRun> {
+) -> Vec<&'a thegn_core::ci::CiRun> {
     display_runs(panel)
         .into_iter()
         .filter(|run| {
@@ -177,7 +177,7 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
     }
     // Deep (Half): expand the cursor run's jobs.
     if ctx.deep()
-        && let Some(latest) = display.get(ctx.ui.cursor)
+        && let Some(latest) = visible_runs.get(ctx.ui.cursor)
     {
         for j in &latest.jobs {
             rows.push(PanelRow::plain(Line::segs(vec![

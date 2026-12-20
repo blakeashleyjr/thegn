@@ -27743,7 +27743,6 @@ async fn event_loop<T: Terminal>(
                                             );
                                             panel_ui.cursor = 0;
                                             panel_ui.sync_section_cursors();
-                                            dirty = true;
                                         }
                                         Section::Changes => {
                                             // Conflict files open the editor, entity

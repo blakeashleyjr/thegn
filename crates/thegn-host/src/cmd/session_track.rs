@@ -488,7 +488,7 @@ mod tests {
         let worktree = worktree.to_string_lossy().into_owned();
         let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
         let workers = (0..2)
-            .map(|index| {
+            .map(|_| {
                 let gate = gate.clone();
                 let db_path = db_path.clone();
                 let issue = issue.clone();

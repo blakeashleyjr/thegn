@@ -4074,7 +4074,7 @@ mod tests {
     #[test]
     fn public_subscribe_drives_production_scan_to_writer_on_event() {
         let mut state = state_with(vec![row_spec("row", "branch")]);
-        let (runtime, supervisor, session, mut events) =
+        let (runtime, supervisor, session, events) =
             super::app_tests::test_session_observing_events();
         state.plugins.get_mut("row").unwrap().writer = Some(session.writer());
         let mut model = FrameModel::default();

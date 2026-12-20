@@ -676,6 +676,7 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::usage::UsageWindow;
 
     fn cfg() -> UsageConfig {
         UsageConfig {

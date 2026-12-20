@@ -1663,7 +1663,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod user_error_tests {
-    use super::{is_terminal_hangup, user_error_message};
+    use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
 
     #[test]
     fn command_error_hides_internal_error_details() {

@@ -210,6 +210,7 @@ mod tests {
         let rows = content(&SectionCtx {
             model: &model,
             ui: &ui,
+            pipeline_lane: None,
             cols: 80,
             rows: 24,
         });

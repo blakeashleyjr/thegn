@@ -368,7 +368,10 @@ fn build_ssh(
         detail,
     })?
     .with_builder_config(env.builder.clone().unwrap_or_default());
-    let runner = exact_source.map_or(runner, |source| runner.with_exact_commit_source(source));
+    let runner = match exact_source {
+        Some(source) => runner.with_exact_commit_source(source),
+        None => runner,
+    };
     Ok(Runner::Ssh(Box::new(runner)))
 }
 

@@ -605,6 +605,7 @@ mod tests {
             crate::panel::sections::notifications::content(&crate::panel::sections::SectionCtx {
                 model: &model,
                 ui: &ui,
+                pipeline_lane: None,
                 cols: 80,
                 rows: 20,
             });

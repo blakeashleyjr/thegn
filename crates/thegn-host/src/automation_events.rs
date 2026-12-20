@@ -79,7 +79,7 @@ pub(crate) fn emit_with_facts_using(
     message: &str,
     worktree: &str,
     facts: EventFacts,
-    submit: impl FnMut(AutomationEvent),
+    mut submit: impl FnMut(AutomationEvent),
 ) -> anyhow::Result<i64> {
     let state = crate::notify::global();
     emit_with_route_using(
@@ -127,7 +127,7 @@ pub(crate) fn emit_with_route_using(
     worktree: &str,
     facts: EventFacts,
     state: Option<&crate::notify::NotifyState>,
-    submit: impl FnMut(AutomationEvent),
+    mut submit: impl FnMut(AutomationEvent),
 ) -> anyhow::Result<i64> {
     if let Some(state) = state {
         let (_, id) = crate::notify::try_record_with_facts_using(
@@ -344,7 +344,7 @@ pub(crate) fn submit_fact_using(
     worktree: Option<String>,
     message: Option<String>,
     facts: EventFacts,
-    submit: impl FnMut(AutomationEvent),
+    mut submit: impl FnMut(AutomationEvent),
 ) {
     let occurred_at = thegn_core::util::now();
     let key = key.into();

@@ -967,7 +967,7 @@ fn finish_machine0_env_test(
     if !missing.is_empty() {
         anyhow::bail!("machine0 MCP tool drift detected: {}", missing.join(", "));
     }
-    inventory
+    inventory.map(|_| ())
 }
 
 /// Build the generic API provider ([`thegn_svc::provider::Provider`]) for a

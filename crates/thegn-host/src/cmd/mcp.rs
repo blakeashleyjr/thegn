@@ -2098,7 +2098,7 @@ mod tests {
     use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
-    use super::{notification_control_error_message, state_control_error_message};
+    use super::notification_control_error_message;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 

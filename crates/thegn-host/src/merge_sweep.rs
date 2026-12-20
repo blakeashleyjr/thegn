@@ -20,7 +20,7 @@ use thegn_core::config::{Config, OnLanded};
 use thegn_core::db::{Db, MergeQueueRow};
 use thegn_core::merge_sweep::{self, MergedEntry};
 use thegn_core::notification::Priority;
-use thegn_core::store::WorktreeAuxStore;
+use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 use thegn_core::util;
 
 /// Treat database/Git/path diagnostics as text, never terminal instructions.

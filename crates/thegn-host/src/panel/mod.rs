@@ -2079,7 +2079,7 @@ mod tests {
     fn section_order_jump_and_cycle() {
         assert_eq!(SECTION_ORDER.len(), 29);
         // Default tab = Git; Changes is in Git tab.
-        let mut ui = PanelUi::default(); // open = Changes, tab = Git
+        let ui = PanelUi::default(); // open = Changes, tab = Git
         assert_eq!(ui.next_section(), Section::Commits); // next in Git tab
         assert_eq!(ui.prev_section(), Section::Files); // wraps within Git tab
         // Files is last in Git tab; next wraps to Changes.

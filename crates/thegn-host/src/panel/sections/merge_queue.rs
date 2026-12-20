@@ -71,7 +71,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         return out;
     }
     if ctx.full() {
-        return full_view(ctx, rows);
+        return full_view(ctx, &rows);
     }
     let mut out: Vec<PanelRow> = Vec::new();
     if crate::panel::scope::merge_all() {

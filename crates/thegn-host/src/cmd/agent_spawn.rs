@@ -2142,7 +2142,9 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             if let Some(dispatch) = dispatch.as_ref()
                 && dispatch.exited_at_ms.is_some()
             {
-                status = ResultStatus::Exited(dispatch.exit_code);
+                status = ResultStatus::Exited(
+                    dispatch.exit_code.and_then(|code| i32::try_from(code).ok()),
+                );
             }
             Some(serde_json::json!({
                 "row": run.id,
