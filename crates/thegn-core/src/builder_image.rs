@@ -16,6 +16,7 @@
 //! loop. It never follows symlinks for hashed files.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -269,6 +270,19 @@ fn source_digest(
     env: &EnvRequirements,
     devcontainer_raw: Option<&str>,
 ) -> String {
+    let root = std::fs::canonicalize(worktree)
+        .ok()
+        .and_then(|path| crate::fsperm::open_rooted_dir(&path).ok());
+    let input_digest = |name: &str| -> Option<String> {
+        root.as_ref()
+            .and_then(|root| input_digest_anchored(root, name))
+    };
+    let required_digest = |name: &str| -> String {
+        root.as_ref().map_or_else(
+            || format!("unreadable:{:?}", std::io::ErrorKind::NotFound),
+            |root| file_digest_anchored(root, name),
+        )
+    };
     match source.kind {
         SourceKind::Devcontainer => match devcontainer_raw {
             Some(raw) => sha256_hex(raw.as_bytes()),
@@ -280,9 +294,9 @@ fn source_digest(
             langs.sort();
             hash_field(&mut hasher, langs.join(",").as_bytes());
             for name in SYNTHESIZED_INPUTS {
-                if input_present_without_following(worktree, name) {
+                if let Some(digest) = input_digest(name) {
                     hash_field(&mut hasher, name.as_bytes());
-                    hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
+                    hash_field(&mut hasher, digest.as_bytes());
                 }
             }
             crate::util::hex_lower(hasher.finalize())
@@ -291,7 +305,7 @@ fn source_digest(
             let mut hasher = Sha256::new();
             for name in env.toolchain_files.all_files() {
                 hash_field(&mut hasher, name.as_bytes());
-                hash_field(&mut hasher, file_digest(&worktree.join(&name)).as_bytes());
+                hash_field(&mut hasher, required_digest(&name).as_bytes());
             }
             crate::util::hex_lower(hasher.finalize())
         }
@@ -300,55 +314,111 @@ fn source_digest(
             // so the pinned inputs must move the key along with the entry file.
             let mut hasher = Sha256::new();
             if let Some(path) = &source.path {
-                hash_field(&mut hasher, file_digest(&worktree.join(path)).as_bytes());
+                let path = path.to_string_lossy();
+                hash_field(&mut hasher, required_digest(path.as_ref()).as_bytes());
             }
             let inputs: &[&str] = match source.kind {
                 SourceKind::NixFlake => &NIX_FLAKE_INPUTS,
                 _ => &DEVENV_INPUTS,
             };
             for name in inputs {
-                if input_present_without_following(worktree, name) {
+                if let Some(digest) = input_digest(name) {
                     hash_field(&mut hasher, name.as_bytes());
-                    hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
+                    hash_field(&mut hasher, digest.as_bytes());
                 }
             }
             crate::util::hex_lower(hasher.finalize())
         }
         _ => match &source.path {
-            Some(path) => file_digest(&worktree.join(path)),
+            Some(path) => required_digest(path.to_string_lossy().as_ref()),
             None => String::new(),
         },
     }
 }
 
-/// Check whether a relative input exists without following a symlink in any
-/// ancestor directory. The final entry may itself be a symlink; hashing it
-/// still refuses to follow that leaf.
-fn input_present_without_following(worktree: &Path, relative: &str) -> bool {
-    let mut path = worktree.to_path_buf();
-    let mut components = Path::new(relative).components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(part) = component else {
-            return false;
-        };
-        path.push(part);
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            return false;
-        };
-        if components.peek().is_some() && (metadata.file_type().is_symlink() || !metadata.is_dir())
-        {
-            return false;
-        }
-    }
-    true
+/// Open the parent directory of a worktree-relative input from a held root
+/// handle, refusing any symlink or non-directory ancestor.
+fn open_parent_anchored<'a>(
+    root: &crate::fsperm::RootedDir,
+    relative: &'a str,
+) -> Option<(crate::fsperm::RootedDir, &'a str)> {
+    open_parent_anchored_after(root, relative, || {})
 }
 
-/// Hash a single file without following symlinks. An unreadable file is
-/// encoded by its error kind, so the key still changes when it becomes readable.
-fn file_digest(path: &Path) -> String {
-    match sandbox_build::dockerfile_sha256(path) {
-        Ok(digest) => digest,
+fn open_parent_anchored_after<'a>(
+    root: &crate::fsperm::RootedDir,
+    relative: &'a str,
+    after_ancestors: impl FnOnce(),
+) -> Option<(crate::fsperm::RootedDir, &'a str)> {
+    let mut components = Path::new(relative).components().peekable();
+    let mut current = root.try_clone().ok()?;
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        let part = part.to_str()?;
+        if components.peek().is_none() {
+            after_ancestors();
+            return Some((current, part));
+        }
+        current = current.open_child_dir(part).ok()??;
+    }
+    None
+}
+
+/// Digest a worktree-relative input from a held root handle. A missing input
+/// or ancestor is `None`; a present leaf, including a final symlink, is hashed
+/// without following that leaf. An unreadable file is encoded by its error
+/// kind, so the key still changes when it becomes readable.
+fn input_digest_anchored(root: &crate::fsperm::RootedDir, relative: &str) -> Option<String> {
+    input_digest_anchored_after_open(root, relative, || {})
+}
+
+fn input_digest_anchored_after_open(
+    root: &crate::fsperm::RootedDir,
+    relative: &str,
+    after_ancestors: impl FnOnce(),
+) -> Option<String> {
+    let (dir, leaf) = open_parent_anchored_after(root, relative, after_ancestors)?;
+    let metadata = dir.metadata_nofollow(leaf).ok()??;
+    if metadata.file_type().is_symlink() {
+        return Some(format!("unreadable:{:?}", std::io::ErrorKind::InvalidInput));
+    }
+    Some(match dir.open_regular_nofollow(leaf) {
+        Ok(file) => digest_file(file),
         Err(error) => format!("unreadable:{:?}", error.kind()),
+    })
+}
+
+/// Digest an always-named worktree-relative input from a held root handle.
+/// Missing or unreachable entries digest as unreadable, like the path-based
+/// hash did, while symlink ancestors are refused instead of followed.
+fn file_digest_anchored(root: &crate::fsperm::RootedDir, relative: &str) -> String {
+    let Some((dir, leaf)) = open_parent_anchored(root, relative) else {
+        return format!("unreadable:{:?}", std::io::ErrorKind::NotFound);
+    };
+    match dir.metadata_nofollow(leaf) {
+        Ok(Some(metadata)) if metadata.file_type().is_symlink() => {
+            format!("unreadable:{:?}", std::io::ErrorKind::InvalidInput)
+        }
+        Ok(Some(_)) => match dir.open_regular_nofollow(leaf) {
+            Ok(file) => digest_file(file),
+            Err(error) => format!("unreadable:{:?}", error.kind()),
+        },
+        Ok(None) => format!("unreadable:{:?}", std::io::ErrorKind::NotFound),
+        Err(error) => format!("unreadable:{:?}", error.kind()),
+    }
+}
+
+fn digest_file(mut file: std::fs::File) -> String {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return crate::util::hex_lower(hasher.finalize()),
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) => return format!("unreadable:{:?}", error.kind()),
+        }
     }
 }
 
@@ -678,6 +748,28 @@ mod tests {
         write(outside.path(), "build.properties", "sbt.version=2.0.0\n");
         let second = detect_root(dir.path()).unwrap();
         assert_eq!(first.image_key, second.image_key);
+    }
+
+    #[test]
+    fn synthesized_input_hashes_through_held_parent_after_swap() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "project/build.properties",
+            "sbt.version=1.0.0\n",
+        );
+        write(outside.path(), "build.properties", "sbt.version=2.0.0\n");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let rooted = crate::fsperm::open_rooted_dir(&root).unwrap();
+        let digest = input_digest_anchored_after_open(&rooted, "project/build.properties", || {
+            std::fs::rename(root.join("project"), root.join("moved-project")).unwrap();
+            assert!(crate::testenv::symlink_file(outside.path(), &root.join("project")).unwrap());
+        });
+        assert_eq!(digest, Some(sha256_hex(b"sbt.version=1.0.0\n")));
     }
 
     #[test]

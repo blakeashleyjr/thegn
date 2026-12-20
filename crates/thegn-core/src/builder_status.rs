@@ -522,20 +522,14 @@ fn load_image_records(
     Ok(records)
 }
 
-fn open_image_store_connection(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+fn open_image_store_connection(path: &Path) -> anyhow::Result<rusqlite::Connection> {
+    crate::fsperm::prepare_owner_only_regular_file(path)?;
     let connection = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    if let Err(error) = crate::fsperm::restrict_to_owner(path) {
-        tracing::warn!(
-            %error,
-            path = %path.display(),
-            "could not restrict builder image store to its owner"
-        );
-    }
     Ok(connection)
 }
 
@@ -1183,6 +1177,17 @@ mod tests {
     }
 
     #[test]
+    fn store_creates_fresh_database_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("builder-images.sqlite");
+        let _store = BuilderImageRecordsStore::open(&path).unwrap();
+        if crate::fsperm::mode_bits(&path).unwrap().is_none() {
+            return;
+        }
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+    }
+
+    #[test]
     fn store_tightens_database_file_to_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("builder-images.sqlite");
@@ -1190,12 +1195,54 @@ mod tests {
         if crate::fsperm::mode_bits(&path).unwrap().is_none() {
             return;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
         let _reopened = BuilderImageRecordsStore::open(&path).unwrap();
         assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
+    }
+
+    #[test]
+    fn store_refuses_symlink_path_without_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("owned-tool");
+        let link = dir.path().join("builder-images.sqlite");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        if !crate::testenv::symlink_file(&target, &link).unwrap() {
+            return;
+        }
+        if crate::fsperm::mode_bits(&target).unwrap().is_none() {
+            return;
+        }
+        crate::fsperm::set_mode_for_test(&target, 0o755).unwrap();
+        assert!(BuilderImageRecordsStore::open(&link).is_err());
+        assert_eq!(crate::fsperm::mode_bits(&target).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn store_refuses_hard_link_alias_without_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("owned-tool");
+        let alias = dir.path().join("builder-images.sqlite");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        if crate::fsperm::mode_bits(&target).unwrap().is_none() {
+            return;
+        }
+        if std::fs::hard_link(&target, &alias).is_err() {
+            return;
+        }
+        crate::fsperm::set_mode_for_test(&target, 0o755).unwrap();
+        assert!(BuilderImageRecordsStore::open(&alias).is_err());
+        assert_eq!(crate::fsperm::mode_bits(&target).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn store_refuses_untrusted_writable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        if crate::fsperm::mode_bits(dir.path()).unwrap().is_none() {
+            return;
+        }
+        crate::fsperm::set_mode_for_test(dir.path(), 0o777).unwrap();
+        let path = dir.path().join("builder-images.sqlite");
+        assert!(BuilderImageRecordsStore::open(&path).is_err());
+        assert!(!path.exists());
     }
 }
