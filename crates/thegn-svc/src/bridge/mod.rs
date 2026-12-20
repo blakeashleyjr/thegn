@@ -603,6 +603,15 @@ struct Response {
     err: Option<String>,
 }
 
+#[derive(Serialize)]
+struct TypedResponse<T> {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<String>,
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<std::result::Result<serde_json::Value, String>>>>>;
 /// Active `fs.watch` subscriptions: watch_id → the channel delivering its events.
 type Subs = Arc<Mutex<HashMap<u64, Sender<FsEvent>>>>;
@@ -2126,18 +2135,18 @@ fn serve_with_admission(
                     let expiry_writer = w.clone();
                     let result = admission.submit_expiring(
                         worker_cancel.clone(),
-                        move || {
-                            let resp = match req.method.as_str() {
-                                "exec" => exec_response(&req, &worker_cancel),
-                                "exec.batch" => exec_batch_response(
+                        move || match req.method.as_str() {
+                            "exec" => write_frame(&w, &exec_response(&req, &worker_cancel)),
+                            "exec.batch" => write_frame(
+                                &w,
+                                &exec_batch_response(
                                     &req,
                                     &worker_cancel,
                                     batch_end.unwrap_or_else(Instant::now),
                                 ),
-                                "proc.list" => proc_response(&req),
-                                _ => read_response(&req),
-                            };
-                            write_frame(&w, &resp);
+                            ),
+                            "proc.list" => write_frame(&w, &proc_response(&req)),
+                            _ => write_frame(&w, &read_response(&req)),
                         },
                         move || {
                             write_frame(
@@ -2547,6 +2556,22 @@ fn resp_ok(id: u64, v: impl Serialize) -> Response {
     }
 }
 
+fn typed_resp_ok<T>(id: u64, value: T) -> TypedResponse<T> {
+    TypedResponse {
+        id,
+        ok: Some(value),
+        err: None,
+    }
+}
+
+fn typed_resp_err<T>(id: u64, message: String) -> TypedResponse<T> {
+    TypedResponse {
+        id,
+        ok: None,
+        err: Some(message),
+    }
+}
+
 fn resp_err(id: u64, msg: String) -> Response {
     Response {
         id,
@@ -2565,13 +2590,13 @@ fn write_frame(w: &SharedWriter, msg: &impl Serialize) {
     }
 }
 
-fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
+fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> TypedResponse<ExecResult> {
     match serde_json::from_value::<ExecParams>(req.params.clone()) {
         Ok(p) => match do_exec(&p, cancel) {
-            Ok(r) => resp_ok(req.id, r),
-            Err(e) => resp_err(req.id, e.to_string()),
+            Ok(r) => typed_resp_ok(req.id, r),
+            Err(e) => typed_resp_err(req.id, e.to_string()),
         },
-        Err(e) => resp_err(req.id, format!("bad exec params: {e}")),
+        Err(e) => typed_resp_err(req.id, format!("bad exec params: {e}")),
     }
 }
 
@@ -2627,27 +2652,31 @@ fn batch_deadline(req: &Request) -> Instant {
     Instant::now() + budget
 }
 
-fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Instant) -> Response {
+fn exec_batch_response(
+    req: &Request,
+    cancel: &Arc<AtomicBool>,
+    batch_end: Instant,
+) -> TypedResponse<Vec<ExecResult>> {
     let p: BatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
-        Err(e) => return resp_err(req.id, format!("bad exec.batch params: {e}")),
+        Err(e) => return typed_resp_err(req.id, format!("bad exec.batch params: {e}")),
     };
     if p.cmds.len() > MAX_BATCH_CMDS {
-        return resp_err(req.id, "bad exec.batch params: too many commands".into());
+        return typed_resp_err(req.id, "bad exec.batch params: too many commands".into());
     }
     if let Some(error) = p
         .cmds
         .iter()
         .find_map(|argv| check_command_shape(argv, &p.env).err())
     {
-        return resp_err(req.id, format!("bad exec.batch params: {error}"));
+        return typed_resp_err(req.id, format!("bad exec.batch params: {error}"));
     }
     // The client stops waiting after its own deadline and never cancels us,
     // so the whole batch shares one budget: past it, remaining commands are
     // not started and a running one is killed.
     let budget = batch_end.saturating_duration_since(Instant::now());
     if budget.is_zero() {
-        return resp_err(req.id, "exec.batch exceeded its total deadline".into());
+        return typed_resp_err(req.id, "exec.batch exceeded its total deadline".into());
     }
     let per_command = exec_deadline();
     // Each command runs independently; a spawn failure becomes a synthetic
@@ -2660,7 +2689,7 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
         }
         let remaining = batch_end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return resp_err(
+            return typed_resp_err(
                 req.id,
                 format!(
                     "exec.batch exceeded its {} ms total deadline",
@@ -2690,7 +2719,7 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
     }
     if Instant::now() >= batch_end {
         // The last command ran into the budget (and was killed by it).
-        return resp_err(
+        return typed_resp_err(
             req.id,
             format!(
                 "exec.batch exceeded its {} ms total deadline",
@@ -2698,7 +2727,7 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
             ),
         );
     }
-    let mut response = resp_ok(req.id, results);
+    let mut response = typed_resp_ok(req.id, results);
     shrink_batch_for_frame(&mut response);
     response
 }
@@ -2709,28 +2738,23 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
 /// host drop the whole connection. Measure the complete response, including its
 /// envelope, so batches that fit retain their display output. The client rebuilds
 /// `stdout` from `stdout_b64` if the display copy must be shed.
-fn shrink_batch_for_frame(response: &mut Response) {
+fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
     let exceeds_frame =
         serde_json::to_string(response).map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
-    if exceeds_frame && let Some(serde_json::Value::Array(results)) = response.ok.as_mut() {
+    if exceeds_frame && let Some(results) = response.ok.as_mut() {
         for result in results {
-            if let Some(field) = result
-                .as_object_mut()
-                .and_then(|fields| fields.get_mut("stdout"))
-            {
-                *field = serde_json::Value::String(String::new());
-            }
+            result.stdout.clear();
         }
     }
 }
 
-fn read_response(req: &Request) -> Response {
+fn read_response(req: &Request) -> TypedResponse<FsChunk> {
     let params: ReadParams = match serde_json::from_value(req.params.clone()) {
         Ok(params) => params,
-        Err(error) => return resp_err(req.id, format!("bad fs.read params: {error}")),
+        Err(error) => return typed_resp_err(req.id, format!("bad fs.read params: {error}")),
     };
     if params.length == 0 || params.length > MAX_FS_READ_BYTES {
-        return resp_err(
+        return typed_resp_err(
             req.id,
             format!("fs.read length must be between 1 and {MAX_FS_READ_BYTES} bytes"),
         );
@@ -2773,8 +2797,8 @@ fn read_response(req: &Request) -> Response {
         })
     })();
     match result {
-        Ok(chunk) => resp_ok(req.id, chunk),
-        Err(error) => resp_err(req.id, format!("fs.read failed: {error:#}")),
+        Ok(chunk) => typed_resp_ok(req.id, chunk),
+        Err(error) => typed_resp_err(req.id, format!("fs.read failed: {error:#}")),
     }
 }
 
@@ -4876,6 +4900,46 @@ mod tests {
     }
 
     #[test]
+    fn typed_response_is_serialized_only_when_written() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Counted(Arc<AtomicUsize>);
+        impl Serialize for Counted {
+            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                serializer.serialize_str("payload")
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let response = typed_resp_ok(7, Counted(count.clone()));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(Capture(captured.clone()))));
+        write_frame(&writer, &response);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let bytes = captured.lock().unwrap().clone();
+        let mut framed = FramedReader::new(std::io::Cursor::new(bytes));
+        assert_eq!(
+            framed.read_message().unwrap().as_deref(),
+            Some(r#"{"id":7,"ok":"payload"}"#)
+        );
+    }
+
+    #[test]
     fn exec_batch_within_its_deadline_returns_every_result() {
         let req = Request {
             id: 1,
@@ -4890,7 +4954,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             batch_deadline(&req),
         );
-        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        let results = response.ok.unwrap();
         assert_eq!(
             results.iter().map(|r| r.exit).collect::<Vec<_>>(),
             vec![0, 1]
@@ -4920,7 +4984,7 @@ mod tests {
         let wire = serde_json::to_string(&response).unwrap();
         assert!(wire.len() > framing::MAX_FRAME_LEN / 2);
         assert!(wire.len() < framing::MAX_FRAME_LEN, "{} bytes", wire.len());
-        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        let results = response.ok.unwrap();
         assert_eq!(results.len(), 3);
         for result in results {
             assert_eq!(result.stdout.len(), 1_048_576);
