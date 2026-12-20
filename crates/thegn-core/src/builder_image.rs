@@ -16,7 +16,7 @@
 //! loop. It never follows symlinks for hashed files.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -280,7 +280,7 @@ fn source_digest(
             langs.sort();
             hash_field(&mut hasher, langs.join(",").as_bytes());
             for name in SYNTHESIZED_INPUTS {
-                if input_present_without_following(&worktree.join(name)) {
+                if input_present_without_following(worktree, name) {
                     hash_field(&mut hasher, name.as_bytes());
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
@@ -307,7 +307,7 @@ fn source_digest(
                 _ => &DEVENV_INPUTS,
             };
             for name in inputs {
-                if input_present_without_following(&worktree.join(name)) {
+                if input_present_without_following(worktree, name) {
                     hash_field(&mut hasher, name.as_bytes());
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
@@ -321,9 +321,26 @@ fn source_digest(
     }
 }
 
-/// Check whether an input directory entry exists without resolving a symlink.
-fn input_present_without_following(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+/// Check whether a relative input exists without following a symlink in any
+/// ancestor directory. The final entry may itself be a symlink; hashing it
+/// still refuses to follow that leaf.
+fn input_present_without_following(worktree: &Path, relative: &str) -> bool {
+    let mut path = worktree.to_path_buf();
+    let mut components = Path::new(relative).components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        path.push(part);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if components.peek().is_some() && (metadata.file_type().is_symlink() || !metadata.is_dir())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Hash a single file without following symlinks. An unreadable file is
@@ -645,6 +662,22 @@ mod tests {
         let targets_removed_devenv = detect_root(devenv.path()).unwrap();
         assert_eq!(dangling_flake.image_key, targets_removed_flake.image_key);
         assert_eq!(dangling_devenv.image_key, targets_removed_devenv.image_key);
+    }
+
+    #[test]
+    fn synthesized_key_ignores_target_through_symlinked_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(dir.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(outside.path(), "build.properties", "sbt.version=1.0.0\n");
+        if !crate::testenv::symlink_file(outside.path(), &dir.path().join("project")).unwrap() {
+            return; // no unprivileged symlinks on this platform
+        }
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source.kind, SourceKind::Synthesized);
+        write(outside.path(), "build.properties", "sbt.version=2.0.0\n");
+        let second = detect_root(dir.path()).unwrap();
+        assert_eq!(first.image_key, second.image_key);
     }
 
     #[test]

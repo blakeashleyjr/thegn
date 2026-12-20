@@ -343,12 +343,7 @@ impl BuilderImageRecordsStore {
         let store = Self {
             path: path.to_path_buf(),
         };
-        let connection = rusqlite::Connection::open_with_flags(
-            &store.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let connection = open_image_store_connection(&store.path)?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS builder_image_records (
                 builder TEXT NOT NULL,
@@ -528,12 +523,20 @@ fn load_image_records(
 }
 
 fn open_image_store_connection(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(
+    let connection = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    )?;
+    if let Err(error) = crate::fsperm::restrict_to_owner(path) {
+        tracing::warn!(
+            %error,
+            path = %path.display(),
+            "could not restrict builder image store to its owner"
+        );
+    }
+    Ok(connection)
 }
 
 fn image_store_owner(connection: &rusqlite::Connection) -> anyhow::Result<Vec<u8>> {
@@ -1177,5 +1180,22 @@ mod tests {
     fn store_rejects_connection_local_database_paths() {
         assert!(BuilderImageRecordsStore::open(":memory:").is_err());
         assert!(BuilderImageRecordsStore::open("").is_err());
+    }
+
+    #[test]
+    fn store_tightens_database_file_to_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("builder-images.sqlite");
+        let _first = BuilderImageRecordsStore::open(&path).unwrap();
+        if crate::fsperm::mode_bits(&path).unwrap().is_none() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _reopened = BuilderImageRecordsStore::open(&path).unwrap();
+        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
     }
 }
