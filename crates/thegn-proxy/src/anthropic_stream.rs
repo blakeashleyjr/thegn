@@ -69,7 +69,9 @@ impl AnthropicSink {
         }
     }
 
-    fn push_event(out: &mut Vec<u8>, name: &str, data: Value) {
+    /// Appends one framed SSE event directly to `out` without building an
+    /// intermediate string or frame.
+    pub fn push_event(out: &mut Vec<u8>, name: &str, data: Value) {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b"\ndata: ");
@@ -197,6 +199,16 @@ impl AnthropicSink {
             self.usage = u;
         }
     }
+
+    fn process_chunk(&mut self, chunk: Option<OpenAiChunk>) -> Vec<u8> {
+        let Some(chunk) = chunk else {
+            return Vec::new();
+        };
+        self.proposals.observe(&chunk);
+        let mut out = Vec::new();
+        self.handle_chunk(chunk, &mut out);
+        out
+    }
 }
 
 impl StreamSink for AnthropicSink {
@@ -205,18 +217,13 @@ impl StreamSink for AnthropicSink {
     }
 
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
-        self.process_line(line).0
+        self.process_chunk(parse_sse_data_line(line))
     }
 
     fn process_line(&mut self, line: &[u8]) -> (Vec<u8>, bool) {
-        let Some(chunk) = parse_sse_data_line(line) else {
-            return (Vec::new(), false);
-        };
-        let has_output = chunk_has_output(&chunk);
-        self.proposals.observe(&chunk);
-        let mut out = Vec::new();
-        self.handle_chunk(chunk, &mut out);
-        (out, has_output)
+        let chunk = parse_sse_data_line(line);
+        let has_output = chunk.as_ref().is_some_and(chunk_has_output);
+        (self.process_chunk(chunk), has_output)
     }
 
     fn finish(&mut self) -> Vec<u8> {

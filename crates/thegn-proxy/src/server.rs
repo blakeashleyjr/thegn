@@ -896,4 +896,62 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn colon_ambiguous_lanes_keep_distinct_health_and_metric_identities() {
+        let state = bare_state();
+        let now = crate::shared::now_ms();
+        let first_deadline = now + 60_000;
+        let second_deadline = now + 120_000;
+        state
+            .health
+            .mark_exhausted("p:a", "b", "first", Some(first_deadline), now);
+        state
+            .health
+            .mark_exhausted("p", "a:b", "second", Some(second_deadline), now);
+
+        let response = healthz(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        let backends = health["backends"].as_object().unwrap();
+        assert_eq!(backends.len(), 2);
+        let first = backends.get("p\\:a:b").expect("escaped-colon identity");
+        assert_eq!(first["reason"].as_str(), Some("first"));
+        assert_eq!(first["next_probe_ms"].as_i64(), Some(first_deadline));
+        let second = backends.get("p:a:b").expect("plain-colon identity");
+        assert_eq!(second["reason"].as_str(), Some("second"));
+        assert_eq!(second["next_probe_ms"].as_i64(), Some(second_deadline));
+
+        let response = metrics(State(state.clone())).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p\\:a:b"} 1"#));
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p:a:b"} 1"#));
+        assert_eq!(text.matches("model_proxy_backend_exhausted{").count(), 2);
+
+        state.health.record_success("p:a", "b");
+        let response = healthz(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        let backends = health["backends"].as_object().unwrap();
+        assert_eq!(backends.len(), 1);
+        let second = backends.get("p:a:b").expect("recovered unaffected lane");
+        assert_eq!(second["next_probe_ms"].as_i64(), Some(second_deadline));
+        assert!(!backends.contains_key("p\\:a:b"));
+
+        let response = metrics(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains(r#"model_proxy_backend_exhausted{backend="p\\:a:b"}"#));
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p:a:b"} 1"#));
+        assert_eq!(text.matches("model_proxy_backend_exhausted{").count(), 1);
+    }
 }

@@ -26,6 +26,27 @@ pub struct Health {
     markers: Mutex<HashMap<String, HashMap<String, Marker>>>,
 }
 
+/// Formats a status identity that stays unique when the backend itself contains
+/// `:` or `\`: escaping the backend leaves the first unescaped colon as the
+/// backend/model boundary while ordinary identities keep the `backend:model`
+/// spelling.
+fn status_identity(backend: &str, model: &str) -> String {
+    let escaped_bytes = backend
+        .bytes()
+        .filter(|byte| matches!(*byte, b'\\' | b':'))
+        .count();
+    let mut out = String::with_capacity(backend.len() + escaped_bytes + model.len() + 1);
+    for ch in backend.chars() {
+        if matches!(ch, '\\' | ':') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push(':');
+    out.push_str(model);
+    out
+}
+
 impl Health {
     pub fn new() -> Self {
         Self::default()
@@ -149,7 +170,7 @@ impl Health {
         for (backend, by_model) in markers.iter() {
             for (model, marker) in by_model {
                 out.push((
-                    format!("{backend}:{model}"),
+                    status_identity(backend, model),
                     marker.reason.clone(),
                     marker.next_probe_ms,
                     now_ms >= marker.next_probe_ms,
@@ -221,6 +242,27 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].0, "p:m");
         assert!(!snap[0].3); // still cooling
+    }
+
+    #[test]
+    fn status_identities_stay_unique_for_colon_ambiguous_pairs() {
+        let h = Health::new();
+        h.mark_exhausted("p:a", "b", "first", Some(10), 0);
+        h.mark_exhausted("p", "a:b", "second", Some(20), 0);
+        let snap = h.status(0);
+        assert_eq!(snap.len(), 2);
+        let first = snap.iter().find(|row| row.0 == "p\\:a:b").unwrap();
+        assert_eq!(first.1, "first");
+        assert_eq!(first.2, 10);
+        let second = snap.iter().find(|row| row.0 == "p:a:b").unwrap();
+        assert_eq!(second.1, "second");
+        assert_eq!(second.2, 20);
+
+        h.record_success("p:a", "b");
+        let snap = h.status(0);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, "p:a:b");
+        assert_eq!(snap[0].1, "second");
     }
 
     #[test]
