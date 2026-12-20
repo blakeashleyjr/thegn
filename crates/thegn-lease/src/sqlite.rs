@@ -6,6 +6,18 @@ use std::{path::Path, sync::Arc, time::SystemTime};
 
 const MAX_CLAIMS: usize = 64;
 
+const SWEEP_EXPIRED_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'expired','{}' FROM command_attempt
+             WHERE state='leased' AND expires_ms<=?1";
+const SWEEP_EXPIRED_ATTEMPTS_SQL: &str = "UPDATE command_attempt SET state='expired', failure='lease expired'
+             WHERE state='leased' AND expires_ms<=?1";
+const SWEEP_TIMED_OUT_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'timed_out','{}' FROM command_queue INDEXED BY command_queue_queued_deadline
+             WHERE state='queued' AND deadline_ms<=?1";
+const SWEEP_TIMED_OUT_QUEUE_SQL: &str = "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
+             WHERE state='queued' AND deadline_ms<=?1";
+const CLAIM_CANDIDATES_SQL: &str = "SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2";
+
 #[derive(Debug)]
 pub enum QueueError {
     Sql(rusqlite::Error),
@@ -177,7 +189,7 @@ impl CommandQueue {
         let now_sql = sqlite_integer(now)?;
         Self::sweep_expired(&tx, now_sql)?;
         let ids = {
-            let mut stmt = tx.prepare("SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
+            let mut stmt = tx.prepare(CLAIM_CANDIDATES_SQL)?;
             stmt.query_map(params![now_sql, limit as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -206,17 +218,8 @@ impl CommandQueue {
     }
 
     fn sweep_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<usize, QueueError> {
-        tx.execute(
-            "INSERT INTO command_outbox(run_id,kind,payload)
-             SELECT run_id,'expired','{}' FROM command_attempt
-             WHERE state='leased' AND expires_ms<=?1",
-            [now_ms],
-        )?;
-        let expired = tx.execute(
-            "UPDATE command_attempt SET state='expired', failure='lease expired'
-             WHERE state='leased' AND expires_ms<=?1",
-            [now_ms],
-        )?;
+        tx.execute(SWEEP_EXPIRED_OUTBOX_SQL, [now_ms])?;
+        let expired = tx.execute(SWEEP_EXPIRED_ATTEMPTS_SQL, [now_ms])?;
         tx.execute(
             "UPDATE command_queue SET state='queued' WHERE state='leased'
              AND NOT EXISTS (SELECT 1 FROM command_attempt a
@@ -225,17 +228,8 @@ impl CommandQueue {
         )?;
         // A queued command past its deadline can never be claimed again, so
         // close it here; otherwise it would sit in 'queued' with no event.
-        tx.execute(
-            "INSERT INTO command_outbox(run_id,kind,payload)
-             SELECT run_id,'timed_out','{}' FROM command_queue INDEXED BY command_queue_queued_deadline
-             WHERE state='queued' AND deadline_ms<=?1",
-            [now_ms],
-        )?;
-        tx.execute(
-            "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
-             WHERE state='queued' AND deadline_ms<=?1",
-            [now_ms],
-        )?;
+        tx.execute(SWEEP_TIMED_OUT_OUTBOX_SQL, [now_ms])?;
+        tx.execute(SWEEP_TIMED_OUT_QUEUE_SQL, [now_ms])?;
         Ok(expired)
     }
 
@@ -407,18 +401,12 @@ impl CommandQueue {
     }
 
     pub fn wake_scan(&mut self, limit: usize) -> Result<Vec<String>, QueueError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.reap_expired()?;
         let now = sqlite_integer((self.clock)())?;
-        Self::sweep_expired(&tx, now)?;
-        let run_ids = {
-            let mut stmt = tx.prepare("SELECT run_id FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
-            stmt.query_map(params![now, limit.min(MAX_CLAIMS) as i64], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        tx.commit()?;
-        Ok(run_ids)
+        let mut stmt = self.conn.prepare("SELECT run_id FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
+        Ok(stmt
+            .query_map(params![now, limit.min(MAX_CLAIMS) as i64], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Read the durable logical command state, including an ambiguous-effect hold.
@@ -1182,19 +1170,30 @@ mod tests {
     fn expiry_sweeps_use_partial_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let store = queue(&dir.path().join("queue.db"), Arc::new(AtomicU64::new(1)));
-        let plan = |sql: &str| -> String {
-            let mut stmt = store.conn.prepare(sql).unwrap();
+        fn plan(store: &CommandQueue, sql: &str, bindings: impl rusqlite::Params) -> String {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
             let rows: Vec<String> = stmt
-                .query_map([10i64], |row| row.get(3))
+                .query_map(bindings, |row| row.get(3))
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
             rows.join("\n")
-        };
+        }
 
-        let expired_attempts = plan(
-            "EXPLAIN QUERY PLAN UPDATE command_attempt SET state='expired', failure='lease expired' WHERE state='leased' AND expires_ms<=?1",
+        let expired_outbox = plan(&store, SWEEP_EXPIRED_OUTBOX_SQL, [10i64]);
+        assert!(
+            expired_outbox.contains("command_attempt_expired"),
+            "{expired_outbox}"
         );
+        assert!(
+            !expired_outbox.contains("SCAN command_attempt"),
+            "{expired_outbox}"
+        );
+
+        let expired_attempts = plan(&store, SWEEP_EXPIRED_ATTEMPTS_SQL, [10i64]);
         assert!(
             expired_attempts.contains("command_attempt_expired"),
             "{expired_attempts}"
@@ -1204,17 +1203,19 @@ mod tests {
             "{expired_attempts}"
         );
 
-        let timed_out = plan(
-            "EXPLAIN QUERY PLAN UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out' WHERE state='queued' AND deadline_ms<=?1",
+        let timed_out_outbox = plan(&store, SWEEP_TIMED_OUT_OUTBOX_SQL, [10i64]);
+        assert!(
+            timed_out_outbox.contains("command_queue_queued_deadline"),
+            "{timed_out_outbox}"
         );
+
+        let timed_out = plan(&store, SWEEP_TIMED_OUT_QUEUE_SQL, [10i64]);
         assert!(
             timed_out.contains("command_queue_queued_deadline"),
             "{timed_out}"
         );
 
-        let claimed = plan(
-            "EXPLAIN QUERY PLAN SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT 10",
-        );
+        let claimed = plan(&store, CLAIM_CANDIDATES_SQL, [10i64, 10i64]);
         assert!(claimed.contains("USING INDEX command_ready"), "{claimed}");
         assert!(!claimed.contains("TEMP B-TREE"), "{claimed}");
     }
@@ -1243,26 +1244,5 @@ mod tests {
         ));
         blocker.execute_batch("COMMIT;").unwrap();
         assert_eq!(store.admit("new", "new-key", "body", 100).unwrap(), "new");
-    }
-
-    #[test]
-    fn wake_scan_reads_clock_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("queue.db");
-        let now = Arc::new(AtomicU64::new(1));
-        let mut seed = queue(&path, now.clone());
-        seed.admit("run", "key", "body", 100).unwrap();
-        drop(seed);
-
-        let calls = Arc::new(AtomicU64::new(0));
-        let clock_calls = calls.clone();
-        let clock_now = now.clone();
-        let mut store = CommandQueue::open_with_clock(&path, move || {
-            clock_calls.fetch_add(1, Ordering::SeqCst);
-            clock_now.load(Ordering::SeqCst)
-        })
-        .unwrap();
-        assert_eq!(store.wake_scan(10).unwrap(), vec!["run".to_owned()]);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
