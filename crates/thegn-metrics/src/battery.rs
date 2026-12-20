@@ -345,11 +345,48 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
+    use nix::sys::stat::{Mode, umask};
+
     fn fixture(name: &str) -> tempfile::TempDir {
         let prefix = format!("tg-battery-{}-{name}-", std::process::id());
-        let dir = tempfile::Builder::new().prefix(&prefix).tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        tempfile::Builder::new()
+            .prefix(&prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    /// Restore the process umask when the test ends, even on panic.
+    struct UmaskGuard(Mode);
+
+    impl UmaskGuard {
+        fn set(mode: Mode) -> Self {
+            Self(umask(mode))
+        }
+    }
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            umask(self.0);
+        }
+    }
+
+    #[test]
+    fn fixtures_with_same_purpose_are_distinct_and_private() {
+        let _guard = UmaskGuard::set(Mode::empty());
+        let first = fixture("shared-purpose");
+        let second = fixture("shared-purpose");
+
+        assert_ne!(first.path(), second.path());
+        for dir in [&first, &second] {
+            let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "fixture root {:?} exposed group/other permissions",
+                dir.path()
+            );
+        }
     }
 
     fn supply(base: &std::path::Path, name: &str, values: &[(&str, &str)]) {
