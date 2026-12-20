@@ -832,6 +832,13 @@
       ]
     },
     {
+      "issue": "THE-2132",
+      "project": "Sandbox & Remote 11: Agent presets and UX",
+      "changes": [
+        "add-agent-presets"
+      ]
+    },
+    {
       "issue": "THE-2142",
       "project": "Client API & Remote Access",
       "changes": [

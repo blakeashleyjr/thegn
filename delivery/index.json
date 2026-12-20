@@ -63,6 +63,18 @@
       "summary": "Runtime model selection and pipeline-board presentation delivered; archive reconciliation remains."
     },
     {
+      "change": "add-agent-presets",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2132",
+          "project": "Sandbox & Remote 11: Agent presets and UX"
+        }
+      ],
+      "summary": "Specify data-only agent presets, evidence, split agent homes, nesting, truthful exposure, login sync, and help behavior before implementation."
+    },
+    {
       "change": "add-automation-rules",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
