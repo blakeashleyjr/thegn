@@ -3469,10 +3469,11 @@ impl App {
                 .enumerate()
                 .filter_map(|(i, it)| {
                     // A row whose visible label matches ranks by the label
-                    // alone; the hidden search terms only find rows the label
-                    // misses, so they never reorder label matches.
+                    // alone; the hidden search terms, matched on their own so
+                    // a query cannot straddle label and terms, only find rows
+                    // the label misses.
                     fuzzy(&p.query, &it.label)
-                        .or_else(|| fuzzy(&p.query, &format!("{} {}", it.label, it.search)))
+                        .or_else(|| fuzzy(&p.query, &it.search))
                         .map(|s| {
                         let safe_default =
                             matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
