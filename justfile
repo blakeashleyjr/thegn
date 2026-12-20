@@ -1029,7 +1029,7 @@ lint: ratchets perf-selftest check-wasm-test
     # `gate_command`) reject unformatted code: the fold-actor lands via plumbing
     # commits, so git's pre-commit/treefmt hook never fires on that path. `--ci`
     # formats in place then exits nonzero on any change (mirrors `just fmt-check`).
-    treefmt --ci
+    treefmt --no-cache --ci
     cargo clippy --workspace --all-targets -- -D warnings
     # Every tracked shell script, not a hand-kept list — the list had drifted to
     # 9 of 20 files, silently excluding the user-facing setup-macos.sh and all
