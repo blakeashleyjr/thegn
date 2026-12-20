@@ -14,6 +14,17 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/thegn-remote-selftest.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fakehome="$tmp/home"
 mkdir -p "$fakehome"
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/df" <<'DF'
+#!/usr/bin/env bash
+if [ "${REMOTE_DF_KIB:-41943040}" = unreadable ]; then
+  exit 1
+fi
+available=${REMOTE_DF_KIB:-41943040}
+[ "$available" != malformed ] || available=not-a-number
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 90000000 1 %s 1%% /\n' "$available"
+DF
+chmod +x "$tmp/bin/df"
 
 # The shim: drop ssh options, take the first operand as the host and the rest
 # as the remote command line, which ssh would hand to the login shell.
@@ -50,7 +61,7 @@ fail() {
 }
 
 run() {
-  FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh-destinations" \
+  PATH="$tmp/bin:$PATH" FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh-destinations" \
     THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_DIR=rt \
     "$repo/scripts/test-remote.sh" host=fake
 }
@@ -83,6 +94,40 @@ control_path=$(head -n 1 "$tmp/control-paths")
 # self-test invocation) under the system Bash, including macOS Bash 3.2.
 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out2" 2>&1 || fail "a passing gate did not exit 0"
 grep -q '^fake$' "$tmp/ssh-destinations" || fail "SSH host was not passed as a destination"
+
+# 2a. Deterministic disk probes cover exact-floor admission and below-floor refusal.
+REMOTE_DF_KIB=41943040 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out-at-floor" 2>&1 || \
+  fail "an at-floor gate did not exit 0"
+REMOTE_DF_KIB=419430400 THEGN_REMOTE_MIN_FREE_GIB=040 THEGN_REMOTE_CMD='exit 0' run \
+  >"$tmp/out-leading-zero" 2>&1 || fail "decimal leading-zero floor was not normalized"
+set +e
+REMOTE_DF_KIB=41943039 THEGN_REMOTE_CMD="touch '$fakehome/gate-ran'" run >"$tmp/out-space" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "low-space preflight returned $rc instead of 1"
+grep -q 'refusing heavy run' "$tmp/out-space" || fail "low-space refusal was not explained"
+[ ! -e "$fakehome/gate-ran" ] || fail "gate ran despite low-space refusal"
+set +e
+REMOTE_DF_KIB=unreadable THEGN_REMOTE_CMD="touch '$fakehome/gate-ran'" run >"$tmp/out-unreadable" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "unreadable disk probe returned $rc instead of 1"
+[ ! -e "$fakehome/gate-ran" ] || fail "gate ran after an unreadable disk probe"
+set +e
+REMOTE_DF_KIB=malformed THEGN_REMOTE_CMD="touch '$fakehome/gate-ran'" run >"$tmp/out-malformed" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "malformed disk probe returned $rc instead of 1"
+[ ! -e "$fakehome/gate-ran" ] || fail "gate ran after a malformed disk probe"
+
+# An SSH destination is passed as data and cannot inject text into the generated gate.
+metachar_host='fake$(touch injected)'
+REMOTE_DF_KIB=41943040 THEGN_REMOTE_CMD='exit 0' \
+  PATH="$tmp/bin:$PATH" FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" \
+  THEGN_REMOTE_OS=unix THEGN_REMOTE_DIR=rt \
+  "$repo/scripts/test-remote.sh" "$metachar_host" >"$tmp/out-metachar" 2>&1 || \
+  fail "metacharacter destination changed the generated gate"
+[ ! -e "$fakehome/injected" ] || fail "destination text executed remotely"
 
 # Option-shaped host values must be rejected before SSH sees any invocation.
 : >"$tmp/ssh-destinations"
