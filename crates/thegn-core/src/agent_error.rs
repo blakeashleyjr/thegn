@@ -248,8 +248,8 @@ fn classify_structured(
         text.push_str(field);
     }
     let code = error
-        .get("code")
-        .and_then(serde_json::Value::as_str)
+        .as_str()
+        .or_else(|| error.get("code").and_then(serde_json::Value::as_str))
         .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
     let class = code
         .and_then(classify_api_code)
@@ -309,40 +309,47 @@ fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> 
     if !matches!(class, FailureClass::Quota | FailureClass::RateLimit) {
         return Some(class);
     }
-    let signatures: &[&str] = match harness {
-        "claude" => &[
-            "you've hit your weekly limit",
-            "you've hit your limit",
-            "usage limit reached",
-            "rate limit exceeded",
-            "out of extra usage",
-        ],
-        "codex" => &[
-            "rate_limit_exceeded",
-            "you've hit your usage limit",
-            "usage limit reached",
-            "quota exceeded",
-            "insufficient_quota",
-        ],
-        "pi" => &[
-            "quota exceeded",
-            "rate limit exceeded",
-            "usage limit reached",
-            "insufficient_quota",
-            "out of credits",
-        ],
+    let (quota, rate_limit): (&[&str], &[&str]) = match harness {
+        "claude" => (
+            &[
+                "you've hit your weekly limit",
+                "you've hit your limit",
+                "usage limit reached",
+                "out of extra usage",
+            ],
+            &["rate limit exceeded"],
+        ),
+        "codex" => (
+            &[
+                "you've hit your usage limit",
+                "usage limit reached",
+                "quota exceeded",
+                "insufficient_quota",
+            ],
+            &["rate_limit_exceeded"],
+        ),
+        "pi" => (
+            &[
+                "quota exceeded",
+                "usage limit reached",
+                "insufficient_quota",
+                "out of credits",
+            ],
+            &["rate limit exceeded"],
+        ),
         _ => return None,
     };
     let haystack = text.to_ascii_lowercase();
     // Match only the phrases accepted for this harness, then derive the class
     // from the matching phrase rather than from an unaccepted occurrence.
-    FAILURE_CLASSES.iter().find_map(|(candidate, phrases)| {
-        (matches!(*candidate, FailureClass::Quota | FailureClass::RateLimit)
-            && phrases.iter().any(|phrase| {
-                signatures.contains(phrase) && haystack.contains(*phrase)
-            }))
-        .then_some(*candidate)
-    })
+    // Quota takes precedence when both accepted classes appear.
+    if quota.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::Quota);
+    }
+    if rate_limit.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::RateLimit);
+    }
+    None
 }
 
 fn find_reset_marker(text: &str) -> Option<String> {
@@ -663,16 +670,27 @@ mod tests {
 
     #[test]
     fn string_structured_error_payloads_are_classified() {
-        let result = classify_attempt(AttemptEvidence {
-            harness: "pi",
-            structured_output: r#"{"type":"error","error":"insufficient_quota"}"#,
-            output_tail: "",
-            exit_code: Some(1),
-            timed_out: false,
-            tool_error_storm: false,
-            tail_lines: 8,
-        });
-        assert_eq!(result.class, FailureClass::Quota);
+        for (payload, expected) in [
+            (
+                r#"{"type":"error","error":"insufficient_quota"}"#,
+                FailureClass::Quota,
+            ),
+            (
+                r#"{"type":"error","error":"rate_limit_error"}"#,
+                FailureClass::RateLimit,
+            ),
+        ] {
+            let result = classify_attempt(AttemptEvidence {
+                harness: "pi",
+                structured_output: payload,
+                output_tail: "",
+                exit_code: Some(1),
+                timed_out: false,
+                tool_error_storm: false,
+                tail_lines: 8,
+            });
+            assert_eq!(result.class, expected, "{payload}");
+        }
     }
 
     #[test]
