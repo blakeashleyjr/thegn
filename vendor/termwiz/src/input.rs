@@ -1415,6 +1415,9 @@ impl InputParser {
 
     fn process_bytes<F: FnMut(InputEvent)>(&mut self, mut callback: F, maybe_more: bool) {
         while !self.buf.is_empty() {
+            // THE-2753c: hold regardless of `maybe_more`. A full read (`maybe_more`)
+            // ending in `ESC [ <` would otherwise resolve as Alt+`[` here, because
+            // the keymap has no `ESC [ <` node and so reports an exact match.
             if !self.force_flush && self.has_pending_csi() {
                 return;
             }
@@ -2159,6 +2162,23 @@ mod test {
                 modifiers: Modifiers::NONE,
             })]
         );
+    }
+
+    #[test]
+    fn held_partial_csi_waits_across_a_full_read() {
+        // THE-2753c: a full read (`maybe_more = true`) that ends inside an SGR
+        // report must not resolve `ESC [` as Alt+`[` with the body as text.
+        let report = b"\x1b[<65;40;12M";
+        for cut in 2..report.len() {
+            let mut p = InputParser::new();
+            p.set_hold_partial_csi(true);
+            let mut evs = p.parse_as_vec(&report[..cut], true);
+            assert!(evs.is_empty(), "cut {}: {:?}", cut, evs);
+            assert!(p.has_pending_csi(), "cut {}", cut);
+            evs.extend(p.parse_as_vec(&report[cut..], false));
+            assert_eq!(evs.len(), 1, "cut {}: {:?}", cut, evs);
+            assert!(matches!(evs[0], InputEvent::Mouse(_)), "cut {}: {:?}", cut, evs);
+        }
     }
 
     #[test]

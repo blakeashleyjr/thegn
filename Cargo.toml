@@ -39,7 +39,7 @@ termwiz = { path = "vendor/termwiz" }
 alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [workspace.package]
-version = "0.1.0-alpha.182"
+version = "0.1.0-alpha.183"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 # Resolves cargo-binstall's `{ repo }` template variable (thegn-host's
