@@ -348,6 +348,7 @@ mod tests {
         env::Env,
         frame::MonitorFrame,
         health::{Absent, Health},
+        parse::diskstats::{parse_calls, reset_parse_calls},
     };
     use std::fmt::Write as _;
     use std::fs;
@@ -373,6 +374,60 @@ mod tests {
             ),
             Err(crate::collect::CollectError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parses_each_row_once_and_empty_input_still_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys/block");
+        for (name, dev) in [("sda", "8:0\n"), ("sdb", "8:16\n")] {
+            fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            fs::write(sys.join(name).join("dev"), dev).unwrap();
+        }
+        let proc = dir.path().join("diskstats");
+        let row = |name: &str, minor: u32, sectors: u64| {
+            format!("8 {minor} {name} 1 0 {sectors} 1 1 0 {sectors} 1 0 10 10 0 0 0 0 0 0")
+        };
+        fs::write(
+            &proc,
+            format!(
+                "{}\n{}\n{}",
+                row("sda", 0, 10),
+                row("sdb", 16, 20),
+                row("sdz", 32, 30),
+            ),
+        )
+        .unwrap();
+        let mut collector = DiskstatsCollector::at(&proc, &sys);
+        collector.discover(&Env::default());
+        let mut frame = MonitorFrame::default();
+        reset_parse_calls();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1_000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(parse_calls(), 3, "every input row must be parsed once");
+        assert_eq!(frame.parts.diskstats.devices.len(), 2);
+        assert_eq!(collector.last_unknown_scan, 1_000);
+
+        fs::write(&proc, "").unwrap();
+        reset_parse_calls();
+        assert!(matches!(
+            collector.sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 2_000,
+                },
+                &mut frame,
+            ),
+            Err(crate::collect::CollectError::Parse(_))
+        ));
+        assert_eq!(parse_calls(), 1);
     }
 
     #[test]

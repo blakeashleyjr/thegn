@@ -1117,15 +1117,21 @@ mod tests {
     #[test]
     fn attr_read_with_parses_directly_and_keeps_the_descriptor_budget() {
         let parse_khz = crate::collect::parse::cpufreq::parse_khz;
+        let input: &'static [u8] = b"2400000\n";
         let mut attr = super::Attr {
             path: None,
-            reader: Some(Box::new(StaticRead(b"2400000\n"))),
+            reader: Some(Box::new(StaticRead(input))),
             open_failed: false,
         };
         let mut held = 1;
         let mut parse_calls = 0;
         let value = attr.read_with(&mut held, 1, false, |bytes| {
             parse_calls += 1;
+            assert_eq!(
+                bytes.as_ptr(),
+                input.as_ptr(),
+                "read_with must pass the reader slice through without copying it"
+            );
             parse_khz(bytes)
         });
         assert_eq!(value, Some(2_400_000));
