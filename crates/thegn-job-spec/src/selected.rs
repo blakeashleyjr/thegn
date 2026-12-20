@@ -281,7 +281,13 @@ pub fn submit_selected(
     if result.recipe != recipe {
         return Err(SelectedFailure::Unproven(RunnerRefusal::WrongRecipe));
     }
-    if result.completion == SelectedCompletion::Indeterminate && result.attempt_id.is_none() {
+    let invalid_attempt_id = result
+        .attempt_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty() || id.chars().any(char::is_control));
+    if invalid_attempt_id
+        || (result.completion == SelectedCompletion::Indeterminate && result.attempt_id.is_none())
+    {
         return Err(SelectedFailure::Unproven(RunnerRefusal::Indeterminate));
     }
     Ok(bound_log_tail(result))

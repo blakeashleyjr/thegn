@@ -2,7 +2,7 @@
 
 ### Requirement: Portable job inputs and results
 
-The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
+The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. It SHALL reject control characters in job names, labels, step and service names, image and flake references and cache keys and restore keys, and SHALL bound guest paths to 1024 bytes with components of at most 255 bytes. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
 
 #### Scenario: Runnable work and unsupported work
 
@@ -16,7 +16,7 @@ The submission parser SHALL validate the version, reject unknown execution field
 
 #### Scenario: Out-of-policy limits and degenerate paths
 
-- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace or contains a blank, `.` or `..` component, or gives a cache restore key containing a `${` expression
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, or gives a cache restore key containing a `${` expression or a control character
 - **THEN** submission fails before placement
 
 ### Requirement: Canonical snapshot identity
