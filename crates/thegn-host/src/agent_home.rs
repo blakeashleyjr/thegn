@@ -131,6 +131,14 @@ pub(crate) fn resolve_personal_dotfiles_selected(
     let mut dotfiles = Vec::new();
     let mut roots: Vec<String> = Vec::new();
     let mut selections = SelectedDotfiles::new();
+    // Only strategies that inspect the file contents need to read every
+    // candidate; Clean uploads nothing and an unfiltered portable strategy
+    // only needs the selected file identity.
+    let wants_contents = match home.strategy {
+        ShellStrategy::Clean => false,
+        ShellStrategy::HostParity => true,
+        ShellStrategy::Portable | ShellStrategy::ToolParity => home.portable_dotfiles_only,
+    };
     let canonical_home = match home_dir.canonicalize() {
         Ok(home) => Some(home),
         Err(error) => {
@@ -161,13 +169,17 @@ pub(crate) fn resolve_personal_dotfiles_selected(
         };
         // Read through the permitted canonical root and verify the selected
         // file identity at open, including for deliberate HOME/store aliases.
-        let contents = selected.as_ref().and_then(|selected| {
-            use std::io::Read;
-            let mut file = selected.open().ok()?;
-            let mut contents = String::new();
-            file.read_to_string(&mut contents).ok()?;
-            Some(contents)
-        });
+        let contents = if wants_contents {
+            selected.as_ref().and_then(|selected| {
+                use std::io::Read;
+                let mut file = selected.open().ok()?;
+                let mut contents = String::new();
+                file.read_to_string(&mut contents).ok()?;
+                Some(contents)
+            })
+        } else {
+            None
+        };
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
@@ -522,6 +534,60 @@ mod tests {
         );
         assert!(load_dotfile(home_dir.path(), "../x").is_err());
         assert_eq!(load_dotfile(home_dir.path(), ".absent").unwrap(), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotfile_resolution_skips_content_reads_the_strategy_ignores() {
+        use thegn_core::config::{HomeConfig, ShellStrategy};
+        let home_dir = tempfile::tempdir().unwrap();
+        let big = vec![b'#'; 512 * 1024];
+        let source = home_dir.path().join(".bigrc");
+        std::fs::write(&source, &big).unwrap();
+
+        let canonical_home = home_dir.path().canonicalize().unwrap();
+        let selected = select_dotfile_source(&source, Some(&canonical_home))
+            .expect("fixture dotfile must be selectable")
+            .expect("fixture dotfile must resolve to a regular file");
+        use std::io::Read;
+        let mut probe = Vec::new();
+        selected
+            .open()
+            .expect("fixture dotfile must open")
+            .read_to_end(&mut probe)
+            .expect("fixture dotfile must be readable");
+        assert_eq!(probe, big);
+
+        let clean = HomeConfig {
+            strategy: ShellStrategy::Clean,
+            dotfiles: vec![".bigrc".into()],
+            ..HomeConfig::default()
+        };
+        let ((files, roots), clean_counts) = crate::proc_workload_alloc::measure(|| {
+            resolve_personal_dotfiles(home_dir.path(), &clean, "test")
+        });
+        assert!(files.is_empty() && roots.is_empty());
+        assert!(
+            clean_counts.requested_bytes < 64 * 1024,
+            "clean strategy read the ignored dotfile contents: {} bytes allocated",
+            clean_counts.requested_bytes
+        );
+
+        let portable_all = HomeConfig {
+            strategy: ShellStrategy::Portable,
+            portable_dotfiles_only: false,
+            dotfiles: vec![".bigrc".into()],
+            ..HomeConfig::default()
+        };
+        let ((files, _), portable_counts) = crate::proc_workload_alloc::measure(|| {
+            resolve_personal_dotfiles(home_dir.path(), &portable_all, "test")
+        });
+        assert_eq!(files, vec![".bigrc".to_string()]);
+        assert!(
+            portable_counts.requested_bytes < 64 * 1024,
+            "unfiltered portable strategy read the dotfile contents: {} bytes allocated",
+            portable_counts.requested_bytes
+        );
     }
 
     #[cfg(unix)]
