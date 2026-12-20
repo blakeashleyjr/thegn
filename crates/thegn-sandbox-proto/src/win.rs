@@ -197,6 +197,32 @@ pub enum WinNetPolicy {
     },
 }
 
+struct NetworkPolicyFields;
+
+impl<'de> serde::de::Visitor<'de> for NetworkPolicyFields {
+    type Value = serde_json::Map<String, serde_json::Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a network policy object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value: serde_json::Value = map.next_value()?;
+            if fields.insert(key, value).is_some() {
+                return Err(<A::Error as serde::de::Error>::custom(
+                    "duplicate network policy field",
+                ));
+            }
+        }
+        Ok(fields)
+    }
+}
+
 impl<'de> Deserialize<'de> for WinNetPolicy {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -204,11 +230,7 @@ impl<'de> Deserialize<'de> for WinNetPolicy {
     {
         use serde::de::Error as _;
 
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut fields = match value {
-            serde_json::Value::Object(fields) => fields,
-            _ => return Err(D::Error::custom("network policy must be an object")),
-        };
+        let mut fields = serde::Deserializer::deserialize_map(deserializer, NetworkPolicyFields)?;
         let kind = fields
             .remove("kind")
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -814,6 +836,20 @@ mod tests {
             serde_json::to_string(&WinStdio::Console).unwrap(),
             "\"console\""
         );
+    }
+
+    #[test]
+    fn winnet_policy_rejects_duplicate_fields() {
+        for json in [
+            r#"{"kind":"none","kind":"open"}"#,
+            r#"{"kind":"proxy-only","proxy_url":"a","proxy_url":"b"}"#,
+            r#"{"kind":"outbound","deny":[],"deny":["10.0.0.0/8"],"host_loopback":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<WinNetPolicy>(json).is_err(),
+                "duplicate field must be refused: {json}"
+            );
+        }
     }
 
     #[test]
