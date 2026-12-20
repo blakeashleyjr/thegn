@@ -244,7 +244,9 @@ fn action_bar(p: &mut Painter<'_>, bar: Rect, s: &ChecksState, control_v1: bool)
     };
     let mut x = bar.x;
     let mut reason: Option<String> = None;
-    for button in [CiButton::Trigger, CiButton::RerunAll, CiButton::RerunFailed, CiButton::Cancel] {
+    // Trigger goes last: a narrow bar drops it before the run controls, and
+    // the caption explains a rerun or cancel before the trigger.
+    for button in [CiButton::RerunAll, CiButton::RerunFailed, CiButton::Cancel, CiButton::Trigger] {
         let name = button.label();
         let w = p.measure(name, &label) + 2.0 * pad;
         if x + w > bar.x + bar.w {
