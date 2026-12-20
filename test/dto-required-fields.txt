@@ -379,3 +379,16 @@ schema.WorktreeRenameReq.worktree
 schema.ZoneAssignReply.repo
 schema.ZoneAssignReq.repo
 schema.ZoneListReply.zones
+schema.CiTriggerReply.workflow
+schema.PlacementCandidate.host
+schema.PlacementCandidate.outcome
+schema.PlacementDecisionTrace.candidates
+schema.PlacementDecisionTrace.chosen
+schema.PlacementDecisionTrace.decision
+schema.PlacementDecisionTrace.ts
+schema.PlacementDecisionTrace.worktree
+schema.PlacementInspectQuery.worktree
+schema.PlacementInspectReply.worktree
+schema.PlacementPlan.candidates
+schema.PlacementPlan.chosen
+schema.PlacementPlan.decision

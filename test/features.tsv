@@ -27,3 +27,4 @@ gui	pipeline.v1
 gui	shares.v1
 gui	calendar.v1
 gui	launch.v1
+gui	idempotency.v1

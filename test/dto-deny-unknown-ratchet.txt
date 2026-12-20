@@ -3,6 +3,7 @@
 # compatibility change and a feature gate before clients send that new field.
 crates/thegn-proto/src/control_dto.rs::BindingSetReq
 crates/thegn-proto/src/control_dto.rs::BindingsQuery
+crates/thegn-proto/src/control_dto.rs::CiTriggerReq
 crates/thegn-proto/src/control_dto.rs::GitDiffQuery
 crates/thegn-proto/src/control_dto.rs::GitDiscardFile
 crates/thegn-proto/src/control_dto.rs::GitDiscardReq
@@ -14,6 +15,7 @@ crates/thegn-proto/src/control_dto.rs::InfoQuery
 crates/thegn-proto/src/control_dto.rs::LaunchOpenReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkAllReadReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkReadReq
+crates/thegn-proto/src/control_dto.rs::PlacementInspectQuery
 crates/thegn-proto/src/control_dto.rs::PoolTargetReq
 crates/thegn-proto/src/control_dto.rs::PrQueueAddReq
 crates/thegn-proto/src/control_dto.rs::PrQueueRefreshReq

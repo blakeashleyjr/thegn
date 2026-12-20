@@ -800,6 +800,8 @@ pub const CATALOG: &[Slot] = &[
     // A `global = true` arg: classified once at the root, and clap propagates
     // the binding into every subcommand with the arg itself.
     slot("", "profile", SourceKind::Profile),
+    // `--connect ORIGIN`: a remote daemon URL, typed or pasted; no local source.
+    slot("", "connect", SourceKind::Reserved(Reserved::Freeform)),
     slot("session move", "to_profile", SourceKind::Profile),
     // --- agent (`[[agents]]`) ----------------------------------------------
     // Both slots also accept an `[[tools]]` name or a bare provider id; the

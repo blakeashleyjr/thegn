@@ -52,6 +52,8 @@ const READ_ONLY_POSTS: &[&str] = &[
     "/v1/workers/list",
     "/v1/workers/status",
     "/v1/workers/transcript",
+    // `placement.inspect` is a read-scoped dry run of the placement planner.
+    "/v1/placement/inspect",
 ];
 
 /// Whether `method` + `path` is a request that may change daemon state, so a

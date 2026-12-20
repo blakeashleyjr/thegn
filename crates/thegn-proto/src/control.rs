@@ -1426,6 +1426,7 @@ mod tests {
             SearchSessions,
             FleetList,
             EnvStatus,
+            PlacementInspect,
             ListWorktrees,
             Snapshot,
             Events,

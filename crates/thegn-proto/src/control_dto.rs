@@ -1211,6 +1211,8 @@ pub enum AccountVerificationStatus {
     AuthenticationFailed,
     PermissionDenied,
     NetworkFailure,
+    /// Also what an older client reads for a status a newer daemon adds.
+    #[serde(other)]
     Unknown,
 }
 
