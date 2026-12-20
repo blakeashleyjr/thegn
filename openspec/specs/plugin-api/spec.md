@@ -29,10 +29,12 @@ with one `write_all` call and become unusable after any output error. Encoding
 errors caused by invalid JSON data SHALL be distinguishable from its size
 budget. A late response SHALL leave its request pending until `expire` reports
 the request ID. Stopped sessions SHALL receive a distinct denial from a
-different-session denial. The SDK's private-state names SHALL reject its
-filesystem helper's temporary-file prefix and Windows-invalid filename
-characters and device names. Browser opener reaping SHALL log wait failures,
-and failure to start the reaper SHALL be returned without launching an opener.
+different-session denial. SDK session activation SHALL reject missing, empty,
+oversized, or control-bearing session identities. The SDK's private-state names
+SHALL reject its filesystem helper's temporary-file prefixes (`.secret.tmp-`
+and `.thegn-tmp-`) and Windows-invalid filename characters and device names.
+Browser opener reaping SHALL log wait failures, and failure to start the reaper
+SHALL be returned without launching an opener.
 
 #### Scenario: A partial frame write cannot corrupt the next frame
 

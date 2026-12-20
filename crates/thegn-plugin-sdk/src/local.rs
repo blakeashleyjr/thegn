@@ -207,6 +207,9 @@ impl PrivateState {
             || name
                 .get(..".secret.tmp-".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".secret.tmp-"))
+            || name
+                .get(..".thegn-tmp-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".thegn-tmp-"))
         {
             bail!("invalid private-state filename");
         }
@@ -305,6 +308,8 @@ mod tests {
             "cache*name",
             ".secret.tmp-1-2-3",
             ".SECRET.TMP-1-2-3",
+            ".thegn-tmp-1-2-3",
+            ".THEGN-TMP-1-2-3",
         ] {
             assert!(state.read(name, 100).is_err());
             assert!(state.write(name, b"value", 100).is_err());
