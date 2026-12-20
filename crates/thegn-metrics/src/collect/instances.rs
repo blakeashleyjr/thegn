@@ -63,7 +63,7 @@ impl Interner {
         }
     }
     pub fn intern(&mut self, key: &str) -> Interned {
-        if let Some(entry) = self.entries.get(key) {
+        if let Some(entry) = self.entries.get_mut(key) {
             if entry.live {
                 return Interned::Id(entry.id);
             }
@@ -71,10 +71,8 @@ impl Interner {
                 self.truncated = true;
                 return Interned::Other;
             }
+            entry.live = true;
             let id = entry.id;
-            if let Some(entry) = self.entries.get_mut(key) {
-                entry.live = true;
-            }
             self.live += 1;
             return Interned::Id(id);
         }
@@ -202,6 +200,38 @@ mod tests {
             "repeated intern hits took {elapsed:?}"
         );
         assert_eq!(interner.live(), Family::Core.cap());
+    }
+
+    #[test]
+    fn repeated_retire_and_reactivate_keeps_cached_live_count_and_ids() {
+        let mut interner = Interner::new(Family::Gpu);
+        let cap = Family::Gpu.cap();
+        let keys: Vec<_> = (0..cap).map(|index| format!("gpu{index}")).collect();
+        let ids: Vec<_> = keys
+            .iter()
+            .map(|key| match interner.intern(key) {
+                Interned::Id(id) => id,
+                Interned::Other => panic!("unexpected truncation"),
+            })
+            .collect();
+        assert_eq!(interner.live(), cap);
+        for _ in 0..100 {
+            for (key, id) in keys.iter().zip(&ids) {
+                interner.retire(*id);
+                assert_eq!(interner.live(), cap - 1);
+                assert_eq!(interner.intern(key), Interned::Id(*id));
+                assert_eq!(interner.live(), cap);
+            }
+            for id in &ids {
+                interner.retire(*id);
+            }
+            assert_eq!(interner.live(), 0);
+            for (key, id) in keys.iter().zip(&ids) {
+                assert_eq!(interner.intern(key), Interned::Id(*id));
+            }
+            assert_eq!(interner.live(), cap);
+            assert!(!interner.truncated());
+        }
     }
 
     #[test]

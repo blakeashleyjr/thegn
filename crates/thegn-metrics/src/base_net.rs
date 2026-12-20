@@ -99,10 +99,10 @@ fn rates(
     dt_secs: f64,
 ) -> Vec<(String, u64, u64)> {
     let dt_secs = dt_secs.max(0.001);
-    let previous: HashMap<&str, (u64, u64)> = prev
-        .iter()
-        .map(|(name, rx, tx)| (name.as_str(), (*rx, *tx)))
-        .collect();
+    let mut previous: HashMap<&str, (u64, u64)> = HashMap::with_capacity(prev.len());
+    for (name, rx, tx) in prev {
+        previous.entry(name.as_str()).or_insert((*rx, *tx));
+    }
     cur.iter()
         .map(|(name, rx, tx)| {
             let (old_rx, old_tx) = previous.get(name.as_str()).copied().unwrap_or((*rx, *tx));
@@ -195,6 +195,16 @@ mod tests {
         assert_eq!(
             rates(&current, &[("gone".to_owned(), 500, 600)], 1.0),
             [("gone".to_owned(), 0, 0)]
+        );
+    }
+
+    #[test]
+    fn rates_keep_first_previous_row_when_names_collide() {
+        let previous = vec![("dup".to_owned(), 10, 20), ("dup".to_owned(), 100, 200)];
+        let current = vec![("dup".to_owned(), 15, 25)];
+        assert_eq!(
+            rates(&previous, &current, 1.0),
+            [("dup".to_owned(), 5, 5)]
         );
     }
 

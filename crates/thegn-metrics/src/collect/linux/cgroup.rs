@@ -28,8 +28,9 @@ pub struct RealFs {
 impl CgroupFs for RealFs {
     fn read(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<usize> {
         let mut file = File::open(path)?;
-        if buf.len() < 4096 {
-            buf.resize(4096, 0);
+        let size = buf.capacity().max(4096);
+        if buf.len() < size {
+            buf.resize(size, 0);
         }
         procfile::fill(&mut file, buf, &mut self.fallback)
     }
@@ -417,6 +418,31 @@ mod tests {
             assert_eq!(&buf[..length], b"123\n");
             assert!(buf.len() >= 4096);
         }
+
+        let report = vec![b'x'; 5000];
+        let report_path = temp.path().join("memory.stat");
+        std::fs::write(&report_path, &report).unwrap();
+        let limit_path = temp.path().join("memory.max");
+        std::fs::write(&limit_path, b"8192\n").unwrap();
+        let mut held = HeldFiles::default();
+        held.discover([limit_path].into_iter());
+
+        let mut buf = Vec::with_capacity(8192);
+        let capacity = buf.capacity();
+        let length = fs.read(&report_path, &mut buf).unwrap();
+        assert_eq!(length, report.len());
+        assert_eq!(&buf[..length], report.as_slice());
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.len() >= 8192);
+
+        let held_length = held.read(0, &mut buf).unwrap();
+        assert_eq!(&buf[..held_length], b"8192\n");
+
+        let length = fs.read(&report_path, &mut buf).unwrap();
+        assert_eq!(length, report.len());
+        assert_eq!(&buf[..length], report.as_slice());
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.len() >= 8192);
     }
 
     #[test]
