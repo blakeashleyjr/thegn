@@ -42,7 +42,8 @@ pub enum TouchEvent {
 
 /// Translate a recognized gesture through the frontend-neutral app input
 /// boundary. The boolean tells browser shells whether a tap should activate
-/// the hidden IME input.
+/// the hidden IME input. Only touch shells (and tests) call it.
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test))]
 pub(crate) fn gesture_events(gesture: Gesture) -> (Vec<crate::app::UiEvent>, bool) {
     use crate::actions::UiAction;
     use crate::app::{PointerButton, UiEvent};
