@@ -1434,7 +1434,7 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         (
             "route",
             "array:string",
-            "lib.types.enum [\"inbox\" \"desktop\" \"toast\" \"sound\"]",
+            "boundedList configBudget.maxMembers (lib.types.enum [\"inbox\" \"desktop\" \"toast\" \"sound\"])",
         ),
         ("mute", "boolean", "lib.types.bool"),
         ("drop", "boolean", "lib.types.bool"),
