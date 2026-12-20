@@ -574,22 +574,48 @@ mod tests {
 
     #[test]
     fn scheduled_delivery_does_not_clone_the_payload() {
-        struct NotClone;
         let current = Arc::new(AtomicU64::new(7));
         let fence = (current.clone(), 7);
-        assert!(matches!(
-            wrap_scheduled(Some(&fence), NotClone, |_| {
-                crate::hydrate::RefreshKind::Model
-            }),
-            Some(crate::hydrate::RefreshKind::Scheduled {
-                generation: 7,
-                ..
-            })
-        ));
-        assert!(matches!(
-            wrap_scheduled(None, NotClone, |_| crate::hydrate::RefreshKind::Model),
-            Some(crate::hydrate::RefreshKind::Model)
-        ));
+
+        let payload = Box::new(crate::detail::UsagePayload::default());
+        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
+        let delivered = scheduled_delivery(None, crate::hydrate::RefreshKind::Usage(payload))
+            .expect("untagged delivery");
+        match delivered {
+            crate::hydrate::RefreshKind::Usage(after) => {
+                assert!(std::ptr::eq(payload_ptr, &*after));
+            }
+            other => panic!("unexpected untagged delivery: {other:?}"),
+        }
+
+        let payload = Box::new(crate::detail::UsagePayload::default());
+        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
+        let delivered = scheduled_delivery(
+            Some(&fence),
+            crate::hydrate::RefreshKind::Usage(payload),
+        )
+        .expect("current tagged delivery");
+        match delivered {
+            crate::hydrate::RefreshKind::Scheduled { generation, kind } => {
+                assert_eq!(generation, 7);
+                match *kind {
+                    crate::hydrate::RefreshKind::Usage(after) => {
+                        assert!(std::ptr::eq(payload_ptr, &*after));
+                    }
+                    other => panic!("unexpected tagged payload: {other:?}"),
+                }
+            }
+            other => panic!("unexpected tagged delivery: {other:?}"),
+        }
+
+        current.store(8, Ordering::Release);
+        assert!(
+            scheduled_delivery(
+                Some(&fence),
+                crate::hydrate::RefreshKind::Usage(Box::default()),
+            )
+            .is_none()
+        );
     }
 
     #[test]

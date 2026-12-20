@@ -1970,17 +1970,18 @@ pub(crate) fn spawn_pr_view_fetch(
         let wt = active_tab_path(&session);
         let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
         let cache_key = thegn_core::remote::GitLoc::worktree_cache_key(&wt);
-        let cache_db = (target == thegn_core::forge::PrRef::Current)
-            .then(|| thegn_core::db::Db::open().ok())
+        let cached = (target == thegn_core::forge::PrRef::Current)
+            .then(|| {
+                thegn_core::db::Db::open()
+                    .ok()
+                    .and_then(|db| db.get_pr_review_cache(&cache_key).ok().flatten())
+                    .filter(|snapshot| {
+                        snapshot.branch == branch
+                            && snapshot.pr_number == number
+                            && snapshot.head_oid == head_oid
+                    })
+            })
             .flatten();
-        let cached = cache_db
-            .as_ref()
-            .and_then(|db| db.get_pr_review_cache(&cache_key).ok().flatten())
-            .filter(|snapshot| {
-                snapshot.branch == branch
-                    && snapshot.pr_number == number
-                    && snapshot.head_oid == head_oid
-            });
         let forges = crate::forge_handle::get();
         let forge = forges.for_loc(&loc);
         let repo_ref = thegn_core::forge::RepoRef { owner, repo };
@@ -2019,7 +2020,7 @@ pub(crate) fn spawn_pr_view_fetch(
             && let Some(snapshot) = data.review.as_ref()
             && !snapshot.branch.is_empty()
             && !snapshot.head_oid.is_empty()
-            && let Some(db) = cache_db.as_ref()
+            && let Ok(db) = thegn_core::db::Db::open()
             && crate::hydrate_schedule::generation_is_current(schedule_fence.as_ref())
         {
             let _ = db.put_pr_review_cache(snapshot);
