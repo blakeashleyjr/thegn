@@ -2385,7 +2385,7 @@ async fn device_snapshot_in_allowed_worktree_is_ok() {
     let token = phone_token(&r);
 
     assert_eq!(
-        call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
         StatusCode::OK
     );
     assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
@@ -2399,7 +2399,7 @@ async fn device_snapshot_outside_allowlist_is_403() {
     place(&r, "s2", Some("/wt-b"), false);
     let token = phone_token(&r);
 
-    let response = call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
+    let response = device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -2437,7 +2437,7 @@ async fn device_unknown_session_and_forbidden_session_look_the_same() {
         ),
     ] {
         for forbidden_id in ["s2", "no_worktree"] {
-            let forbidden = call_response(
+            let forbidden = device_call_response(
                 &r,
                 method,
                 &format!("/v1/sessions/{forbidden_id}/{path}"),
@@ -2445,7 +2445,7 @@ async fn device_unknown_session_and_forbidden_session_look_the_same() {
                 body,
             )
             .await;
-            let unknown = call_response(
+            let unknown = device_call_response(
                 &r,
                 method,
                 &format!("/v1/sessions/nope/{path}"),
@@ -2487,7 +2487,7 @@ async fn device_unknown_session_and_forbidden_session_look_the_same() {
     let regex_body =
         Some(r#"{"condition":{"kind":"output_matches","regex":"x"},"timeout_ms":1000}"#);
     for forbidden_id in ["s2", "no_worktree"] {
-        let forbidden = call_response(
+        let forbidden = device_call_response(
             &r,
             "POST",
             &format!("/v1/sessions/{forbidden_id}/wait"),
@@ -2495,7 +2495,7 @@ async fn device_unknown_session_and_forbidden_session_look_the_same() {
             regex_body,
         )
         .await;
-        let unknown = call_response(
+        let unknown = device_call_response(
             &r,
             "POST",
             "/v1/sessions/nope/wait",
@@ -2550,7 +2550,7 @@ async fn device_input_to_agent_pane_is_ok() {
     let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
 
     assert_eq!(
-        call_response(
+        device_call_response(
             &r,
             "POST",
             "/v1/sessions/s1/input",
@@ -2575,7 +2575,7 @@ async fn device_input_to_shell_pane_is_403() {
     place(&r, "s1", Some("/wt-a"), false);
     let token = phone_token(&r);
 
-    let response = call_response(
+    let response = device_call_response(
         &r,
         "POST",
         "/v1/sessions/s1/input",
@@ -2602,7 +2602,7 @@ async fn device_input_to_shell_pane_is_refused_when_policy_disables_agent_only_i
     policy.input_agent_panes_only = false;
     let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
 
-    let response = call_response(
+    let response = device_call_response(
         &r,
         "POST",
         "/v1/sessions/s1/input",
@@ -2635,7 +2635,7 @@ async fn device_input_outside_allowlist_is_403_and_nothing_is_written() {
     let token = phone_token(&r);
 
     assert_eq!(
-        call_response(
+        device_call_response(
             &r,
             "POST",
             "/v1/sessions/s2/input",
@@ -2664,7 +2664,7 @@ async fn device_wait_without_timeout_is_refused() {
     place(&r, "s1", Some("/wt-a"), false);
     let token = phone_token(&r);
 
-    let response = call_response(
+    let response = device_call_response(
         &r,
         "POST",
         "/v1/sessions/s1/wait",
@@ -2698,7 +2698,7 @@ async fn device_wait_timeout_is_clamped() {
         let body =
             serde_json::json!({"condition":{"kind":"exited"},"timeout_ms":timeout_ms}).to_string();
         assert_eq!(
-            call_response(
+            device_call_response(
                 &r,
                 "POST",
                 "/v1/sessions/s1/wait",
@@ -2720,7 +2720,7 @@ async fn device_wait_negative_timeout_is_clamped_to_zero() {
     let token = phone_token(&r);
 
     assert_eq!(
-        call_response(
+        device_call_response(
             &r,
             "POST",
             "/v1/sessions/s1/wait",
@@ -2740,7 +2740,7 @@ async fn device_wait_output_matches_is_403() {
     place(&r, "s1", Some("/wt-a"), false);
     let token = phone_token(&r);
 
-    let response = call_response(
+    let response = device_call_response(
         &r,
         "POST",
         "/v1/sessions/s1/wait",
