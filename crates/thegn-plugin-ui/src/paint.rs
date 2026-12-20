@@ -37,18 +37,23 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
             ..
         } = w
         {
+            let max_x = usize::from(area.width.min(*width));
+            let max_y = usize::from(area.height.min(*height));
             for c in cells {
-                let text = display_safe(&c.span.text);
-                let glyph_width = UnicodeWidthStr::width(text.as_ref()) as u16;
-                if glyph_width > 0
-                    && c.x + glyph_width <= area.width.min(*width)
-                    && c.y < area.height.min(*height)
-                {
+                let cell_width = UnicodeWidthStr::width(c.span.text.as_str());
+                let x = usize::from(c.x);
+                let y = usize::from(c.y);
+                if cell_width == 0 || x >= max_x || y >= max_y {
+                    continue;
+                }
+                let width = cell_width.min(max_x - x);
+                let text = clip_columns(c.span.text.as_str(), 0, width);
+                if !text.is_empty() {
                     buf.set_stringn(
-                        area.x + c.x,
-                        area.y + c.y,
-                        text.as_ref(),
-                        glyph_width as usize,
+                        area.x.saturating_add(c.x),
+                        area.y.saturating_add(c.y),
+                        &text,
+                        width,
                         role(ui, c.span.role),
                     );
                 }

@@ -209,7 +209,9 @@ impl Editor {
             .map_or(self.text.len(), |p| target + p);
         let mut offset = target;
         let mut width = 0;
-        for (i, g) in self.text[target..line_end].grapheme_indices(true) {
+        for (i, raw) in self.text[target..line_end].grapheme_indices(true) {
+            let clean = crate::display_safe(raw);
+            let g = clean.as_ref();
             let w = if g == "\t" {
                 4 - width % 4
             } else {
@@ -219,7 +221,7 @@ impl Editor {
                 break;
             }
             width += w;
-            offset = target + i + g.len();
+            offset = target + i + raw.len();
         }
         self.move_cursor(offset, selecting);
     }
@@ -452,6 +454,15 @@ mod tests {
         assert_eq!((e.scroll_line, e.scroll_column), (1, 1));
     }
     #[test]
+    fn format_controls_use_rendered_columns_for_vertical_movement_and_scroll() {
+        let mut e = Editor::new("wxyz\na\u{200b}b".into());
+        e.key(Key::Up, Modifiers::NONE, true);
+        assert_eq!(&e.text()[..e.cursor()], "wxy");
+        assert_eq!(e.line_column(), (0, 3));
+        e.follow_caret(3, 1);
+        assert_eq!((e.scroll_line, e.scroll_column), (0, 1));
+    }
+    #[test]
     fn bounded_history_keeps_latest_transactions() {
         let mut e = Editor::new(String::new());
         for _ in 0..100 {
@@ -495,10 +506,12 @@ mod joined_grapheme_test {
 pub(crate) fn display_width(text: &str) -> usize {
     let mut column = 0;
     for grapheme in text.graphemes(true) {
-        column += if grapheme == "\t" {
+        let clean = crate::display_safe(grapheme);
+        let g = clean.as_ref();
+        column += if g == "\t" {
             4 - column % 4
         } else {
-            UnicodeWidthStr::width(grapheme)
+            UnicodeWidthStr::width(g)
         };
     }
     column

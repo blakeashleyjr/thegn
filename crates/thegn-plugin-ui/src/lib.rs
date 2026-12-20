@@ -532,7 +532,7 @@ impl UiEngine {
                 if viewport.width > 0 && viewport.height > 0 {
                     let lines = text
                         .lines()
-                        .map(|line| Line::raw(line.to_string()))
+                        .map(|line| Line::raw(display_safe(line).into_owned()))
                         .collect::<Vec<_>>();
                     let line_count = Paragraph::new(lines)
                         .wrap(Wrap { trim: false })
@@ -1682,7 +1682,8 @@ fn display_safe(text: &str) -> Cow<'_, str> {
 }
 
 fn field_label_width(field: &Field) -> u16 {
-    (unicode_width::UnicodeWidthStr::width(field.label.as_str()).min(u16::MAX as usize) as u16)
+    let label = display_safe(&field.label);
+    (unicode_width::UnicodeWidthStr::width(label.as_ref()).min(u16::MAX as usize) as u16)
         .saturating_add(4)
         .saturating_add(u16::from(field.required))
 }

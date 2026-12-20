@@ -87,9 +87,10 @@ App views SHALL be validated before replacement: at most 12 nesting levels,
 2048 widgets, 4096 rows, 64 fields, a 512x256 grid with at most 32768 cells,
 and an encoded frame under 1 MiB. Grid text MUST NOT contain terminal control
 sequences. A grid cell's optional `Span.slot` MUST be at most 128 UTF-8 bytes
-and MUST NOT contain control characters. The shared UI SHALL neutralize terminal
-controls, bidi controls and invisible formatting characters in rendered plugin
-text and diagnostics, and bound status diagnostics to 8 KiB. The shared UI SHALL
+and MUST NOT contain control characters. The shared UI engine SHALL neutralize
+terminal controls, bidi controls and invisible formatting characters in the
+plugin text and diagnostics it renders, and bound status diagnostics to 8 KiB.
+The shared UI SHALL
 preserve editing state only within a matching state scope and form instance and
 bound field size, undo history and recovery storage (8 records, 8 MiB).
 
@@ -117,7 +118,7 @@ bound field size, undo history and recovery storage (8 records, 8 MiB).
 
 #### Scenario: Plugin text carries bidi or invisible formatting controls
 
-- **WHEN** a plugin view or diagnostic contains bidi or invisible formatting
-  controls
+- **WHEN** a plugin view or diagnostic rendered by the shared UI engine contains
+  bidi or invisible formatting controls
 - **THEN** rendered cells and the status line neutralize them instead of
   passing them to the terminal
