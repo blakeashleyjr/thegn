@@ -279,7 +279,8 @@ mod db_open_memo;
 /// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
 /// v142: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
 /// v143: tenant-scoped model-proxy idempotency, memberships, holds and adjustments.
-pub const SCHEMA_VERSION: i64 = 143;
+/// v144: value-free credential inventory, leases and audit history (THE-3718).
+pub const SCHEMA_VERSION: i64 = 144;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2459,6 +2460,7 @@ impl Db {
                     crate::db_migrate::verify_v141_schema(&conn)?;
                     crate::db_model_proxy::verify_v142_schema(&conn)?;
                     crate::db_model_proxy::verify_v143_schema(&conn)?;
+                    crate::db_migrate::verify_v144_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3368,6 +3370,7 @@ impl Db {
             crate::db_migrate::verify_v141_schema(&conn)?;
             crate::db_model_proxy::verify_v142_schema(&conn)?;
             crate::db_model_proxy::verify_v143_schema(&conn)?;
+            crate::db_migrate::verify_v144_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

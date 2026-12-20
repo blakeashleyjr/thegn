@@ -6,6 +6,31 @@ TBD - created by archiving change add-credential-broker. Update Purpose after ar
 
 ## Requirements
 
+### Requirement: Credential inventory and audit persistence are value-free
+
+The local `thegn creds list|show|audit` commands SHALL project configured
+SecretRefs and existing account, login-home, native-pane grant, pairing,
+route-to-host token, model-proxy key, and managed SSH metadata with their
+location and consumers. Listing and showing SHALL NOT resolve credential
+values, and unknown health SHALL be represented explicitly. The SQLite
+`credentials`, `credential_leases`, and `credential_audit` tables SHALL store
+metadata only and SHALL NOT contain credential values. Audit persistence SHALL
+use an optional bounded asynchronous sink, preserve credential resolution when
+the sink is disabled or unavailable, and retain no more than 90 days of rows;
+reads SHALL enforce the retention boundary after idle periods.
+
+#### Scenario: Credential inventory contains no values
+
+- **WHEN** any configured or tracked credential source is listed or shown
+- **THEN** output identifies its location and consumers without resolving or
+  printing the referenced value, and reports unknown health when presence was
+  not checked
+
+#### Scenario: Credential audit retention is bounded
+
+- **WHEN** a credential audit event is persisted or audit history is read
+- **THEN** records older than 90 days are pruned, including after an idle period
+
 ### Requirement: A typed SecretRef is the single secret-reference vocabulary
 
 Every configuration field that names a secret SHALL parse, once at config
@@ -189,13 +214,15 @@ out).
 
 Every broker resolution SHALL emit a structured tracing event (target
 `thegn::secret::audit`) carrying the ref name, backend kind, consumer
-component tag, and outcome. Managed SSH custody retirement SHALL use the same
-audit target and distinguish `absent` custody from a successfully `revoked`
-record. The instrumentation MUST be free when no
-subscriber is installed and MUST NOT add event-loop work or wake sources.
+component tag, and outcome. Managed SSH authorization, rotation, and custody
+retirement SHALL persist the existing value-free lifecycle events with their
+action, outcome, and identity context; retirement SHALL distinguish `absent`
+custody from a successfully `revoked` record. Persistence MUST be optional,
+bounded, asynchronous, and MUST NOT delay credential resolution, add event-loop
+work, or add wake sources.
 `thegn secret audit` SHALL summarize configured refs with backend and current
-presence outcome. Persistence is delegated to the tracing subscriber; no
-separate audit-file config is advertised.
+presence outcome. Tracing remains available independently of the optional
+database sink.
 
 #### Scenario: A resolution is attributable
 

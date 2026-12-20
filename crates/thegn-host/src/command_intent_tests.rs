@@ -193,6 +193,21 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
 }
 
 #[test]
+fn creds_verbs_are_source_inspection() {
+    for args in [
+        &["creds"][..],
+        &["creds", "list"],
+        &["creds", "show", "github-app"],
+        &["creds", "audit", "--since", "1d"],
+    ] {
+        assert_eq!(
+            classify(parse(args).command.as_ref()),
+            CommandIntent::SourceInspection
+        );
+    }
+}
+
+#[test]
 fn mcp_serve_default_scope_is_read_only() {
     // Config::default() is large; debug builds overflow the test stack.
     on_big_stack(|| {

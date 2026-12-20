@@ -22,6 +22,7 @@ pub mod bundle;
 pub mod ci;
 pub mod config;
 pub mod config_health;
+pub mod creds;
 pub mod daemon;
 pub mod db;
 pub mod debug;
