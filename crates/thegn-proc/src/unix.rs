@@ -430,6 +430,9 @@ thread_local! {
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: drop this many upcoming forced group signals sent
+    /// through `signal_group`.
+    static MISS_GROUP_SIGKILL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -1035,6 +1038,7 @@ fn wait_empty(
     err: &mut Accumulator,
     backoff: &mut Duration,
     liveness: &mut LivenessScan,
+    retry_sigkill: bool,
 ) -> io::Result<WaitEmpty> {
     let mut output_limit = None;
     loop {
@@ -1049,6 +1053,9 @@ fn wait_empty(
                 empty: false,
                 output_limit,
             });
+        }
+        if retry_sigkill {
+            signal_group(guard, Signal::SIGKILL);
         }
         let before = out.capture.total.saturating_add(err.capture.total);
         if let Some(which) = drain(pipes, out, err)? {
@@ -1076,6 +1083,16 @@ fn send_group_signal(pid: libc::pid_t, signal: Signal) {
 /// `group_confirmed_after_reap` re-confirms the group, never on the strength
 /// of a post-reap `killpg(pgid, 0)` alone.
 fn signal_group(guard: &Guard, signal: Signal) {
+    #[cfg(test)]
+    if matches!(signal, Signal::SIGKILL)
+        && MISS_GROUP_SIGKILL.with(|remaining| {
+            let left = remaining.get();
+            remaining.set(left.saturating_sub(1));
+            left > 0
+        })
+    {
+        return;
+    }
     if guard.reaped.is_some() && !group_confirmed_after_reap(guard.pid) {
         return;
     }
@@ -1478,6 +1495,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                false,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -1501,6 +1519,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             );
             group = match wait {
                 Ok(wait) => {
@@ -1537,6 +1556,7 @@ fn run_inner(
                     &mut err,
                     &mut backoff,
                     &mut liveness,
+                    false,
                 ) {
                     Ok(wait) => {
                         if let Some(which) = wait.output_limit {
@@ -1556,6 +1576,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -2421,6 +2442,84 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result.group, GroupState::Terminated);
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_timeout() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-timeout.pid");
+        let script = dir.write(
+            "missed-timeout.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; wait\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_millis(150))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::TimedOut), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_leader_exit() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-leader.pid");
+        let script = dir.write(
+            "missed-leader.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; exit 0\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            quiesce_after_leader: Some(Duration::from_millis(50)),
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_secs(2))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(result.leader_exited_first);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
         let pid: u32 = fs::read_to_string(pid_file)
             .unwrap()
             .trim()
