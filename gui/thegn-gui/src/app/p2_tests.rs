@@ -1302,22 +1302,23 @@ fn a_refused_open_shows_the_error_and_a_retry_launches_again() {
 }
 
 #[test]
-fn every_release_of_a_drawer_session_ends_it_even_when_the_worktree_closes() {
-    // Open: closing the worktree's last tab ends the session.
+fn closing_the_last_tab_parks_the_drawer_session_instead_of_killing_it() {
+    // THE-2505: closing a worktree's last tab is a Detach release, and a
+    // detached drawer PTY stays available to another attachment (it was killed
+    // on every release before). Open or hidden, the drawer is not killed.
     let (mut a, _) = drawer_up();
     let fx = act(&mut a, UiAction::CloseActiveTab);
     assert!(
-        has(
+        !has(
             &fx,
             |c| matches!(c, NetCmd::Kill { session } if session == "drawer-1")
         ),
-        "closing the last tab must not orphan the drawer"
+        "a Detach release leaves the shared drawer PTY running"
     );
-    // Hidden: the same.
     let (mut a, _) = drawer_up();
     act(&mut a, UiAction::ToggleFilesDrawer);
     let fx = act(&mut a, UiAction::CloseActiveTab);
-    assert!(has(
+    assert!(!has(
         &fx,
         |c| matches!(c, NetCmd::Kill { session } if session == "drawer-1")
     ));
