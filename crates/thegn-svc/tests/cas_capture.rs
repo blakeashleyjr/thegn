@@ -342,12 +342,19 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
 
     let running = Arc::new(AtomicBool::new(true));
     let writes = Arc::new(AtomicUsize::new(0));
+    // The editor keeps replacing until a capture has succeeded during its run
+    // (bounded), so overlap does not depend on scheduler timing under load.
+    let captured = Arc::new(AtomicBool::new(false));
     let editor_running = Arc::clone(&running);
     let editor_writes = Arc::clone(&writes);
+    let editor_captured = Arc::clone(&captured);
     let editor_old = old.clone();
     let editor_new = new.clone();
     let editor = thread::spawn(move || {
-        for index in 0..100 {
+        for index in 0..5_000 {
+            if index >= 100 && editor_captured.load(Ordering::Acquire) {
+                break;
+            }
             let bytes = if index % 2 == 0 {
                 &editor_new
             } else {
@@ -365,6 +372,7 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
     while running.load(Ordering::Acquire) {
         if let Ok(root) = capture_worktree(worktree.path(), &CapturePolicy::default()) {
             successful_captures += 1;
+            captured.store(true, Ordering::Release);
             assert!(
                 root.objects()
                     .values()
@@ -379,7 +387,7 @@ fn racing_atomic_editor_replacements_yield_a_complete_version_or_retry() {
         }
     }
     editor.join().unwrap();
-    assert_eq!(writes.load(Ordering::Relaxed), 100);
+    assert!(writes.load(Ordering::Relaxed) >= 100);
     assert!(successful_captures > 0, "capture and writer must overlap");
     let settled = capture_worktree(worktree.path(), &CapturePolicy::default()).unwrap();
     assert!(
