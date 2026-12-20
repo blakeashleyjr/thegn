@@ -477,6 +477,9 @@ close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 
+A phone sees only sessions and overview worktrees in its allowlist; pid, cwd,
+recording paths and fork lineage are hidden.
+
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
 > use `[serve] topology = "tls-terminated"` with a same-host TLS proxy, or

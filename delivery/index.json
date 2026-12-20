@@ -1876,6 +1876,18 @@
       "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
     },
     {
+      "change": "device-list-filter",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3147",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
+    },
+    {
       "change": "disable-unsafe-plugin-merge-add",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

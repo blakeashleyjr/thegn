@@ -79,6 +79,10 @@ struct FakeApi {
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
     /// What `list_sessions` answers (empty by default).
     sessions: Mutex<Vec<SessionInfo>>,
+    /// Canned `overview.get` reply; absent keeps the trait's 501 behavior.
+    overview: Mutex<Option<serde_json::Value>>,
+    /// Every overview request body, in call order.
+    overview_bodies: Mutex<Vec<serde_json::Value>>,
     semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
@@ -290,6 +294,16 @@ impl ControlApi for FakeApi {
         self.record("list_sessions");
         let sessions = self.sessions.lock().unwrap().clone();
         Box::pin(async move { Ok(sessions) })
+    }
+    fn overview_get(
+        &self,
+        request: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.overview_bodies.lock().unwrap().push(request);
+        let overview = self.overview.lock().unwrap().clone();
+        Box::pin(async move {
+            overview.ok_or(super::ControlError::Unimplemented("overview.get"))
+        })
     }
     fn split<'a>(
         &'a self,
@@ -2000,6 +2014,178 @@ async fn device_token_allowed_verbs_pass() {
         StatusCode::OK
     );
     assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+fn device_session(id: &str, worktree: Option<&str>) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        worktree: worktree.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn device_overview_fixture() -> serde_json::Value {
+    serde_json::json!({
+        "generated_at": 123,
+        "worktrees": [
+            { "worktree": "/work", "workspace": "/repo" },
+            { "worktree": "/other", "workspace": "/other-repo" }
+        ],
+        "roster": { "stage": [{ "worktree": "/other" }] },
+        "merge_queue": [{ "worktree": "/other" }],
+        "pr_queue": [{ "worktree": "/other" }],
+        "ci_failing": [{ "worktree": "/other" }],
+        "approvals_pending": [{ "worktree": "/other" }],
+        "notifications": { "unread": 1 },
+        "calendar_today": [{ "title": "event" }],
+        "partial": ["merge_queue: unavailable"]
+    })
+}
+
+fn device_policy_json() -> String {
+    thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .expect("serialize device policy")
+}
+
+#[tokio::test]
+async fn device_list_sessions_only_shows_allowed_worktrees() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        device_session("a", Some("/work")),
+        device_session("b", Some("/work/")),
+        device_session("c", Some("/other")),
+        device_session("d", Some("/workshop")),
+    ];
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = reply["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .map(|session| session["id"].as_str().expect("session id"))
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn device_list_sessions_drops_sessions_without_worktree() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        device_session("missing", None),
+        device_session("blank", Some("  ")),
+        device_session("allowed", Some("/work")),
+    ];
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reply["sessions"][0]["id"], "allowed");
+}
+
+#[tokio::test]
+async fn device_list_sessions_clears_pid_cwd_recording() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![SessionInfo {
+        id: "s".into(),
+        worktree: Some("/work".into()),
+        pid: Some(42),
+        cwd: Some("/home/example-host/private".into()),
+        recording: Some("/tmp/session.cast".into()),
+        forked_from: Some("source-session".into()),
+        ..Default::default()
+    }];
+    let device = device_token(&r, "phone", Some(&device_policy_json()));
+    let (status, reply) = get_json(&r, "/v1/sessions", &device).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &reply["sessions"][0];
+    assert!(session["pid"].is_null());
+    assert!(session["cwd"].is_null());
+    assert!(session["recording"].is_null());
+    assert!(session["forked_from"].is_null());
+
+    let ordinary = token(&r, "read");
+    let (status, reply) = get_json(&r, "/v1/sessions", &ordinary).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &reply["sessions"][0];
+    assert_eq!(session["pid"], 42);
+    assert_eq!(session["cwd"], "/home/example-host/private");
+    assert_eq!(session["recording"], "/tmp/session.cast");
+    assert_eq!(session["forked_from"], "source-session");
+}
+
+#[tokio::test]
+async fn device_overview_only_shows_allowed_worktrees() {
+    let r = rig(false);
+    *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work", "/other"])
+        .to_json()
+        .expect("serialize device policy");
+    let token = device_token(&r, "phone", Some(&policy));
+
+    let (status, reply) = post_json(
+        &r,
+        "/v1/overview",
+        &token,
+        serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["worktrees"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reply["worktrees"][0]["worktree"], "/work");
+    assert_eq!(reply["device_filtered"], true);
+    assert_eq!(
+        *r.api.overview_bodies.lock().unwrap(),
+        [serde_json::json!({ "limit": 500 })]
+    );
+}
+
+#[tokio::test]
+async fn device_overview_drops_cross_worktree_sections() {
+    let r = rig(false);
+    *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    for key in [
+        "roster",
+        "merge_queue",
+        "pr_queue",
+        "ci_failing",
+        "approvals_pending",
+        "notifications",
+        "calendar_today",
+        "partial",
+    ] {
+        assert!(reply.get(key).is_none(), "unexpected {key}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_overview_reply_is_unchanged() {
+    let r = rig(false);
+    let fixture = device_overview_fixture();
+    *r.api.overview.lock().unwrap() = Some(fixture.clone());
+    let token = token(&r, "read");
+    let body = serde_json::json!({ "workspace": "/w", "limit": 3 });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/overview")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let expected = serde_json::to_vec(&fixture).unwrap();
+    assert_eq!(bytes.as_ref(), expected.as_slice());
+    assert_eq!(*r.api.overview_bodies.lock().unwrap(), [body]);
+    assert!(fixture.get("device_filtered").is_none());
 }
 
 #[tokio::test]

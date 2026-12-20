@@ -1373,13 +1373,39 @@ pub(super) async fn list_sessions(
     State(state): State<ControlState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::ListSessions).await {
-        return r;
-    }
+    let ctx = match authed(&state, &headers, Verb::ListSessions).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
     match state.api.list_sessions().await {
-        Ok(sessions) => axum::Json(json!({ "sessions": sessions })).into_response(),
+        Ok(mut sessions) => {
+            if let Some(device) = &ctx.device {
+                sessions = device_visible_sessions(sessions, &device.policy);
+            }
+            axum::Json(json!({ "sessions": sessions })).into_response()
+        }
         Err(e) => e.into_response(),
     }
+}
+
+fn device_visible_sessions(
+    sessions: Vec<super::SessionInfo>,
+    policy: &thegn_core::device_policy::DevicePolicy,
+) -> Vec<super::SessionInfo> {
+    sessions
+        .into_iter()
+        .filter_map(|mut session| {
+            let worktree = session.worktree.as_deref()?;
+            if !thegn_core::device_policy::allows_worktree(policy, worktree) {
+                return None;
+            }
+            session.pid = None;
+            session.cwd = None;
+            session.recording = None;
+            session.forked_from = None;
+            Some(session)
+        })
+        .collect()
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
