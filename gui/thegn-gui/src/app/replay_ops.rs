@@ -55,8 +55,15 @@ impl App {
         }
         let (height, width) = pane.term.size();
         let frame_count = lines.len().min(100);
-        let mut events = Vec::with_capacity(frame_count);
-        let mut cast_bytes = 0usize;
+        // Playback starts from a cleared screen, so even a one-line history
+        // has a step to scrub through.
+        let clear = "\u{1b}[2J\u{1b}[H".to_owned();
+        let mut cast_bytes = clear.len();
+        let mut events = Vec::with_capacity(frame_count + 1);
+        events.push(CastEvent {
+            at_ms: 0,
+            kind: EventKind::Output(clear),
+        });
         for index in 0..frame_count {
             let end = (index + 1) * lines.len() / frame_count;
             let start = end.saturating_sub(usize::from(height));
@@ -66,7 +73,7 @@ impl App {
                 return Err("Replay: selected pane history is too large to replay or export");
             }
             events.push(CastEvent {
-                at_ms: (index as u64) * 100,
+                at_ms: (index as u64 + 1) * 100,
                 kind: EventKind::Output(output),
             });
         }
