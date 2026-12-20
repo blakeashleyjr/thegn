@@ -189,7 +189,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 # Windows System Media Transport Controls — the Windows media backend, target-
 # gated to `cfg(windows)` in the `thegn-media` leaf (cross-checked, never
 # linked on Linux).
-windows = "0.62"
+windows = "0.101"
 # Raw Win32 bindings for the host's platform seam (src/platform/windows.rs):
 # stderr handle redirect, process liveness/termination, and (Phase 3) Job
 # Objects. Target-gated to `cfg(windows)` — never linked on unix.
