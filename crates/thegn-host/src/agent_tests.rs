@@ -3429,6 +3429,89 @@ fn host_shell_pane_ignores_a_repo_sandbox_shell_override() {
 }
 
 #[test]
+fn host_process_launches_ignore_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let job_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::WinJobObject,
+        placement: thegn_core::placement::Placement::Local,
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let ssh_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::Ssh(
+            thegn_core::placement::SshPlacement::plain(
+                "example-host".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+        ),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for (spec, is_remote) in [(job_spec, false), (ssh_spec, true)] {
+        let mut sb = outcome_for(Some(spec), is_remote, None);
+        sb.shell = "x&whoami&rem".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("host-process launch composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            !joined.contains("whoami"),
+            "host-process launch must ignore the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn contained_placements_honor_a_quoted_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let k8s_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::K8s(thegn_core::placement::K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "pod".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        }),
+        worktree: PathBuf::from("/wt/x"),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for mut sb in [
+        outcome_for(Some(provider_spec_with_transport()), true, None),
+        outcome_for(Some(k8s_spec), true, None),
+    ] {
+        sb.shell = "/bin/bash".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("contained placement composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            joined.contains("exec /bin/bash -l"),
+            "contained placement must honor the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
 fn shell_inner_override_quotes_one_program_token() {
     assert_eq!(shell_inner_override("/bin/zsh"), "exec /bin/zsh -l");
     assert_eq!(
@@ -3438,53 +3521,104 @@ fn shell_inner_override_quotes_one_program_token() {
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: re-run the umask-sensitive test as a bounded child under umask 0"
+)]
+fn run_with_permissive_umask(test_name: &str, child_env: &str, body: impl FnOnce()) {
+    if std::env::var_os(child_env).is_some() {
+        body();
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let executable = std::env::current_exe().expect("test executable path");
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1");
+    // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: this changes only the child process's file-creation mask.
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("run permissive-umask child");
+    assert!(
+        output.status.success(),
+        "status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn provider_home_dirs_are_created_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("fresh-codex-home");
-    ensure_credential_home_dirs(&[("CODEX_HOME".into(), dir.to_string_lossy().into_owned())]);
-    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+    run_with_permissive_umask(
+        "agent::tests::provider_home_dirs_are_created_owner_only",
+        "THEGN_PROVIDER_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("fresh-codex-home");
+            ensure_credential_home_dirs(&[(
+                "CODEX_HOME".into(),
+                dir.to_string_lossy().into_owned(),
+            )]);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+        },
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn launch_creates_a_bundle_credential_home_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-    use thegn_core::config::{Bundle, SandboxBackend};
-    use thegn_core::store::WorkspaceStore;
+    run_with_permissive_umask(
+        "agent::tests::launch_creates_a_bundle_credential_home_owner_only",
+        "THEGN_BUNDLE_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            use thegn_core::config::{Bundle, SandboxBackend};
+            use thegn_core::store::WorkspaceStore;
 
-    with_temp_state("bundle-cred-home-mode", || {
-        let root = tempfile::tempdir().unwrap();
-        let worktree = root.path().join("wt");
-        std::fs::create_dir_all(&worktree).unwrap();
-        let home = root.path().join("bundle-home");
-        let wt = worktree.to_string_lossy().into_owned();
-        let mut cfg = Config::default();
-        cfg.sandbox.enabled = false;
-        cfg.sandbox.backend = SandboxBackend::None;
-        cfg.sandbox.inject_devshell = false;
-        let mut bundle = Bundle::default();
-        bundle.home = home.to_string_lossy().into_owned();
-        cfg.bundle.insert("home-mode".into(), bundle);
-        let db = Db::open().unwrap();
-        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
-            .unwrap();
-        thegn_core::bundle::set_active(
-            &db,
-            thegn_core::bundle::Bind::Worktree,
-            &wt,
-            None,
-            "home-mode",
-        )
-        .unwrap();
-        drop(db);
-        launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
-            .expect("host launch with bundle home");
-        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
-    });
+            with_temp_state("bundle-cred-home-mode", || {
+                let root = tempfile::tempdir().unwrap();
+                let worktree = root.path().join("wt");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let home = root.path().join("bundle-home");
+                let wt = worktree.to_string_lossy().into_owned();
+                let mut cfg = Config::default();
+                cfg.sandbox.enabled = false;
+                cfg.sandbox.backend = SandboxBackend::None;
+                cfg.sandbox.inject_devshell = false;
+                let bundle = Bundle {
+                    home: home.to_string_lossy().into_owned(),
+                    ..Bundle::default()
+                };
+                cfg.bundle.insert("home-mode".into(), bundle);
+                let db = Db::open().unwrap();
+                db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+                    .unwrap();
+                thegn_core::bundle::set_active(
+                    &db,
+                    thegn_core::bundle::Bind::Worktree,
+                    &wt,
+                    None,
+                    "home-mode",
+                )
+                .unwrap();
+                drop(db);
+                launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
+                    .expect("host launch with bundle home");
+                let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
+            });
+        },
+    );
 }
 
 #[test]

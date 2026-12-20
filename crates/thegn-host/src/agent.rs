@@ -7932,13 +7932,17 @@ pub fn compose_spec(
     }
     let in_oci = sb.spec.is_some() || provider_session.is_some();
     // `[sandbox] shell` is an in-sandbox preference (and a repo overlay may set
-    // it without approval), so honor it only when a containing backend is
-    // actually in force — never on a bare host or uncontained SSH fallback.
+    // it without approval), so honor it only when the effective launch boundary
+    // genuinely contains the pane: a devcontainer session, a managed placement
+    // (provider/k8s even with nested backend `none`), or a containing backend.
+    // Host-process launches — bare host fallback, Windows Job Object, and an
+    // uncontained SSH spec — must ignore it: the override is spliced into the
+    // inner login command, where a non-POSIX host shell would not honor POSIX
+    // single-quote escaping.
     let sandbox_shell_override = provider_session.is_some()
-        || sb
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.backend != sandbox::Backend::None);
+        || sb.spec.as_ref().is_some_and(|spec| {
+            spec.capabilities().isolation != thegn_core::capabilities::IsolationClass::HostProcess
+        });
     let cmd = if let Some(over) = extras.cmd_override {
         // An agent launched on a task: the caller already rendered the command.
         over.to_string()
