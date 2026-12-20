@@ -517,7 +517,6 @@ mod tests {
     };
     use std::fs;
     use std::io;
-    use tempfile::tempdir;
     fn policy(root: &std::path::Path, n: u16, cpus: &str, max: &str) {
         let dir = root
             .join("sys/devices/system/cpu/cpufreq")
@@ -545,7 +544,7 @@ mod tests {
     }
     #[test]
     fn synthetic_policies_are_discovered_and_sampled() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..24_u16 {
             let high = (0..4).contains(&number) || (12..16).contains(&number);
             policy(
@@ -624,7 +623,7 @@ mod tests {
     }
     #[test]
     fn no_hardware_is_absent_and_platform_profile_alone_is_supported() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
         assert_eq!(
             collector.discover(&Env::default()),
@@ -659,7 +658,7 @@ mod tests {
 
     #[test]
     fn intel_hybrid_uses_policy_classes_and_inverts_no_turbo() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..16_u16 {
             policy(
                 root.path(),
@@ -727,7 +726,7 @@ mod tests {
             (None, None),
             (Some("zzz"), None),
         ] {
-            let root = tempdir().unwrap();
+            let root = crate::collect::linux::private_tempdir();
             policy(root.path(), 0, "0-3", "3000000");
             if let Some(text) = text {
                 itmt_file(root.path(), text);
@@ -739,7 +738,7 @@ mod tests {
 
     #[test]
     fn cppc_highest_perf_is_fallback_behind_amd_file() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "2-3", "3000000");
         let cppc = root.path().join("sys/devices/system/cpu/cpu2/acpi_cppc");
         fs::create_dir_all(&cppc).unwrap();
@@ -754,7 +753,7 @@ mod tests {
 
     #[test]
     fn scaling_frequency_is_used_when_average_is_unavailable() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -784,7 +783,7 @@ mod tests {
 
     #[test]
     fn scaling_frequency_fallback_is_used_when_average_read_fails() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::write(dir.join("scaling_cur_freq"), "1800000").unwrap();
@@ -805,10 +804,7 @@ mod tests {
     fn unopenable_average_switches_to_a_held_scaling_reader() {
         // A socket exists but cannot be opened, even by root, like a 0400
         // `cpuinfo_avg_freq` for an unprivileged user.
-        let root = tempfile::Builder::new()
-            .prefix("cpufreq-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = crate::collect::linux::private_tempdir_in("/tmp");
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -851,10 +847,7 @@ mod tests {
 
     #[test]
     fn missing_scaling_fallback_recovers_after_average_open_failure() {
-        let root = tempfile::Builder::new()
-            .prefix("cpufreq-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = crate::collect::linux::private_tempdir_in("/tmp");
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -888,7 +881,7 @@ mod tests {
 
     #[test]
     fn held_files_reread_and_slow_fields_wait_for_the_slow_pass() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "5000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -920,7 +913,7 @@ mod tests {
 
     #[test]
     fn arm_cluster_policies_keep_related_cpu_ranges_and_detect_caps() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         policy(root.path(), 4, "4-7", "3000000");
         let second = root.path().join("sys/devices/system/cpu/cpufreq/policy4");
@@ -961,7 +954,7 @@ mod tests {
 
     #[test]
     fn intel_hybrid_cpu_lists_classify_core_and_atom_policies() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..16_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
             // Inverted capacities prove the Intel lists win over cpu_capacity.
@@ -988,7 +981,7 @@ mod tests {
 
     #[test]
     fn big_little_capacities_classify_using_each_policy_first_cpu() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "2000000");
         policy(root.path(), 4, "4-7", "3000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -1016,7 +1009,7 @@ mod tests {
 
     #[test]
     fn homogeneous_capacities_stay_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..4_u16 {
             policy(root.path(), number, &number.to_string(), "3000000");
             capacity(
@@ -1042,7 +1035,7 @@ mod tests {
 
     #[test]
     fn missing_capacity_and_cpu_lists_stay_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         policy(root.path(), 4, "4-7", "2000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -1061,7 +1054,7 @@ mod tests {
 
     #[test]
     fn garbage_capacity_leaves_only_that_policy_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..7_u16 {
             policy(root.path(), number, &number.to_string(), "3000000");
         }
@@ -1118,7 +1111,7 @@ mod tests {
 
     #[test]
     fn enodev_degrades_only_the_failed_attribute() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0", "5000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
         collector.discover(&Env::default());
@@ -1144,7 +1137,7 @@ mod tests {
 
     #[test]
     fn dynamic_fd_cap_is_respected() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..3_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
         }
@@ -1177,7 +1170,7 @@ mod tests {
 
     #[test]
     fn frequency_descriptors_are_reserved_for_every_policy() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..3_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
         }

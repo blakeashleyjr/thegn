@@ -69,7 +69,7 @@ fn set_group(fs: &mut FakeFs, path: &Path, usage: u64, read: u64, write: u64, pe
 }
 
 fn filter() -> DeviceFilter {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::collect::linux::private_tempdir();
     let disk = temp.path().join("nvme0n1");
     std::fs::create_dir_all(disk.join("device")).unwrap();
     std::fs::write(disk.join("dev"), b"8:0\n").unwrap();
@@ -337,4 +337,17 @@ fn unreadable_scopes_rotate_with_healthy_remainder_scopes() {
     }
     // Fair rotation samples the 8 healthy remainder scopes on ticks 0, 2, 4.
     assert_eq!(healthy_remainder_samples, 24);
+}
+
+#[test]
+fn public_scope_fields_cannot_escape_the_cgroup_root() {
+    let mut sampler =
+        ContainerStatsSampler::new(FakeFs::default(), DeviceFilter::default(), root());
+    let escaped = ResolvedContainerScope {
+        id: "escape".into(),
+        path: PathBuf::from("../outside"),
+    };
+    let rows = sampler.sample(&[escaped], Instant::now());
+    assert!(rows.is_empty());
+    assert!(sampler.fs.paths.is_empty());
 }

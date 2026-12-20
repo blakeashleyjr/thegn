@@ -359,7 +359,7 @@ mod tests {
     use std::fs;
     #[test]
     fn missing_file_is_absent_and_bad_rows_are_parse_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let mut missing = DiskstatsCollector::at(dir.path().join("missing"), dir.path());
         assert_eq!(
             missing.discover(&Env::default()),
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn rates_count_physical_devices_once_and_reuse_the_row_buffer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let sys = dir.path().join("sys/block");
         fs::create_dir_all(sys.join("sda/device")).unwrap();
         fs::write(sys.join("sda/dev"), "8:0\n").unwrap();
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn unknown_device_rescans_and_vanished_device_reappears_primed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let sys = dir.path().join("sys/block");
         fs::create_dir_all(sys.join("sda/device")).unwrap();
         fs::write(sys.join("sda/dev"), "8:0\n").unwrap();
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn periodic_rescan_runs_after_sixty_seconds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let sys = dir.path().join("sys/block");
         fs::create_dir_all(sys.join("sda/device")).unwrap();
         fs::write(sys.join("sda/dev"), "8:0\n").unwrap();
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn over_cap_names_are_cached_until_an_id_is_retired() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let sys = dir.path().join("sys/block");
         let proc = dir.path().join("diskstats");
         let mut rows = String::new();
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn genuinely_new_diskstats_name_still_triggers_rescan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let sys = dir.path().join("sys/block");
         fs::create_dir_all(sys.join("sda/device")).unwrap();
         fs::write(sys.join("sda/dev"), "8:0\n").unwrap();

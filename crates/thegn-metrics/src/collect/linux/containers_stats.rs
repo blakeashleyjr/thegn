@@ -75,17 +75,19 @@ pub struct ResolvedContainerScope {
     pub path: PathBuf,
 }
 
+fn valid_scope_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+}
+
 impl ResolvedContainerScope {
     pub fn new(id: impl Into<String>, path: impl Into<PathBuf>) -> Option<Self> {
         let id = id.into();
         let path = path.into();
-        if id.is_empty()
-            || path.as_os_str().is_empty()
-            || path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
-        {
+        if id.is_empty() || !valid_scope_path(&path) {
             return None;
         }
         Some(Self {
@@ -186,6 +188,11 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         for selected_index in 0..self.selected.len() {
             let index = self.selected[selected_index];
             let scope = &scopes[index];
+            if !valid_scope_path(&scope.path) {
+                self.previous.remove(&scope.id);
+                self.failed.remove(&scope.id);
+                continue;
+            }
             self.path.clear();
             self.path.push(&self.root);
             self.path.push(&scope.path);
@@ -472,7 +479,7 @@ mod collector_tests {
 
     #[test]
     fn rescans_are_limited_by_tick_time() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let mut collector =
             ContainersStatsCollector::with_directory_fs(Box::new(FakeDirs::default()));
@@ -499,7 +506,7 @@ mod collector_tests {
 
     #[test]
     fn frame_row_capacity_stays_stable_for_1000_ticks_within_rescan_window() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let group = temp.path().join("system.slice/docker-111111.scope");
         std::fs::create_dir_all(&group).unwrap();

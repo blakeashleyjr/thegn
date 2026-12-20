@@ -37,3 +37,56 @@ pub mod swap_zram;
 pub mod thermal_zones;
 pub mod uptime;
 pub mod vmstat;
+
+#[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn private_tempdir_in(path: impl AsRef<std::path::Path>) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(path)
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{private_tempdir, private_tempdir_in};
+    use nix::sys::stat::{Mode, umask};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UmaskGuard(Mode);
+
+    impl UmaskGuard {
+        fn set(mode: Mode) -> Self {
+            Self(umask(mode))
+        }
+    }
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            umask(self.0);
+        }
+    }
+
+    #[test]
+    fn private_fixture_directories_ignore_a_permissive_umask() {
+        let _guard = UmaskGuard::set(Mode::empty());
+        for dir in [private_tempdir(), private_tempdir_in("/tmp")] {
+            let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "fixture root {:?} exposed group/other permissions",
+                dir.path()
+            );
+        }
+    }
+}
