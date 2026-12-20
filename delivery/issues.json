@@ -2694,6 +2694,13 @@
       "changes": [
         "harden-remote-sprites-journey"
       ]
+    },
+    {
+      "issue": "THE-3895",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-bridge-remote-git-owner"
+      ]
     }
   ]
 }

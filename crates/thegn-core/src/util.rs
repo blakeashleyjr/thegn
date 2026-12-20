@@ -2012,6 +2012,10 @@ fn git_lock_key(worktree: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(git_common_dir(worktree))
 }
 
+fn git_lock_key_from_common_dir(common_dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(common_dir)
+}
+
 static GIT_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A process-wide counter that advances every time thegn finishes a git
@@ -2242,7 +2246,23 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
 #[allow(deprecated)]
 #[cfg(not(windows))]
 pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
-    let key = git_lock_key(worktree)?;
+    try_lock_git_mutations_key_within(git_lock_key(worktree)?, wait)
+}
+
+/// Acquire the bounded git-mutation lock using a previously captured Git
+/// common directory. The path is canonicalized so it selects the same queue
+/// and lock file as callers that resolve the common directory from a worktree.
+#[allow(deprecated)]
+pub fn try_lock_git_mutations_in_common_dir_within(
+    common_dir: &Path,
+    wait: Duration,
+) -> std::io::Result<GitLock> {
+    try_lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait)
+}
+
+#[allow(deprecated)]
+#[cfg(not(windows))]
+fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::Result<GitLock> {
     if mutation_txn_is_active(&key) {
         return Ok(GitLock {
             file: None,
@@ -2288,9 +2308,13 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
 
 #[cfg(windows)]
 pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
+    try_lock_git_mutations_key_within(git_lock_key(worktree)?, wait)
+}
+
+#[cfg(windows)]
+fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::Result<GitLock> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
         return Ok(GitLock {
             file: None,

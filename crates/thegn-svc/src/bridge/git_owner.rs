@@ -77,6 +77,16 @@ impl Owners {
     }
 
     fn acquire_with_wait(&mut self, params: AcquireParams, wait: Duration) -> Result<Registration> {
+        self.acquire_with_wait_hooks(params, wait, || {}, || {})
+    }
+
+    fn acquire_with_wait_hooks(
+        &mut self,
+        params: AcquireParams,
+        wait: Duration,
+        after_identity: impl FnOnce(),
+        after_lock: impl FnOnce(),
+    ) -> Result<Registration> {
         if !self.owners.is_empty() {
             bail!("bridge already owns a remote Git worktree transaction");
         }
@@ -85,11 +95,13 @@ impl Owners {
         // the current Git admin instance before the bounded lock is reserved.
         let before = worktree::inspect_registered(requested, requested)
             .context("remote Git worktree is not registered")?;
-        let lock = thegn_core::util::try_lock_git_mutations_within(
-            before.registered_path().as_path(),
+        after_identity();
+        let lock = thegn_core::util::try_lock_git_mutations_in_common_dir_within(
+            before.common_dir().as_path(),
             wait,
         )
         .context("remote Git mutation owner is busy or unsupported")?;
+        after_lock();
         let after = worktree::inspect_registered(requested, requested)
             .context("remote Git worktree registration changed while acquiring owner")?;
         if before != after {
@@ -286,5 +298,31 @@ mod tests {
                 .acquire(AcquireParams { worktree: path })
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn acquisition_locks_the_captured_common_dir_during_gitfile_redirection() {
+        let (_temp_a, root_a, worktree_a) = fixture();
+        let (_temp_b, _root_b, worktree_b) = fixture();
+        let gitfile_a = std::fs::read(worktree_a.join(".git")).unwrap();
+        let gitfile_b = std::fs::read(worktree_b.join(".git")).unwrap();
+        let _held_a =
+            thegn_core::util::try_lock_git_mutations_within(&root_a, Duration::from_millis(10))
+                .unwrap();
+        let mut owners = Owners::default();
+
+        let result = owners.acquire_with_wait_hooks(
+            AcquireParams {
+                worktree: worktree_a.to_str().unwrap().into(),
+            },
+            Duration::from_millis(10),
+            || std::fs::write(worktree_a.join(".git"), &gitfile_b).unwrap(),
+            || std::fs::write(worktree_a.join(".git"), &gitfile_a).unwrap(),
+        );
+        // The fixed path is blocked on A and never reaches the post-lock hook.
+        // Restore the route before checking the error path's resulting state.
+        std::fs::write(worktree_a.join(".git"), &gitfile_a).unwrap();
+
+        assert!(result.is_err(), "the lock for captured repository A is held");
     }
 }

@@ -5,8 +5,12 @@
 An authenticated bridge SHALL acquire an owner only for an exact Git-registered
 worktree. Acquisition SHALL carry a connection-scoped capability, canonical
 worktree path, and the captured `WorktreeGeneration`, and SHALL use the bounded
-cross-process mutation lock after an identity check and a second identity check
-after locking.
+cross-process mutation lock selected by the Git common directory captured in
+the first verified identity, followed by a second identity check after locking.
+Acquisition SHALL NOT resolve `.git` or `commondir` from the mutable worktree
+path again to choose that lock. A temporary redirection of the worktree's
+`.git` gitfile to another repository during lock acquisition SHALL leave the
+owner contending on the originally captured common directory.
 
 Verification SHALL reject missing or released capabilities, sibling paths,
 stale/replaced generations, and an unavailable lock before Git mutation is
