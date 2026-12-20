@@ -934,6 +934,7 @@ coverage-html:
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
+    python3 -B test/treefmt-cache-guard.py
     bash test/blocking-handler-ratchet.sh
     bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
@@ -1028,8 +1029,8 @@ lint: ratchets perf-selftest check-wasm-test
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
     # `gate_command`) reject unformatted code: the fold-actor lands via plumbing
     # commits, so git's pre-commit/treefmt hook never fires on that path. `--ci`
-    # formats in place then exits nonzero on any change (mirrors `just fmt-check`).
-    treefmt --no-cache --ci
+    # disables treefmt's cache, formats in place, then exits nonzero on any change.
+    treefmt --ci
     cargo clippy --workspace --all-targets -- -D warnings
     # Every tracked shell script, not a hand-kept list — the list had drifted to
     # 9 of 20 files, silently excluding the user-facing setup-macos.sh and all
