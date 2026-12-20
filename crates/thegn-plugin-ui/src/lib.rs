@@ -394,6 +394,7 @@ impl UiEngine {
                     fields.iter().any(|f| &f.id == id)
                         || state.baseline.get(id).is_none_or(|v| v != e.text())
                 });
+                state.baseline.retain(|id, _| state.fields.contains_key(id));
                 state.field = state.field.min(fields.len().saturating_sub(1));
             }
             let key = self.selection_key(w.id());
@@ -831,6 +832,7 @@ impl UiEngine {
                     },
                 })],
                 InputEvent::Paste(text) => {
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if text.len() <= FIELD_BYTES {
                         vec![AppEvent::Paste {
                             widget: id.clone(),

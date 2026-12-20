@@ -162,6 +162,58 @@ fn ascii_glyph_set_reaches_the_painter() {
 }
 
 #[test]
+fn refresh_prunes_baseline_of_removed_clean_field() {
+    let mut initial = form("a", "1", "");
+    if let Widget::Form { fields, .. } = &mut initial.root {
+        fields.push(Field {
+            id: "old".into(),
+            label: "Old".into(),
+            value: "stale".into(),
+            ..Field::default()
+        });
+    }
+    let mut ui = ui(initial);
+    assert_eq!(ui.retained_bytes(), "stale".len() * 2);
+    ui.replace_view(form("a", "1", "")).unwrap();
+    assert_eq!(ui.retained_bytes(), 0);
+}
+
+#[test]
+fn grid_paste_normalizes_line_endings_before_delivery() {
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"grid","id":"grid","width":20,"height":5,"cells":[],"cursor":null}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 20, 5));
+    let out = ui.input(InputEvent::Paste("one\r\ntwo\rthree".into()));
+    let text = out
+        .intents
+        .into_iter()
+        .find_map(|event| match event {
+            AppEvent::Paste { text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text, "one\ntwo\nthree");
+    let params = thegn_core::plugin_app::AppEventParams {
+        surface: "s".into(),
+        session: "t".into(),
+        state_scope: "a".into(),
+        revision: 1,
+        focus_ticket: None,
+        event: AppEvent::Paste {
+            widget: "grid".into(),
+            text,
+        },
+    };
+    assert!(params.validate().is_ok());
+}
+
+#[test]
 fn dirty_refresh_preserves_typing_and_clean_fields_refresh() {
     let mut ui = ui(form("a", "1", "base"));
     ui.input(InputEvent::key(Key::Char('!')));

@@ -64,7 +64,9 @@ impl Editor {
         if self.undo.pop_front().is_some() {
             true
         } else {
-            self.redo.pop().is_some()
+            let had_redo = !self.redo.is_empty();
+            self.redo.clear();
+            had_redo
         }
     }
     pub fn replace_external(&mut self, text: String) {
@@ -130,12 +132,15 @@ impl Editor {
         self.text.replace_range(range.clone(), inserted);
         // An inserted combining sequence can merge with its preceding grapheme.
         let raw_cursor = range.start + inserted.len();
-        self.cursor = self
-            .text
-            .grapheme_indices(true)
-            .map(|(i, g)| i + g.len())
-            .find(|i| *i >= raw_cursor)
-            .unwrap_or(self.text.len());
+        self.cursor = if raw_cursor == 0 {
+            0
+        } else {
+            self.text
+                .grapheme_indices(true)
+                .map(|(i, g)| i + g.len())
+                .find(|i| *i >= raw_cursor)
+                .unwrap_or(self.text.len())
+        };
         self.anchor = None;
         self.preferred_column = None;
         self.undo.push_back(Edit {
@@ -426,6 +431,23 @@ mod tests {
         assert_eq!(e.text(), "AB界");
     }
     #[test]
+    fn deleting_at_start_keeps_caret_at_start() {
+        let mut e = Editor::new("ab".into());
+        e.key(Key::Home, Modifiers::NONE, false);
+        e.key(Key::Delete, Modifiers::NONE, false);
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+        assert!(e.undo());
+        assert_eq!(e.text(), "ab");
+        assert_eq!(e.cursor(), 0);
+        assert!(e.redo());
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+        e.key(Key::Backspace, Modifiers::NONE, false);
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+    }
+    #[test]
     fn rejected_paste_preserves_text_selection_and_history() {
         let mut e = Editor::new("abc".into());
         e.key(Key::Home, Modifiers::NONE, false);
@@ -461,6 +483,21 @@ mod tests {
             e.undo();
         }
         assert_eq!(e.text().len(), 36);
+    }
+    #[test]
+    fn dropping_oldest_history_in_redo_never_leaves_a_broken_redo_chain() {
+        let mut e = Editor::new(String::new());
+        assert!(e.insert("a"));
+        assert!(e.insert("b"));
+        assert!(e.insert("c"));
+        assert!(e.undo());
+        assert!(e.undo());
+        assert!(e.undo());
+        assert_eq!(e.text(), "");
+        assert!(e.drop_oldest_history());
+        assert_eq!(e.history_bytes(), 0);
+        assert!(!e.redo());
+        assert_eq!(e.text(), "");
     }
 }
 
