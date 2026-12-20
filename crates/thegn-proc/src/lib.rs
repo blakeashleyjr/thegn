@@ -398,8 +398,12 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
     let Some(reader) = reader else {
         return true;
     };
-    while !reader.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
+    if reader.is_finished() {
+        return reader.join().is_ok();
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
     }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     if std::thread::Builder::new()
@@ -412,9 +416,28 @@ fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool 
     {
         return false;
     }
-    done_rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or(false)
+    done_rx.recv_timeout(remaining).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod join_reader_tests {
+    use super::join_reader_until;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn finished_reader_joins_true_even_past_the_deadline() {
+        let reader = thread::spawn(|| {});
+        while !reader.is_finished() {
+            thread::yield_now();
+        }
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("monotonic clock supports a one-second lookback");
+        assert!(join_reader_until(Some(reader), expired));
+    }
 }
 
 struct StreamingSpawnFailure {

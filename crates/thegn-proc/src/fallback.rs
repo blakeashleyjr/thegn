@@ -482,6 +482,12 @@ struct ReaderCompletion {
     stderr_failed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainOutcome {
+    limit: Option<Which>,
+    drained: bool,
+}
+
 /// Read `pipe` into `tx` until EOF. Once the run is over (receiver gone), a reader whose run
 /// ended `Detached` keeps reading and discarding until EOF so surviving group members that still
 /// hold the pipe do not get a broken pipe; any other run closes the pipe.
@@ -569,11 +575,19 @@ fn append(capture: &mut Capture, stream: Stream, bytes: &[u8]) -> bool {
             }
         }
         Stream::Tail { cap } => {
-            capture.bytes.extend_from_slice(bytes);
-            if capture.bytes.len() > cap {
-                let excess = capture.bytes.len() - cap;
-                capture.bytes.drain(..excess);
-                capture.truncated = true;
+            if bytes.len() >= cap {
+                if !capture.bytes.is_empty() || bytes.len() > cap {
+                    capture.truncated = true;
+                }
+                capture.bytes.clear();
+                capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+            } else {
+                capture.bytes.extend_from_slice(bytes);
+                if capture.bytes.len() > cap {
+                    let excess = capture.bytes.len() - cap;
+                    capture.bytes.drain(..excess);
+                    capture.truncated = true;
+                }
             }
             false
         }
@@ -587,11 +601,13 @@ fn drain(
     completion: &mut ReaderCompletion,
     limits: &Limits,
     consume: &mut dyn FnMut(Which, &[u8]),
-) -> Option<Which> {
+) -> DrainOutcome {
     // Return to supervision after a bounded batch so a slow consumer cannot starve deadlines.
+    let mut drained = false;
     for _ in 0..16 {
         match rx.try_recv() {
             Ok(Message::Bytes(which, bytes)) => {
+                drained = true;
                 let (capture, stream) = match which {
                     Which::Stdout => (&mut run.stdout, limits.stdout),
                     Which::Stderr => (&mut run.stderr, limits.stderr),
@@ -600,22 +616,38 @@ fn drain(
                     consume(which, &bytes);
                 }
                 if append(capture, stream, &bytes) {
-                    return Some(which);
+                    return DrainOutcome {
+                        limit: Some(which),
+                        drained,
+                    };
                 }
             }
-            Ok(Message::Eof(which)) => match which {
-                Which::Stdout => run.stdout.eof = true,
-                Which::Stderr => run.stderr.eof = true,
-            },
-            Ok(Message::ReadError(which)) => match which {
-                Which::Stdout => completion.stdout_failed = true,
-                Which::Stderr => completion.stderr_failed = true,
-            },
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Ok(Message::Eof(which)) => {
+                drained = true;
+                match which {
+                    Which::Stdout => run.stdout.eof = true,
+                    Which::Stderr => run.stderr.eof = true,
+                }
+            }
+            Ok(Message::ReadError(which)) => {
+                drained = true;
+                match which {
+                    Which::Stdout => completion.stdout_failed = true,
+                    Which::Stderr => completion.stderr_failed = true,
+                }
+            }
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                return DrainOutcome {
+                    limit: None,
+                    drained,
+                };
+            }
         }
     }
-    None
+    DrainOutcome {
+        limit: None,
+        drained,
+    }
 }
 
 /// Whether both piped streams reached EOF or a terminal read error, or were never piped.
@@ -856,7 +888,8 @@ fn run_inner(
     let mut last_output = start;
     loop {
         let before = run.stdout.total.saturating_add(run.stderr.total);
-        if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
+        let outcome = drain(&rx, &mut run, &mut completion, limits, consume);
+        if let Some(which) = outcome.limit {
             run.end = End::OutputLimit(which);
             break;
         }
@@ -925,7 +958,9 @@ fn run_inner(
                 }
             }
         }
-        thread::sleep(POLL_INTERVAL);
+        if !outcome.drained {
+            thread::sleep(POLL_INTERVAL);
+        }
     }
 
     if matches!(
@@ -996,12 +1031,15 @@ fn run_inner(
     }
     let grace = Instant::now();
     while !streams_done(&run, &completion, limits) && grace.elapsed() < limits.reader_grace {
-        if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
+        let outcome = drain(&rx, &mut run, &mut completion, limits, consume);
+        if let Some(which) = outcome.limit {
             run.end = End::OutputLimit(which);
         }
-        thread::sleep(POLL_INTERVAL);
+        if !outcome.drained {
+            thread::sleep(POLL_INTERVAL);
+        }
     }
-    if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
+    if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume).limit {
         run.end = End::OutputLimit(which);
     }
     if limits.leader_exit == LeaderExit::Detach
@@ -1400,6 +1438,28 @@ mod tests {
         assert_eq!(capture.total, 3 * 1024 * 1024);
     }
 
+    #[test]
+    fn tail_append_keeps_newest_bytes_without_retaining_oversized_capacity() {
+        let mut capture = Capture::default();
+        let oversized = vec![b'a'; 1024 * 1024];
+        assert!(!append(&mut capture, Stream::Tail { cap: 8 }, &oversized));
+        assert_eq!(capture.bytes, b"aaaaaaaa");
+        assert!(capture.truncated);
+        assert_eq!(capture.total, 1024 * 1024);
+        assert!(
+            capture.bytes.capacity() <= 32,
+            "tail retained {} bytes of capacity",
+            capture.bytes.capacity()
+        );
+        assert!(!append(
+            &mut capture,
+            Stream::Tail { cap: 8 },
+            b"0123456789"
+        ));
+        assert_eq!(capture.bytes, b"23456789");
+        assert!(capture.truncated);
+    }
+
     struct ShortWriter {
         accept: usize,
     }
@@ -1604,21 +1664,50 @@ mod tests {
             ..Limits::silent(Duration::from_secs(1))
         };
         let mut consumed = 0;
-        assert_eq!(
-            drain(
-                &rx,
-                &mut run,
-                &mut ReaderCompletion::default(),
-                &limits,
-                &mut |_which, _bytes| consumed += 1
-            ),
-            None
+        let outcome = drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| consumed += 1,
         );
+        assert_eq!(outcome.limit, None);
+        assert!(outcome.drained);
         assert_eq!(consumed, 16);
         assert!(matches!(
             rx.try_recv(),
             Ok(Message::Bytes(Which::Stdout, _))
         ));
+    }
+
+    #[test]
+    fn drain_reports_no_progress_when_the_channel_is_empty() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        };
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 8 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let mut consume = |_: Which, _: &[u8]| {};
+        let outcome = drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut consume,
+        );
+        assert_eq!(outcome.limit, None);
+        assert!(!outcome.drained);
     }
 
     #[test]
@@ -1664,10 +1753,9 @@ mod tests {
         };
         let mut completion = ReaderCompletion::default();
         let mut consume = |_: Which, _: &[u8]| {};
-        assert_eq!(
-            drain(&rx, &mut run, &mut completion, &limits, &mut consume),
-            None
-        );
+        let outcome = drain(&rx, &mut run, &mut completion, &limits, &mut consume);
+        assert_eq!(outcome.limit, None);
+        assert!(outcome.drained);
 
         assert_eq!(run.stdout.bytes, b"x");
         assert!(!run.stdout.eof);
@@ -1675,10 +1763,9 @@ mod tests {
         assert!(!streams_done(&run, &completion, &limits));
 
         assert!(tx.send(Message::Eof(Which::Stderr)).is_ok());
-        assert_eq!(
-            drain(&rx, &mut run, &mut completion, &limits, &mut consume),
-            None
-        );
+        let outcome = drain(&rx, &mut run, &mut completion, &limits, &mut consume);
+        assert_eq!(outcome.limit, None);
+        assert!(outcome.drained);
         assert!(streams_done(&run, &completion, &limits));
     }
 
