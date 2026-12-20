@@ -411,7 +411,10 @@ fn two_processes_contending_during_pending_recovery_have_one_scope_winner() {
         run_rotation(&crashing, &fixture.key_path),
         Run::Crashed
     ));
-    assert!(recovery_pending(), "the race starts with durable recovery state");
+    assert!(
+        recovery_pending(),
+        "the race starts with durable recovery state"
+    );
 
     let lock_dir = thegn_core::managed_ssh::dir().with_file_name("rotation-leases");
     let gate_path = fixture._state.root().join("scope-race-gate");
@@ -467,7 +470,10 @@ fn two_processes_contending_during_pending_recovery_have_one_scope_winner() {
             .any(|report| report.ends_with(":progressed:Recovered")),
         "the winner must settle pending recovery without beginning a new rotation: {reports:?}"
     );
-    assert!(!recovery_pending(), "the winning recovery must settle the ledger");
+    assert!(
+        !recovery_pending(),
+        "the winning recovery must settle the ledger"
+    );
     let (_, leftovers) = assert_consistent(&fixture, "two-process recovery/rotation race");
     assert!(
         leftovers.is_empty(),

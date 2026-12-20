@@ -7921,6 +7921,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "thegn-proto"
+version = "0.1.0-alpha.182"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "thegn-proxy"
 version = "0.1.0-alpha.182"
 dependencies = [
@@ -7939,16 +7949,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "thegn-proto"
-version = "0.1.0-alpha.180"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
- "unicode-width 0.2.3",
 ]
 
 [[package]]

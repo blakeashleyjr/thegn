@@ -434,7 +434,7 @@ fn cancelling_a_fetch_kills_the_process_group() {
     fn process_is_reaped(pid: i32) -> bool {
         // SAFETY: signal 0 only checks whether this pid still exists.
         unsafe { libc::kill(pid, 0) == -1 }
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        &&std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -462,7 +462,10 @@ fn cancelling_a_fetch_kills_the_process_group() {
             {
                 break pid;
             }
-            assert!(tokio::time::Instant::now() < deadline, "command did not publish child pid");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "command did not publish child pid"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let leader_pid: i32 = loop {
@@ -472,7 +475,10 @@ fn cancelling_a_fetch_kills_the_process_group() {
             {
                 break pid;
             }
-            assert!(tokio::time::Instant::now() < deadline, "command did not publish leader pid");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "command did not publish leader pid"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         fetch.abort();
@@ -625,7 +631,10 @@ fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
             ("SHORT".to_string(), "XYZ".to_string()),
         ]),
     );
-    let stderr = format!("visibleXYZ{}", "x".repeat(proc::MAX_STDERR - "visibleXYZ".len()));
+    let stderr = format!(
+        "visibleXYZ{}",
+        "x".repeat(proc::MAX_STDERR - "visibleXYZ".len())
+    );
     assert_eq!(stderr.len(), proc::MAX_STDERR);
 
     let scrubbed = scrub.scrub_capped_stderr(&stderr);
@@ -688,7 +697,10 @@ fn the_probe_and_runner_share_program_path_normalization() {
         .to_str()
         .map(str::to_owned)
         .unwrap_or_else(|| "~/".to_string());
-    assert_eq!(availability(&expanded_account).is_ready(), Path::new(&expected).exists());
+    assert_eq!(
+        availability(&expanded_account).is_ready(),
+        Path::new(&expected).exists()
+    );
     CAPTURED_ARGV.lock().unwrap().clear();
     let backend = CommandBackend::new(&expanded_account).with_runner(capturing_runner);
     block_on(backend.fetch("", 10)).unwrap();

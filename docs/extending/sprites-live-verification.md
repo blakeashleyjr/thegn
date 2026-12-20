@@ -17,15 +17,15 @@ planning another run.
 
 The live cases owned by this lane include:
 
-| Case | Evidence to record |
-| --- | --- |
-| Sprites 5b | Record the literal `INFO 5b` result and guest `MemTotal`. If it says `/proc/meminfo` could not be read, record the case as inconclusive; a zero exit is not evidence of memory information. |
-| Sprites 6b | Record the step result showing `curl` is present in the guest image. |
-| Sprites 7e | Record 7b's observed `thegn-hold-` task during the hold, 7d's observation that it is absent afterward, and 7e's stderr result. A passing 7e alone checks stderr only; it does not prove task creation or removal. |
-| Sprites 10b | Record the pre-cost state, whether its observation timed out, every post-cost listing state, and all `WARN` output. A timed-out pre-cost state or unreadable post-cost listing returns success but leaves the wake check unproven. |
-| Sync journal after UI restart | Upload a sync, restart the UI, then verify close pulls back the remote commit and clears the journal entry. |
-| Two-account `sprite-exec` | With distinct test accounts configured, verify the ledger account selects its matching environment and the other account receives no request. |
-| Failed provision stderr | Cause a provision step to fail and verify its stderr tail reaches the caller without exposing credentials. |
+| Case                          | Evidence to record                                                                                                                                                                                                                 |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sprites 5b                    | Record the literal `INFO 5b` result and guest `MemTotal`. If it says `/proc/meminfo` could not be read, record the case as inconclusive; a zero exit is not evidence of memory information.                                        |
+| Sprites 6b                    | Record the step result showing `curl` is present in the guest image.                                                                                                                                                               |
+| Sprites 7e                    | Record 7b's observed `thegn-hold-` task during the hold, 7d's observation that it is absent afterward, and 7e's stderr result. A passing 7e alone checks stderr only; it does not prove task creation or removal.                  |
+| Sprites 10b                   | Record the pre-cost state, whether its observation timed out, every post-cost listing state, and all `WARN` output. A timed-out pre-cost state or unreadable post-cost listing returns success but leaves the wake check unproven. |
+| Sync journal after UI restart | Upload a sync, restart the UI, then verify close pulls back the remote commit and clears the journal entry.                                                                                                                        |
+| Two-account `sprite-exec`     | With distinct test accounts configured, verify the ledger account selects its matching environment and the other account receives no request.                                                                                      |
+| Failed provision stderr       | Cause a provision step to fail and verify its stderr tail reaches the caller without exposing credentials.                                                                                                                         |
 
 The script `test/sprites-live.sh` covers the first four cases and the
 ledger-backed create, pull, and teardown journey. The restart, two-account,

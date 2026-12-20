@@ -29736,11 +29736,12 @@ async fn event_loop<T: Terminal>(
                             // predicate the renderer uses — a hand-rolled copy
                             // here (missing the worktree_path filter term)
                             // acted on a different row than the highlight.
-                            let notif_id = crate::panel::sections::notifications::selected_notification(
-                                &model.panel,
-                                &panel_ui,
-                            )
-                            .map(|n| n.id);
+                            let notif_id =
+                                crate::panel::sections::notifications::selected_notification(
+                                    &model.panel,
+                                    &panel_ui,
+                                )
+                                .map(|n| n.id);
                             if notif_id.is_none() {
                                 model.status = "No notification selected".into();
                             }

@@ -42,8 +42,11 @@ fn has_undocumented_unsafe(raw: &str, code: &str) -> bool {
             }
             let rest = line[at + "unsafe".len()..].trim_start();
             let is_site = rest.starts_with('{') || rest.starts_with("impl ");
-            let documented = (index.saturating_sub(WINDOW)..=index)
-                .any(|row| raw_lines.get(row).is_some_and(|text| text.contains("SAFETY:")));
+            let documented = (index.saturating_sub(WINDOW)..=index).any(|row| {
+                raw_lines
+                    .get(row)
+                    .is_some_and(|text| text.contains("SAFETY:"))
+            });
             is_site && !documented
         })
     })

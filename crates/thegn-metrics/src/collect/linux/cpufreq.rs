@@ -926,9 +926,7 @@ mod tests {
     #[test]
     fn incomplete_scan_retries_when_frequency_file_appears_for_same_online_set() {
         let root = tempdir().unwrap();
-        let dir = root
-            .path()
-            .join("sys/devices/system/cpu/cpufreq/policy0");
+        let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         let online = root.path().join("sys/devices/system/cpu/online");
         fs::create_dir_all(online.parent().unwrap()).unwrap();
         fs::write(&online, "0-3").unwrap();

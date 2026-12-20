@@ -293,6 +293,7 @@ Evidence labels distinguish vendor documentation from live verification.
   execution, teardown, authentication, and billing after included
   machine-hours. A harness-specific integration can be evaluated separately
   if Jcode becomes a supported Thegn harness.
+
 # Remote sandbox provider catalogue
 
 This catalogue records candidate providers and the evidence that supports their
@@ -313,17 +314,17 @@ session. Callback-streamed `run()` also stops its command on disconnect; a
 determines which jobs can survive a dropped client connection. It does not
 establish that an interactive process has a terminal allocated to it.
 
-| Area | Evidence and assessment |
-| --- | --- |
-| CLI lifecycle | The CLI documents sandbox create, list, get, update, pause, resume, and delete. It also documents snapshot create/list/get/rename/delete/wait and `superserve shell`. |
-| SDK lifecycle | The SDK documents create/connect, pause/resume/kill, and snapshot creation, listing, rename, deletion, and forks. Pause persists VM memory and disk; resume continues processes. |
-| CLI file transfer | The CLI documents `files ls/cat/write/upload/download` and `cp` between the local machine and a sandbox; its quickstart stages a local directory with `superserve cp`. |
-| SDK file transfer | The SDK documents text and binary reads/writes plus directory download as ZIP. To upload a directory, pack it into a tar archive, write that archive to the sandbox, and run a command there to extract it. The SDK handles data-plane routing and authentication. |
-| Interactive processes | `commands.spawn()` supports stdin writes/close, signals, and streamed output. If its connection drops, the process stops; reconnecting to the sandbox lets the client start a new session, not reattach to the old one. Callback-streamed `commands.run()` also stops its command on disconnect, while `run()` without callbacks continues until exit or timeout. This is documented process streaming, not proof of PTY allocation. |
-| Terminal behavior | The CLI documents `shell`, but the reviewed docs do not establish PTY allocation details, resize behavior, or reconnecting to a terminal session. Verify all three independently from streamed stdin before treating this as a terminal provider. |
-| Snapshots and forks | A snapshot captures memory and disk; forks start with files, packages, and running processes and are independent. Snapshots survive deletion of their source sandbox and must be deleted separately. Deleting a snapshot leaves existing forks intact, so cleanup must delete forks and snapshots separately. Per the docs, secrets deleted since the snapshot are omitted; attached secrets are restored, but already-running processes retain their old environment and must be restarted to use them. Check cleanup and actual fork behavior in a live run. |
-| Credential brokering | Vendor docs describe host-scoped secret substitution: sandbox code receives a stand-in token, and the platform attaches the credential to outbound requests for allowed hosts. Docs describe secret revocation as fail-closed and detaching a secret as effective for an existing process within about a minute. Open authenticated WebSockets are checked periodically and close shortly after secret deletion or when network rules stop allowing the host. Verify rejection of new requests, closure timing for an existing WebSocket, and revocation behavior in a live run before relying on this boundary. |
-| Commercial terms | The pricing page currently lists Developer at $20/month including $20 usage; compute at $0.0504/vCPU-hour, memory at $0.0162/GiB-hour, and storage at $0.000108/GiB-hour. Storage applies while templates and retained sandbox diffs remain stored, including while paused. Rates and plan terms can change. |
+| Area                  | Evidence and assessment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CLI lifecycle         | The CLI documents sandbox create, list, get, update, pause, resume, and delete. It also documents snapshot create/list/get/rename/delete/wait and `superserve shell`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| SDK lifecycle         | The SDK documents create/connect, pause/resume/kill, and snapshot creation, listing, rename, deletion, and forks. Pause persists VM memory and disk; resume continues processes.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| CLI file transfer     | The CLI documents `files ls/cat/write/upload/download` and `cp` between the local machine and a sandbox; its quickstart stages a local directory with `superserve cp`.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| SDK file transfer     | The SDK documents text and binary reads/writes plus directory download as ZIP. To upload a directory, pack it into a tar archive, write that archive to the sandbox, and run a command there to extract it. The SDK handles data-plane routing and authentication.                                                                                                                                                                                                                                                                                                                                               |
+| Interactive processes | `commands.spawn()` supports stdin writes/close, signals, and streamed output. If its connection drops, the process stops; reconnecting to the sandbox lets the client start a new session, not reattach to the old one. Callback-streamed `commands.run()` also stops its command on disconnect, while `run()` without callbacks continues until exit or timeout. This is documented process streaming, not proof of PTY allocation.                                                                                                                                                                             |
+| Terminal behavior     | The CLI documents `shell`, but the reviewed docs do not establish PTY allocation details, resize behavior, or reconnecting to a terminal session. Verify all three independently from streamed stdin before treating this as a terminal provider.                                                                                                                                                                                                                                                                                                                                                                |
+| Snapshots and forks   | A snapshot captures memory and disk; forks start with files, packages, and running processes and are independent. Snapshots survive deletion of their source sandbox and must be deleted separately. Deleting a snapshot leaves existing forks intact, so cleanup must delete forks and snapshots separately. Per the docs, secrets deleted since the snapshot are omitted; attached secrets are restored, but already-running processes retain their old environment and must be restarted to use them. Check cleanup and actual fork behavior in a live run.                                                   |
+| Credential brokering  | Vendor docs describe host-scoped secret substitution: sandbox code receives a stand-in token, and the platform attaches the credential to outbound requests for allowed hosts. Docs describe secret revocation as fail-closed and detaching a secret as effective for an existing process within about a minute. Open authenticated WebSockets are checked periodically and close shortly after secret deletion or when network rules stop allowing the host. Verify rejection of new requests, closure timing for an existing WebSocket, and revocation behavior in a live run before relying on this boundary. |
+| Commercial terms      | The pricing page currently lists Developer at $20/month including $20 usage; compute at $0.0504/vCPU-hour, memory at $0.0162/GiB-hour, and storage at $0.000108/GiB-hour. Storage applies while templates and retained sandbox diffs remain stored, including while paused. Rates and plan terms can change.                                                                                                                                                                                                                                                                                                     |
 
 **Decision:** pursue a bounded, account-backed qualification; defer changing the
 community-plugin disposition and defer integration. The docs make Superserve a
@@ -343,6 +344,7 @@ the results before changing the plugin disposition.
 - [Snapshots and forks](https://docs.superserve.ai/sandbox/snapshots#list-rename-and-delete) — snapshot contents, fork behavior, secret handling, persistence after source deletion, and existing forks surviving snapshot deletion.
 - [Secrets](https://docs.superserve.ai/secrets/overview), [binding](https://docs.superserve.ai/secrets/binding#supported-connections), and [audit](https://docs.superserve.ai/secrets/audit) — host scope, detach/revocation behavior, periodic checks of open WebSockets, and audit surface.
 - [Pricing](https://www.superserve.ai/pricing/) — plan and usage rates.
+
 # Remote sandbox provider catalogue
 
 Evaluations of remote sandbox services considered for Thegn. Evidence is
@@ -400,7 +402,7 @@ provider for live use.
   reviewed docs do not show a general service-account credential for arbitrary
   devbox lifecycle operations. [Automation API](https://boxes.dev/help/automation-api).
 - **Stable identity, listing, and deletion:** `dvb devboxes list --project
-  <fingerprint> --json` returns each project's `instanceId`; inventory is
+<fingerprint> --json` returns each project's `instanceId`; inventory is
   complete in one response. Project inventory does not establish which boxes
   Thegn created. The documented CLI create command requires an idempotency key
   and returns the generated machine name and ID. CLI destroy targets an ID
@@ -446,6 +448,7 @@ provider for live use.
   Thegn interactive worktree, and how ownership, cleanup, listing and SSH
   proxying behave end to end. Do not treat these documentation findings as
   verified live-provider behavior.
+
 # Remote provider candidate catalogue
 
 This catalogue records adoption decisions for remote compute candidates that
@@ -453,10 +456,10 @@ do not yet have a Thegn provider integration. Vendor statements are marked as
 documentation evidence; no live account or service behavior is implied unless
 the entry says it was exercised.
 
-| Candidate | Candidate use | Decision | Evidence |
-| --- | --- | --- | --- |
-| [Agent37 Cloud](#agent37-cloud) | Headless shell jobs and persistent Linux workspaces; SSH and PTY | Pursue bounded live qualification; defer Thegn integration | Vendor docs reviewed 2026-12-18; initial THE-2305 review was 2026-11-18; no live account available |
-| [Tesser](#tesser) | Worktree build/test jobs; CLI and sync | Pursue headless build/test qualification; defer remote agent editing until safe round-trip behavior is demonstrated | Vendor docs reviewed 2026-11-18 per THE-2308 brief; current docs rechecked 2026-12-12; Thegn source reviewed |
+| Candidate                       | Candidate use                                                    | Decision                                                                                                            | Evidence                                                                                                     |
+| ------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| [Agent37 Cloud](#agent37-cloud) | Headless shell jobs and persistent Linux workspaces; SSH and PTY | Pursue bounded live qualification; defer Thegn integration                                                          | Vendor docs reviewed 2026-12-18; initial THE-2305 review was 2026-11-18; no live account available           |
+| [Tesser](#tesser)               | Worktree build/test jobs; CLI and sync                           | Pursue headless build/test qualification; defer remote agent editing until safe round-trip behavior is demonstrated | Vendor docs reviewed 2026-11-18 per THE-2308 brief; current docs rechecked 2026-12-12; Thegn source reviewed |
 
 ## Agent37 Cloud
 
@@ -625,7 +628,7 @@ below passes. This catalogue entry does not add a runtime provider.
 - **Box ownership and lifecycle:** each worktree has separate workbench and
   service boxes. A headless qualification should capture the explicit ID
   printed by `tesser make`, then cross-check that ID with `tesser status
-  <box_id>` and `tesser ls --json`, including the listed worktree association.
+<box_id>` and `tesser ls --json`, including the listed worktree association.
   Carry that same ID through `sync`, `ssh`, artifact retrieval and `rm`.
   A bare `tesser status` describes the current worktree's box association;
   that association alone does not prove which job owns the box. Likewise,

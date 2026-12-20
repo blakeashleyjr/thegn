@@ -1783,8 +1783,7 @@ mod tests {
 
         assert!(!result.status.success());
         assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("incomplete marker identity changed")
+            String::from_utf8_lossy(&result.stderr).contains("incomplete marker identity changed")
         );
         assert!(
             std::fs::symlink_metadata(&marker)
@@ -1887,8 +1886,7 @@ mod tests {
 
         assert!(!result.status.success());
         assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("ownership path identity changed")
+            String::from_utf8_lossy(&result.stderr).contains("ownership path identity changed")
         );
         assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-a");
         assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
@@ -1914,8 +1912,7 @@ mod tests {
 
         assert!(!result.status.success());
         assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("incomplete marker identity changed")
+            String::from_utf8_lossy(&result.stderr).contains("incomplete marker identity changed")
         );
         assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-b");
         assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
@@ -2797,7 +2794,12 @@ mod tests {
         );
         run_git(
             &source,
-            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
         );
         let outside_record = home.join("outside-record");
         let head = run_git_output(&checkout, &["rev-parse", "HEAD"]);
@@ -2815,9 +2817,7 @@ mod tests {
         );
 
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
         assert_eq!(
             std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
             "tracked state\n"
@@ -2848,7 +2848,12 @@ mod tests {
         );
         run_git(
             &source,
-            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
         );
         let record = home.join("checkout.thegn-synced");
         let missing_record = home.join("missing-record");
@@ -2864,9 +2869,7 @@ mod tests {
         );
 
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
         assert!(!fetch_head.exists());
         assert!(
             std::fs::symlink_metadata(&record)
@@ -2899,7 +2902,12 @@ mod tests {
         );
         run_git(
             &source,
-            &["clone", "-q", source.to_str().unwrap(), checkout.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
         );
         let record = home.join("checkout.thegn-synced");
         std::fs::create_dir(&record).unwrap();
@@ -2913,9 +2921,7 @@ mod tests {
         );
 
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed")
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
         assert!(!checkout.join(".git/FETCH_HEAD").exists());
         assert!(record.is_dir());
         assert_eq!(

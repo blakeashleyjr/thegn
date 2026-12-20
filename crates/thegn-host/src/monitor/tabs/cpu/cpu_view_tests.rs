@@ -973,7 +973,10 @@ fn unsupported_frequency_discovery_flows_through_coverage_and_both_renderers() {
                 .collect::<Vec<_>>()
                 .join("\n");
             let marker = caps::active_glyphs().emdash;
-            assert!(rendered.contains(&format!("profile {marker}")), "{rendered}");
+            assert!(
+                rendered.contains(&format!("profile {marker}")),
+                "{rendered}"
+            );
             assert!(!rendered.contains("MHz"), "{rendered}");
             assert!(!rendered.contains("2400"), "{rendered}");
         });

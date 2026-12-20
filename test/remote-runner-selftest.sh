@@ -114,7 +114,7 @@ FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh
   just --justfile "$repo/justfile" macos-ondevice-remote 'host=-oProxyCommand=touch' >"$tmp/out-wrapper-option" 2>&1
 rc=$?
 set -e
-[ "$rc" -eq 2 ] && [ ! -s "$tmp/ssh-destinations" ] || \
+[ "$rc" -eq 2 ] && [ ! -s "$tmp/ssh-destinations" ] ||
   fail "option-shaped host passed through the remote recipe"
 
 # 3. THEGN_REMOTE_CLEAN=1 removes the whole remote dir, target/ included.
@@ -150,16 +150,16 @@ mkdir -p "$tmp/fetch-part"
 printf 'keep\n' >"$tmp/fetch-part/sentinel"
 ln -s "$tmp/fetch-part/sentinel" "$tmp/fetch-part/.fetched.txt.part"
 THEGN_REMOTE_CMD='echo replacement > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
-  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-part" run >"$tmp/out-fetch-part" 2>&1 || \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-part" run >"$tmp/out-fetch-part" 2>&1 ||
   fail "fetch with a colliding part symlink failed"
 [ "$(cat "$tmp/fetch-part/sentinel")" = keep ] || fail "part symlink target was overwritten"
-[ "$(cat "$tmp/fetch-part/fetched.txt")" = replacement ] || \
+[ "$(cat "$tmp/fetch-part/fetched.txt")" = replacement ] ||
   fail "fetch did not publish the requested destination"
 
 THEGN_REMOTE_CMD='echo dash > --artifact' THEGN_REMOTE_FETCH=--artifact \
-  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-dash" run >"$tmp/out-fetch-dash" 2>&1 || \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-dash" run >"$tmp/out-fetch-dash" 2>&1 ||
   fail "leading-dash filename fetch failed"
-[ "$(cat "$tmp/fetch-dash/--artifact")" = dash ] || \
+[ "$(cat "$tmp/fetch-dash/--artifact")" = dash ] ||
   fail "leading-dash filename was not fetched literally"
 
 # A symlink that escapes the remote root and a non-regular file are not fetchable.
@@ -178,10 +178,10 @@ for bad_artifact in symlink directory; do
   set -e
   [ "$rc" -eq 1 ] || fail "$bad_artifact artifact fetch returned $rc"
   if [ "$bad_artifact" = directory ]; then
-    grep -q 'fetch path is not a regular file' "$tmp/out-$bad_artifact" || \
+    grep -q 'fetch path is not a regular file' "$tmp/out-$bad_artifact" ||
       fail "non-regular artifact did not fail regular-file validation"
   fi
-  [ ! -e "$tmp/fetch-$bad_artifact/$(basename -- "$path")" ] || \
+  [ ! -e "$tmp/fetch-$bad_artifact/$(basename -- "$path")" ] ||
     fail "$bad_artifact artifact was published"
 done
 
@@ -193,7 +193,7 @@ THEGN_REMOTE_CMD='echo hi > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
 rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "destination directory collision returned $rc"
-[ ! -e "$tmp/fetch-collision/fetched.txt/fetched.txt" ] || \
+[ ! -e "$tmp/fetch-collision/fetched.txt/fetched.txt" ] ||
   fail "destination collision published inside the directory"
 
 # 7. a failed gate preserves its status and does not fetch anything.

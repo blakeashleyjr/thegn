@@ -4577,7 +4577,10 @@ async fn iroh_client_reports_direct_path_on_loopback() {
             relay: super::iroh::RelayPolicy::Disabled,
             token: String::new(),
         });
-        let pairing = anonymous.pair(&code.token, "direct path test").await.unwrap();
+        let pairing = anonymous
+            .pair(&code.token, "direct path test")
+            .await
+            .unwrap();
         let reconnect = ControlClient::new(ControlAddr::Iroh {
             endpoint: address.clone(),
             relay: super::iroh::RelayPolicy::Disabled,
@@ -4606,8 +4609,8 @@ async fn iroh_client_reports_relay_path_when_no_direct_address() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use super::client::{ControlAddr, ControlClient, ControlPath};
         use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
-        use thegn_core::store::ControlStore;
         use iroh::endpoint::presets::Minimal;
+        use thegn_core::store::ControlStore;
 
         let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
         let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
@@ -4642,7 +4645,10 @@ async fn iroh_client_reports_relay_path_when_no_direct_address() {
             relay: policy.clone(),
             token: String::new(),
         });
-        let pairing = anonymous.pair(&code.token, "relay path test").await.unwrap();
+        let pairing = anonymous
+            .pair(&code.token, "relay path test")
+            .await
+            .unwrap();
         let reconnect = ControlClient::new(ControlAddr::Iroh {
             endpoint: relay_only,
             relay: policy,

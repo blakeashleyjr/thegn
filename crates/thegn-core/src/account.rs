@@ -3612,16 +3612,12 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
-        let private = crate::fsperm::ensure_private_dir_beneath(
-            parent.path(),
-            Path::new("rollback-failure"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let private =
+            crate::fsperm::ensure_private_dir_beneath(parent.path(), Path::new("rollback-failure"))
+                .unwrap();
         std::fs::write(private.path().join("user-entry"), b"keep").unwrap();
 
         let AccountHomeError::UnsafePath { error, .. } = created_home_error(
@@ -3645,11 +3641,9 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
         let home = parent.path().join("no-private-handle");
         std::fs::create_dir_all(&home).unwrap();
         let unrelated = parent.path().join("unrelated-entry");
@@ -3680,25 +3674,23 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
         let parent_path = parent.path().to_path_buf();
         let moved_parent = anchor.join("accounts/codex-held");
         std::fs::rename(&parent_path, &moved_parent).unwrap();
-        let replacement_parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
+        let replacement_parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
         let component = "renamed-parent-home";
         let replacement = replacement_parent
             .create_private_child_dir_exclusive(component)
             .unwrap();
         std::fs::write(replacement.path().join("keep"), b"replacement content").unwrap();
-        let private = parent.create_private_child_dir_exclusive(component).unwrap();
+        let private = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
         let neighbor = moved_parent.join("neighbor");
         std::fs::write(&neighbor, b"neighbor content").unwrap();
 
@@ -3717,7 +3709,10 @@ mod tests {
             panic!("created_home_error should return UnsafePath");
         };
         assert!(error.contains("original manifest error"), "{error}");
-        assert!(error.contains("managed account home rolled back"), "{error}");
+        assert!(
+            error.contains("managed account home rolled back"),
+            "{error}"
+        );
         assert!(!moved_parent.join(component).exists());
         assert_eq!(std::fs::read(neighbor).unwrap(), b"neighbor content");
         assert_eq!(
@@ -3731,13 +3726,13 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
         let component = "replacement-home";
-        let private = parent.create_private_child_dir_exclusive(component).unwrap();
+        let private = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
         let moved_home = parent.path().join("claimed-home");
         std::fs::rename(private.path(), &moved_home).unwrap();
         let replacement = parent

@@ -303,7 +303,9 @@ impl StatsSampler {
         #[cfg(target_os = "linux")]
         {
             use crate::collect::Collector;
-            sampler.base_freq.discover(&crate::collect::env::Env::default());
+            sampler
+                .base_freq
+                .discover(&crate::collect::env::Env::default());
         }
         sampler
     }
@@ -446,11 +448,7 @@ impl StatsSampler {
                 tick: self.tick,
                 now_ms: 0,
             };
-            if self
-                .base_freq
-                .sample(&ctx, &mut frame)
-                .is_ok()
-            {
+            if self.base_freq.sample(&ctx, &mut frame).is_ok() {
                 let (sum, count) = frame
                     .parts
                     .cpu_freq
@@ -942,9 +940,7 @@ mod tests {
         use std::fs;
 
         let root = tempfile::tempdir().unwrap();
-        let base = root
-            .path()
-            .join("sys/devices/system/cpu/cpufreq");
+        let base = root.path().join("sys/devices/system/cpu/cpufreq");
         fs::create_dir_all(base.join("policy0")).unwrap();
         fs::create_dir_all(base.join("policy2")).unwrap();
         fs::write(base.join("policy0/related_cpus"), "0-3").unwrap();
@@ -953,9 +949,8 @@ mod tests {
         fs::write(base.join("policy2/cpuinfo_avg_freq"), "4000000").unwrap();
 
         let mut sampler = StatsSampler::new(std::env::temp_dir());
-        sampler.base_freq = crate::collect::linux::cpufreq::CpuFreqCollector::new(
-            root.path().to_path_buf(),
-        );
+        sampler.base_freq =
+            crate::collect::linux::cpufreq::CpuFreqCollector::new(root.path().to_path_buf());
         assert_eq!(
             sampler.base_freq.discover(&Env::default()),
             crate::collect::health::Health::Ok

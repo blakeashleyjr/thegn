@@ -157,12 +157,12 @@ the resident `on_event` bridge. In particular, `tools.run` is the current
 
 The affected host verb support rows are:
 
-| Verb | State | Authority | Permitted modes |
-| ---- | ----- | --------- | --------------- |
-| `subscribe` | wired | accepted `WorktreeField` contribution with valid caps | resident |
-| `io` | reserved | none | — |
-| `emit` | reserved | none | — |
-| `host.value` | reserved | none | — |
+| Verb         | State    | Authority                                             | Permitted modes |
+| ------------ | -------- | ----------------------------------------------------- | --------------- |
+| `subscribe`  | wired    | accepted `WorktreeField` contribution with valid caps | resident        |
+| `io`         | reserved | none                                                  | —               |
+| `emit`       | reserved | none                                                  | —               |
+| `host.value` | reserved | none                                                  | —               |
 
 The `subscribe` verb currently accepts only the host-to-plugin custom event
 `thegn.worktree_scanned`, and only for a plugin with an accepted `WorktreeField`

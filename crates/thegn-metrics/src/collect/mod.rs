@@ -280,8 +280,7 @@ pub fn default_collectors() -> Vec<Box<dyn Collector>> {
 #[cfg(not(target_os = "linux"))]
 pub fn default_collectors() -> Vec<Box<dyn Collector>> {
     let mut collectors = stub::stub_collectors();
-    collectors[CollectorId::CpuFreq.index()] =
-        Box::new(stub::NotOnThisOs(CollectorId::CpuFreq));
+    collectors[CollectorId::CpuFreq.index()] = Box::new(stub::NotOnThisOs(CollectorId::CpuFreq));
     collectors
 }
 

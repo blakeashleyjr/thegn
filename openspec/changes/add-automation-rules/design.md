@@ -32,16 +32,16 @@ an arbitrary action DSL.
 
 Action parameters are a closed schema:
 
-| Capability | Parameters |
-| --- | --- |
-| `sessions.open` | required configured `agent`, optional templated `prompt` |
-| `merge.add` | event worktree only; no configured params |
-| `notify.push` | required templated `body`, optional `title`/`urgency` |
-| `tools.run` | required configured tool `name` |
-| `merge.drain` | no configured params |
+| Capability       | Parameters                                                |
+| ---------------- | --------------------------------------------------------- |
+| `sessions.open`  | required configured `agent`, optional templated `prompt`  |
+| `merge.add`      | event worktree only; no configured params                 |
+| `notify.push`    | required templated `body`, optional `title`/`urgency`     |
+| `tools.run`      | required configured tool `name`                           |
+| `merge.drain`    | no configured params                                      |
 | `pipeline.start` | optional configured `stage`/`agent`, issue event required |
-| `lead.wake` | required templated `prompt` |
-| `autopilot.run` | no configured params, issue event required |
+| `lead.wake`      | required templated `prompt`                               |
+| `autopilot.run`  | no configured params, issue event required                |
 
 Unsupported actions and invalid parameters are rejected at validation.
 Configured agent and tool names resolve against trusted configuration. Event

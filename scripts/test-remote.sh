@@ -64,7 +64,9 @@ shift
 host=${host#host=}
 [ -n "$host" ] || usage
 case "$host" in
--*) echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+-*)
+  echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2
+  ;;
 esac
 
 repo=$(git rev-parse --show-toplevel)
@@ -297,7 +299,7 @@ if [ "$rc" -eq 0 ] && [ -n "$fetch" ]; then
   if mkdir -p "$fetch_dir" && [ ! -d "$dest" ]; then
     part=$(mktemp "$fetch_dir/.${base}.part.XXXXXX") || part=""
   fi
-  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" && \
+  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" &&
     [ ! -d "$dest" ] && mv -f "$part" "$dest"; then
     echo "test-remote: fetched $fetch -> $fetch_dir/$base" >&2
   else

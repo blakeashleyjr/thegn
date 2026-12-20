@@ -1691,7 +1691,10 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     const MAX_RECORDS: usize = 10_000;
     const MAX_RECORD_BYTES: usize = 64 * 1024;
     const MAX_PATH_BYTES: usize = 32 * 1024;
-    anyhow::ensure!(out.len() <= MAX_OUTPUT_BYTES, "worktree list exceeds byte limit");
+    anyhow::ensure!(
+        out.len() <= MAX_OUTPUT_BYTES,
+        "worktree list exceeds byte limit"
+    );
     if out.is_empty() {
         return Ok(Vec::new());
     }
@@ -1709,7 +1712,10 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     let mut paths = std::collections::HashSet::new();
     for field in out[..out.len() - 1].split(|byte| *byte == 0) {
         record_bytes = record_bytes.saturating_add(field.len() + 1);
-        anyhow::ensure!(record_bytes <= MAX_RECORD_BYTES, "worktree record exceeds byte limit");
+        anyhow::ensure!(
+            record_bytes <= MAX_RECORD_BYTES,
+            "worktree record exceeds byte limit"
+        );
         let field = std::str::from_utf8(field).context("worktree list contains non-UTF-8 field")?;
         if field.is_empty() {
             let worktree = current
@@ -1719,7 +1725,10 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
                 (has_head && !has_bare) || (!has_head && has_bare),
                 "worktree record has neither HEAD nor bare, or has inconsistent attributes"
             );
-            anyhow::ensure!(worktrees.len() < MAX_RECORDS, "worktree list has too many records");
+            anyhow::ensure!(
+                worktrees.len() < MAX_RECORDS,
+                "worktree list has too many records"
+            );
             worktrees.push(worktree);
             has_head = false;
             has_branch = false;
@@ -1736,7 +1745,10 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
                 "malformed worktree list: nested worktree record"
             );
             anyhow::ensure!(!path.is_empty(), "malformed worktree list: empty path");
-            anyhow::ensure!(path.len() <= MAX_PATH_BYTES, "worktree path exceeds byte limit");
+            anyhow::ensure!(
+                path.len() <= MAX_PATH_BYTES,
+                "worktree path exceeds byte limit"
+            );
             anyhow::ensure!(paths.insert(path.to_owned()), "duplicate worktree path");
             current = Some(WorktreeInfo {
                 path: path.to_string(),
@@ -1770,7 +1782,10 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
         } else if field == "branch" {
             anyhow::bail!("malformed worktree branch field");
         } else if field == "detached" {
-            anyhow::ensure!(has_head && !has_bare, "worktree detached marker before HEAD");
+            anyhow::ensure!(
+                has_head && !has_bare,
+                "worktree detached marker before HEAD"
+            );
             anyhow::ensure!(
                 !has_detached && !has_branch,
                 "duplicate worktree head field"
@@ -1781,11 +1796,17 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::ensure!(!has_bare && !has_head, "inconsistent worktree bare field");
             has_bare = true;
         } else if field == "locked" || field.starts_with("locked ") {
-            anyhow::ensure!(has_head || has_bare, "worktree locked field before HEAD or bare");
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree locked field before HEAD or bare"
+            );
             anyhow::ensure!(!has_locked, "duplicate worktree locked field");
             has_locked = true;
         } else if field == "prunable" || field.starts_with("prunable ") {
-            anyhow::ensure!(has_head || has_bare, "worktree prunable field before HEAD or bare");
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree prunable field before HEAD or bare"
+            );
             anyhow::ensure!(!has_prunable, "duplicate worktree prunable field");
             has_prunable = true;
         } else {
@@ -5928,7 +5949,10 @@ mod tests {
             format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
             format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
         ] {
-            assert!(parse_worktrees_z(malformed.as_bytes()).is_err(), "{malformed:?}");
+            assert!(
+                parse_worktrees_z(malformed.as_bytes()).is_err(),
+                "{malformed:?}"
+            );
         }
 
         let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));

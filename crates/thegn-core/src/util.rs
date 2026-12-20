@@ -4920,7 +4920,10 @@ mod tests {
             format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
             format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
         ] {
-            assert!(parse_worktree_entries(&malformed).is_none(), "{malformed:?}");
+            assert!(
+                parse_worktree_entries(&malformed).is_none(),
+                "{malformed:?}"
+            );
         }
 
         let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));

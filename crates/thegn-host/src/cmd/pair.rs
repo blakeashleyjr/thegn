@@ -295,11 +295,9 @@ fn profile_dir() -> Result<thegn_core::fsperm::PrivateDir> {
 fn read_invitation(file: Option<std::path::PathBuf>) -> Result<Invitation> {
     match file {
         Some(path) => {
-            let text = thegn_core::fsperm::read_owner_only_secret_file(
-                &path,
-                MAX_INVITATION_BYTES as u64,
-            )
-            .map_err(|error| anyhow::anyhow!("invitation file refused: {error:?}"))?;
+            let text =
+                thegn_core::fsperm::read_owner_only_secret_file(&path, MAX_INVITATION_BYTES as u64)
+                    .map_err(|error| anyhow::anyhow!("invitation file refused: {error:?}"))?;
             parse_invitation(text.as_bytes())
         }
         None => read_invitation_from(std::io::stdin()),
@@ -412,10 +410,9 @@ fn run_direct(action: DirectAction) -> Result<()> {
                     .map_err(anyhow::Error::msg)?;
             let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
             Db::open()?.put_pairing(&minted.row)?;
-            thegn_core::fsperm::write_owner_only_new(&out, encoded.as_bytes())
-                .with_context(|| {
-                    format!("create owner-only direct invitation {}", out.display())
-                })?;
+            thegn_core::fsperm::write_owner_only_new(&out, encoded.as_bytes()).with_context(
+                || format!("create owner-only direct invitation {}", out.display()),
+            )?;
             outln!(
                 "created direct invitation {} · peer {} · scopes [{}] · expires in {} min{}",
                 out.display(),

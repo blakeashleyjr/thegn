@@ -1908,8 +1908,13 @@ mod tests {
         let dst = dir.join("dst.tar");
         std::fs::write(&dst, vec![9u8; payload.len()]).unwrap();
 
-        stream_archive_over_ssh(&local_runner(), &src, &dst.to_string_lossy(), &mut |_, _| {})
-            .expect("same-size mismatch is replaced");
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("same-size mismatch is replaced");
 
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
     }
@@ -1925,8 +1930,13 @@ mod tests {
         let witness = dir.join("partial-witness");
         std::fs::hard_link(&dst, &witness).unwrap();
 
-        stream_archive_over_ssh(&local_runner(), &src, &dst.to_string_lossy(), &mut |_, _| {})
-            .expect("valid prefix resumes");
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("valid prefix resumes");
 
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
         assert_eq!(std::fs::read(&witness).unwrap(), payload);
@@ -1943,8 +1953,13 @@ mod tests {
         corrupt_prefix[0] ^= 0xff;
         std::fs::write(&dst, corrupt_prefix).unwrap();
 
-        stream_archive_over_ssh(&local_runner(), &src, &dst.to_string_lossy(), &mut |_, _| {})
-            .expect("corrupt prefix is discarded and resent");
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("corrupt prefix is discarded and resent");
 
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
     }
@@ -1998,8 +2013,13 @@ mod tests {
         std::fs::write(&src, &payload).unwrap();
         let dst = dir.join("dst.tar");
 
-        stream_archive_over_ssh(&local_runner(), &src, &dst.to_string_lossy(), &mut |_, _| {})
-            .expect("exact non-UTF-8 source path is hashed and transferred");
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("exact non-UTF-8 source path is hashed and transferred");
 
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
     }

@@ -2162,9 +2162,11 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
             None,
-            Some(lookup_note.take().unwrap_or_else(|| {
-                format!("session {session} is not known to the daemon")
-            })),
+            Some(
+                lookup_note
+                    .take()
+                    .unwrap_or_else(|| format!("session {session} is not known to the daemon")),
+            ),
         )
     } else {
         match first_output(&client, &session).await {
@@ -2173,13 +2175,7 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
         }
     };
     if json {
-        let mut result = result_json(
-            row,
-            &session,
-            status,
-            tail.as_deref(),
-            tail_note.as_deref(),
-        );
+        let mut result = result_json(row, &session, status, tail.as_deref(), tail_note.as_deref());
         if let (Some(evidence), Some(object)) = (dispatch_evidence, result.as_object_mut()) {
             object.insert("dispatch_evidence".to_string(), evidence);
         }

@@ -1823,10 +1823,9 @@ cadence = { kind = "interval", millis = 250 }
         assert!(!help.contains("64 event kinds"));
         assert!(!help.contains("retained events"));
 
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../docs/api/plugin-api-0.6.json"
-        ))
-        .expect("API schema JSON");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/api/plugin-api-0.6.json"))
+                .expect("API schema JSON");
         let schema_verbs = schema["x-thegn-host-verb-support"]
             .as_array()
             .expect("host verb support rows");

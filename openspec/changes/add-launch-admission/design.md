@@ -60,12 +60,12 @@ controls include a private filesystem scope, a hidden or denied home, own-namesp
 exercises every modeled pair and checks handle minting; production no-host-spawn tests remain open under
 WS02-P5-09 because launch routes do not yet consume this handle.
 
-| OS      | Qualified runtime pairs                                                                                  | All other pairs refused for secure policies                                                                 |
-| ------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Linux   | bwrap with a host-observed confinement result; OCI only when fresh or carrying a current attestation     | macOS/Windows/Other bwrap; stale or unverified OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host |
-| macOS   | OCI only when fresh or carrying a current per-engine attestation                                          | bwrap; Linux/Windows/Other OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host |
-| Windows | None in this qualification seam                                                                          | bwrap, OCI, OpenShell pending host-observed conformance, systemd, WSL, native Windows, host                |
-| Other   | None                                                                                                      | bwrap, OCI, OpenShell, systemd, WSL, native Windows, host                                                    |
+| OS      | Qualified runtime pairs                                                                              | All other pairs refused for secure policies                                                                                         |
+| ------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | bwrap with a host-observed confinement result; OCI only when fresh or carrying a current attestation | macOS/Windows/Other bwrap; stale or unverified OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host |
+| macOS   | OCI only when fresh or carrying a current per-engine attestation                                     | bwrap; Linux/Windows/Other OCI; OpenShell pending host-observed conformance; systemd, WSL, native Windows, host                     |
+| Windows | None in this qualification seam                                                                      | bwrap, OCI, OpenShell pending host-observed conformance, systemd, WSL, native Windows, host                                         |
+| Other   | None                                                                                                 | bwrap, OCI, OpenShell, systemd, WSL, native Windows, host                                                                           |
 
 For every OS, unverified OCI and OpenShell evidence is refused as `Unverified`; the OpenShell boolean in the
 core vocabulary is only a declaration and is not credited as locally observed conformance. No host evidence

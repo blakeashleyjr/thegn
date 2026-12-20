@@ -496,12 +496,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let db = Db::open_at(&db_path).expect("open shared dispatch database");
                     gate.wait();
-                    super::reserve_track(
-                        &db,
-                        &issue,
-                        &worktree,
-                        "coder",
-                    )
+                    super::reserve_track(&db, &issue, &worktree, "coder")
                 })
             })
             .collect::<Vec<_>>();
@@ -511,7 +506,10 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
-        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_err()).count(), 1);
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_err()).count(),
+            1
+        );
         let db = Db::open_at(&db_path).expect("read shared dispatch database");
         let rows = db.list_dispatches().expect("list reservations");
         assert_eq!(rows.len(), 1);

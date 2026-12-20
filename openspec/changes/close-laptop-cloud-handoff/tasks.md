@@ -16,10 +16,10 @@
 - [ ] 9. Define validated dirty-worktree input snapshots, sensitive-material
       exclusions, target verification and conflict-safe result landing.
 - [ ] 10. Verify Sprites and Vercel provider capabilities with conformance and
-       doctor gates; preserve account/environment/placement binding.
+      doctor gates; preserve account/environment/placement binding.
 - [ ] 11. Define authenticated control capability catalog/scope, authorization,
-       event-loop wake/render damage path (or record none), help-context keys
-       and help-ratchet updates for each interactive surface.
+      event-loop wake/render damage path (or record none), help-context keys
+      and help-ratchet updates for each interactive surface.
 - [ ] 12. Plan schema migration as `migrate_vNEXT` and
-       `verify_vNEXT_schema`; integrator assigns the version at fold.
+      `verify_vNEXT_schema`; integrator assigns the version at fold.
 - [ ] 13. Run `just ci` including OpenSpec validation.

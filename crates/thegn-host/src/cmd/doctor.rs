@@ -3406,12 +3406,22 @@ mod worktree_cleanup_tests {
         let repo_path = repo.to_string_lossy().into_owned();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
-        db.put_worktree("repo/feature", &repo_path, &linked_arg, "feature", None, None)
-            .unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &repo_path,
+            &linked_arg,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
 
         let stale = stale_worktree_rows(&db).unwrap();
 
-        assert!(stale.is_empty(), "the exact newline-bearing path is registered");
+        assert!(
+            stale.is_empty(),
+            "the exact newline-bearing path is registered"
+        );
     }
 }
 
@@ -5754,20 +5764,22 @@ fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
 
 /// Probe each SSH environment with the bounded check used by the job runner.
 fn ssh_job_runner_report(cfg: &Config) {
-    let lines = ssh_job_runner_lines_with(cfg, |spec| {
-        match thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone()) {
-            Ok(runner) => runner
-                .with_builder_config(
-                    cfg.env
-                        .get(&spec.env)
-                        .map(|env| env.builder.clone().unwrap_or_default())
-                        .unwrap_or_default(),
-                )
-                .check()
-                .line(&spec.env, &spec.target.host, spec.max_heavy),
-            Err(error) => format!("ssh runner {}: invalid: {error}", spec.env),
-        }
-    });
+    let lines =
+        ssh_job_runner_lines_with(
+            cfg,
+            |spec| match thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone()) {
+                Ok(runner) => runner
+                    .with_builder_config(
+                        cfg.env
+                            .get(&spec.env)
+                            .map(|env| env.builder.clone().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                    .check()
+                    .line(&spec.env, &spec.target.host, spec.max_heavy),
+                Err(error) => format!("ssh runner {}: invalid: {error}", spec.env),
+            },
+        );
     if lines.is_empty() {
         return;
     }
@@ -5789,12 +5801,8 @@ fn ssh_job_runner_lines_with(
     envs.sort_by(|left, right| left.0.cmp(&right.0));
     envs.into_iter()
         .map(|(name, _ssh, _)| {
-            let target = crate::selected_runner::effective_ssh_target(
-                cfg,
-                &name,
-                &cfg.env[&name],
-                &project,
-            );
+            let target =
+                crate::selected_runner::effective_ssh_target(cfg, &name, &cfg.env[&name], &project);
             let target = match target {
                 Ok(target) => target,
                 Err(error) => return format!("ssh runner {name}: invalid: {error}"),
@@ -9863,10 +9871,7 @@ mod tests {
         std::fs::set_permissions(&fake_ssh, permissions).unwrap();
 
         let mut cfg = Config::default();
-        for (name, host) in [
-            ("builder-a", "build-host-1"),
-            ("builder-b", "example-host"),
-        ] {
+        for (name, host) in [("builder-a", "build-host-1"), ("builder-b", "example-host")] {
             let mut env = thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::Ssh,
                 ..Default::default()

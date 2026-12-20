@@ -609,9 +609,7 @@ fn exact_commit_source_is_admitted_and_staged_with_pinned_bytes() {
 
     let source = crate::selected_job::ExactCommitSource::new(&rig.work, &claimed);
     let digest = source.capture().unwrap().digest().unwrap();
-    let runner = rig
-        .runner()
-        .with_exact_commit_source(source.clone());
+    let runner = rig.runner().with_exact_commit_source(source.clone());
     let result = crate::selected_job::run_selected_commit(
         &runner,
         runner.alias(),

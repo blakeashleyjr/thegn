@@ -4057,7 +4057,10 @@ mod tests {
             EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
         )));
         assert_eq!(responses[1].id, 53);
-        let error = responses[1].error.as_ref().expect("typed unsupported event");
+        let error = responses[1]
+            .error
+            .as_ref()
+            .expect("typed unsupported event");
         assert_eq!(error.code, RpcErrorCode::Unsupported);
         assert!(error.message.contains(WORKTREE_SCANNED_EVENT));
         assert_eq!(responses[2].id, 52);
@@ -6303,9 +6306,10 @@ mod tests {
         });
 
         assert_eq!(responses.len(), 3);
-        for (response, (id, verb)) in responses
-            .iter()
-            .zip([(31, "io"), (32, "io"), (33, "host.value")])
+        for (response, (id, verb)) in
+            responses
+                .iter()
+                .zip([(31, "io"), (32, "io"), (33, "host.value")])
         {
             assert_eq!(response.id, id);
             let error = response.error.as_ref().expect("typed unsupported error");
@@ -7549,7 +7553,9 @@ pub(crate) mod app_tests {
             &env,
             None,
             move |event| {
-                event_tx.send(event).expect("test event receiver remains alive");
+                event_tx
+                    .send(event)
+                    .expect("test event receiver remains alive");
             },
         )
         .expect("resident fixture starts");

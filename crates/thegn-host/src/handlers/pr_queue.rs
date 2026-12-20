@@ -1784,17 +1784,19 @@ mod tests {
                 )
             };
 
-            assert!(tx
-                .send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
-                .is_ok());
+            assert!(
+                tx.send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                    .is_ok()
+            );
             assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
             assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
 
-            assert!(tx
-                .send(PrqMsg::ActionFailed(
+            assert!(
+                tx.send(PrqMsg::ActionFailed(
                     "PR #1 was not removed: a PR agent is running for it".into(),
                 ))
-                .is_ok());
+                .is_ok()
+            );
             assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
             assert_eq!(
                 ctx.model.status,
@@ -1816,15 +1818,17 @@ mod tests {
                 )
             };
 
-            assert!(tx
-                .send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
-                .is_ok());
+            assert!(
+                tx.send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                    .is_ok()
+            );
             assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
             assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
 
-            assert!(tx
-                .send(PrqMsg::Failed("not inside a git repository".into()))
-                .is_ok());
+            assert!(
+                tx.send(PrqMsg::Failed("not inside a git repository".into()))
+                    .is_ok()
+            );
             assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
             assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
         });

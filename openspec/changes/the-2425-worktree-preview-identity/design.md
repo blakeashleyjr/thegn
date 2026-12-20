@@ -222,25 +222,25 @@ does not make native asset requests to the viewer or daemon.
 
 Default hard limits for the browser preview contract are:
 
-| Resource | Limit |
-| --- | ---: |
-| HTML or text document | 1 MiB source bytes, capped before UTF-8 decoding |
-| One image/PDF asset | 16 MiB source bytes |
-| Aggregate bytes per document session | 32 MiB |
-| One range read | 64 KiB |
-| Relative asset count | 128 |
-| Decoded raster | 16 megapixels and 64 MiB RGBA output |
-| Active file watchers | 1 per document, 32 per daemon |
-| Browser event connections | 1 per document, 4 per daemon |
-| Buffered document events | 32; overflow sends one resync-required event |
-| Watch update delivery | coalesce for 100 ms, at most 10 updates/second/document |
-| File grant idle / absolute lifetime | 5 minutes / 30 minutes |
-| Event connection idle timeout | 60 seconds or three missed heartbeat acknowledgements |
-| Outstanding bootstrap tickets | 16 per daemon, 4 per paired identity, 1 per local session |
-| Bootstrap ticket lifetime | 30 seconds; one exchange attempt |
-| Outstanding file grants | 32 per daemon, 4 per paired identity, 1 per local session |
-| Concurrent range/asset reads | 4 per grant, 16 per daemon; excess receives bounded busy response |
-| Watchless manual-refresh sessions | 8 per daemon, with the same grant, byte and idle limits |
+| Resource                             |                                                             Limit |
+| ------------------------------------ | ----------------------------------------------------------------: |
+| HTML or text document                |                  1 MiB source bytes, capped before UTF-8 decoding |
+| One image/PDF asset                  |                                               16 MiB source bytes |
+| Aggregate bytes per document session |                                                            32 MiB |
+| One range read                       |                                                            64 KiB |
+| Relative asset count                 |                                                               128 |
+| Decoded raster                       |                              16 megapixels and 64 MiB RGBA output |
+| Active file watchers                 |                                     1 per document, 32 per daemon |
+| Browser event connections            |                                      1 per document, 4 per daemon |
+| Buffered document events             |                      32; overflow sends one resync-required event |
+| Watch update delivery                |           coalesce for 100 ms, at most 10 updates/second/document |
+| File grant idle / absolute lifetime  |                                            5 minutes / 30 minutes |
+| Event connection idle timeout        |             60 seconds or three missed heartbeat acknowledgements |
+| Outstanding bootstrap tickets        |         16 per daemon, 4 per paired identity, 1 per local session |
+| Bootstrap ticket lifetime            |                                  30 seconds; one exchange attempt |
+| Outstanding file grants              |         32 per daemon, 4 per paired identity, 1 per local session |
+| Concurrent range/asset reads         | 4 per grant, 16 per daemon; excess receives bounded busy response |
+| Watchless manual-refresh sessions    |           8 per daemon, with the same grant, byte and idle limits |
 
 Exceeding a limit returns a bounded, typed unavailable/limit state, never a
 partial success labeled complete. Watch notifications carry identity and new
@@ -272,25 +272,25 @@ byte and TTL limits.
 
 ### Capability matrix and alternatives
 
-| Target | Required capability | If unavailable |
-| --- | --- | --- |
-| Local worktree | Stable worktree identity, bounded no-follow range reads, revision identity, local file watch | Keep terminal Files preview; do not open browser file preview |
+| Target                 | Required capability                                                                                                     | If unavailable                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Local worktree         | Stable worktree identity, bounded no-follow range reads, revision identity, local file watch                            | Keep terminal Files preview; do not open browser file preview                                                                    |
 | Paired/remote worktree | Bridge `fs.read` (64 KiB range), stable placement/generation identity, revision identity; bridge watch for live refresh | With read only, allow labeled manual refresh; without bounded read, refuse browser preview and never use a same-path client file |
-| Browser | JavaScript for viewer bootstrap, sandboxed iframe, CSP, range requests; qualified loopback/HTTPS origins | Disable browser file preview and retain the terminal Files preview |
-| Development service | Existing discovered target and supported private transport | Show unavailable state and do not give client browser a remote host loopback URL |
+| Browser                | JavaScript for viewer bootstrap, sandboxed iframe, CSP, range requests; qualified loopback/HTTPS origins                | Disable browser file preview and retain the terminal Files preview                                                               |
+| Development service    | Existing discovered target and supported private transport                                                              | Show unavailable state and do not give client browser a remote host loopback URL                                                 |
 
 Target fixture matrix:
 
-| Fixture | Access and refresh | Disable/release behavior |
-| --- | --- | --- |
-| Local owner and client with range reads and watch | Open selected file; edits acquire a new revision grant within the existing session | Worktree switch, close, TTL or capability disable releases session resources |
-| Resident bridge owner in an isolated client namespace | Read only owner bytes through a generation-fenced grant; live refresh only with qualified watch | Link loss marks content stale/unavailable; reconnect revalidates same owner/generation; replacement revokes old session |
-| Read-only owner without watch, including bounded whole-file provider tier | Permit only when owner caps before allocation; refresh is explicit and mints a new revision grant | Manual sessions count against their cap and TTL; absent bounded read refuses open |
-| Unsupported provider or placement | No browser access and no same-path client-local fallback | Allocate no ticket, grant, watcher or event stream |
-| Supported browser fixture | Enable after opaque sandbox, CSP, bootstrap and range proof for that origin | Unsupported browser disables file action while service opening stays available |
-| Independent browser-file-preview switch off | No browser file bootstrap or preview routes/resources; terminal Files preview and service action remain | Shared control listener and unrelated control routes stay active |
-| Global preview switch off | Disable both file and service preview actions | Release browser resources and stop preview-owned resources per existing service lifecycle |
-| Paired service on a private forward | Open/copy the client-loopback browser-facing forwarded URL; remote service address stays owner-side | Preserve configured opener and existing generation-bound forward teardown |
+| Fixture                                                                   | Access and refresh                                                                                      | Disable/release behavior                                                                                                |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Local owner and client with range reads and watch                         | Open selected file; edits acquire a new revision grant within the existing session                      | Worktree switch, close, TTL or capability disable releases session resources                                            |
+| Resident bridge owner in an isolated client namespace                     | Read only owner bytes through a generation-fenced grant; live refresh only with qualified watch         | Link loss marks content stale/unavailable; reconnect revalidates same owner/generation; replacement revokes old session |
+| Read-only owner without watch, including bounded whole-file provider tier | Permit only when owner caps before allocation; refresh is explicit and mints a new revision grant       | Manual sessions count against their cap and TTL; absent bounded read refuses open                                       |
+| Unsupported provider or placement                                         | No browser access and no same-path client-local fallback                                                | Allocate no ticket, grant, watcher or event stream                                                                      |
+| Supported browser fixture                                                 | Enable after opaque sandbox, CSP, bootstrap and range proof for that origin                             | Unsupported browser disables file action while service opening stays available                                          |
+| Independent browser-file-preview switch off                               | No browser file bootstrap or preview routes/resources; terminal Files preview and service action remain | Shared control listener and unrelated control routes stay active                                                        |
+| Global preview switch off                                                 | Disable both file and service preview actions                                                           | Release browser resources and stop preview-owned resources per existing service lifecycle                               |
+| Paired service on a private forward                                       | Open/copy the client-loopback browser-facing forwarded URL; remote service address stays owner-side     | Preserve configured opener and existing generation-bound forward teardown                                               |
 
 The remote provider capability is prospective and remains owned by THE-2436
 and its provider follow-ups. This change defines the consumer contract; it does

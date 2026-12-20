@@ -113,7 +113,7 @@ PY
 
 printf '[]\n' >"$tmp/no-machines.json"
 printf '[{"Name":"owner-machine"}]\n' >"$tmp/has-machine.json"
-[ "$(macos_ws05_podman_no_machine_state "$tmp/no-machines.json" 0)" = verified-no-machine ] || \
+[ "$(macos_ws05_podman_no_machine_state "$tmp/no-machines.json" 0)" = verified-no-machine ] ||
   fail "empty Podman machine list was not verified"
 expect_contains "$(macos_ws05_podman_no_machine_state "$tmp/has-machine.json" 0)" "pending:"
 expect_contains "$(macos_ws05_podman_no_machine_state "$tmp/no-machines.json" 1)" "pending:"

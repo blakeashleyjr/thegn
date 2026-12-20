@@ -459,7 +459,9 @@ mod tests {
 
         let sets = feature_sets(&members, &worktrees);
         assert_eq!(
-            sets.iter().map(|set| set.branch.as_str()).collect::<Vec<_>>(),
+            sets.iter()
+                .map(|set| set.branch.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "tg/Retry-dash",
                 "tg/retry-dash",

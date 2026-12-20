@@ -398,9 +398,10 @@
   oversizedCombinedNotificationTables = evalWithOptions {
     notificationsRules = builtins.genList (_: {}) 2500;
     notificationsModes = builtins.listToAttrs (builtins.genList (index: {
-      name = "mode-${builtins.toString index}";
-      value = {};
-    }) 2000);
+        name = "mode-${builtins.toString index}";
+        value = {};
+      })
+      2000);
   };
   omittedNotificationRuleSound = evalWithOptions {
     notificationsRules = [{sound = "bell";}];

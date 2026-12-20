@@ -15,8 +15,8 @@ use anyhow::{Result, anyhow, bail};
 use thegn_core::config::Config;
 use thegn_core::outln;
 use thegn_svc::selected_job::{
-    self, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedFailure,
-    ExactCommitSource, SelectedJobResult,
+    self, ExactCommitSource, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion,
+    SelectedFailure, SelectedJobResult,
 };
 
 use crate::selected_runner::{self, AttemptSummary};
@@ -271,9 +271,7 @@ fn head_commit(worktree: &std::path::Path) -> Result<String> {
         .map_err(|error| anyhow!("Git returned a non-UTF-8 commit id: {error}"))?
         .trim()
         .to_owned();
-    if !matches!(commit.len(), 40 | 64)
-        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("Git returned an invalid HEAD commit id");
     }
     Ok(commit)
@@ -326,13 +324,7 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
             ExactCommitSource::new(&worktree, commit.clone()),
         )?
     } else {
-        selected_runner::build(
-            cfg,
-            env_name,
-            &project,
-            &worktree,
-            rt.handle().clone(),
-        )?
+        selected_runner::build(cfg, env_name, &project, &worktree, rt.handle().clone())?
     });
     let alias = runner.alias().to_owned();
     let recipe = args.recipe.recipe();

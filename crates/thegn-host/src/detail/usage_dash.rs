@@ -1213,7 +1213,10 @@ mod tests {
             // Compact rows clip the reset to four characters (`compact_text(reset, 4)`).
             .find(|reset| !reset.is_empty() && reset != "—" && reset.chars().count() <= 4)
             .expect("ready account reset cell");
-        assert!(rendered.contains(&reset), "reset countdown was clipped: {rendered}");
+        assert!(
+            rendered.contains(&reset),
+            "reset countdown was clipped: {rendered}"
+        );
     }
 
     #[test]

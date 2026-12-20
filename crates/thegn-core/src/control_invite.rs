@@ -3,8 +3,8 @@
 //! This format lives in core until M-CORE-1 moves it to `thegn-proto` (D-10).
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use url::Url;
@@ -100,8 +100,8 @@ impl Invitation {
                 ));
             }
         }
-        let encoded = serde_json::to_vec(self)
-            .map_err(|_| "could not serialize invitation".to_owned())?;
+        let encoded =
+            serde_json::to_vec(self).map_err(|_| "could not serialize invitation".to_owned())?;
         if encoded.len() > MAX_INVITATION_BYTES {
             return Err("invitation exceeds 4 KiB".into());
         }
@@ -109,8 +109,8 @@ impl Invitation {
     }
 
     pub fn encode(&self) -> Result<String, String> {
-        let json = serde_json::to_string(self)
-            .map_err(|_| "could not serialize invitation".to_owned())?;
+        let json =
+            serde_json::to_string(self).map_err(|_| "could not serialize invitation".to_owned())?;
         if json.len() > MAX_INVITATION_BYTES {
             return Err("invitation exceeds 4 KiB".into());
         }
@@ -335,11 +335,7 @@ mod tests {
     #[test]
     fn oversize_input_is_refused() {
         let oversized = vec![b' '; MAX_INVITATION_BYTES + 1];
-        assert!(
-            Invitation::parse(&oversized)
-                .unwrap_err()
-                .contains("4 KiB")
-        );
+        assert!(Invitation::parse(&oversized).unwrap_err().contains("4 KiB"));
         let padded = format!("{}{}", V1, " ".repeat(MAX_INVITATION_BYTES - V1.len()));
         assert_eq!(padded.len(), MAX_INVITATION_BYTES);
         assert_eq!(Invitation::parse(padded.as_bytes()).unwrap().v, 1);
@@ -394,7 +390,10 @@ mod tests {
         assert!(invite.encode().unwrap().contains("tgc1_x"));
         assert_eq!(
             invite.qr_text().unwrap(),
-            format!("{QR_PREFIX}{}", URL_SAFE_NO_PAD.encode(invite.encode().unwrap()))
+            format!(
+                "{QR_PREFIX}{}",
+                URL_SAFE_NO_PAD.encode(invite.encode().unwrap())
+            )
         );
     }
 }

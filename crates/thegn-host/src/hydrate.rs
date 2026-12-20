@@ -6104,7 +6104,9 @@ mod pr_cas_tests {
                 {
                     let subscriber = subscriber.clone();
                     move |event| {
-                        subscriber.send(event).expect("isolated subscriber receiver");
+                        subscriber
+                            .send(event)
+                            .expect("isolated subscriber receiver");
                     }
                 },
             )
@@ -6117,7 +6119,9 @@ mod pr_cas_tests {
         let (stale_json, stale) = fixture("CLOSED", "r0");
         let (next_json, next) = fixture("CLOSED", "r1");
         let initial = thegn_core::db::Db::open_at(&path).unwrap();
-        initial.put_pr_cache("/wt/a", "feature", &open_json).unwrap();
+        initial
+            .put_pr_cache("/wt/a", "feature", &open_json)
+            .unwrap();
         let ui_observation = initial.get_pr_cache("/wt/a").unwrap().unwrap();
         let daemon = thegn_core::db::Db::open_at(&path).unwrap();
         let daemon_observation = daemon.get_pr_cache("/wt/a").unwrap().unwrap();
@@ -6125,14 +6129,17 @@ mod pr_cas_tests {
         let (subscriber, received) = std::sync::mpsc::channel();
 
         let expected = Some((ui_observation.0.as_str(), ui_observation.1));
-        assert!(matches!(apply(
-            &initial,
-            &merged,
-            &merged_json,
-            expected,
-            "OPEN",
-            &subscriber,
-        ), Ok(true)));
+        assert!(matches!(
+            apply(
+                &initial,
+                &merged,
+                &merged_json,
+                expected,
+                "OPEN",
+                &subscriber,
+            ),
+            Ok(true)
+        ));
         drop(initial);
         let restarted = thegn_core::db::Db::open_at(&path).unwrap();
         let winner = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
@@ -6157,28 +6164,34 @@ mod pr_cas_tests {
         // The daemon still holds its old observation after restart. Its CAS
         // loses cleanly and cannot replace the winner or submit another event.
         let stale_expected = Some((daemon_observation.0.as_str(), daemon_observation.1));
-        assert!(matches!(apply(
-            &daemon,
-            &stale,
-            &stale_json,
-            stale_expected,
-            "OPEN",
-            &subscriber,
-        ), Ok(false)));
+        assert!(matches!(
+            apply(
+                &daemon,
+                &stale,
+                &stale_json,
+                stale_expected,
+                "OPEN",
+                &subscriber,
+            ),
+            Ok(false)
+        ));
         let after_stale = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
         assert_eq!(after_stale.0, merged_json);
         assert_eq!(restarted.get_all_notifications(10).unwrap().len(), 1);
         assert_eq!(received.try_iter().count(), 0);
 
         let next_expected = Some((winner.0.as_str(), winner.1));
-        assert!(matches!(apply(
-            &restarted,
-            &next,
-            &next_json,
-            next_expected,
-            "MERGED",
-            &subscriber,
-        ), Ok(true)));
+        assert!(matches!(
+            apply(
+                &restarted,
+                &next,
+                &next_json,
+                next_expected,
+                "MERGED",
+                &subscriber,
+            ),
+            Ok(true)
+        ));
         let events = restarted.get_all_notifications(10).unwrap();
         assert_eq!(events.len(), 2);
         assert_ne!(events[0].id, events[1].id);
@@ -6186,7 +6199,10 @@ mod pr_cas_tests {
         let second_delivery: Vec<_> = received.try_iter().collect();
         assert_eq!(second_delivery.len(), 1);
         assert_eq!(second_delivery[0].kind, AutomationEventKind::Notification);
-        assert_eq!(second_delivery[0].message.as_deref(), Some("PR #42 MERGED → CLOSED"));
+        assert_eq!(
+            second_delivery[0].message.as_deref(),
+            Some("PR #42 MERGED → CLOSED")
+        );
     }
 
     /// Source-order pin: the refresh calls the shared transition helper before
@@ -6198,7 +6214,10 @@ mod pr_cas_tests {
         let start = src
             .find("fn pr_refresh_blocking_fenced(")
             .expect("refresh body");
-        let end = start + src[start..].find("PrRefreshOutcome::Fetched").expect("body end");
+        let end = start
+            + src[start..]
+                .find("PrRefreshOutcome::Fetched")
+                .expect("body end");
         let body = &src[start..end];
         let gate = body
             .find("match persist_pr_transition(")
@@ -6207,21 +6226,29 @@ mod pr_cas_tests {
             !body.contains("db.put_pr_cache(&"),
             "the definitive write must be the CAS"
         );
-        assert!(gate < body.find("put_pr_review_cache(").expect("review cache write"));
+        assert!(
+            gate < body
+                .find("put_pr_review_cache(")
+                .expect("review cache write")
+        );
         for later in ["submit_fact(", "move_linked_issues_done("] {
             let first = body
                 .find(later)
                 .unwrap_or_else(|| panic!("{later} in body"));
             assert!(gate < first, "{later} must follow the CAS gate");
         }
-        let helper_start = src.find("fn persist_pr_transition(").expect("transition helper");
+        let helper_start = src
+            .find("fn persist_pr_transition(")
+            .expect("transition helper");
         let helper_end = src[helper_start..]
             .find("#[cfg(test)]\nmod pr_cas_tests")
             .expect("helper end")
             + helper_start;
         let helper = &src[helper_start..helper_end];
         let cas = helper.find("put_pr_cache_if(").expect("CAS write");
-        let cas_gate = helper.find("pr_cas_should_emit(&cas)").expect("CAS result gate");
+        let cas_gate = helper
+            .find("pr_cas_should_emit(&cas)")
+            .expect("CAS result gate");
         assert!(cas < cas_gate);
         for later in ["emit_with_facts_using(", "submit_fact_using("] {
             assert!(cas_gate < helper.find(later).expect("transition emission"));

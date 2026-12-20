@@ -87,8 +87,10 @@ fn execute(
     launch: impl FnOnce(&AgentTaskRun<'_>) -> AgentRunVerdict,
 ) -> Result<(), String> {
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        return Err(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
-            .hold_detail(&format!("review handoff held: {reason}")));
+        return Err(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail(&format!("review handoff held: {reason}")),
+        );
     }
     let worktree = selected_worktree_key(request)?;
     let loc = GitLoc::Local(request.worktree.clone());

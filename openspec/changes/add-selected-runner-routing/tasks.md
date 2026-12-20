@@ -30,12 +30,12 @@
 - [x] 3.1 Configured-runner adapter that invokes the route: a factory builds
       the Sprites, Vercel or SSH executor from the env's config
       (`thegn-host` `selected_runner`), and `thegn job run [--runner <env>]
-      [--deadline <secs>]
-      `<cargo-build|cargo-test|cargo-clippy|cargo-nextest>` dispatches to one
-      configured runner,
-      pins the digest, submits through `submit_selected` with Ctrl-C wired to
-      `SelectedCancel`, prints the receipt and exits with the job's exit code.
-      SSH submissions pin the worktree's immutable `HEAD` commit.
+[--deadline <secs>]
+`<cargo-build|cargo-test|cargo-clippy|cargo-nextest>`dispatches to one
+configured runner,
+pins the digest, submits through`submit_selected`with Ctrl-C wired to
+ `SelectedCancel`, prints the receipt and exits with the job's exit code.
+SSH submissions pin the worktree's immutable `HEAD` commit.
       Interception of arbitrary terminal commands stays out of scope (a recipe
       is chosen by name, never parsed from a command line).
 - [x] 3.2 Config lookup for the selected runner (`[jobs] runner`, validated to

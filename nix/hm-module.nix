@@ -24,9 +24,10 @@ self: {
   boundedList = max: itemType:
     lib.types.addCheck (lib.types.listOf itemType) (values: builtins.length values <= max);
   boundedAttrsOf = max: itemType:
-    lib.types.addCheck (lib.types.attrsOf itemType) (values:
-      let names = builtins.attrNames values;
-      in builtins.length names <= max && builtins.all (name: builtins.stringLength name <= configBudget.maxStringBytes) names);
+    lib.types.addCheck (lib.types.attrsOf itemType) (values: let
+      names = builtins.attrNames values;
+    in
+      builtins.length names <= max && builtins.all (name: builtins.stringLength name <= configBudget.maxStringBytes) names);
 
   agentSubmodule = lib.types.submodule {
     options = {
@@ -2442,8 +2443,16 @@ in {
     assertions = [
       {
         assertion =
-          (if cfg.notificationsRules == null then 0 else builtins.length cfg.notificationsRules)
-          + (if cfg.notificationsModes == null then 0 else builtins.length (builtins.attrNames cfg.notificationsModes))
+          (
+            if cfg.notificationsRules == null
+            then 0
+            else builtins.length cfg.notificationsRules
+          )
+          + (
+            if cfg.notificationsModes == null
+            then 0
+            else builtins.length (builtins.attrNames cfg.notificationsModes)
+          )
           <= configBudget.maxNotificationTables;
         message = "programs.thegn notification rules and modes exceed the TOML table admission budget";
       }

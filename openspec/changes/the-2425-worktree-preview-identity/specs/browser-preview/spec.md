@@ -127,25 +127,25 @@ SHALL be enforced before allocation or decoding. Expiry SHALL be scheduled
 through the event loop's shared earliest-deadline calculation, with no
 detached sleeper for replaceable preview state.
 
-| Resource | Limit |
-| --- | ---: |
-| HTML/text document | 1 MiB source bytes |
-| One raster asset | 16 MiB source bytes |
-| Aggregate per document session | 32 MiB |
-| One range read | 64 KiB |
-| Derived relative assets | 128 |
-| Decoded raster | 16 megapixels and 64 MiB RGBA |
-| Active file watchers | 1 per document, 32 per daemon |
-| Event connections | 1 per document, 4 per daemon |
-| Buffered events | 32 per document; overflow sends one resync-required event |
-| Watch event rate | Coalesce 100 ms; at most 10 updates/second/document |
-| Grant lifetime | 5 minute idle, 30 minute absolute |
-| Ticket lifetime | 30 seconds, one exchange attempt |
-| Outstanding tickets | 16 per daemon, 4 per pairing, 1 per local session |
-| Outstanding grants | 32 per daemon, 4 per pairing, 1 per local session |
-| Concurrent range/asset reads | 4 per grant, 16 per daemon |
-| Watchless manual-refresh sessions | 8 per daemon |
-| Event idle | 60 seconds or three missed heartbeat acknowledgements |
+| Resource                          |                                                     Limit |
+| --------------------------------- | --------------------------------------------------------: |
+| HTML/text document                |                                        1 MiB source bytes |
+| One raster asset                  |                                       16 MiB source bytes |
+| Aggregate per document session    |                                                    32 MiB |
+| One range read                    |                                                    64 KiB |
+| Derived relative assets           |                                                       128 |
+| Decoded raster                    |                             16 megapixels and 64 MiB RGBA |
+| Active file watchers              |                             1 per document, 32 per daemon |
+| Event connections                 |                              1 per document, 4 per daemon |
+| Buffered events                   | 32 per document; overflow sends one resync-required event |
+| Watch event rate                  |       Coalesce 100 ms; at most 10 updates/second/document |
+| Grant lifetime                    |                         5 minute idle, 30 minute absolute |
+| Ticket lifetime                   |                          30 seconds, one exchange attempt |
+| Outstanding tickets               |         16 per daemon, 4 per pairing, 1 per local session |
+| Outstanding grants                |         32 per daemon, 4 per pairing, 1 per local session |
+| Concurrent range/asset reads      |                                4 per grant, 16 per daemon |
+| Watchless manual-refresh sessions |                                              8 per daemon |
+| Event idle                        |     60 seconds or three missed heartbeat acknowledgements |
 
 Admission SHALL reserve per-session and daemon-wide counters before resource
 creation and release partial reservations on failure. Successful byte

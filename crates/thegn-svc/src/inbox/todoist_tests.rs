@@ -106,7 +106,10 @@ async fn repeated_ids_across_pages_are_returned_once_without_false_truncation() 
 
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "same");
-    assert!(!page.truncated, "a duplicate did not exceed the unique item limit");
+    assert!(
+        !page.truncated,
+        "a duplicate did not exceed the unique item limit"
+    );
 }
 
 #[tokio::test]

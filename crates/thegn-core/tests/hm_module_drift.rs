@@ -710,8 +710,16 @@ fn path_is_rendered(path: &str, rendered: &BTreeSet<String>) -> bool {
 }
 
 const NOTIFICATION_SUBMODULES: &[(&str, &str, &str)] = &[
-    ("notifications.rules", "notificationRuleSubmodule", "notifications.rules"),
-    ("notifications.modes", "notificationModeSubmodule", "notifications.modes.*"),
+    (
+        "notifications.rules",
+        "notificationRuleSubmodule",
+        "notifications.rules",
+    ),
+    (
+        "notifications.modes",
+        "notificationModeSubmodule",
+        "notifications.modes.*",
+    ),
 ];
 
 fn submodule_body<'a>(src: &'a str, name: &str) -> &'a str {
@@ -1344,7 +1352,10 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         for field in fields.keys() {
             let path = format!("{item_path}.{field}");
             if path == "notifications.rules.sound" {
-                assert!(!rendered.contains(&path), "executable rule sound stays omitted");
+                assert!(
+                    !rendered.contains(&path),
+                    "executable rule sound stays omitted"
+                );
             } else {
                 assert!(rendered.contains(&path), "missing {path}");
             }
@@ -1373,8 +1384,7 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         ]
     );
     let route_impl = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../src/notification_route.rs"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/notification_route.rs"),
     )
     .expect("notification route implementation");
     for channel in ["inbox", "desktop", "toast", "sound"] {
@@ -1424,8 +1434,11 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         let schema = schema_field(&format!("notifications.rules.{field}"));
         assert_schema_type(&schema, rust_type, &format!("notifications.rules.{field}"));
         assert!(
-            rule_body.contains(&format!("{field} = lib.mkOption {{\n        type = lib.types.nullOr ({nix_type})"))
-                || rule_body.contains(&format!("{field} = lib.mkOption {{\n        type = lib.types.nullOr {nix_type}")),
+            rule_body.contains(&format!(
+                "{field} = lib.mkOption {{\n        type = lib.types.nullOr ({nix_type})"
+            )) || rule_body.contains(&format!(
+                "{field} = lib.mkOption {{\n        type = lib.types.nullOr {nix_type}"
+            )),
             "Nix type for notifications.rules.{field} must match its Rust schema type"
         );
     }
@@ -1438,9 +1451,8 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         let schema = &mode["properties"][field];
         assert_schema_type(schema, "string", &format!("notifications.modes.*.{field}"));
         assert!(
-            submodule_body(&src, "notificationModeSubmodule").contains(
-                "label = lib.mkOption {\n        type = lib.types.nullOr boundedString"
-            ),
+            submodule_body(&src, "notificationModeSubmodule")
+                .contains("label = lib.mkOption {\n        type = lib.types.nullOr boundedString"),
             "Nix mode label type must match its Rust schema type"
         );
     }
@@ -1453,8 +1465,12 @@ fn hm_notification_admission_limits_match_core_budgets() {
     assert!(src.contains("maxTables = 4096;"));
     assert!(src.contains("maxStringBytes = 65536;"));
     assert!(src.contains("maxNotificationTables = 4094;"));
-    assert!(src.contains("boundedList configBudget.maxNotificationTables notificationRuleSubmodule"));
-    assert!(src.contains("boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule"));
+    assert!(
+        src.contains("boundedList configBudget.maxNotificationTables notificationRuleSubmodule")
+    );
+    assert!(
+        src.contains("boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule")
+    );
     assert!(src.contains("<= configBudget.maxNotificationTables;"));
     assert_eq!(thegn_core::config_budget::MAX_MEMBERS, 16384);
     assert_eq!(thegn_core::config_budget::MAX_TABLES, 4096);

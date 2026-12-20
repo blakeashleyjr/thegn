@@ -149,10 +149,18 @@ impl RuntimeQualification {
                 AdapterOs::Linux | AdapterOs::MacOs | AdapterOs::Windows,
                 AdapterRuntime::OpenShell { .. },
             ) => Some(RefusalReason::Unverified),
-            (_, AdapterRuntime::Oci { fresh_or_attested: false })
-            | (_, AdapterRuntime::OpenShell { conformance_passed: false }) => {
-                Some(RefusalReason::Unverified)
-            }
+            (
+                _,
+                AdapterRuntime::Oci {
+                    fresh_or_attested: false,
+                },
+            )
+            | (
+                _,
+                AdapterRuntime::OpenShell {
+                    conformance_passed: false,
+                },
+            ) => Some(RefusalReason::Unverified),
             _ => Some(RefusalReason::UnsupportedRuntime),
         }
     }
@@ -678,7 +686,9 @@ mod tests {
         ];
 
         for (os, runtime, expected) in refusals {
-            let controls = controls.clone().for_runtime(RuntimeQualification { os, runtime });
+            let controls = controls
+                .clone()
+                .for_runtime(RuntimeQualification { os, runtime });
             assert_eq!(
                 evaluate(&request, &controls),
                 AdmissionVerdict::Refuse(expected),
@@ -804,7 +814,11 @@ mod tests {
                     .clone()
                     .for_runtime(RuntimeQualification { os, runtime });
 
-                assert_eq!(evaluate(&request, &controls), expected, "{os:?} {runtime:?}");
+                assert_eq!(
+                    evaluate(&request, &controls),
+                    expected,
+                    "{os:?} {runtime:?}"
+                );
                 assert_eq!(
                     LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32]))
                         .map(|_| AdmissionVerdict::Admit)

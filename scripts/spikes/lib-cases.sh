@@ -69,7 +69,7 @@ sc_line() { # sc_line ID CMD RC EXPECT SHA OUT ERR VERDICT
   local command_text command_json stdout_text stderr_text stdout_json stderr_json
   command_text="$(printf '%s' "$2" | sp_redact)"
   case "$command_text" in
-  \[* ) command_json="$command_text" ;;
+  \[*) command_json="$command_text" ;;
   *) command_json="$(sc_json "$command_text")" ;;
   esac
   if [ "${9:-0}" = 1 ]; then

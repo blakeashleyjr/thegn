@@ -954,7 +954,6 @@ error: test run failed
         assert!(gate_failure_digest("").is_empty());
         assert!(gate_failure_digest("     Summary [ 1s] 10 tests run: 10 passed\n").is_empty());
     }
-
 }
 
 #[cfg(test)]
@@ -1629,14 +1628,7 @@ mod landed_row_tests {
         use thegn_core::config::Config;
 
         let db = Db::open_memory().unwrap();
-        db.put_worktree(
-            "tab",
-            ROOT,
-            WORKTREE,
-            "feature",
-            Some("provider-a"),
-            None,
-        )
+        db.put_worktree("tab", ROOT, WORKTREE, "feature", Some("provider-a"), None)
             .unwrap();
         db.put_worktree(
             "tab",
@@ -1646,12 +1638,9 @@ mod landed_row_tests {
             Some("provider-b"),
             None,
         )
-            .unwrap();
+        .unwrap();
         let cfg = Config::default();
-        let ops = LiveRelease {
-            cfg: &cfg,
-            db: &db,
-        };
+        let ops = LiveRelease { cfg: &cfg, db: &db };
 
         ops.clear_location(WORKTREE).unwrap();
 

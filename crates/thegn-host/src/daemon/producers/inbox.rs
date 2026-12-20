@@ -552,16 +552,12 @@ mod tests {
         let visible = crate::panel::sections::notifications::visible_indices(&first_panel, &ui);
         let work_cursor = visible
             .iter()
-            .position(|&index| {
-                first_panel.notifications[index].source_ref == "inbox:work:m0"
-            })
+            .position(|&index| first_panel.notifications[index].source_ref == "inbox:work:m0")
             .unwrap();
         ui.notifications_cursor = work_cursor;
-        let selected = crate::panel::sections::notifications::selected_notification(
-            &first_panel,
-            &ui,
-        )
-        .unwrap();
+        let selected =
+            crate::panel::sections::notifications::selected_notification(&first_panel, &ui)
+                .unwrap();
         assert_eq!(selected.source_ref, "inbox:work:m0");
         assert_eq!(db.mark_notification_read(selected.id).unwrap(), 1);
 
@@ -589,7 +585,10 @@ mod tests {
         assert_eq!(work_state.last_ok_ms, 1_300_000);
         assert_eq!(empty_state.last_ok_ms, 1_300_000);
         assert_eq!(personal_state.last_ok_ms, 1_000_000);
-        assert_eq!(personal_state.last_error, "authentication failed: expired token");
+        assert_eq!(
+            personal_state.last_error,
+            "authentication failed: expired token"
+        );
 
         let mut model = crate::chrome::FrameModel::default();
         crate::hydrate_feed::populate_notifications(
@@ -602,26 +601,26 @@ mod tests {
             open: crate::panel::Section::Notifications,
             ..Default::default()
         };
-        let rendered = crate::panel::sections::notifications::content(
-            &crate::panel::sections::SectionCtx {
+        let rendered =
+            crate::panel::sections::notifications::content(&crate::panel::sections::SectionCtx {
                 model: &model,
                 ui: &ui,
                 cols: 80,
                 rows: 20,
-            },
-        );
+            });
         let rendered_text = rendered
             .iter()
             .filter_map(|row| match &row.line {
                 crate::seg::Line::Segs(segs) => Some(
-                    segs.iter().map(|part| part.text.as_str()).collect::<String>(),
+                    segs.iter()
+                        .map(|part| part.text.as_str())
+                        .collect::<String>(),
                 ),
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered_text
-            .contains("[personal] inbox refresh failed: authentication failed"));
+        assert!(rendered_text.contains("[personal] inbox refresh failed: authentication failed"));
         assert!(rendered_text.contains("[work]"));
         assert!(rendered_text.contains("item 0"));
         assert!(!rendered_text.contains("[empty]"));
@@ -634,7 +633,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["inbox:personal:m0", "inbox:work:m0"]
         );
-        assert!(rows[0].read, "work's read state survives refresh and reopen");
+        assert!(
+            rows[0].read,
+            "work's read state survives refresh and reopen"
+        );
         assert!(!rows[1].read, "the failed account's row stays unread");
         assert!(empty_state.seen.is_empty());
 
@@ -650,15 +652,17 @@ mod tests {
         let mut selected_refs = Vec::new();
         for cursor in 0..visible.len() {
             ui.notifications_cursor = cursor;
-            let selected = crate::panel::sections::notifications::selected_notification(
-                &model.panel,
-                &ui,
-            )
-            .unwrap();
+            let selected =
+                crate::panel::sections::notifications::selected_notification(&model.panel, &ui)
+                    .unwrap();
             selected_refs.push(selected.source_ref.clone());
             assert_eq!(
                 thegn_core::inbox::parse_source_ref(&selected.source_ref),
-                Some(if selected.read { ("work", "m0") } else { ("personal", "m0") }),
+                Some(if selected.read {
+                    ("work", "m0")
+                } else {
+                    ("personal", "m0")
+                }),
                 "selection resolves to the selected account's provider item"
             );
         }
@@ -722,10 +726,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let token = "todoist-lane-token-2215";
-        let _state = crate::testenv::IsolatedState::with_env(&[(
-            "THE_2215_TODOIST_TOKEN",
-            token,
-        )]);
+        let _state = crate::testenv::IsolatedState::with_env(&[("THE_2215_TODOIST_TOKEN", token)]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -841,7 +842,9 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| {
-            request.to_ascii_lowercase().contains(&format!("bearer {token}"))
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("bearer {token}"))
         }));
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("inbox fetch failed"), "log: {log}");
@@ -939,10 +942,7 @@ esac
             kind: InboxKind::Command,
             command: vec!["sh".into(), "-c".into(), command.into()],
             env: [
-                (
-                    "TOKEN".into(),
-                    format!("file:{}", secret_file.display()),
-                ),
+                ("TOKEN".into(), format!("file:{}", secret_file.display())),
                 ("MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
                 ("PID_FILE".into(), pid_file.to_string_lossy().into_owned()),
                 (
@@ -994,13 +994,24 @@ esac
         assert!(after_update.seen.contains(&"new".to_owned()));
         let inbox_rows = rows(&db);
         assert_eq!(inbox_rows.len(), 2);
-        assert!(inbox_rows.iter().all(|row| row.source_ref.starts_with("inbox:work:")));
-        assert!(!inbox_rows.iter().any(|row| row.message.contains('\u{202e}')));
+        assert!(
+            inbox_rows
+                .iter()
+                .all(|row| row.source_ref.starts_with("inbox:work:"))
+        );
+        assert!(
+            !inbox_rows
+                .iter()
+                .any(|row| row.message.contains('\u{202e}'))
+        );
         let facts = submitted.borrow();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].0, "inbox:work:new");
         let inbox_fact = facts[0].2.inbox.as_ref().unwrap();
-        assert_eq!((inbox_fact.account.as_str(), inbox_fact.item_id.as_str()), ("work", "new"));
+        assert_eq!(
+            (inbox_fact.account.as_str(), inbox_fact.item_id.as_str()),
+            ("work", "new")
+        );
         drop(facts);
 
         // Reopen the store and replay the persisted provider result as after a
@@ -1018,8 +1029,14 @@ esac
             let failed = db.inbox_state("work").unwrap().unwrap();
             assert_eq!(failed.seen, persisted.seen, "{mode} changed the seen-set");
             assert_eq!(failed.cursor, persisted.cursor, "{mode} changed the cursor");
-            assert_eq!(failed.last_ok_ms, persisted.last_ok_ms, "{mode} marked success");
-            assert!(!failed.last_error.is_empty(), "{mode} did not record an error");
+            assert_eq!(
+                failed.last_ok_ms, persisted.last_ok_ms,
+                "{mode} marked success"
+            );
+            assert!(
+                !failed.last_error.is_empty(),
+                "{mode} did not record an error"
+            );
             assert_eq!(rows(&db).len(), 2, "{mode} published a partial page");
         }
 
@@ -1028,7 +1045,11 @@ esac
         let failed = db.inbox_state("work").unwrap().unwrap();
         assert_eq!(failed.seen, persisted.seen);
         assert_eq!(failed.cursor, persisted.cursor);
-        assert!(failed.last_error.contains("timed out"), "{}", failed.last_error);
+        assert!(
+            failed.last_error.contains("timed out"),
+            "{}",
+            failed.last_error
+        );
         let child_pid = wait_numeric_pid(&pid_file);
         let leader_pid = wait_numeric_pid(&leader_file);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);

@@ -1308,9 +1308,7 @@ jobs:
           done
   publish-homebrew:
     if: >-
-      always() && github.event_name == 'workflow_dispatch' &&
-      (inputs.operation == 'publish-external' ||
-      (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
+      always() && github.event_name == 'workflow_dispatch' && (inputs.operation == 'publish-external' || (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
     needs: [publish-release]
     runs-on: ubuntu-latest
     environment: package-publication-homebrew
