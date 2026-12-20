@@ -36,18 +36,20 @@ impl App {
             .get(&id)
             .filter(|pane| pane.spawned)
             .ok_or(NO_PANE_HISTORY)?;
-        let lines = pane
+        // Bind the scrollback first so its lock guard drops before the
+        // fallback, which takes the same lock through `snapshot_full`.
+        let scrollback = pane
             .term
             .lock()
-            .scrollback_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE, true)
-            .unwrap_or_else(|| {
-                let mut snapshot = thegn_term::rich::RichSnapshot::default();
-                pane.term.snapshot_full(&mut snapshot);
-                super::selection::snapshot_text(&snapshot)
-                    .lines()
-                    .map(str::to_owned)
-                    .collect()
-            });
+            .scrollback_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE, true);
+        let lines = scrollback.unwrap_or_else(|| {
+            let mut snapshot = thegn_term::rich::RichSnapshot::default();
+            pane.term.snapshot_full(&mut snapshot);
+            super::selection::snapshot_text(&snapshot)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        });
         if lines.iter().all(|line| line.trim().is_empty()) {
             return Err(NOTHING_RECORDED);
         }
