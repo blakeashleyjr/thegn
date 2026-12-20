@@ -729,10 +729,13 @@ for an SSH or provider worktree:
   `CI_SERVER_FQDN`, `CI_JOB_TOKEN`) cleared. An SSH or provider worktree uses
   remote glab auth whose account is not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
-  local glab; an SSH or provider worktree
+  local glab only when the local origin host matches `[ci.gitlab] host`, or
+  `gitlab.com` when `host` is empty; any other host is refused before glab
+  starts. An SSH or provider worktree
   uses remote glab auth whose account is not verified by the local probe.
-- A configured token that resolved: passed to the local glab; for an SSH or
-  provider worktree it is refused, never forwarded.
+- A configured token that resolved: passed to the local glab only for the
+  configured host (`gitlab.com` when `host` is empty); for any other host or
+  for an SSH or provider worktree it is refused, never forwarded.
 - A configured token that cannot be resolved: every GitLab call is refused.
 
 The shipped `env:GITLAB_TOKEN` default is the compatibility path for an

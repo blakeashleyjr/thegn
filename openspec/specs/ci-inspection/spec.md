@@ -401,6 +401,20 @@ bidi/invisible format controls are removed.
 - **THEN** terminal output keeps its intended row layout and shows no bidi
   formatting control
 
+### Requirement: Malformed provider identifier diagnostics are value-free
+
+A provider run-detail response whose run or pipeline identifier field is
+missing or malformed SHALL produce a fixed diagnostic naming the invalid or
+missing identifier and MUST NOT interpolate the raw provider field value, even
+when the provider command exits successfully.
+
+#### Scenario: A token-shaped malformed identifier arrives from a provider
+
+- **WHEN** a successful GitHub or GitLab run-detail response carries a
+  token-shaped value in its run or pipeline identifier field
+- **THEN** the returned error uses the fixed invalid-or-missing-identifier
+  diagnostic and does not contain the provider value
+
 ### Requirement: Malformed and oversized CI log input follows one conservative policy
 
 The provider log collector SHALL apply redaction to each line before the
@@ -409,7 +423,10 @@ and across discarded lines. A line that is not valid UTF-8 SHALL be dropped
 from the retained tail and the result SHALL be flagged truncated. A line
 longer than the per-line ceiling SHALL be discarded, the result flagged
 truncated, and the last PEM begin/end marker seen on it SHALL still update the
-framing state. CRLF line endings SHALL be preserved and only the line body
+framing state. The discarded-line framing policy SHALL apply equally to
+invalid-UTF-8 lines at a newline and at end of input, so an unmatched END on a
+dropped line still redacts the retained prefix. CRLF line endings SHALL be
+preserved and only the line body
 redacted. An unterminated final line SHALL be redacted like any other line.
 When a retained tail begins after its PEM BEGIN was evicted, text before the
 first END marker SHALL be treated as key material.
@@ -420,6 +437,14 @@ first END marker SHALL be treated as key material.
   ordinary lines
 - **THEN** the retained tail holds only the two ordinary lines and is flagged
   truncated
+
+#### Scenario: A malformed line carries an unmatched END delimiter
+
+- **WHEN** a provider log retains a key body and the next line is not valid
+  UTF-8 but contains `-----END PRIVATE KEY-----`
+- **THEN** the retained key body is replaced by the redaction marker, the
+  malformed line is dropped, the following ordinary line is kept, and the
+  result is flagged truncated
 
 #### Scenario: A CRLF-framed key block is redacted
 
@@ -527,7 +552,12 @@ commands MUST clear every inherited token variable glab reads (`GITLAB_TOKEN`,
 `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and disable CI auto-login by clearing
 `GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`, `CI_SERVER_FQDN` and `CI_JOB_TOKEN`;
 an explicitly configured token
-that fails resolution MUST refuse every provider request. Configured token
+that fails resolution MUST refuse every provider request. A resolved token
+supplied to a local command MUST be bound to the explicitly configured
+`[ci.gitlab]` host, or to `gitlab.com` when `host` is empty; a local origin
+whose host does not match that authority MUST be refused before any `glab`
+subprocess starts. CLI-managed local auth MUST remain able to use a self-hosted
+host through `glab auth login`. Configured token
 material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
 output SHALL identify CLI-managed account identity and remote auth placement as
 unverified where the provider cannot attest them.
@@ -536,6 +566,19 @@ unverified where the provider cannot attest them.
 
 - **WHEN** a new client is constructed with a different resolved GitLab token
 - **THEN** its cache identity changes without containing either token value
+
+#### Scenario: A resolved token meets a hostile auto-selected origin
+
+- **WHEN** automatic provider selection falls back to GitLab from a worktree
+  CI file while the local origin host is not `gitlab.com` or the configured
+  `[ci.gitlab] host` and the token is resolved
+- **THEN** every GitLab call is refused before any `glab` subprocess starts
+
+#### Scenario: A resolved token matches the configured host
+
+- **WHEN** the local origin host matches the configured `[ci.gitlab] host` (or
+  `gitlab.com` when `host` is empty) and the token is resolved
+- **THEN** local `glab` calls receive the token in the child environment
 
 #### Scenario: CLI-managed local auth has an ambient token
 
