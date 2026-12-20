@@ -558,3 +558,120 @@ fn admit_reusing_run_id_under_new_key_is_conflict() {
         Err(QueueError::Conflict)
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn sqlite_database_and_sidecars_are_owner_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    {
+        let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        queue.claim("run", "pool", "worker", 100).unwrap();
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+    queue.admit("run-2", "submit-2", "digest", 1_000).unwrap();
+    for (label, file) in [
+        ("database", path.clone()),
+        ("wal", path.with_file_name("queue.db-wal")),
+        ("shm", path.with_file_name("queue.db-shm")),
+    ] {
+        if file.exists() {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{label} mode");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_open_refuses_symlinked_database_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.db");
+    let link = dir.path().join("link.db");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(Queue::open_with_clock(&link, || 10).is_err());
+    assert!(!target.exists());
+}
+
+#[test]
+fn publish_rejects_escaping_artifact_names_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+    let bad_names = [
+        "../escape",
+        "/etc/passwd",
+        "dir/../escape",
+        "dir/./escape",
+        "~/escape",
+        "dir//escape",
+        " dir/escape",
+        "dir/escape ",
+        "dir\\escape",
+        "C:escape",
+        "dir/\0escape",
+    ];
+
+    for name in bad_names {
+        let artifacts = [(name.to_string(), "sha256:x".to_string())];
+        assert!(
+            matches!(
+                queue.publish(&attempt, "fingerprint", "receipt", &artifacts),
+                Err(QueueError::Invalid)
+            ),
+            "name={name:?}"
+        );
+        assert!(queue.artifacts("run").unwrap().is_empty());
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+
+    let nested = [("reports/result.json".to_string(), "sha256:ok".to_string())];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &nested),
+        Ok(CommitOutcome::Published(_))
+    ));
+}
+
+#[test]
+fn publish_replay_requires_identical_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+    let original = vec![
+        ("a.txt".to_string(), "sha256:a".to_string()),
+        ("b.txt".to_string(), "sha256:b".to_string()),
+    ];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &original),
+        Ok(CommitOutcome::Published(_))
+    ));
+
+    let reordered = vec![original[1].clone(), original[0].clone()];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &reordered),
+        Ok(CommitOutcome::Replay(receipt)) if receipt == "receipt"
+    ));
+
+    let changed = vec![
+        original[0].clone(),
+        ("b.txt".to_string(), "sha256:other".to_string()),
+    ];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &changed),
+        Err(QueueError::Conflict)
+    ));
+
+    let missing = vec![original[0].clone()];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &missing),
+        Err(QueueError::Conflict)
+    ));
+    assert_eq!(queue.artifacts("run").unwrap(), original);
+}
