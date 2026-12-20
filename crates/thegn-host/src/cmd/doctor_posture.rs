@@ -294,6 +294,7 @@ mod tests {
             kind: kind.into(),
             token_hash: "hash".into(),
             scope: scope.into(),
+            allow_topics: Vec::new(),
             label: "build-host-1".into(),
             parent_id: None,
             created_at: 0,

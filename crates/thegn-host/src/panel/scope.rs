@@ -6,6 +6,7 @@
 //! hydration snapshots them before dispatch and never reads them on its worker.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Scope values captured by one hydration and carried with its panel data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

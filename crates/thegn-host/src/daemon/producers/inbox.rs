@@ -536,6 +536,7 @@ mod tests {
             &db,
             std::path::Path::new("/repo"),
             &Config::default(),
+            &crate::panel::scope::PanelScope::default(),
             &mut first_panel,
         );
         assert_eq!(first_panel.notifications.len(), 2);
@@ -595,6 +596,7 @@ mod tests {
             &reopened,
             std::path::Path::new("/repo"),
             &Config::default(),
+            &crate::panel::scope::PanelScope::default(),
             &mut model.panel,
         );
         let mut ui = crate::panel::PanelUi {

@@ -196,6 +196,8 @@ pub(crate) async fn serve_local(svc: &Arc<DaemonService>, socket: &Path) -> Resu
         lead_listener: false,
         // The same sliding Lead-token refresh the daemon's local listener has.
         lead_token_ttl_secs: super::lead_token_ttl_secs(&svc.config),
+        device_token_idle_secs: super::device_token_secs(&svc.config).0,
+        device_token_max_secs: super::device_token_secs(&svc.config).1,
     };
     // The listener is the host's own service's door for programs in its panes,
     // not a daemon: a program there must not be able to end the UI's service.

@@ -541,29 +541,29 @@ mod tests {
         let current = Arc::new(AtomicU64::new(7));
         let fence = (current.clone(), 7);
 
-        let payload = Box::new(crate::detail::UsagePayload::default());
-        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
-        let delivered = scheduled_delivery(None, crate::hydrate::RefreshKind::Usage(payload))
+        let payload = Box::new(crate::fleet_read::FleetSnapshot::default());
+        let payload_ptr = &*payload as *const crate::fleet_read::FleetSnapshot;
+        let delivered = scheduled_delivery(None, crate::hydrate::RefreshKind::Fleet(payload))
             .expect("untagged delivery");
         match delivered {
-            crate::hydrate::RefreshKind::Usage(after) => {
+            crate::hydrate::RefreshKind::Fleet(after) => {
                 assert!(std::ptr::eq(payload_ptr, &*after));
             }
             other => panic!("unexpected untagged delivery: {other:?}"),
         }
 
-        let payload = Box::new(crate::detail::UsagePayload::default());
-        let payload_ptr = &*payload as *const crate::detail::UsagePayload;
+        let payload = Box::new(crate::fleet_read::FleetSnapshot::default());
+        let payload_ptr = &*payload as *const crate::fleet_read::FleetSnapshot;
         let delivered = scheduled_delivery(
             Some(&fence),
-            crate::hydrate::RefreshKind::Usage(payload),
+            crate::hydrate::RefreshKind::Fleet(payload),
         )
         .expect("current tagged delivery");
         match delivered {
             crate::hydrate::RefreshKind::Scheduled { generation, kind } => {
                 assert_eq!(generation, 7);
                 match *kind {
-                    crate::hydrate::RefreshKind::Usage(after) => {
+                    crate::hydrate::RefreshKind::Fleet(after) => {
                         assert!(std::ptr::eq(payload_ptr, &*after));
                     }
                     other => panic!("unexpected tagged payload: {other:?}"),
@@ -576,7 +576,7 @@ mod tests {
         assert!(
             scheduled_delivery(
                 Some(&fence),
-                crate::hydrate::RefreshKind::Usage(Box::default()),
+                crate::hydrate::RefreshKind::Fleet(Box::default()),
             )
             .is_none()
         );

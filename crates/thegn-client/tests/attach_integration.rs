@@ -273,6 +273,8 @@ async fn daemon(scripts: Vec<Script>) -> Daemon {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
         shutdown: Default::default(),
         input_idempotency: Default::default(),
     };

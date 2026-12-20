@@ -120,6 +120,8 @@ impl InProcessHost {
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         }
     }
 
