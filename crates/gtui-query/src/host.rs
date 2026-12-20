@@ -468,9 +468,11 @@ fn timestamp_secs(now: SystemTime) -> f64 {
 
 /// Gap tolerance for a fed sample: two feed intervals (one missed beat plus
 /// ticker jitter) plus the coverage slack, never tighter than the 1 Hz one.
+/// A cadence beyond the ring's retention is capped so the tolerance stays
+/// finite and cannot mark an uncovered window complete.
 fn fed_max_gap_secs(cadence_secs: f64) -> f64 {
     let cadence = if cadence_secs.is_finite() {
-        cadence_secs.max(MIN_FEED_SPACING_SECS)
+        cadence_secs.clamp(MIN_FEED_SPACING_SECS, RETENTION_SECS)
     } else {
         MIN_FEED_SPACING_SECS
     };
@@ -1070,6 +1072,26 @@ mod tests {
         ] {
             assert_eq!(fed_max_gap_secs(cadence), expected);
         }
+    }
+
+    #[test]
+    fn fed_gap_tolerance_is_finite_for_huge_cadences() {
+        for cadence in [1.0e300, f64::MAX] {
+            let tolerance = fed_max_gap_secs(cadence);
+            assert!(tolerance.is_finite());
+            assert_eq!(tolerance, 2.0 * RETENTION_SECS + COVERAGE_SLACK_SECS);
+        }
+        let feed = HostFeed::new();
+        push_cpu(&feed, 1_000_000.0, 7, f64::MAX);
+        let source = HostSource::fed(&feed);
+        assert_eq!(
+            source
+                .frame_for_at("host_cpu_pct", &range(0, 1_000_000), 1_000_000.0)
+                .coverage,
+            Coverage::Partial {
+                retained_from: Some(1_000_000.0)
+            }
+        );
     }
 
     #[test]
