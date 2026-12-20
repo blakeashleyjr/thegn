@@ -1,6 +1,6 @@
 use super::{
     Buffer, Editor, Rect, UiEngine, actions, effective_field_height, field_height,
-    field_label_width, rows,
+    field_label_width, rows, widgets,
 };
 use tg_kit::Tok;
 use tg_kit::ratatui::{
@@ -9,18 +9,18 @@ use tg_kit::ratatui::{
     widgets::{Block, Borders, Paragraph, Widget as RenderWidget, Wrap},
 };
 use thegn_core::plugin_api::StyleRole;
-use thegn_core::plugin_app::{FieldKind, PresentationState, TableColumn, Widget};
+use thegn_core::plugin_app::{FieldKind, PresentationState, TableColumn, TableRow, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
-    let widgets = ui.widgets();
-    let focused = widgets.get(ui.focus).map(|w| w.id());
+    let widgets = widgets(ui.view.as_ref());
+    let focused = widgets.get(ui.focus).copied().map(|w| w.id());
     if ui.view.is_none() {
         Paragraph::new(format!("Waiting for plugin{}", ui.glyphs.ellipsis)).render(ui.area, buf);
         return;
     }
-    for w in &widgets {
+    for &w in &widgets {
         let Some(area) = ui.layout.get(w.id()).copied() else {
             continue;
         };
@@ -286,6 +286,20 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 let header = usize::from(matches!(w, Widget::Table { .. }));
                 let available = (inner.height as usize).saturating_sub(header);
                 let start = selected.saturating_sub(available.saturating_sub(1));
+                let table_rows: &[TableRow] = if let Widget::Table {
+                    rows: table_rows, ..
+                } = w
+                {
+                    table_rows.as_slice()
+                } else {
+                    &[]
+                };
+                let tree_parents: Option<std::collections::BTreeSet<&str>> =
+                    if let Widget::Tree { items, .. } = w {
+                        Some(items.iter().filter_map(|i| i.parent.as_deref()).collect())
+                    } else {
+                        None
+                    };
                 if let Widget::Table { columns, .. } = w {
                     let labels = columns
                         .iter()
@@ -321,8 +335,8 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     } else {
                         " "
                     };
-                    let tree = if let Widget::Tree { items, .. } = w {
-                        if items.iter().any(|i| i.parent.as_deref() == Some(&r.id)) {
+                    let tree = if let Some(parents) = &tree_parents {
+                        if parents.contains(r.id.as_str()) {
                             if selection.is_some_and(|s| s.expanded.contains(&r.id)) {
                                 format!("{} ", ui.glyphs.caret_open)
                             } else {
@@ -334,10 +348,9 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     } else {
                         String::new()
                     };
-                    let text = if let Widget::Table { columns, rows, .. } = w {
-                        let cells = rows
-                            .iter()
-                            .find(|row| row.id == r.id)
+                    let text = if let Widget::Table { columns, .. } = w {
+                        let cells = table_rows
+                            .get(i)
                             .map(|row| row.cells.as_slice())
                             .unwrap_or(&[]);
                         format!(
@@ -432,7 +445,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 inner.width.saturating_sub(8) as usize
             )
         ))];
-        if let Some(Widget::Form { fields, .. }) = widgets.iter().find(|w| w.id() == popup.widget)
+        if let Some(Widget::Form { fields, .. }) = widgets
+            .iter()
+            .copied()
+            .find(|w| w.id() == popup.widget)
             && let Some(f) = fields.iter().find(|f| f.id == popup.field)
         {
             let query = popup.query.text().to_lowercase();

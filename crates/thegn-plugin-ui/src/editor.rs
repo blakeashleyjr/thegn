@@ -229,26 +229,27 @@ impl Editor {
             Key::Char(c) if mods.ctrl => Key::Char(c.to_ascii_lowercase()),
             other => other,
         };
-        let before = (self.text.clone(), self.cursor, self.anchor);
+        let before = (self.cursor, self.anchor);
+        let mut text_changed = false;
         match key {
             Key::Char('a') if mods.ctrl => {
                 self.anchor = Some(0);
                 self.cursor = self.text.len();
             }
             Key::Char('z') if mods.ctrl && mods.shift => {
-                self.redo();
+                text_changed |= self.redo();
             }
             Key::Char('z') if mods.ctrl => {
-                self.undo();
+                text_changed |= self.undo();
             }
             Key::Char('y') if mods.ctrl => {
-                self.redo();
+                text_changed |= self.redo();
             }
             Key::Char(c) if !mods.ctrl && !mods.alt && !c.is_control() => {
-                self.insert(&c.to_string());
+                text_changed |= self.insert(&c.to_string());
             }
             Key::Enter if multiline && !mods.ctrl => {
-                self.insert("\n");
+                text_changed |= self.insert("\n");
             }
             Key::Left => {
                 let to = if !mods.shift {
@@ -314,10 +315,11 @@ impl Editor {
                 }
                 if self.insert("") {
                     if let Some(edit) = self.undo.back_mut() {
-                        edit.before = (before.1, before.2);
+                        edit.before = before;
                     }
+                    text_changed = true;
                 } else {
-                    self.anchor = before.2;
+                    self.anchor = before.1;
                 }
             }
             Key::Delete => {
@@ -330,15 +332,16 @@ impl Editor {
                 }
                 if self.insert("") {
                     if let Some(edit) = self.undo.back_mut() {
-                        edit.before = (before.1, before.2);
+                        edit.before = before;
                     }
+                    text_changed = true;
                 } else {
-                    self.anchor = before.2;
+                    self.anchor = before.1;
                 }
             }
             _ => {}
         }
-        before != (self.text.clone(), self.cursor, self.anchor)
+        text_changed || (self.cursor, self.anchor) != before
     }
     pub fn line_column(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
@@ -461,6 +464,32 @@ mod tests {
             e.undo();
         }
         assert_eq!(e.text().len(), 36);
+    }
+
+    #[test]
+    fn key_change_detection_tracks_text_cursor_and_anchor_without_false_changes() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let mut e = Editor::new(String::new());
+        assert!(!e.key(Key::Backspace, Modifiers::NONE, false));
+        assert_eq!(e.selection(), None);
+        assert!(!e.key(Key::Delete, Modifiers::NONE, false));
+        assert!(!e.key(Key::Left, Modifiers::NONE, false));
+        assert!(!e.key(Key::Right, Modifiers::NONE, false));
+        assert!(!e.key(Key::Char('z'), ctrl, false));
+        assert!(e.key(Key::Char('a'), Modifiers::NONE, false));
+        assert_eq!(e.text(), "a");
+        assert!(e.key(Key::Backspace, Modifiers::NONE, false));
+        assert_eq!(e.text(), "");
+        assert!(!e.key(Key::Backspace, Modifiers::NONE, false));
+        assert!(e.key(Key::Char('z'), ctrl, false));
+        assert_eq!(e.text(), "a");
+        assert!(e.key(Key::Char('z'), ctrl, false));
+        assert_eq!(e.text(), "");
+        assert!(e.key(Key::Char('y'), ctrl, false));
+        assert_eq!(e.text(), "a");
     }
 }
 

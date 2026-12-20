@@ -758,6 +758,87 @@ fn choice_popup_closes_when_field_becomes_uneditable() {
 }
 
 #[test]
+fn rejected_edit_preserves_active_editor_history_cursor_and_version() {
+    let mut ui = ui(form("8", "one", ""));
+    assert!(
+        ui.input(InputEvent::key(Key::Char('a')))
+            .intents
+            .iter()
+            .any(|event| matches!(event, AppEvent::Change(_)))
+    );
+    ui.input(ctrl(Key::Char('z')));
+    ui.set_external_recovery_usage(RECOVERY_RECORDS, 0);
+    let before = ui.forms.values().next().unwrap().fields["title"].clone();
+    let version = ui.forms.values().next().unwrap().version;
+    let out = ui.input(InputEvent::key(Key::Char('b')));
+    assert!(
+        !out.intents
+            .iter()
+            .any(|event| matches!(event, AppEvent::Change(_)))
+    );
+    let state = ui.forms.values().next().unwrap();
+    let editor = &state.fields["title"];
+    assert_eq!(state.version, version);
+    assert_eq!(editor.text(), before.text());
+    assert_eq!(editor.cursor(), before.cursor());
+    assert_eq!(editor.selection(), before.selection());
+    assert_eq!(editor.history_bytes(), before.history_bytes());
+}
+
+#[test]
+fn table_and_tree_paint_keep_row_order_and_parent_markers() {
+    let table: AppView = serde_json::from_value(json!({
+        "state_scope":"t",
+        "revision":1,
+        "root":{
+            "kind":"table","id":"table","title":"Table",
+            "columns":[{"id":"c","label":"C"}],
+            "rows":[
+                {"id":"z","cells":["first"]},
+                {"id":"a","cells":["second"]}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = ui(table);
+    ui.input(InputEvent::key(Key::Down));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("second"));
+    assert!(rendered.contains("> second") || rendered.contains(">second"));
+
+    let tree: AppView = serde_json::from_value(json!({
+        "state_scope":"t",
+        "revision":1,
+        "root":{
+            "kind":"tree","id":"tree","title":"Tree",
+            "items":[
+                {"id":"p","label":"Parent","parent":null,"expanded":true},
+                {"id":"c","label":"Child","parent":"p"}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(tree).unwrap();
+    ui.prepare(Rect::new(0, 0, 30, 8));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("Parent"));
+    assert!(rendered.contains("Child"));
+}
+
+#[test]
 fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
     let mut view = form("a", "1", "draft");
     if let Widget::Form { fields, .. } = &mut view.root {
