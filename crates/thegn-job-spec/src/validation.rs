@@ -77,7 +77,7 @@ impl JobSpec {
             let valid = match (&step.run, &step.argv) {
                 (Some(script), None) => !script.trim().is_empty() && !script.contains('\0'),
                 (None, Some(argv)) => {
-                    argv.first().is_some_and(|a| !a.is_empty())
+                    argv.first().is_some_and(|a| !a.trim().is_empty())
                         && argv.iter().all(|a| !a.contains('\0'))
                 }
                 _ => false,
@@ -254,6 +254,10 @@ fn check_cache_key(mut key: &str) -> Result<()> {
             .strip_prefix("hash(")
             .and_then(|s| s.strip_suffix(')'))
             .context("expected hash(file) in cache key")?;
+        ensure!(
+            !file.ends_with('/'),
+            "cache key hash expects a snapshot-relative file"
+        );
         check_path(file, false)?;
         key = remaining;
     }
