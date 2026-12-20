@@ -467,6 +467,26 @@ pub fn record(
     )
 }
 
+/// Record a notification and emit its configured transient routes without
+/// depending on a compositor waker. Headless producers use this path; inbox
+/// clients observe the durable row through the normal notification store.
+pub(crate) fn record_headless(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) -> (RouteDecision, Option<i64>) {
+    let (decision, row) = record(db, state, kind, source_ref, message, worktree);
+    state.emit_sound(&decision);
+    if decision.toast {
+        state.emit_toast(message, decision.effective_priority);
+    }
+    state.emit_push(&decision, kind, source_ref, message, "", worktree);
+    (decision, row)
+}
+
 /// Record a notification whose retry state depends on a durable inbox row.
 /// Rules that deliberately select transient channels only still emit normally.
 pub(crate) fn record_inbox_required(

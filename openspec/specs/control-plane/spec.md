@@ -427,6 +427,12 @@ and Events terminate with `PERMISSION_DENIED`.
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.
 
+A daemon started in server mode SHALL remain available without attached clients,
+must not idle-exit, and SHALL NOT run relay lease expiry. Its persisted lease
+rows SHALL be untimed even when `lease_grace_secs` is non-zero. Provider
+reapers and measurement scans SHALL continue on the daemon process without
+requiring UI hydration; in-process mode retains compositor-owned scheduling.
+
 #### Scenario: Reconnect resumes warm
 
 - **WHEN** a remote client disconnects and reconnects while its session lease is open
@@ -437,20 +443,30 @@ When the last client detaches, the daemon SHALL open a lease (recorded in `sessi
 - **WHEN** all clients detach from a session under the default configuration
 - **THEN** the session stays warm indefinitely and is listed by `thegn session list` until explicitly killed or reattached
 
-#### Scenario: Configured lease expiry reaps the session
+#### Scenario: Configured local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is set to a non-zero value and no client reconnects before it elapses
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before it elapses
 - **THEN** the daemon reaps the PTY and releases the lease
 
-#### Scenario: Reconnect within the grace period resumes warm
+#### Scenario: Server mode ignores configured relay grace
 
-- **WHEN** `lease_grace_secs` is non-zero and a remote client reconnects before its session lease expires
+- **WHEN** `lease_grace_secs` is non-zero and a server session detaches
+- **THEN** its persisted lease has no expiry and the server keeps the session warm
+
+#### Scenario: Local reconnect within the grace period resumes warm
+
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and a client reconnects before the session lease expires
 - **THEN** it resumes the same warm emulator state without restarting the process
 
-#### Scenario: Lease expiry reaps the session
+#### Scenario: Local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is non-zero and no client reconnects before the lease expires
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before the lease expires
 - **THEN** the daemon reaps the PTY and releases the lease
+
+#### Scenario: Empty server remains available and schedules headless maintenance
+
+- **WHEN** a server has no attached clients and no panes
+- **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
 
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 

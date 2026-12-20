@@ -3563,11 +3563,15 @@ pub(crate) fn build_model(
     let sidebar_us = sidebar_t0.map(|t| t.elapsed().as_micros() as u64);
     // Self-throttled housekeeping (network/DB on own threads): VPS leak reaper
     // + placement engine + hibernator (snapshot-then-destroy for idle VMs).
-    crate::vps_reaper::tick(&app_cfg);
-    crate::fly_reaper::tick(&app_cfg);
-    crate::vercel_reaper::tick(&app_cfg);
-    crate::sprites_reaper::tick(&app_cfg);
-    crate::worker_reaper::tick(&app_cfg);
+    let daemon_owns_maintenance =
+        app_cfg.daemon.enabled && crate::daemon::daemon_socket_usable(&app_cfg.daemon);
+    if !daemon_owns_maintenance {
+        crate::vps_reaper::tick(&app_cfg);
+        crate::fly_reaper::tick(&app_cfg);
+        crate::vercel_reaper::tick(&app_cfg);
+        crate::sprites_reaper::tick(&app_cfg);
+        crate::worker_reaper::tick(&app_cfg);
+    }
     crate::remote_health_sampler::tick(&app_cfg);
     crate::placement_flow::maintain_tick(&app_cfg);
     crate::hibernator::tick(session, &app_cfg);

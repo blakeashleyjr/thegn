@@ -536,21 +536,23 @@ body limit and receive HTTP 413 when they exceed it.
 after the last client detaches. The default is `0`, which means **never
 reap** — a detached session lives until you close its pane, kill it, or
 the machine restarts. That is what makes "come back tomorrow" work. A
-non-zero value reaps on expiry instead.
+non-zero value reaps on expiry instead for a local pane daemon. `thegn serve`
+always keeps detached sessions indefinitely, regardless of this setting.
 
 `[daemon] stream_gap_window_secs` (default 600) ends a pane after sustained
 attach-stream sequence gaps that keep forcing reconnects and fresh snapshots.
 Set it to `0` to keep retrying indefinitely; retries still use increasing
 backoff delays.
 
-`[daemon] idle_exit_secs` (default 30 minutes) exits the daemon once it
-holds no sessions at all and has no armed automation schedule or headless
+`[daemon] idle_exit_secs` (default 30 minutes) exits the local pane daemon once
+it holds no sessions at all and has no armed automation schedule or headless
 producer. An admitted session resets the idle window even if it exits before
 the next check. Idle exit checks admission under the same registration locks
 used by opens: an open that wins keeps the daemon running; if idle exit closes
 admission first, the open gets "daemon is shutting down". A daemon started by
-`thegn serve` ignores it — it keeps its listener up for clients that have not
-attached yet.
+`thegn serve` never idle-exits and does not expire relay session leases. It
+continues provider reaping, measurement scans, and reminder evaluation without
+a UI attached.
 
 ## Turning it off
 
