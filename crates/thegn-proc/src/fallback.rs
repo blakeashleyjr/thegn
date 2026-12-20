@@ -11,14 +11,11 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
-use std::{
-    os::windows::io::{FromRawHandle, OwnedHandle},
-    time::Duration,
-};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
 #[cfg(windows)]
 use crate::{OwnedChild, OwnedPipeRequest, OwnedPipes, TreeOwner, TreeStopOutcome, TreeStopState};
@@ -650,6 +647,12 @@ fn drain(
     }
 }
 
+fn wait_after_drain(outcome: DrainOutcome, mut sleep: impl FnMut(Duration)) {
+    if !outcome.drained {
+        sleep(POLL_INTERVAL);
+    }
+}
+
 /// Whether both piped streams reached EOF or a terminal read error, or were never piped.
 fn streams_done(run: &Run, completion: &ReaderCompletion, limits: &Limits) -> bool {
     (run.stdout.eof || completion.stdout_failed || matches!(limits.stdout, Stream::Null))
@@ -958,9 +961,7 @@ fn run_inner(
                 }
             }
         }
-        if !outcome.drained {
-            thread::sleep(POLL_INTERVAL);
-        }
+        wait_after_drain(outcome, thread::sleep);
     }
 
     if matches!(
@@ -1035,9 +1036,7 @@ fn run_inner(
         if let Some(which) = outcome.limit {
             run.end = End::OutputLimit(which);
         }
-        if !outcome.drained {
-            thread::sleep(POLL_INTERVAL);
-        }
+        wait_after_drain(outcome, thread::sleep);
     }
     if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume).limit {
         run.end = End::OutputLimit(which);
@@ -1678,6 +1677,48 @@ mod tests {
             rx.try_recv(),
             Ok(Message::Bytes(Which::Stdout, _))
         ));
+    }
+
+    #[test]
+    fn productive_drain_returns_to_supervision_while_empty_drain_waits() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Message::Bytes(Which::Stdout, vec![b'x'])).unwrap();
+        let mut run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        };
+        let limits = Limits {
+            stdout: Stream::Consume,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let mut completion = ReaderCompletion::default();
+        let mut consume = |_: Which, _: &[u8]| {};
+
+        let outcome = drain(&rx, &mut run, &mut completion, &limits, &mut consume);
+        assert!(outcome.drained);
+        let mut productive_sleeps = Vec::new();
+        wait_after_drain(outcome, |duration| productive_sleeps.push(duration));
+        assert!(
+            productive_sleeps.is_empty(),
+            "a productive batch must return to supervision without sleeping"
+        );
+
+        let outcome = drain(&rx, &mut run, &mut completion, &limits, &mut consume);
+        assert!(!outcome.drained);
+        let mut empty_sleeps = Vec::new();
+        wait_after_drain(outcome, |duration| empty_sleeps.push(duration));
+        assert_eq!(
+            empty_sleeps,
+            vec![POLL_INTERVAL],
+            "an empty batch must wait for more output"
+        );
     }
 
     #[test]
