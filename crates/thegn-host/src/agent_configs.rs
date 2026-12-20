@@ -234,13 +234,16 @@ fn rel_is_confined(rel: &str) -> bool {
 /// Write `value` as a NUL-terminated, zero-padded octal field filling `field`.
 fn tar_octal(field: &mut [u8], value: u64) -> Result<(), String> {
     let digits = field.len() - 1;
-    let s = format!("{value:0digits$o}");
-    if s.len() > digits {
+    let mut remaining = value;
+    for slot in field[..digits].iter_mut().rev() {
+        *slot = b'0' + (remaining & 7) as u8;
+        remaining >>= 3;
+    }
+    if remaining != 0 {
         return Err(format!(
             "value {value} does not fit a {digits}-digit tar field"
         ));
     }
-    field[..digits].copy_from_slice(s.as_bytes());
     field[digits] = 0;
     Ok(())
 }
@@ -291,8 +294,8 @@ fn ustar_header(rel: &str, size: usize, exec: bool) -> Result<[u8; TAR_BLOCK], S
     // Checksum: the sum of all header bytes with the checksum field as spaces.
     h[148..156].copy_from_slice(b"        ");
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
-    let ck = format!("{sum:06o}\0 ");
-    h[148..156].copy_from_slice(ck.as_bytes());
+    tar_octal(&mut h[148..155], sum)?;
+    h[155] = b' ';
     Ok(h)
 }
 
@@ -314,11 +317,15 @@ impl TarPack {
 
     fn add(&mut self, rel: &str, data: &[u8], exec: bool) -> Result<(), String> {
         let header = ustar_header(rel, data.len(), exec)?;
-        self.buf.extend_from_slice(&header);
+        self.add_with_header(&header, data);
+        Ok(())
+    }
+
+    fn add_with_header(&mut self, header: &[u8; TAR_BLOCK], data: &[u8]) {
+        self.buf.extend_from_slice(header);
         self.buf.extend_from_slice(data);
         let pad = tar_member_len(data.len()) - TAR_BLOCK - data.len();
         self.buf.resize(self.buf.len() + pad, 0);
-        Ok(())
     }
 
     /// Close the archive with the two zero end-of-archive blocks.
@@ -367,9 +374,14 @@ impl ArchiveBuilder {
         self.gz.get_ref().len()
     }
 
-    fn push(&mut self, idx: usize, rel: &str, data: &[u8], exec: bool) -> Result<(), String> {
+    fn push_with_header(
+        &mut self,
+        idx: usize,
+        header: &[u8; TAR_BLOCK],
+        data: &[u8],
+    ) -> Result<(), String> {
         use std::io::Write as _;
-        self.tar.add(rel, data, exec)?;
+        self.tar.add_with_header(header, data);
         self.gz
             .write_all(&self.tar.buf[self.fed..])
             .and_then(|()| self.gz.flush())
@@ -379,7 +391,7 @@ impl ArchiveBuilder {
         Ok(())
     }
 
-    fn finish(self) -> std::io::Result<PackedArchive> {
+    fn finish(self) -> Result<PackedArchive, Vec<usize>> {
         use std::io::Write as _;
         let Self {
             tar,
@@ -388,11 +400,11 @@ impl ArchiveBuilder {
             members,
         } = self;
         let tar = tar.finish();
-        gz.write_all(&tar[fed..])?;
-        Ok(PackedArchive {
-            bytes: gz.finish()?,
-            members,
-        })
+        let bytes = gz.write_all(&tar[fed..]).and_then(|()| gz.finish());
+        match bytes {
+            Ok(bytes) => Ok(PackedArchive { bytes, members }),
+            Err(_) => Err(members),
+        }
     }
 }
 
@@ -405,20 +417,19 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
         if b.members.is_empty() {
             return;
         }
-        let members = b.members.clone();
         match b.finish() {
             Ok(a) => archives.push(a),
-            Err(_) => leftover.extend(members),
+            Err(members) => leftover.extend(members),
         }
     }
     let mut archives = Vec::new();
     let mut leftover = Vec::new();
     let mut cur = ArchiveBuilder::new();
     for (i, (rel, data, exec)) in entries.iter().enumerate() {
-        if ustar_header(rel, data.len(), *exec).is_err() {
+        let Ok(header) = ustar_header(rel, data.len(), *exec) else {
             leftover.push(i);
             continue;
-        }
+        };
         let bound = cur.compressed_len()
             + deflate_bound(tar_member_len(data.len()))
             + ARCHIVE_TRAILER_SLACK;
@@ -429,7 +440,7 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
                 &mut leftover,
             );
         }
-        if cur.push(i, rel, data, *exec).is_err() {
+        if cur.push_with_header(i, &header, data).is_err() {
             // A failed in-memory gzip write leaves the builder inconsistent:
             // route everything it held (and this entry) to the per-file path.
             let b = std::mem::replace(&mut cur, ArchiveBuilder::new());
@@ -603,7 +614,8 @@ fn collect_agent_config_files_for(
                     continue;
                 }
                 if let Ok(rel) = path.strip_prefix(dir) {
-                    out.push((path.clone(), slash_rel(rel), is_executable(&md)));
+                    let rel = slash_rel(rel);
+                    out.push((path, rel, is_executable(&md)));
                 }
             }
         }
@@ -3156,6 +3168,36 @@ mod tests {
     }
 
     #[test]
+    fn collecting_config_files_moves_each_path_without_cloning() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = 128usize;
+        for i in 0..count {
+            touch(dir.path(), &format!("file-{i:03}.json"));
+        }
+        let (baseline, base_counts) = crate::proc_workload_alloc::measure(|| {
+            let mut seen = 0usize;
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                std::hint::black_box(path);
+                seen += 1;
+            }
+            seen
+        });
+        assert_eq!(baseline, count);
+        let (collected, counts) = crate::proc_workload_alloc::measure(|| {
+            collect_agent_config_files_for(dir.path(), false)
+        });
+        assert_eq!(collected.len(), count);
+        let count_u64 = u64::try_from(count).unwrap();
+        assert!(
+            counts.allocation_calls <= base_counts.allocation_calls + count_u64 + 32,
+            "collect allocated {} times vs baseline {} for {count} files; each path must move, not clone",
+            counts.allocation_calls,
+            base_counts.allocation_calls
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "test drives the publish script in a real shell"
@@ -3347,6 +3389,33 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect()
+    }
+
+    #[test]
+    fn tar_header_and_batch_packing_avoid_per_entry_format_allocations() {
+        let (header, header_counts) = crate::proc_workload_alloc::measure(|| {
+            ustar_header(".claude/settings.json", 4096, false).unwrap()
+        });
+        assert_eq!(octal_field(&header[124..136]), 4096);
+        assert_eq!(
+            header_counts.allocation_calls, 0,
+            "ustar header must format octal fields in place"
+        );
+
+        let entries: Vec<PackEntry> = (0..128)
+            .map(|i| (format!(".claude/file-{i:03}.json"), vec![b'x'; 32], false))
+            .collect();
+        let ((archives, leftover), counts) = crate::proc_workload_alloc::measure(|| {
+            pack_batches(&entries, AGENT_CONFIG_ARCHIVE_CAP)
+        });
+        assert!(leftover.is_empty(), "leftover={leftover:?}");
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].members.len(), entries.len());
+        assert!(
+            counts.allocation_calls < 512,
+            "packing 128 entries allocated {} times; header formatting must not allocate per entry",
+            counts.allocation_calls
+        );
     }
 
     #[test]
