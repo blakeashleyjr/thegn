@@ -1447,15 +1447,16 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
     let schema = serde_json::to_value(&schema).expect("config schema");
     let definitions = schema["$defs"].as_object().expect("schema definitions");
     let mode = common::resolve(definitions, &modes["additionalProperties"]);
-    for field in ["label"] {
-        let schema = &mode["properties"][field];
-        assert_schema_type(schema, "string", &format!("notifications.modes.*.{field}"));
-        assert!(
-            submodule_body(&src, "notificationModeSubmodule")
-                .contains("label = lib.mkOption {\n        type = lib.types.nullOr boundedString"),
-            "Nix mode label type must match its Rust schema type"
-        );
-    }
+    assert_schema_type(
+        &mode["properties"]["label"],
+        "string",
+        "notifications.modes.*.label",
+    );
+    assert!(
+        submodule_body(&src, "notificationModeSubmodule")
+            .contains("label = lib.mkOption {\n        type = lib.types.nullOr boundedString"),
+        "Nix mode label type must match its Rust schema type"
+    );
 }
 
 #[test]

@@ -202,7 +202,6 @@ pub fn is_valid_relay_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
 
     const V1: &str = r#"{"endpoint_id":"peer-id","addresses":["192.0.2.7:4567"],"code":"tgc1_x","label":"laptop"}"#;
 

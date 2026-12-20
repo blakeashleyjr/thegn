@@ -4914,11 +4914,11 @@ mod tests {
         for malformed in [
             "worktree /incomplete\0\0".to_string(),
             format!("worktree /r\0HEAD {oid}\0bare\0\0"),
-            format!("worktree /r\0bare\0bare\0\0"),
-            format!("worktree /r\0bare\0unknown field\0\0"),
+            "worktree /r\0bare\0bare\0\0".to_string(),
+            "worktree /r\0bare\0unknown field\0\0".to_string(),
             format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
             format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
-            format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
+            "worktree /r\0bare\0\0worktree /r\0bare\0\0".to_string(),
         ] {
             assert!(
                 parse_worktree_entries(&malformed).is_none(),

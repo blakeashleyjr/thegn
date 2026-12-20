@@ -1379,6 +1379,7 @@ impl FlyProvider {
         let name = id.to_string();
         let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
         let scope = expected.key.clone();
+        let cache_key = serde_json::to_string(&scope)?;
         let expected = expected.clone();
         off_runtime("custody and ledger retirement", move || {
             note_ledger_io(&name, "registry_remove");
@@ -1392,10 +1393,7 @@ impl FlyProvider {
             Ok(())
         })
         .await?;
-        self.ips
-            .lock()
-            .unwrap()
-            .remove(&serde_json::to_string(&scope)?);
+        self.ips.lock().unwrap().remove(&cache_key);
         Ok(())
     }
 }
@@ -2692,7 +2690,7 @@ mod tests {
             name: "same-lifecycle".into(),
             ..spec()
         })
-        .with_owner("owner-a");
+        .with_owner("owner-a".into());
         let second = FlyProvider::new(FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -2700,7 +2698,7 @@ mod tests {
             name: "same-lifecycle".into(),
             ..spec()
         })
-        .with_owner("owner-b");
+        .with_owner("owner-b".into());
         for (provider, ip) in [(&first, "192.0.2.11"), (&second, "192.0.2.22")] {
             let row = registry::ScopedRecord::new(
                 provider.scoped_key("same-lifecycle").await.unwrap(),
@@ -2733,14 +2731,12 @@ mod tests {
                 .ensure_exists("same-lifecycle")
                 .await
                 .unwrap()
-                .0
         );
         assert!(
             !crate::provider::Provider::Fly(second)
                 .ensure_exists("same-lifecycle")
                 .await
                 .unwrap()
-                .0
         );
         assert!(
             hits.lock()
@@ -3993,7 +3989,7 @@ mod tests {
             name: name.into(),
             ..spec()
         })
-        .with_owner("owner-b");
+        .with_owner("owner-b".into());
         let row = registry::ScopedRecord::new(
             provider.scoped_key(name).await.unwrap(),
             registry::VpsRecord {

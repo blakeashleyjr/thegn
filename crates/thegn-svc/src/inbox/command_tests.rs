@@ -433,8 +433,8 @@ fn cancelling_a_fetch_kills_the_process_group() {
 
     fn process_is_reaped(pid: i32) -> bool {
         // SAFETY: signal 0 only checks whether this pid still exists.
-        unsafe { libc::kill(pid, 0) == -1 }
-        &&std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        let gone = unsafe { libc::kill(pid, 0) == -1 };
+        gone && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     let dir = tempfile::tempdir().unwrap();

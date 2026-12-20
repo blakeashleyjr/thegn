@@ -2417,6 +2417,12 @@ pub struct HostVerbSupport {
     pub owner: &'static str,
 }
 
+impl HostVerbSupport {
+    pub fn mode_names(&self) -> Vec<&'static str> {
+        self.modes.iter().map(|mode| mode.wire_name()).collect()
+    }
+}
+
 const BOTH_MODES: &[PluginMode] = &[PluginMode::OneShot, PluginMode::Resident];
 const RESIDENT_MODE: &[PluginMode] = &[PluginMode::Resident];
 const ON_DEMAND_INTERVAL: &[CadenceKind] = &[CadenceKind::OnDemand, CadenceKind::Interval];

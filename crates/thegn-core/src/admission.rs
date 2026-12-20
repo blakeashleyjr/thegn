@@ -822,7 +822,7 @@ mod tests {
                 assert_eq!(
                     LaunchAdmission::mint(&request, controls, EffectivePolicyId([0; 32]))
                         .map(|_| AdmissionVerdict::Admit)
-                        .unwrap_or_else(|reason| AdmissionVerdict::Refuse(reason)),
+                        .unwrap_or_else(AdmissionVerdict::Refuse),
                     expected,
                     "{os:?} {runtime:?} handle verdict"
                 );
