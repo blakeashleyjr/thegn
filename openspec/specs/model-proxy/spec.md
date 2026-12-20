@@ -705,7 +705,13 @@ per-worktree attribution key carrying the caller scope. Injection MUST be
 preceded by a liveness probe of the endpoint: if the proxy is not reachable,
 thegn MUST skip injection, launch the agent unmodified, and surface a status
 warning — a down proxy MUST NOT strand an agent on a dead loopback endpoint.
-The default is off, and entries without the flag are never touched.
+The default is off, and entries without the flag are never touched. For a run
+with an applicable hard cost budget, the direct-provider fallback MUST be
+admitted only when the harness path supplies equivalent authenticated run
+attribution, usage bounds, and enforcement control; otherwise thegn MUST
+refuse launch and surface the reason. A warn-only run may launch directly, and
+available attributable harness usage is included in its accounting while
+unavailable usage is shown as unknown.
 
 #### Scenario: Opt-in injection routes the agent
 
@@ -719,6 +725,13 @@ The default is off, and entries without the flag are never touched.
 - **WHEN** the same entry launches while the proxy is unreachable
 - **THEN** the agent starts with its normal direct-provider environment and a
   warning notes the skipped routing
+
+#### Scenario: Down proxy cannot bypass an unenforceable hard budget
+
+- **WHEN** an opted-in agent has an applicable hard cost budget, the proxy is
+  unreachable, and direct harness accounting cannot enforce that budget
+- **THEN** launch is refused with a status warning explaining that the hard
+  budget cannot be enforced
 
 ### Requirement: Signed attribution protects inference dispatch
 

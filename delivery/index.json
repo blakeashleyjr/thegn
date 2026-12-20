@@ -1790,6 +1790,18 @@
       "summary": "Installer output and filesystem boundaries are hardened; authenticated registry brokering, artifact provenance, and contained acquisition acceptance remain open."
     },
     {
+      "change": "cost-per-agent-run",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2721",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Design per-run token and remote-compute accounting, scoped budgets, 80% warnings, optional hard actions, and idempotent issue/PR cost reporting before implementation slices."
+    },
+    {
       "change": "decide-plugin-ui-extension-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
