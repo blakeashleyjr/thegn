@@ -29,6 +29,8 @@ const MAX_OWNER_PHASE: Duration = Duration::from_secs(30);
 thread_local! {
     static OWNER_OBSERVATION_INCOMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OWNER_FORCE_GROUP_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fault injection: fail the next `waitid` calls with EINTR.
+    static WAITID_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn owner_deadline(budget: Duration) -> Instant {
@@ -393,7 +395,15 @@ fn sink_abandoned(file: File) {
     }
 }
 
-fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+fn leader_exited_once(pid: libc::pid_t) -> io::Result<bool> {
+    #[cfg(test)]
+    if WAITID_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: waitid initializes siginfo on success. WNOWAIT leaves the leader
     // waitable and pins its pid.
@@ -410,6 +420,17 @@ fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
     } else {
         // SAFETY: successful waitid initialized the siginfo structure.
         Ok(unsafe { info.assume_init().si_pid() } != 0)
+    }
+}
+
+fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+    // A signal delivered without SA_RESTART must not turn a transient EINTR
+    // into a failed supervision observation that abandons the child.
+    loop {
+        match leader_exited_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
 }
 
@@ -1765,6 +1786,28 @@ mod tests {
             proc_stat_state_pgrp(b"9 (non-utf8 \xff name) S 1 9 0"),
             Some((b'S', 9))
         );
+    }
+
+    #[test]
+    fn leader_exited_retries_interrupted_waitid() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match leader_exited(pid) {
+                Ok(true) => break,
+                Ok(false) => {
+                    assert!(Instant::now() < deadline, "child did not exit");
+                    thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("waitid failed: {error}"),
+            }
+        }
+        WAITID_INTERRUPTS.with(|interrupts| interrupts.set(2));
+        assert!(leader_exited(pid).unwrap());
+        assert!(child.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]
