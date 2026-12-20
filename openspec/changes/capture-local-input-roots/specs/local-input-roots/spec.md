@@ -14,8 +14,9 @@ escape the root, enter a protected or explicitly excluded path, or depend on a
 symlink omitted from the capture. It MUST reject dangling targets and any path
 that traverses a regular file as an intermediate component; each component is
 validated according to its actual filesystem role. A symlink target ending in a
-directory separator or `.` MUST resolve to a directory, and every intermediate
-directory traversed by a target MUST be represented in the captured tree.
+directory separator or a final `.` component MUST resolve to a directory, and
+every intermediate directory traversed by a target MUST be represented in the
+captured tree.
 Capture MUST reject any workspace path whose parent component is a symlink
 rather than reading payloads through it. The capture MUST verify
 object digests before returning the root. It MUST compare the path inventory
@@ -58,6 +59,7 @@ concurrent edit, so the caller can retry instead of using a mixed snapshot.
 
 #### Scenario: A link target requires a directory or an omitted intermediate
 
-- **WHEN** a symlink target ends in a directory separator or `/.` and resolves
-  to a file, or passes through a directory omitted from the captured tree
+- **WHEN** a symlink target ends in a directory separator or a final `.`
+  component and resolves to a file, or passes through a directory omitted from
+  the captured tree
 - **THEN** capture rejects the input root

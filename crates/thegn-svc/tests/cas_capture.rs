@@ -200,17 +200,19 @@ fn link_target_trailing_separator_requires_a_directory() {
         worktree.path().join("directory-chain-slash"),
     )
     .unwrap();
-    symlink("plain-file/", worktree.path().join("file-trailing-slash")).unwrap();
-    symlink("plain-file/.", worktree.path().join("file-dot")).unwrap();
-
-    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
     assert!(fs::metadata(worktree.path().join("directory-trailing-slash")).is_ok());
     assert!(fs::metadata(worktree.path().join("directory-dot")).is_ok());
-    assert!(fs::metadata(worktree.path().join("file-trailing-slash")).is_err());
-    assert!(fs::metadata(worktree.path().join("file-dot")).is_err());
 
+    symlink("plain-file/", worktree.path().join("file-trailing-slash")).unwrap();
+    assert!(fs::metadata(worktree.path().join("file-trailing-slash")).is_err());
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
     fs::remove_file(worktree.path().join("file-trailing-slash")).unwrap();
+
+    symlink("plain-file/.", worktree.path().join("file-dot")).unwrap();
+    assert!(fs::metadata(worktree.path().join("file-dot")).is_err());
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
     fs::remove_file(worktree.path().join("file-dot")).unwrap();
+
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
 }
 
@@ -282,6 +284,9 @@ fn refuses_link_targets_through_uncaptured_directories() {
     .unwrap();
 
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+
+    fs::write(worktree.path().join("omitted/descendant"), b"captured").unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
 }
 
 #[test]

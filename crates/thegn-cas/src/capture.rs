@@ -467,7 +467,7 @@ fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
 }
 
 fn safe_link(
-    worktree: &Path,
+    _worktree: &Path,
     link: &Path,
     target: &str,
     policy: &CapturePolicy,
@@ -526,16 +526,7 @@ fn safe_link(
         if excluded(&resolved, policy) {
             return false;
         }
-        let metadata = match fs::symlink_metadata(worktree.join(&resolved)) {
-            Ok(metadata) => metadata,
-            Err(_) => return false,
-        };
-        if metadata.file_type().is_symlink() {
-            let Some(link_target) = links.get(&resolved) else {
-                // An ignored or excluded intermediate symlink is outside the
-                // captured tree and cannot safely participate in resolution.
-                return false;
-            };
+        if let Some(link_target) = links.get(&resolved) {
             hops += 1;
             if hops > 40 {
                 return false;
@@ -557,9 +548,13 @@ fn safe_link(
             }
             target_components.append(&mut pending);
             pending = target_components;
-        } else if (!pending.is_empty() || requires_directory) && !metadata.is_dir() {
-            // A file cannot be traversed as a directory, even if a later
-            // lexical `..` would otherwise make the final path look safe.
+        } else if captured_paths.contains(&resolved) {
+            // A captured regular file cannot be traversed as a directory, even
+            // if a later lexical `..` would otherwise make the final path safe.
+            if !pending.is_empty() || requires_directory {
+                return false;
+            }
+        } else if !captured_directory(&resolved, captured_paths) {
             return false;
         }
     }
@@ -568,19 +563,18 @@ fn safe_link(
     if resolved.as_os_str().is_empty() {
         return true;
     }
-    let final_path = worktree.join(&resolved);
-    let Ok(metadata) = fs::symlink_metadata(final_path) else {
-        return false;
-    };
-    (metadata.is_file() && !requires_directory && captured_paths.contains(&resolved))
-        || (metadata.is_dir() && captured_directory(&resolved, captured_paths))
+    if captured_directory(&resolved, captured_paths) {
+        return true;
+    }
+    captured_paths.contains(&resolved) && !links.contains_key(&resolved) && !requires_directory
 }
 
 fn captured_directory(path: &Path, captured_paths: &BTreeSet<PathBuf>) -> bool {
     path.as_os_str().is_empty()
-        || captured_paths
-            .iter()
-            .any(|captured| captured.starts_with(path))
+        || (!captured_paths.contains(path)
+            && captured_paths
+                .iter()
+                .any(|captured| captured.starts_with(path)))
 }
 
 #[cfg(unix)]
@@ -598,9 +592,47 @@ fn executable(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::CapturedRoot;
+    use super::{CapturePolicy, CapturedRoot, safe_link};
     use crate::{Digest, Entry, ObjectStore, encode_directory};
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    #[test]
+    fn safe_link_rejects_escape_when_live_directory_replaces_captured_symlink() {
+        let worktree = tempfile::tempdir().unwrap();
+        fs::create_dir(worktree.path().join("x")).unwrap();
+        fs::write(worktree.path().join("payload"), b"captured payload").unwrap();
+        let links = BTreeMap::from([
+            (PathBuf::from("x"), ".".to_owned()),
+            (PathBuf::from("escape"), "x/../payload".to_owned()),
+        ]);
+        let captured_paths = BTreeSet::from([
+            PathBuf::from("escape"),
+            PathBuf::from("payload"),
+            PathBuf::from("x"),
+        ]);
+        let policy = CapturePolicy::default();
+
+        assert!(safe_link(
+            worktree.path(),
+            Path::new("x"),
+            ".",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+        assert!(!safe_link(
+            worktree.path(),
+            Path::new("escape"),
+            "x/../payload",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+    }
 
     #[test]
     fn store_into_persists_root_and_file_objects() {
