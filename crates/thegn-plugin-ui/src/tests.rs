@@ -137,6 +137,34 @@ fn text_scroll_uses_renderer_wrapping_and_never_paints_a_blank_tail() {
 }
 
 #[test]
+fn text_scroll_uses_rendered_wrapping_for_format_controls() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":"a\u{200b}\u{200b}\u{200b}b"}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    for _ in 0..20 {
+        ui.input(InputEvent::key(Key::Down));
+    }
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    assert_eq!(ui.scroll.get("text"), Some(&1));
+
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert_eq!(buffer.cell((1, 1)).unwrap().symbol(), "b");
+    assert!(!rendered.chars().any(thegn_core::terminal_text::is_format));
+}
+
+#[test]
 fn text_scroll_survives_a_collapsed_split_hiding_the_widget() {
     let view = serde_json::from_value(json!({
         "state_scope":"a",
@@ -1018,4 +1046,281 @@ fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
         .collect::<String>();
     assert!(rendered.contains("helper text"));
     assert!(!rendered.contains("draft"));
+}
+
+#[test]
+fn status_and_diagnostics_neutralize_bidi_and_invisible_format_controls() {
+    let mut ui = ui(form("a", "1", "safe"));
+    ui.delivery_failed("bad\u{202e}override\u{2066}isolate");
+    let status = ui.status_line().unwrap();
+    assert!(status.contains('\u{FFFD}'));
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    let result = AppEventResult {
+        message: "done\u{202e}".into(),
+        field_errors: std::collections::BTreeMap::from([
+            ("title".into(), "err\u{2066}".into()),
+        ]),
+    };
+    ui.acknowledge("a", "edit", "1", 0, &Default::default(), &result, false);
+    assert!(
+        !ui.status_line()
+            .unwrap()
+            .chars()
+            .any(thegn_core::terminal_text::is_format)
+    );
+    let state = ui.forms.values().next().unwrap();
+    assert!(
+        !state.errors["title"]
+            .chars()
+            .any(thegn_core::terminal_text::is_format)
+    );
+    let mut refreshed = form("a", "1", "safe");
+    refreshed.status = "ready\u{202e}".into();
+    ui.replace_view(refreshed).unwrap();
+    ui.clear_message();
+    let status = ui.status_line().unwrap();
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    assert!(status.contains('\u{FFFD}'));
+}
+
+#[test]
+fn painted_plugin_text_neutralizes_format_controls() {
+    let mut view = form("a", "1", "draft\u{202e}");
+    if let Widget::Form {
+        title,
+        fields,
+        submit,
+        ..
+    } = &mut view.root
+    {
+        *title = "Edit\u{2066}title".into();
+        fields[0].label = "Title\u{200b}".into();
+        fields[0].helper = "help\u{2060}text".into();
+        fields[0].error = "bad\u{202e}".into();
+        *submit = "Save\u{202e}".into();
+    }
+    let ui = ui(view);
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains('\u{FFFD}'));
+    assert!(!rendered.chars().any(thegn_core::terminal_text::is_format));
+}
+
+#[test]
+fn disabled_action_status_message_is_bounded_and_sanitized() {
+    let reason = format!("blocked\n\u{202e}{}", "x".repeat(9000));
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"actions",
+            "id":"acts",
+            "actions":[{
+                "id":"go",
+                "label":"Go",
+                "disabled":true,
+                "disabled_reason":reason
+            }]
+        }
+    }))
+    .unwrap();
+    let mut ui = ui(view);
+    ui.input(InputEvent::key(Key::Char(':')));
+    ui.input(InputEvent::key(Key::Enter));
+    let status = ui.status_line().unwrap();
+    assert!(status.len() <= 8192);
+    assert!(!status.chars().any(char::is_control));
+    assert!(!status.chars().any(thegn_core::terminal_text::is_format));
+    assert!(status.starts_with("blocked"));
+}
+
+#[test]
+fn grid_paste_normalizes_carriage_returns_like_editors() {
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"grid","id":"grid","width":4,"height":2,"cells":[],"cursor":null}
+    }))
+    .unwrap();
+    let mut ui = ui(view);
+    let out = ui.input(InputEvent::Paste("one\r\ntwo\rthree".into()));
+    let paste = out
+        .intents
+        .into_iter()
+        .find_map(|event| {
+            if let AppEvent::Paste { text, .. } = event {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(paste, "one\ntwo\nthree");
+    assert!(!paste.contains('\r'));
+}
+
+#[test]
+fn grid_painting_preserves_validated_cell_footprints_and_bounds() {
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"grid",
+            "id":"grid",
+            "width":4,
+            "height":1,
+            "cells":[
+                {"x":1,"y":0,"span":{"text":"B","role":"Default"}},
+                {"x":0,"y":0,"span":{"text":"A\u{200b}","role":"Default"}},
+                {"x":3,"y":0,"span":{"text":"C\u{200b}","role":"Default"}}
+            ],
+            "cursor":null
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 4, 1));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let row = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert_eq!(row, "AB C");
+}
+
+#[test]
+fn grid_painting_long_format_control_expansion_stays_within_cell_footprint() {
+    let text = format!("A{}", "\u{200b}".repeat(65534));
+    let view: AppView = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"grid",
+            "id":"grid",
+            "width":4,
+            "height":1,
+            "cells":[{"x":1,"y":0,"span":{"text":text,"role":"Default"}}],
+            "cursor":null
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 4, 1));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let row = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert_eq!(row, " A  ");
+}
+
+#[test]
+fn format_controlled_label_and_value_keep_caret_and_selection_aligned() {
+    let mut view = form("a", "1", "ab\u{200b}c");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].label = "Title\u{200b}".into();
+    }
+    let mut ui = ui(view);
+    assert_eq!(ui.cursor(), Some((20, 8)));
+    ui.input(ctrl(Key::Char('a')));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    assert_eq!(buffer.cell((16, 8)).unwrap().symbol(), "a");
+    assert_eq!(buffer.cell((17, 8)).unwrap().symbol(), "b");
+    assert_eq!(buffer.cell((18, 8)).unwrap().symbol(), "\u{FFFD}");
+    assert_eq!(buffer.cell((19, 8)).unwrap().symbol(), "c");
+    let accent = ui.theme.color(tg_kit::Tok::Accent);
+    assert_ne!(buffer.cell((15, 8)).unwrap().bg, accent);
+    for x in 16..20 {
+        assert_eq!(buffer.cell((x, 8)).unwrap().bg, accent);
+    }
+    assert_eq!(value(&ui, "a", "1"), "ab\u{200b}c");
+}
+
+#[test]
+fn narrow_viewport_scrolls_format_controlled_caret_with_rendered_text() {
+    let mut view = form("a", "1", "a\u{200b}\u{200b}b");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].label = "T".into();
+    }
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 10, 4));
+    assert_eq!(ui.cursor(), Some((8, 1)));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    assert_eq!(buffer.cell((6, 1)).unwrap().symbol(), "\u{FFFD}");
+    assert_eq!(buffer.cell((7, 1)).unwrap().symbol(), "b");
+    assert_eq!(buffer.cell((8, 1)).unwrap().symbol(), " ");
+    assert_eq!(value(&ui, "a", "1"), "a\u{200b}\u{200b}b");
+}
+
+#[test]
+fn multiline_selection_and_caret_follow_rendered_format_controls() {
+    let mut view = form("a", "1", "a\u{200b}\u{200b}\u{200b}b\nwxyz");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].multiline = true;
+    }
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 7, 6));
+    ui.input(InputEvent::key(Key::Up));
+    ui.input(InputEvent::Key {
+        key: Key::Right,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        },
+    });
+    assert_eq!(ui.cursor(), Some((5, 2)));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    assert_eq!(buffer.cell((3, 2)).unwrap().symbol(), "\u{FFFD}");
+    assert_eq!(buffer.cell((4, 2)).unwrap().symbol(), "b");
+    assert_eq!(
+        buffer.cell((4, 2)).unwrap().bg,
+        ui.theme.color(tg_kit::Tok::Accent)
+    );
+    assert_ne!(
+        buffer.cell((3, 2)).unwrap().bg,
+        ui.theme.color(tg_kit::Tok::Accent)
+    );
+    assert_eq!(value(&ui, "a", "1"), "a\u{200b}\u{200b}\u{200b}b\nwxyz");
+}
+
+#[test]
+fn choice_search_caret_and_selection_follow_rendered_query() {
+    let mut view = form("a", "1", "");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].kind = FieldKind::Choice;
+        fields[0].choices = vec![ChoiceOption {
+            id: "a".into(),
+            label: "Alpha".into(),
+            value: "raw-a".into(),
+            disabled: false,
+        }];
+    }
+    let mut ui = ui(view);
+    ui.input(InputEvent::key(Key::Enter));
+    ui.input(InputEvent::Paste("a\u{200b}".into()));
+    assert_eq!(ui.cursor(), Some((16, 8)));
+    ui.input(ctrl(Key::Char('a')));
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let accent = ui.theme.color(tg_kit::Tok::Accent);
+    assert_eq!(buffer.cell((14, 8)).unwrap().symbol(), "a");
+    assert_eq!(buffer.cell((15, 8)).unwrap().symbol(), "\u{FFFD}");
+    assert_eq!(buffer.cell((14, 8)).unwrap().bg, accent);
+    assert_eq!(buffer.cell((15, 8)).unwrap().bg, accent);
 }
