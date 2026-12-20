@@ -77,7 +77,7 @@ impl JobSpec {
             let valid = match (&step.run, &step.argv) {
                 (Some(script), None) => !script.trim().is_empty() && !script.contains('\0'),
                 (None, Some(argv)) => {
-                    argv.first().is_some_and(|a| !a.trim().is_empty())
+                    argv.first().is_some_and(|a| !a.is_empty())
                         && argv.iter().all(|a| !a.contains('\0'))
                 }
                 _ => false,

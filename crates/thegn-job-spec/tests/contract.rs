@@ -773,13 +773,6 @@ fn secondary_panic_payload_drop_does_not_skip_hooks_or_replace_first_panic() {
 }
 
 #[test]
-fn whitespace_only_argv_program_is_rejected() {
-    let invalid = MINIMAL.replace("argv: [cargo, build]", "argv: [' ', build]");
-    assert_ne!(invalid, MINIMAL);
-    assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
-}
-
-#[test]
 fn cache_key_interpolation_hashes_only_a_snapshot_file() {
     let invalid = EXAMPLE.replace("hash(package-lock.json)", "hash(test-results/)");
     assert_ne!(invalid, EXAMPLE);

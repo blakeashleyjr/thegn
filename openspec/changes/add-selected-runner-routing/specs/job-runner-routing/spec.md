@@ -70,9 +70,20 @@ cancelled, timed out and failed respectively. A refusal raised before the runner
 call SHALL read back as rejected. A runner call that yields no trustworthy
 terminal receipt — a transport failure, an unproven completion, or a mismatched
 receipt — SHALL read back as indeterminate, never as rejected, because the
-recipe may already have run. The retained log tail SHALL be bounded and SHALL
-report truncation when earlier output is discarded. Provider qualification and
-stock interactive command interception are outside this contract.
+recipe may already have run. An indeterminate receipt whose attempt ID is
+absent or blank SHALL become `SelectedFailure::Unproven` with the indeterminate
+refusal, while an indeterminate receipt carrying a usable attempt identity
+SHALL be preserved so recovery can inspect the original execution. The
+retained log tail SHALL be bounded and SHALL report truncation when earlier
+output is discarded. Provider qualification and stock interactive command
+interception are outside this contract.
+
+#### Scenario: Indeterminate receipt has no usable attempt identity
+
+- **WHEN** a runner returns an indeterminate completion with no attempt ID or
+  with an empty or whitespace-only attempt ID
+- **THEN** the route becomes `SelectedFailure::Unproven`, while a receipt with a
+  usable identity is preserved
 
 #### Scenario: Runner cannot prove completion
 
