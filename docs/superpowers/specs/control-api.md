@@ -347,10 +347,10 @@ and Surfaces are also test-checked against the capability catalog.
 | `GET /v1/calendar/clocks` | `calendar.clocks` | `read` | `stable` | `http grpc cli mcp plugin` | — | `{clocks}` | Resolved world clocks |
 | `GET /v1/calendar/events` | `calendar.events` | `read` | `stable` | `http grpc cli mcp plugin` | `CalendarQuery` | `{events, skipped_rows, incomplete}` | Merged calendar events over a date window |
 | `POST /v1/ci/cancel` | `ci.cancel` | `exec` | `stable` | `http cli` | `CiCancelReq` | `CiCancelReply` | Cancel a CI run |
-| `POST /v1/ci/trigger` | `ci.trigger` | `exec` | `stable` | `http cli` | `CiTriggerReq` | `CiTriggerReply` | Trigger a CI workflow |
 | `GET /v1/ci/logs` | `ci.logs` | `read` | `stable` | `http cli mcp` | `{worktree, run, job, tail_lines}` | `CiLogsReply` | Bounded, redacted cached CI job logs |
 | `POST /v1/ci/rerun` | `ci.rerun` | `exec` | `stable` | `http cli` | `CiRerunReq` | `CiRerunReply` | Re-run a CI run |
 | `GET /v1/ci/runs` | `ci.runs` | `read` | `stable` | `http cli mcp` | `{worktree, limit}` | `CiRunsReply` | Cached CI run and job metadata for a worktree |
+| `POST /v1/ci/trigger` | `ci.trigger` | `exec` | `stable` | `http cli` | `CiTriggerReq` | `CiTriggerReply` | Trigger a CI workflow |
 | `POST /v1/daemon/shutdown` | `daemon.shutdown` | `admin` | `stable` | `http cli` | — | `{shutdown}` | Shut the daemon down |
 | `GET /v1/dispatches` | `dispatches.list` | `read` | `stable` | `http grpc cli mcp plugin` | `DispatchesQuery` | `{dispatches, truncated, next_before}` | List the agent-dispatch roster (issue, worktree, agent, status) |
 | `POST /v1/dispatches` | `dispatches.put` | `write` | `stable` | `http grpc cli mcp plugin` | `DispatchPutReq` | `{AgentDispatch}` | Record a new dispatch on the roster |
@@ -372,7 +372,6 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/git/unstage` | `git.unstage` | `git` | `stable` | `http cli` | `GitUnstageReq` | `GitUnstageReply` | Unstage selected paths or the entire index of a registered worktree |
 | `GET /v1/hello` | `hello` | `read` | `stable` | `http cli` | — | `{proto, server, features, scopes}` | The service's greeting as one call: server label, protocol version, features and the caller's scopes |
 | `GET /v1/info` | `info.get` | `read` | `stable` | `http cli` | `InfoQuery` | `InfoReply` | The Info report for a workspace or worktree: identity, git, sessions, effective sandbox and backend, overrides (redacted for a remote caller) |
-| `POST /v1/placement/inspect` | `placement.inspect` | `read` | `stable` | `http cli` | `PlacementInspectQuery` | `PlacementInspectReply` | Read a fresh placement plan and the latest recorded decision for one worktree |
 | `GET /v1/issues` | `issues.list` | `read` | `stable` | `http grpc cli mcp plugin` | `IssuesQuery` | `{issues, cursor, complete, incomplete}` | List tracker issues (filter by team/state/label/status/limit/project/query/cursor) from the configured provider |
 | `POST /v1/issues` | `issues.create` | `write` | `stable` | `http cli mcp` | `{IssueDraft}` | `{Issue}` | Create a tracker issue through the repo-bound tracker account |
 | `GET /v1/issues/{id}` | `issues.get` | `read` | `stable` | `http grpc cli mcp plugin` | `IssueRepoQuery` | `{IssueDetail}` | Read one tracker issue with its detail and comments |
@@ -400,6 +399,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/pairings` | `pairings.issue` | `admin` | `stable` | `http cli` | `IssueBody` | `{pairing_id, code, scopes, expires_at}` | Mint a single-use pairing code |
 | `DELETE /v1/pairings/{id}` | `pairings.revoke` | `admin` | `stable` | `http cli` | — | `{revoked}` | Revoke a pairing |
 | `POST /v1/pairings/{id}/approve` | `pairings.approve` | `admin` | `stable` | `http cli` | — | `{approved}` | Approve a parked pairing |
+| `POST /v1/placement/inspect` | `placement.inspect` | `read` | `stable` | `http cli` | `PlacementInspectQuery` | `PlacementInspectReply` | Read a worktree's fresh placement plan and most recent recorded decision |
 | `GET /v1/plugins/status` | `plugins.status` | `read` | `stable` | `http cli` | — | `PluginsStatusReply` | Per-plugin dispatcher, event-queue and provider-bridge counters published by the UI process |
 | `POST /v1/pool/target` | `pool.target_adjust` | `write` | `stable` | `http cli` | `PoolTargetReq` | `PoolTargetReply` | Adjust a provider workspace's warm-spare pool target by a signed step |
 | `GET /v1/pr/status` | `pr.status` | `read` | `stable` | `http grpc cli mcp plugin` | — | `{prs:[PrStatusRow]}` | Cached PR status for a worktree |

@@ -4669,13 +4669,21 @@
       "description": "Result of a bounded owner-side check against one configured provider account."
     },
     "AccountVerificationStatus": {
-      "type": "string",
-      "enum": [
-        "healthy",
-        "authentication_failed",
-        "permission_denied",
-        "network_failure",
-        "unknown"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "healthy",
+            "authentication_failed",
+            "permission_denied",
+            "network_failure"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "Also what an older client reads for a status a newer daemon adds."
+        }
       ]
     },
     "BindingSetReq": {
