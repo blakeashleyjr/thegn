@@ -5538,6 +5538,43 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
 }
 
 #[test]
+fn degraded_provider_fallback_uses_the_local_worktree_cwd() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "ghost").unwrap();
+    drop(db);
+    let cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let spec = launch_spec_full(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        true,
+        LaunchExtras {
+            suppress_agent_record: true,
+            ..Default::default()
+        },
+    )
+    .expect("a dropped provider selection degrades to a local shell");
+    assert!(!spec.remote);
+    assert_eq!(spec.cwd, Some(PathBuf::from(&wt)));
+}
+
+#[test]
 fn spawn_failure_message_names_the_missing_program() {
     let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
     let text = spawn_failure_message(
