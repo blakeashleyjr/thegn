@@ -55,7 +55,11 @@ impl<'de> Deserialize<'de> for LokiValueTuple {
 }
 
 /// Parse Loki stream responses. Rows with timestamps that are not valid
-/// nanosecond integers are skipped; valid rows retain their original order.
+/// nanosecond integers are skipped. Valid rows are returned in ascending time
+/// order whatever `direction` Loki answered in (the source asks for
+/// `direction=backward`, i.e. newest first), so every frame's Time field is
+/// non-decreasing like other sources'; rows with equal timestamps keep their
+/// response order.
 pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
     let resp: LokiResponse =
         serde_json::from_str(json).map_err(|e| QueryError::Syntax(e.to_string()))?;
@@ -92,18 +96,18 @@ pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
     let mut frames = Vec::new();
     let names = series_names(&results);
     for (result, series_name) in results.into_iter().zip(names) {
-        let mut times = Vec::new();
-        let mut values = Vec::new();
-
-        for v in result.values {
-            // Loki timestamps are nanoseconds as strings
-            if let Ok(ts_nano) = v.0.parse::<u64>() {
-                // We'll store it as f64 seconds for the MVP Time Field representation
-                let ts_sec = (ts_nano as f64) / 1_000_000_000.0;
-                times.push(ts_sec);
-                values.push(v.1);
-            }
-        }
+        // Loki timestamps are nanoseconds as strings. Sort on the exact
+        // integer before the lossy conversion to f64 seconds.
+        let mut rows: Vec<(u64, String)> = result
+            .values
+            .into_iter()
+            .filter_map(|v| v.0.parse::<u64>().ok().map(|ts_nano| (ts_nano, v.1)))
+            .collect();
+        rows.sort_by_key(|(ts_nano, _)| *ts_nano);
+        let (times, values): (Vec<f64>, Vec<String>) = rows
+            .into_iter()
+            .map(|(ts_nano, line)| ((ts_nano as f64) / 1_000_000_000.0, line))
+            .unzip();
 
         let time_field = Field::new("time", FieldType::Time, times);
 
@@ -285,6 +289,18 @@ mod tests {
         let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/app"},"values":[["2000000000","kept",{"structuredMetadata":{"k":"v"}}]]}]}}"#;
         let frames = parse_loki_response(json).unwrap();
         assert_eq!(frames[0].fields[1].strings()[0], "kept");
+    }
+
+    #[test]
+    fn backward_rows_are_returned_in_ascending_time_order() {
+        // Loki answers `direction=backward` newest first.
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/app"},"values":[["3000000000","third"],["2000000000","second-a"],["2000000000","second-b"],["1000000000","first"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        assert_eq!(frames[0].fields[0].floats(), &[1.0, 2.0, 2.0, 3.0]);
+        assert_eq!(
+            frames[0].fields[1].strings(),
+            &["first", "second-a", "second-b", "third"]
+        );
     }
 
     #[test]

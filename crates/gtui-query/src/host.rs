@@ -317,26 +317,46 @@ impl HostSource {
                     let start = r.partition_point(|(ts, _)| *ts < from);
                     let end = r.partition_point(|(ts, _)| *ts <= to);
                     let sample_start = start.min(end);
+                    // A short window can fall wholly inside a long hole with
+                    // no sample of its own. Anchor the gap check to the
+                    // retained samples on either side instead of treating the
+                    // window endpoints as samples, or the hole disappears.
+                    let no_samples_in_window = end == sample_start;
                     let last_point = if end > sample_start {
                         Some(r[end - 1].0)
+                    } else if no_samples_in_window && sample_start > 0 {
+                        Some(r[sample_start - 1].0)
                     } else {
                         (sample_start > 0).then_some(from)
                     };
                     let trailing_point = if end < r.len() {
-                        Some(to)
+                        if no_samples_in_window && sample_start > 0 {
+                            Some(r[end].0)
+                        } else {
+                            Some(to)
+                        }
                     } else {
                         let effective_end = to.min(now);
                         (effective_end >= from
                             && last_point.is_some_and(|last| effective_end > last))
                         .then_some(effective_end)
                     };
+                    let leading_point = if sample_start > 0 {
+                        Some(if no_samples_in_window {
+                            r[sample_start - 1].0
+                        } else {
+                            from
+                        })
+                    } else {
+                        None
+                    };
                     let trailing_gap = r
                         .get(end)
                         .or(r.back())
                         .map_or(MAX_SAMPLE_GAP_SECS, |(_, s)| f64::from(s.max_gap_secs));
                     let has_gap = has_interior_gap(
-                        std::iter::once(from)
-                            .filter(|_| sample_start > 0)
+                        leading_point
+                            .into_iter()
                             .map(|point| (point, MAX_SAMPLE_GAP_SECS))
                             .chain(
                                 r.iter()
@@ -803,6 +823,40 @@ mod tests {
         assert_eq!(
             source
                 .frame_for_at("host_cpu_pct", &range(150, 160), 160.0)
+                .coverage,
+            Coverage::Partial {
+                retained_from: Some(100.0)
+            }
+        );
+    }
+
+    #[test]
+    fn short_window_inside_a_ring_gap_is_partial() {
+        let source = test_source();
+        admit_cpu_range_only(&source, &[100..=105, 200..=205]);
+
+        assert_eq!(
+            source
+                .frame_for_at("host_cpu_pct", &range(150, 151), 151.0)
+                .coverage,
+            Coverage::Partial {
+                retained_from: Some(100.0)
+            }
+        );
+        assert_eq!(
+            source
+                .frame_for_at("host_cpu_pct", &range(150, 150), 151.0)
+                .coverage,
+            Coverage::Partial {
+                retained_from: Some(100.0)
+            }
+        );
+
+        let trailing = test_source();
+        admit_cpu_range_only(&trailing, &[100..=110]);
+        assert_eq!(
+            trailing
+                .frame_for_at("host_cpu_pct", &range(150, 151), 200.0)
                 .coverage,
             Coverage::Partial {
                 retained_from: Some(100.0)

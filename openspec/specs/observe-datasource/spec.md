@@ -49,3 +49,9 @@ Data sources are the backend abstraction behind every Observe query. Each implem
 
 - **WHEN** Observe starts with no configured external source
 - **THEN** the built-in test and `host` sources still render data
+
+#### Scenario: Loki rows are ascending in time
+
+- **WHEN** Loki answers a range query newest first (`direction=backward`)
+- **THEN** each stream frame's time field is in ascending order, with rows that
+  share a timestamp kept in response order
