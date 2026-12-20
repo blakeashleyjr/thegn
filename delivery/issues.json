@@ -1383,6 +1383,13 @@
       ]
     },
     {
+      "issue": "THE-2720",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "issue-triggered-agent-dispatch"
+      ]
+    },
+    {
       "issue": "THE-2725",
       "project": "Agent & Workflow Platform",
       "changes": [

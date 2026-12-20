@@ -2742,6 +2742,18 @@
       "summary": "Separate SSH projection directories and ownership records by selected environment; worktree-scoped generation ownership remains open."
     },
     {
+      "change": "issue-triggered-agent-dispatch",
+      "lifecycle": "proposed",
+      "disposition": "strategic-unstarted",
+      "owners": [
+        {
+          "issue": "THE-2720",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Provider-neutral issue trigger intake and durable agent dispatch are designed; implementation remains split into reviewed slices."
+    },
+    {
       "change": "keep-usage-history-and-discovery-admission",
       "lifecycle": "active",
       "disposition": "residual-split",
