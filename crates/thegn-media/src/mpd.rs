@@ -291,10 +291,15 @@ impl MpdConn {
             )));
         }
         if let Some(pw) = &ep.password {
-            // Best-effort auth; a rejection surfaces on the first real command.
             let mut auth_command = zeroize::Zeroizing::new(String::from("password "));
             quote_into(&mut auth_command, pw.expose())?;
-            conn.command(&auth_command).await?;
+            conn.command(&auth_command).await.map_err(|error| match error {
+                // Never surface an ACK that may echo the credential.
+                MediaError::Backend(message) if message.starts_with("mpd ACK") => {
+                    MediaError::Backend("mpd authentication failed".into())
+                }
+                other => other,
+            })?;
         }
         Ok(conn)
     }
@@ -1205,6 +1210,20 @@ mod tests {
         let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
         let mut c = MpdConn::dial(&ep).await.unwrap();
         assert!(c.command("status").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn authentication_ack_does_not_echo_password() {
+        let sentinel = "mpd-auth-secret-sentinel";
+        let mut ep = fake_server(
+            b"OK MPD 0.23.0\n".to_vec(),
+            format!("ACK [5@0] {{password}} {sentinel}\n").into_bytes(),
+        )
+        .await;
+        ep.password = Some(crate::MpdPassword::new(sentinel.into()));
+        let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+        assert!(err.contains("authentication failed"), "{err}");
+        assert!(!err.contains(sentinel), "{err}");
     }
 
     #[tokio::test]

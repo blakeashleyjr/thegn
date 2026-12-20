@@ -67,9 +67,8 @@ local player, without leaving the compositor. Hidden unless
   (`[media.mpd] socket` or `MPD_HOST`); the default `127.0.0.1:6600` is not
   probed. Set `backend = "mpd"` to use it.
 - With MPD, a control whose command the server does not permit for this
-  connection (for example, under a restricted password) is not sent. Shuffle,
-  loop, volume and seek report “This player does not support that control”;
-  play/pause, next and previous report “Media operation failed”.
+  connection (for example, under a restricted password) is not sent, and
+  reports “This player does not support that control”.
 - If the native MPRIS route cannot connect or read a player, the playerctl
   command-line backend is used when available. It offers shuffle, repeat and
   volume only when reported by the player, and seek only with a reported track
