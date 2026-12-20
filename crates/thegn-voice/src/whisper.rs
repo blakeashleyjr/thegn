@@ -10,6 +10,11 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 pub struct Engine {
     context: WhisperContext,
+    threads: i32,
+}
+
+fn worker_threads() -> i32 {
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as i32
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +26,16 @@ pub enum Pass {
 /// Return a Whisper encoder context sized to an audio window, plus a small margin.
 pub fn audio_ctx_for(n: usize) -> i32 {
     (n.saturating_add(319) / 320).saturating_add(64).min(1500) as i32
+}
+
+fn analysis_span(samples: &[f32], pass: Pass) -> Option<std::ops::Range<usize>> {
+    if pass == Pass::Final {
+        crate::level::speech_span(samples)
+    } else if crate::level::has_speech(samples) {
+        Some(0..samples.len())
+    } else {
+        None
+    }
 }
 
 struct Abort {
@@ -71,7 +86,10 @@ impl Engine {
                 }
             })
             .context("load Whisper model (Metal with CPU fallback on macOS; CPU on Linux)")?;
-        Ok(Self { context })
+        Ok(Self {
+            context,
+            threads: worker_threads(),
+        })
     }
     /// `prompt` is the Whisper initial prompt (final pass only); the caller
     /// drops a transcript that merely echoes it.
@@ -91,13 +109,8 @@ impl Engine {
             return Ok(String::new());
         }
         Self::validate_language(language)?;
-        if !crate::level::has_speech(samples) {
+        let Some(span) = analysis_span(samples, pass) else {
             return Ok(String::new());
-        }
-        let span = if pass == Pass::Final {
-            crate::level::speech_span(samples).unwrap_or(0..samples.len())
-        } else {
-            0..samples.len()
         };
         // Declare the callback context before `state`: ggml stores this
         // pointer in the state backend, so the context must outlive the state.
@@ -107,9 +120,7 @@ impl Engine {
         };
         let mut state = self.context.create_state()?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_n_threads(
-            std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as i32,
-        );
+        params.set_n_threads(self.threads);
         params.set_language(if language == "auto" || language.is_empty() {
             None
         } else {
@@ -185,6 +196,25 @@ mod tests {
             Err(error) => assert!(format!("{error:#}").contains("load Whisper model")),
             Ok(_) => panic!("a missing model unexpectedly loaded"),
         }
+    }
+
+    #[test]
+    fn analysis_span_skips_silence_and_keeps_full_preview_offsets() {
+        let silence = vec![0.0; 16_000];
+        assert_eq!(analysis_span(&silence, Pass::Preview), None);
+        assert_eq!(analysis_span(&silence, Pass::Final), None);
+
+        let mut clip = vec![0.0; 16_000];
+        clip[8_000..8_200].fill(0.25);
+        let preview = analysis_span(&clip, Pass::Preview).expect("loud click is speech");
+        assert_eq!(preview, 0..clip.len());
+        let final_span = analysis_span(&clip, Pass::Final).expect("loud click is speech");
+        assert!(final_span.start <= 8_000 && final_span.end >= 8_200);
+    }
+
+    #[test]
+    fn worker_threads_is_bounded() {
+        assert!((1..=8).contains(&worker_threads()));
     }
 
     #[test]
