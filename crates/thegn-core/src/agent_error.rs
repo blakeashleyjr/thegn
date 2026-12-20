@@ -234,6 +234,10 @@ fn classify_structured(
         _ => return None,
     };
     let mut text = String::new();
+    if let Some(field) = error.as_str() {
+        text.push_str(field);
+        text.push('\n');
+    }
     for key in ["type", "subtype", "code", "error_type", "name"] {
         if let Some(field) = error.get(key).and_then(serde_json::Value::as_str) {
             text.push_str(field);
@@ -244,8 +248,8 @@ fn classify_structured(
         text.push_str(field);
     }
     let code = error
-        .get("code")
-        .and_then(serde_json::Value::as_str)
+        .as_str()
+        .or_else(|| error.get("code").and_then(serde_json::Value::as_str))
         .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
     let class = code
         .and_then(classify_api_code)
@@ -305,35 +309,47 @@ fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> 
     if !matches!(class, FailureClass::Quota | FailureClass::RateLimit) {
         return Some(class);
     }
-    let signatures: &[&str] = match harness {
-        "claude" => &[
-            "you've hit your weekly limit",
-            "you've hit your limit",
-            "usage limit reached",
-            "rate limit exceeded",
-            "out of extra usage",
-        ],
-        "codex" => &[
-            "rate_limit_exceeded",
-            "you've hit your usage limit",
-            "usage limit reached",
-            "quota exceeded",
-            "insufficient_quota",
-        ],
-        "pi" => &[
-            "quota exceeded",
-            "rate limit exceeded",
-            "usage limit reached",
-            "insufficient_quota",
-            "out of credits",
-        ],
+    let (quota, rate_limit): (&[&str], &[&str]) = match harness {
+        "claude" => (
+            &[
+                "you've hit your weekly limit",
+                "you've hit your limit",
+                "usage limit reached",
+                "out of extra usage",
+            ],
+            &["rate limit exceeded"],
+        ),
+        "codex" => (
+            &[
+                "you've hit your usage limit",
+                "usage limit reached",
+                "quota exceeded",
+                "insufficient_quota",
+            ],
+            &["rate_limit_exceeded"],
+        ),
+        "pi" => (
+            &[
+                "quota exceeded",
+                "usage limit reached",
+                "insufficient_quota",
+                "out of credits",
+            ],
+            &["rate limit exceeded"],
+        ),
         _ => return None,
     };
     let haystack = text.to_ascii_lowercase();
-    signatures
-        .iter()
-        .any(|signature| haystack.contains(*signature))
-        .then_some(class)
+    // Match only the phrases accepted for this harness, then derive the class
+    // from the matching phrase rather than from an unaccepted occurrence.
+    // Quota takes precedence when both accepted classes appear.
+    if quota.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::Quota);
+    }
+    if rate_limit.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::RateLimit);
+    }
+    None
 }
 
 fn find_reset_marker(text: &str) -> Option<String> {
@@ -519,6 +535,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn harness_matching_does_not_promote_an_unaccepted_limit_phrase() {
+        // Claude rejects `insufficient_quota`, but accepts `rate limit exceeded`;
+        // the unaccepted quota phrase must not turn this into Quota.
+        let result = classify_attempt(evidence(
+            "claude",
+            "insufficient_quota then rate limit exceeded",
+            Some(1),
+        ));
+        assert_eq!(result.class, FailureClass::RateLimit);
+    }
+
     fn evidence<'a>(
         harness: &'a str,
         output_tail: &'a str,
@@ -638,6 +666,31 @@ mod tests {
             tail_lines: 8,
         });
         assert_eq!(result.class, FailureClass::AuthExpired);
+    }
+
+    #[test]
+    fn string_structured_error_payloads_are_classified() {
+        for (payload, expected) in [
+            (
+                r#"{"type":"error","error":"insufficient_quota"}"#,
+                FailureClass::Quota,
+            ),
+            (
+                r#"{"type":"error","error":"rate_limit_error"}"#,
+                FailureClass::RateLimit,
+            ),
+        ] {
+            let result = classify_attempt(AttemptEvidence {
+                harness: "pi",
+                structured_output: payload,
+                output_tail: "",
+                exit_code: Some(1),
+                timed_out: false,
+                tool_error_storm: false,
+                tail_lines: 8,
+            });
+            assert_eq!(result.class, expected, "{payload}");
+        }
     }
 
     #[test]

@@ -136,11 +136,18 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
 /// final byte (consumed) or at input end.
 fn read_csi(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, Option<char>) {
     let mut params = String::new();
-    for c in chars.by_ref() {
+    while let Some(&c) = chars.peek() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
+            chars.next();
             return (params, Some(c));
         }
-        // Parameter (0x30–0x3f) and intermediate (0x20–0x2f) bytes.
+        // A control byte is not a parameter or intermediate: stop and leave it
+        // for the main loop so a newline still splits lines and an ESC still
+        // starts the next sequence.
+        if c.is_control() {
+            break;
+        }
+        chars.next();
         params.push(c);
     }
     (params, None)
@@ -496,6 +503,20 @@ mod tests {
         // An unknown colon group (underline colour) is ignored, not a reset.
         let line = one_line("\u{1b}[1;58:2::1:2:3mX");
         assert!(line[0].style.bold);
+    }
+
+    #[test]
+    fn control_inside_malformed_csi_does_not_swallow_the_next_line() {
+        let lines = parse_ansi("a\u{1b}[31\nb");
+        assert_eq!(lines.len(), 2, "newline must split: {lines:?}");
+        assert_eq!(lines[0][0].text, "a");
+        assert_eq!(lines[1][0].text, "b");
+        // An ESC inside a broken CSI starts a fresh sequence instead of being eaten.
+        let line = one_line("a\u{1b}[31\u{1b}[32mB");
+        assert_eq!(line.len(), 2);
+        assert_eq!(line[0].text, "a");
+        assert_eq!(line[1].text, "B");
+        assert_eq!(line[1].style.fg, Some(Rgb::new(0, 128, 0)));
     }
 
     #[test]
