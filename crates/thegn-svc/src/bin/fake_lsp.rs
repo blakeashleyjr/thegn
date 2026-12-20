@@ -14,6 +14,7 @@ use std::io::{Read, Write, stdin, stdout};
 use serde_json::{Value, json};
 
 const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LENGTH: usize = 64 * 1024;
 
 fn frame(body: &str) -> Vec<u8> {
     let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
@@ -66,7 +67,20 @@ fn deep_symbol_result() -> Value {
 /// the buffer, where it would wedge every later message).
 fn next_message(buf: &mut Vec<u8>) -> Option<String> {
     loop {
-        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let sep = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(sep) => sep,
+            None => {
+                if buf.len() > MAX_HEADER_LENGTH {
+                    buf.clear();
+                }
+                return None;
+            }
+        };
+        let start = sep + 4;
+        if sep > MAX_HEADER_LENGTH {
+            buf.drain(..start);
+            continue;
+        }
         let len: Option<usize> = std::str::from_utf8(&buf[..sep]).ok().and_then(|header| {
             header.split("\r\n").find_map(|line| {
                 let (k, v) = line.split_once(':')?;
@@ -76,7 +90,6 @@ fn next_message(buf: &mut Vec<u8>) -> Option<String> {
                     .flatten()
             })
         });
-        let start = sep + 4;
         let Some(len) = len else {
             buf.drain(..start);
             continue;
@@ -304,6 +317,13 @@ mod tests {
     fn headerless_frame_does_not_wedge_later_messages() {
         let mut buf = b"X-Junk: 1\r\n\r\nContent-Length: 2\r\n\r\n{}".to_vec();
         assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn unterminated_header_is_discarded_without_unbounded_growth() {
+        let mut buf = vec![b'X'; MAX_HEADER_LENGTH + 1];
+        assert!(next_message(&mut buf).is_none());
         assert!(buf.is_empty());
     }
 

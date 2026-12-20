@@ -65,10 +65,13 @@ struct Owner {
 #[derive(Default)]
 pub(super) struct Owners {
     owners: HashMap<GitOwnerCapability, Owner>,
+    closed: bool,
 }
 
 impl Owners {
+    /// Release every owner and permanently close admission for connection teardown.
     pub fn clear(&mut self) {
+        self.closed = true;
         self.owners.clear();
     }
 
@@ -77,6 +80,9 @@ impl Owners {
     }
 
     fn acquire_with_wait(&mut self, params: AcquireParams, wait: Duration) -> Result<Registration> {
+        if self.closed {
+            bail!("bridge connection is closed");
+        }
         if !self.owners.is_empty() {
             bail!("bridge already owns a remote Git worktree transaction");
         }
@@ -236,6 +242,36 @@ mod tests {
             identity.registered_path().as_path().to_str().unwrap()
         );
         assert_eq!(registration.generation, identity.generation());
+    }
+
+    #[test]
+    fn clear_releases_the_owner_and_closes_connection_admission() {
+        let (_temp, _root, worktree) = fixture();
+        let params = AcquireParams {
+            worktree: worktree.to_str().unwrap().into(),
+        };
+        let mut owners = Owners::default();
+        let registration = owners.acquire(params.clone()).unwrap();
+
+        owners.clear();
+
+        assert!(
+            owners
+                .verify(VerifyParams {
+                    capability: registration.capability,
+                })
+                .is_err()
+        );
+        assert!(
+            owners
+                .acquire_with_wait(params.clone(), Duration::from_millis(10))
+                .is_err()
+        );
+        let mut next = Owners::default();
+        assert!(
+            next.acquire_with_wait(params, Duration::from_millis(100))
+                .is_ok()
+        );
     }
 
     #[test]
