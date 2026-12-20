@@ -1086,7 +1086,7 @@ async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
     )
     .await
     .and_then(|value| serde_json::from_value(value).map_err(|error| {
-        crate::net::ClientError::InvalidResponse(format!("placement inspection: {error}"))
+        ClientError::InvalidResponse(format!("placement inspection: {error}"))
     }))
     .map_err(|error| describe(&error));
     ctx.sink.send(NetEvent::PlacementInspectRead {

@@ -1044,8 +1044,7 @@ mod tests {
                     ("not configured", 20.0),
                 ]
                 .into_iter()
-                .enumerate()
-                .map(|(index, (text, y))| TextRun {
+                .map(|(text, y)| TextRun {
                     text: text.to_string(),
                     x: 0.0,
                     y,

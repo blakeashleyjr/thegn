@@ -12,15 +12,15 @@ use crate::surfaces::{Overlay, bindings::Choice};
 impl App {
     /// How many of the picker's two-line rows fit under its error line.
     pub(super) fn bindings_capacity(&self) -> usize {
-        let error = matches!(
-            &self.surfaces.overlay,
-            Some(Overlay::Bindings(s)
-                if s.error.is_some()
+        let error = match &self.surfaces.overlay {
+            Some(Overlay::Bindings(s)) => {
+                s.error.is_some()
                     || s.data
                         .as_ref()
                         .is_some_and(|data| data.verification.is_some())
-            )
-        );
+            }
+            _ => false,
+        };
         self.surface_geom()
             .map(|g| {
                 let (_, list) = crate::surfaces::geom::bindings_list(g.body, self.scale, error);

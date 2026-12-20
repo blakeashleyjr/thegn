@@ -5,7 +5,7 @@
 //! Cancel button leave everything as it was.
 
 use super::dialog::{Dialog, PickValue, Purpose};
-use super::{App, Effect, encode_paste};
+use super::{App, Effect};
 use crate::registers::{self, CLIPBOARD};
 use crate::surfaces::toast::Level;
 
@@ -81,9 +81,10 @@ impl App {
             self.notify(Level::Warn, &format!("register {name} is empty"));
             return;
         };
-        let Some(p) = self.focused() else { return };
-        let bytes = encode_paste(&text, &Self::modes(p));
-        self.send_paste_to_focused(bytes, fx);
+        if self.focused().is_none() {
+            return;
+        }
+        self.send_paste_to_focused(&text, fx);
     }
 
     pub(super) fn yank_register(&mut self, name: char, text: &str, fx: &mut Vec<Effect>) {
