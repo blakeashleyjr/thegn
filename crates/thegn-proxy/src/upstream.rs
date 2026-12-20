@@ -14,6 +14,7 @@
 //! router stays in OpenAI space and never branches on a vendor name.
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use futures::{StreamExt, future::BoxFuture};
 use thegn_core::proxy::translate;
 
@@ -133,7 +134,7 @@ pub trait ModelUpstream: Send + Sync {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body_openai: &'a [u8],
+        body_openai: Bytes,
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>>;
     /// Opens a live streaming upstream response (OpenAI SSE). Adapters without
@@ -142,7 +143,7 @@ pub trait ModelUpstream: Send + Sync {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body: &'a [u8],
+        body: Bytes,
     ) -> BoxFuture<'a, Result<reqwest::Response>>;
 }
 
@@ -190,7 +191,7 @@ impl ModelUpstream for OpenAiCompatUpstream {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body: &'a [u8],
+        body: Bytes,
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
@@ -224,7 +225,7 @@ impl ModelUpstream for OpenAiCompatUpstream {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body: &'a [u8],
+        body: Bytes,
     ) -> BoxFuture<'a, Result<reqwest::Response>> {
         Box::pin(async move {
             let url = format!(
@@ -259,7 +260,7 @@ impl ModelUpstream for AzureOpenAiUpstream {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body: &'a [u8],
+        body: Bytes,
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
@@ -294,7 +295,7 @@ impl ModelUpstream for AzureOpenAiUpstream {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body: &'a [u8],
+        body: Bytes,
     ) -> BoxFuture<'a, Result<reqwest::Response>> {
         Box::pin(async move {
             let url = azure_chat_completions_url(
@@ -314,13 +315,13 @@ fn openai_compat_request(
     client: &reqwest::Client,
     backend: &Backend,
     url: &str,
-    body: &[u8],
+    body: Bytes,
 ) -> reqwest::RequestBuilder {
     let req = client.post(url).header("content-type", "application/json");
     if !backend.api_key.is_empty() {
-        req.bearer_auth(&backend.api_key).body(body.to_vec())
+        req.bearer_auth(&backend.api_key).body(body)
     } else {
-        req.body(body.to_vec())
+        req.body(body)
     }
 }
 
@@ -328,7 +329,7 @@ fn azure_openai_request(
     client: &reqwest::Client,
     backend: &Backend,
     url: &str,
-    body: &[u8],
+    body: Bytes,
 ) -> Result<reqwest::RequestBuilder> {
     anyhow::ensure!(
         !backend.api_key.trim().is_empty(),
@@ -338,7 +339,7 @@ fn azure_openai_request(
         .post(url)
         .header("content-type", "application/json")
         .header("api-key", &backend.api_key)
-        .body(body.to_vec()))
+        .body(body))
 }
 
 fn azure_chat_completions_url(
@@ -424,18 +425,19 @@ impl ModelUpstream for AnthropicUpstream {
         &'a self,
         client: &'a reqwest::Client,
         backend: &'a Backend,
-        body_openai: &'a [u8],
+        body_openai: Bytes,
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
             // OpenAI → Anthropic, forcing non-streaming upstream.
-            let mut anthropic_body = translate::openai_to_anthropic(
-                &translate::openai_request_without_stream(body_openai),
-                &backend.model,
-            )
-            .context("translate request to anthropic")?;
+            let mut anthropic_body =
+                translate::openai_to_anthropic(body_openai.as_ref(), &backend.model)
+                    .context("translate request to anthropic")?;
+            if let Some(body) = anthropic_body.as_object_mut() {
+                body.remove("stream");
+            }
             if backend.name.eq_ignore_ascii_case("minimax") {
-                let request: serde_json::Value = serde_json::from_slice(body_openai)
+                let request: serde_json::Value = serde_json::from_slice(body_openai.as_ref())
                     .context("parse request for MiniMax tool policy")?;
                 if openai_tool_choice_disables_tools(&request) {
                     if has_openai_tool_history(&request) {
@@ -495,7 +497,7 @@ impl ModelUpstream for AnthropicUpstream {
         &'a self,
         _client: &'a reqwest::Client,
         _backend: &'a Backend,
-        _body: &'a [u8],
+        _body: Bytes,
     ) -> BoxFuture<'a, Result<reqwest::Response>> {
         Box::pin(async move {
             anyhow::bail!("anthropic upstream does not support live streaming (buffered synthesis)")
@@ -630,7 +632,7 @@ mod tests {
             .dispatch(
                 &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
-                request,
+                Bytes::from_static(request),
                 DispatchDeadlines {
                     first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
@@ -675,7 +677,7 @@ mod tests {
             .dispatch(
                 &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
-                request,
+                Bytes::from_static(request),
                 DispatchDeadlines {
                     first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
@@ -692,6 +694,76 @@ mod tests {
             listener.accept(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_dispatch_forces_streaming_request_to_buffered_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) =
+                    request.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = br#"{"id":"msg-fixture","type":"message","role":"assistant","model":"fixture-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(response).unwrap();
+            request
+        });
+
+        let body = br#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        AnthropicUpstream
+            .dispatch(
+                &thegn_svc::reqwest_client(),
+                &anthropic_backend("anthropic", format!("http://{addr}")),
+                Bytes::from_static(body),
+                DispatchDeadlines {
+                    first_byte: std::time::Duration::from_secs(2),
+                    idle: std::time::Duration::from_secs(2),
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = server.join().unwrap();
+        let body_start = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let sent: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
+        assert!(sent.get("stream").is_none());
+        assert_eq!(sent["model"], "fixture-model");
     }
 
     #[test]
@@ -804,7 +876,7 @@ mod tests {
         };
         let client = thegn_svc::reqwest_client();
         let response = AzureOpenAiUpstream
-            .open_stream(&client, &backend, b"{}")
+            .open_stream(&client, &backend, Bytes::from_static(b"{}"))
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -816,7 +888,7 @@ mod tests {
             .dispatch(
                 &client,
                 &backend,
-                b"{}",
+                Bytes::from_static(b"{}"),
                 DispatchDeadlines {
                     first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
@@ -949,7 +1021,7 @@ mod tests {
                 .dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    br#"{"model":"m","messages":[]}"#,
+                    Bytes::from_static(br#"{"model":"m","messages":[]}"#),
                     quick_deadlines(),
                 )
                 .await
@@ -973,7 +1045,12 @@ mod tests {
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
-            .dispatch(&thegn_svc::reqwest_client(), &backend, b"{}", quick_deadlines())
+            .dispatch(
+                &thegn_svc::reqwest_client(),
+                &backend,
+                Bytes::from_static(b"{}"),
+                quick_deadlines(),
+            )
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);
@@ -991,7 +1068,7 @@ mod tests {
             OpenAiCompatUpstream.dispatch(
                 &thegn_svc::reqwest_client(),
                 &backend,
-                b"{}",
+                Bytes::from_static(b"{}"),
                 quick_deadlines(),
             ),
         )
@@ -1014,7 +1091,7 @@ mod tests {
             OpenAiCompatUpstream.dispatch(
                 &thegn_svc::reqwest_client(),
                 &backend,
-                b"{}",
+                Bytes::from_static(b"{}"),
                 quick_deadlines(),
             ),
         )
@@ -1050,7 +1127,7 @@ mod tests {
             &client,
             &backend,
             "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
-            b"{}",
+            Bytes::from_static(b"{}"),
         )
         .expect_err("unresolved Azure credentials must fail closed");
         assert!(error.to_string().contains("API key could not be resolved"));
