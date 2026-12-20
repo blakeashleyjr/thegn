@@ -1293,11 +1293,13 @@ mod tests {
             Some((12, 34, 56))
         );
 
-        let truecolor = Tok::Ramp(RampId::Util, 7).resolve_rgb(&palette, ColorDepth::Truecolor);
-        let ansi16 = Tok::Ramp(RampId::Util, 7).resolve_rgb(&palette, ColorDepth::Ansi16);
+        // Level 3 sits in the Normal band, whose ANSI16 color differs from the
+        // ramp step (the top step and the Crit band share a color).
+        let truecolor = Tok::Ramp(RampId::Util, 3).resolve_rgb(&palette, ColorDepth::Truecolor);
+        let ansi16 = Tok::Ramp(RampId::Util, 3).resolve_rgb(&palette, ColorDepth::Ansi16);
         assert_eq!(
             ansi16,
-            palette.resolve_ramp_level(RampId::Util, 7, ColorDepth::Ansi16)
+            palette.resolve_ramp_level(RampId::Util, 3, ColorDepth::Ansi16)
         );
         assert_ne!(truecolor, ansi16);
     }

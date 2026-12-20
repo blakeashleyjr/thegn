@@ -630,12 +630,14 @@ async fn a_head_change_rebuilds_the_sidebar_and_forgets_only_that_worktrees_fact
     });
     let hub = hub(&builder);
     hub.register_paths(&roster_of(&[&a, &b]));
+    let sub = hub.connect();
+    sub.control.subscribe(&[TopicId::Sidebar]);
+    // Seed after the watcher covers both paths: gaining coverage discards
+    // facts cached before it (THE-2499).
     hub.store_glyph_facts(
         [(a.clone(), (1, 0, 0)), (b.clone(), (2, 0, 0))],
         [a.as_str(), b.as_str()],
     );
-    let sub = hub.connect();
-    sub.control.subscribe(&[TopicId::Sidebar]);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let idle_builds = builder.builds.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(2500)).await;

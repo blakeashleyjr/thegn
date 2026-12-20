@@ -172,7 +172,9 @@ fn state_of(ty: &str) -> Option<LinearState> {
 #[test]
 fn credential_check_selection_matches_recorded_schema() {
     let mut errors = Vec::new();
-    check_selection(VERIFY_QUERY, "Query", "Query", &mut errors);
+    // The operation's root selection set, not the `query Name` header.
+    let selection = selection_after(VERIFY_QUERY, "VerifyCredentials");
+    check_selection(&selection, "Query", "Query", &mut errors);
     assert!(
         errors.is_empty(),
         "credential check query drifted:\n{}",

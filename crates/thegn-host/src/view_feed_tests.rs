@@ -241,6 +241,11 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
         ..SidebarView::default()
     };
     assert!(apply_sidebar_tree_inputs(&mut model, &first));
+    // The dormant workspace always renders its `home` row; these assertions
+    // are about the registry rows the snapshot supplies.
+    let registered = |row: &&crate::sidebar::SidebarRow| {
+        row.kind == crate::sidebar::RowKind::Worktree && row.label != "home"
+    };
     let session = crate::session::Session::default();
     let mut view = crate::sidebar::ViewState::default();
     let mut rows = crate::sidebar::build_rows(
@@ -254,7 +259,7 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .filter(registered)
             .count(),
         2
     );
@@ -290,13 +295,13 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .filter(registered)
             .count(),
         1
     );
     assert_eq!(
         rows.iter()
-            .find(|row| row.kind == crate::sidebar::RowKind::Worktree)
+            .find(registered)
             .unwrap()
             .branch
             .as_deref(),
@@ -321,7 +326,7 @@ fn complete_sidebar_snapshots_rebuild_tree_membership_and_keep_provider_state() 
         ..SidebarView::default()
     };
     assert!(apply_sidebar(&mut rows, &provider_view));
-    let row = rows.iter().find(|row| row.kind == crate::sidebar::RowKind::Worktree).unwrap();
+    let row = rows.iter().find(registered).unwrap();
     assert_eq!(
         row.git.as_ref().map(|git| (git.ahead, git.behind)),
         Some((4, 2))
