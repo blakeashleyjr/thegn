@@ -225,7 +225,7 @@ fn resolve_file_ref(
 /// The paths a `file:` ref is tried at, in order: a `~` path expands under the
 /// account (passwd) home first, then `$HOME` when that differs; any other path
 /// is tried as written.
-fn file_ref_candidates(
+pub(crate) fn file_ref_candidates(
     path: &str,
     account_home: Option<&std::path::Path>,
     env_home: &std::path::Path,

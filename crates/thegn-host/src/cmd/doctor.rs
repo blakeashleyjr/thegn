@@ -3427,7 +3427,7 @@ mod worktree_cleanup_tests {
 
 /// The state DB as the read-only diagnostic path in `thegn doctor` may see it: opened read-only, and only when
 /// its schema is this build's. Doctor never creates, migrates or prunes it.
-enum DoctorDb {
+pub(super) enum DoctorDb {
     Ready(Db),
     Absent,
     OtherSchema { on_disk: i64, build: i64 },
@@ -3435,7 +3435,7 @@ enum DoctorDb {
 }
 
 impl DoctorDb {
-    fn ready(self) -> Option<Db> {
+    pub(super) fn ready(self) -> Option<Db> {
         match self {
             Self::Ready(db) => Some(db),
             Self::Absent | Self::OtherSchema { .. } | Self::Unavailable(_) => None,
@@ -3457,7 +3457,7 @@ impl DoctorDb {
     }
 }
 
-fn doctor_db() -> DoctorDb {
+pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
@@ -4136,6 +4136,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "model_proxy": model_proxy_json(cfg),
         "local_control": local_control_security_json_with_legacy_state(cfg, legacy_state_override),
         "remote_control": remote_control_transport_json(cfg),
+        "headless_posture": super::doctor_posture::json(cfg),
         "lifecycle_hooks": lifecycle_hooks_json(cfg),
         "worktree_identity": worktree_identity_json(),
         "calendar_diagnostics": calendar_diagnostics_json(cfg),
@@ -4827,6 +4828,9 @@ pub fn run(
 
     outln!("");
     secrets_report(cfg);
+
+    outln!("");
+    super::doctor_posture::report(cfg);
 
     outln!("");
     hostkey_report();

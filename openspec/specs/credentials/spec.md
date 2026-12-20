@@ -223,6 +223,47 @@ separate audit-file config is advertised.
   `thegn secret migrate` moves a literal token into the broker and rewrites the
   field exactly once
 
+### Requirement: Doctor reports headless secret custody posture
+
+`thegn doctor` SHALL include a host-neutral headless posture report that flags
+configured `keyring:` SecretRefs and referenced files whose full Unix
+permission bits are not exactly `0600`. It SHALL also report unset
+`model_credentials` for configured Sprites environments, live admin-scoped
+remote pairings, and non-loopback TCP binds. The JSON and human-readable
+reports SHALL name affected fields, observed file modes, environment names,
+pairing labels, and bind addresses without reading or printing secret
+contents. Missing files, metadata failures, platforms without Unix mode bits,
+and unavailable pairing data SHALL remain unknown; unknown checks SHALL make
+the overall posture incomplete when no known finding already determines the
+result. An absent state database SHALL mean there are no persisted pairings.
+
+#### Scenario: Keyring references are visible to headless operators
+
+- **WHEN** doctor inspects a config containing a configured `keyring:` ref
+- **THEN** the headless posture report lists that field as keyring-only without
+  attempting to resolve or reveal its value
+
+#### Scenario: A file reference has broader permissions
+
+- **WHEN** a configured `file:` reference points to a file whose full mode is
+  not `0600`
+- **THEN** doctor reports the field and observed mode without reading its
+  contents
+
+#### Scenario: An uninspectable file remains unknown
+
+- **WHEN** a configured file reference is missing, its metadata cannot be
+  read, or the platform has no Unix mode bits
+- **THEN** doctor names the field as unknown and does not report it as a
+  verified private file
+
+#### Scenario: An absent or unreadable pairing database is distinguished
+
+- **WHEN** doctor checks remote pairings and the state database is absent or
+  unavailable
+- **THEN** an absent database reports an empty pairing set, while an
+  unavailable database reports unknown pairing status
+
 ### Requirement: Managed SSH keys are scoped and rotatable
 
 thegn-managed SSH keys SHALL support per-provider-account scoping

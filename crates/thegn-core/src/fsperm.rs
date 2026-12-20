@@ -3534,6 +3534,12 @@ pub fn mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
     Ok(mode_bits_from_metadata(&std::fs::metadata(path)?))
 }
 
+/// The file's Unix permission bits including setuid/setgid/sticky (`mode &
+/// 0o7777`), or `None` on platforms without Unix mode bits.
+pub fn full_mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
+    Ok(full_mode_bits_from_metadata(&std::fs::metadata(path)?))
+}
+
 /// The permission bits from already-open file metadata, or `None` on
 /// platforms with no mode bits.
 pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
@@ -3550,7 +3556,7 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
 
 /// The permission bits including setuid/setgid/sticky (`mode & 0o7777`), or
 /// `None` on platforms with no mode bits.
-fn full_mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
+fn full_mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3584,7 +3590,8 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(&probe)?;
     // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
     // normal mkdir inherits S_ISGID, and later files need the shared group.
-    let mode_result = std::fs::metadata(&probe).map(|metadata| full_mode_bits(&metadata));
+    let mode_result = std::fs::metadata(&probe)
+        .map(|metadata| full_mode_bits_from_metadata(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;

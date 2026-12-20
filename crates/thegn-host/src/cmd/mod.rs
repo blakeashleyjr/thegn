@@ -33,6 +33,7 @@ pub mod doctor;
 pub(crate) mod doctor_exposure;
 pub(crate) mod doctor_lead;
 pub(crate) mod doctor_placement;
+pub(crate) mod doctor_posture;
 pub mod doctor_remote;
 pub(crate) mod doctor_share;
 pub mod env;
