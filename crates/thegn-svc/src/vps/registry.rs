@@ -886,10 +886,9 @@ pub fn compare_remove_scoped_at(
     if let Some(pin_name) = scoped_known_hosts_path(key)?
         .file_name()
         .and_then(|name| name.to_str())
+        && let Err(error) = remove_pin_in(&root, d, pin_name)
     {
-        if let Err(error) = remove_pin_in(&root, d, pin_name) {
-            tracing::debug!(target: "thegn::vps", %error, name = key.name(), "unable to remove scoped VPS known_hosts pin");
-        }
+        tracing::debug!(target: "thegn::vps", %error, name = key.name(), "unable to remove scoped VPS known_hosts pin");
     }
     Ok(true)
 }

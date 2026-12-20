@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 
 use thegn_core::config::Config;
 use thegn_core::plugin_api::{
-    API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT,
-    HOST_VERB_SUPPORT, HostContract, NegotiatedManifest, PluginSpec, SupportState,
-    WorktreeFieldCaps,
+    API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT, HostContract,
+    NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
 };
 
 pub use thegn_core::plugin_api::MAX_PLUGIN_TIMEOUT_SECS;
@@ -900,7 +899,9 @@ pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use thegn_core::plugin_api::{ApiVersion, Contribution, ExtensionPoint, PluginManifest};
+    use thegn_core::plugin_api::{
+        ApiVersion, Contribution, ExtensionPoint, HOST_VERB_SUPPORT, PluginManifest,
+    };
 
     /// The missing-backend reason these tests admit against, so they behave
     /// the same on a host with a working bwrap (THE-536C).

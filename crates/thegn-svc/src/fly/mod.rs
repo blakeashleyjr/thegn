@@ -787,6 +787,7 @@ impl FlyProvider {
     }
 
     /// All thegn-managed Fly sandboxes this host created (ledger view).
+    #[cfg(test)]
     fn ledger_names(&self) -> Result<Vec<String>> {
         let authority = crate::provider::authority_key(&self.spec.api_base()?)?;
         let account = self.account()?;
@@ -1335,6 +1336,7 @@ impl FlyProvider {
         anyhow::bail!("fly: retirement requires the scoped operation snapshot")
     }
 
+    #[cfg(test)]
     async fn retire_destroyed_expected(
         &self,
         id: &str,
@@ -1752,6 +1754,7 @@ struct FleetTarget {
 /// Union the ledger with the listed apps: every ledger sandbox (its app is
 /// `app_name`), then each thegn-named listed app no ledger sandbox maps to,
 /// once. Listed names that are not thegn-shaped are dropped.
+#[cfg(test)]
 fn fleet_targets(ledger: Vec<String>, listed: &[String]) -> Vec<FleetTarget> {
     let scoped = ledger
         .into_iter()
@@ -2255,10 +2258,13 @@ mod tests {
             TEST_PUBKEY,
         )
         .unwrap();
-        provider.ips.lock().unwrap().insert(
-            serde_json::to_string(&provider.scoped_key("tg-fly-destroy").await.unwrap()).unwrap(),
-            "192.0.2.80".into(),
-        );
+        let cache_key =
+            serde_json::to_string(&provider.scoped_key("tg-fly-destroy").await.unwrap()).unwrap();
+        provider
+            .ips
+            .lock()
+            .unwrap()
+            .insert(cache_key, "192.0.2.80".into());
 
         let destroyed = provider
             .destroy_remote_scoped("tg-fly-destroy")

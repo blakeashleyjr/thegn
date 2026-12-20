@@ -5942,12 +5942,12 @@ mod tests {
         for malformed in [
             "worktree /incomplete\0\0".to_string(),
             format!("worktree /r\0HEAD {oid}\0bare\0\0"),
-            format!("worktree /r\0bare\0bare\0\0"),
+            "worktree /r\0bare\0bare\0\0".to_string(),
             format!("worktree /r\0HEAD {oid}\0unknown value\0\0"),
             format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
             format!("worktree /r\0HEAD {oid}\0prunable\0prunable again\0\0"),
             format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
-            format!("worktree /r\0bare\0\0worktree /r\0bare\0\0"),
+            "worktree /r\0bare\0\0worktree /r\0bare\0\0".to_string(),
         ] {
             assert!(
                 parse_worktrees_z(malformed.as_bytes()).is_err(),
