@@ -184,39 +184,11 @@
       ]
     },
     {
-      "issue": "THE-133",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
-      "issue": "THE-134",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
       "issue": "THE-135",
       "project": "Workspace Product & Observability",
       "changes": [
         "add-viewers-and-quick-open",
         "add-workspace-search-replace"
-      ]
-    },
-    {
-      "issue": "THE-136",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
-      "issue": "THE-137",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
       ]
     },
     {
@@ -1118,6 +1090,13 @@
       "project": "Spec & Tracker Reconciliation",
       "changes": [
         "verify-stage-worker-containment"
+      ]
+    },
+    {
+      "issue": "THE-2459",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
       ]
     },
     {
