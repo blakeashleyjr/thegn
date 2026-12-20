@@ -234,6 +234,10 @@ fn classify_structured(
         _ => return None,
     };
     let mut text = String::new();
+    if let Some(field) = error.as_str() {
+        text.push_str(field);
+        text.push('\n');
+    }
     for key in ["type", "subtype", "code", "error_type", "name"] {
         if let Some(field) = error.get(key).and_then(serde_json::Value::as_str) {
             text.push_str(field);
@@ -330,10 +334,15 @@ fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> 
         _ => return None,
     };
     let haystack = text.to_ascii_lowercase();
-    signatures
-        .iter()
-        .any(|signature| haystack.contains(*signature))
-        .then_some(class)
+    // Match only the phrases accepted for this harness, then derive the class
+    // from the matching phrase rather than from an unaccepted occurrence.
+    FAILURE_CLASSES.iter().find_map(|(candidate, phrases)| {
+        (matches!(*candidate, FailureClass::Quota | FailureClass::RateLimit)
+            && phrases.iter().any(|phrase| {
+                signatures.contains(phrase) && haystack.contains(*phrase)
+            }))
+        .then_some(*candidate)
+    })
 }
 
 fn find_reset_marker(text: &str) -> Option<String> {
@@ -519,6 +528,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn harness_matching_does_not_promote_an_unaccepted_limit_phrase() {
+        // Claude rejects `insufficient_quota`, but accepts `rate limit exceeded`;
+        // the unaccepted quota phrase must not turn this into Quota.
+        let result = classify_attempt(evidence(
+            "claude",
+            "insufficient_quota then rate limit exceeded",
+            Some(1),
+        ));
+        assert_eq!(result.class, FailureClass::RateLimit);
+    }
+
     fn evidence<'a>(
         harness: &'a str,
         output_tail: &'a str,
@@ -638,6 +659,20 @@ mod tests {
             tail_lines: 8,
         });
         assert_eq!(result.class, FailureClass::AuthExpired);
+    }
+
+    #[test]
+    fn string_structured_error_payloads_are_classified() {
+        let result = classify_attempt(AttemptEvidence {
+            harness: "pi",
+            structured_output: r#"{"type":"error","error":"insufficient_quota"}"#,
+            output_tail: "",
+            exit_code: Some(1),
+            timed_out: false,
+            tool_error_storm: false,
+            tail_lines: 8,
+        });
+        assert_eq!(result.class, FailureClass::Quota);
     }
 
     #[test]

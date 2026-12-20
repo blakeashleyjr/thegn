@@ -747,7 +747,7 @@ pub fn format_paths(paths: &[String]) -> String {
     let mut out = String::new();
     let mut included = 0;
     for path in paths.iter().take(MAX_PATH_ITEMS) {
-        let line_bytes = path.len().saturating_add(4);
+        let line_bytes = path.len().saturating_add(5);
         if out.len().saturating_add(line_bytes) > MAX_PATH_BYTES {
             break;
         }
@@ -2376,6 +2376,20 @@ mod tests {
         let rendered = format_paths(&near_limit);
         assert!(rendered.len() <= MAX_PATH_BYTES);
         assert!(rendered.contains("1 more path(s) omitted"));
+    }
+
+    #[test]
+    fn format_paths_never_exceeds_the_cap_when_a_path_lands_on_the_boundary() {
+        // `  - ` (4 bytes) + path + newline (1 byte): a path of MAX-4 would
+        // push the rendered output one byte over the cap.
+        let boundary = vec!["p".repeat(MAX_PATH_BYTES - 4)];
+        let rendered = format_paths(&boundary);
+        assert!(rendered.len() <= MAX_PATH_BYTES, "{} bytes", rendered.len());
+        assert!(rendered.contains("1 more path(s) omitted"));
+
+        let exact = vec!["p".repeat(MAX_PATH_BYTES - 5)];
+        let rendered = format_paths(&exact);
+        assert_eq!(rendered.len(), MAX_PATH_BYTES);
     }
 
     #[test]
