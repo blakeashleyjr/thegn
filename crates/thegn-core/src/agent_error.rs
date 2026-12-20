@@ -427,20 +427,15 @@ impl AgentErrorSignatures {
 }
 
 /// Whether an already-lowercased `haystack` contains `needle`
-/// case-insensitively, without allocating for the ASCII signatures that are
-/// the common case.
+/// case-insensitively. Already-lowercase ASCII signatures — the common case —
+/// search without allocating; other signatures use one lowercased copy and the
+/// standard substring search.
 fn contains_lowercased(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    if needle.is_ascii() {
-        if !needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return haystack.contains(needle);
-        }
-        return haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    if needle.is_ascii() && !needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return haystack.contains(needle);
     }
     haystack.contains(&needle.to_lowercase())
 }
