@@ -6,6 +6,27 @@ Define bounded ownership for long-lived local subprocess trees and their standar
 
 ## Requirements
 
+### Requirement: Repeated group liveness observations have bounded scan reuse
+
+On Linux, the process crate SHALL provide reusable liveness state so repeated
+observations of the same process group may reuse a fallback `/proc` scan for
+up to 50 ms. Each observation SHALL immediately check whether the process group
+still exists. Callers that need a fresh identity check before signalling SHALL
+perform that check separately from the cached liveness observation.
+
+#### Scenario: A poll observes a leaderless group within the cache window
+
+- **WHEN** a caller repeatedly checks a group whose leader has exited or become
+  a zombie within 50 ms
+- **THEN** the caller reuses the fallback scan while the immediate group
+  existence check still runs for each observation
+
+#### Scenario: The liveness cache expires
+
+- **WHEN** a caller checks the same leaderless group after the 50 ms cache
+  window
+- **THEN** the process crate performs a fresh fallback `/proc` scan
+
 ### Requirement: Long-lived children have generation-bound tree ownership
 
 The process crate SHALL provide an API that returns requested owned standard

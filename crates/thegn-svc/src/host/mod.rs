@@ -2817,7 +2817,8 @@ exit 9
             return;
         }
         let started = Instant::now();
-        while thegn_proc::group_has_live_members(pgid) {
+        let mut liveness = thegn_proc::GroupLiveness::default();
+        while liveness.group_has_live_members(pgid) {
             assert!(
                 started.elapsed() < Duration::from_secs(5),
                 "process group {pgid} survived the pipe abort"

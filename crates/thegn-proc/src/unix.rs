@@ -432,10 +432,37 @@ thread_local! {
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LivenessScan {
     #[cfg(target_os = "linux")]
     global: Option<(PathBuf, libc::pid_t, Instant, bool)>,
+}
+
+/// Reusable state for process-group liveness observations.
+///
+/// On Linux, repeated observations of the same group reuse a `/proc` scan for
+/// up to 50 ms. A direct observation of a live group leader or a vanished
+/// process group is still returned immediately.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct GroupLiveness {
+    scan: LivenessScan,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupLiveness {
+    /// Return whether `pgid` currently has a live member.
+    ///
+    /// On Linux, the fallback `/proc` scan may be reused for up to 50 ms when
+    /// the group leader has exited or is a zombie. The group-existence check
+    /// remains immediate.
+    pub fn group_has_live_members(&mut self, pgid: u32) -> bool {
+        self.group_has_live_members_in(Path::new("/proc"), pgid as libc::pid_t)
+    }
+
+    fn group_has_live_members_in(&mut self, proc_root: &Path, pid: libc::pid_t) -> bool {
+        group_live_with_scan(proc_root, pid, &mut self.scan)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -669,22 +696,21 @@ fn group_confirmed_after_reap(_pid: libc::pid_t) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-/// Return whether the process group has a live member using the cached `/proc`
-/// liveness scan used by the supervisor.
+/// Return whether the process group has a live member.
 ///
 /// This handles groups whose leader the caller cannot reap (it is not the
 /// caller's child, e.g. a detached survivor group) and run-owned groups after
 /// their leader is reaped. A zombie can keep `killpg(pgid, 0)` succeeding, so
-/// emptiness needs the global `/proc` walk.
+/// emptiness needs the global `/proc` walk. This convenience function creates
+/// a fresh cache; callers polling repeatedly should retain a [`GroupLiveness`]
+/// handle, which reuses fallback scans for up to 50 ms.
 pub fn group_has_live_members(pgid: u32) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(Path::new("/proc"), pgid as libc::pid_t, &mut scan)
+    GroupLiveness::default().group_has_live_members(pgid)
 }
 
 #[cfg(all(test, target_os = "linux"))]
 fn group_has_live_members_in(proc_root: &Path, pid: libc::pid_t) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(proc_root, pid, &mut scan)
+    GroupLiveness::default().group_has_live_members_in(proc_root, pid)
 }
 
 #[cfg(any(
@@ -1755,6 +1781,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn public_group_liveness_reuses_scan_until_cache_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        let mut liveness = GroupLiveness::default();
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+
+        thread::sleep(GLOBAL_SCAN_CACHE + Duration::from_millis(10));
+        let zombie_stat = fake_proc_stat(301, 'Z', pid);
+        fs::write(root.path().join("301/stat"), zombie_stat.as_bytes()).unwrap();
+        assert!(!liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn liveness_stat_parser_accepts_spaces_parentheses_and_rejects_truncated() {
         assert_eq!(
             proc_stat_state_pgrp(b"9 (name with ) spaces) S 1 9 0"),
@@ -2126,13 +2173,14 @@ mod tests {
         // member is not our child.
         child.wait().unwrap();
         GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
-        let live = group_has_live_members(pgid);
+        let mut liveness = GroupLiveness::default();
+        let live = liveness.group_has_live_members(pgid);
         GLOBAL_PROC_SCANS
             .with(|scans| assert!(scans.get() >= 1, "the fallback did not scan /proc"));
         fs::write(&release, "").unwrap();
         assert!(live, "the lingering member must be found by the scan");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while group_has_live_members(pgid) {
+        while liveness.group_has_live_members(pgid) {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
