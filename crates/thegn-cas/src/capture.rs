@@ -80,6 +80,10 @@ pub fn capture_worktree(
         if excluded(relative, policy) {
             continue;
         }
+        if !ensure_directory_ancestry(&worktree, relative)? {
+            absent.insert(relative.clone());
+            continue;
+        }
         let path = worktree.join(relative);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -147,6 +151,11 @@ pub fn capture_worktree(
         "workspace path inventory changed while capturing"
     );
     for (relative, captured) in &files {
+        ensure!(
+            ensure_directory_ancestry(&worktree, relative)?,
+            "input parent changed before capture completed: {}",
+            relative.display()
+        );
         let path = worktree.join(relative);
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
@@ -180,6 +189,36 @@ fn is_absent(error: &std::io::Error) -> bool {
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+fn ensure_directory_ancestry(worktree: &Path, relative: &Path) -> Result<bool> {
+    let Some(parent) = relative.parent() else {
+        return Ok(true);
+    };
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Normal(name) => prefix.push(name),
+            Component::CurDir => continue,
+            _ => bail!("invalid worktree path: {}", relative.display()),
+        }
+        let path = worktree.join(&prefix);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "refusing to capture through symlinked directory: {}",
+                    prefix.display()
+                );
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if is_absent(&error) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat {}", prefix.display()));
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn validate_policy(policy: &CapturePolicy) -> Result<()> {
@@ -451,6 +490,7 @@ fn safe_link(
     if target_path.is_absolute() {
         return false;
     }
+    let mut requires_directory = target.ends_with('/') || target.ends_with("/.") || target == ".";
     let Some(parent) = link.parent() else {
         return false;
     };
@@ -465,19 +505,13 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             continue;
         }
         if component == ".." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             if !resolved.pop() {
@@ -485,10 +519,7 @@ fn safe_link(
             }
             continue;
         }
-        if !resolved.as_os_str().is_empty()
-            && !fs::symlink_metadata(worktree.join(&resolved))
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
+        if !captured_directory(&resolved, captured_paths) {
             return false;
         }
         resolved.push(component);
@@ -514,9 +545,19 @@ fn safe_link(
             if !push_components(&mut target_components, Path::new(link_target)) {
                 return false;
             }
+            if target_components.is_empty() {
+                return false;
+            }
+            if pending.is_empty()
+                && (link_target.ends_with('/')
+                    || link_target.ends_with("/.")
+                    || link_target == ".")
+            {
+                requires_directory = true;
+            }
             target_components.append(&mut pending);
             pending = target_components;
-        } else if !pending.is_empty() && !metadata.is_dir() {
+        } else if (!pending.is_empty() || requires_directory) && !metadata.is_dir() {
             // A file cannot be traversed as a directory, even if a later
             // lexical `..` would otherwise make the final path look safe.
             return false;
@@ -531,11 +572,15 @@ fn safe_link(
     let Ok(metadata) = fs::symlink_metadata(final_path) else {
         return false;
     };
-    (metadata.is_file() && captured_paths.contains(&resolved))
-        || (metadata.is_dir()
-            && captured_paths
-                .iter()
-                .any(|path| path.starts_with(&resolved)))
+    (metadata.is_file() && !requires_directory && captured_paths.contains(&resolved))
+        || (metadata.is_dir() && captured_directory(&resolved, captured_paths))
+}
+
+fn captured_directory(path: &Path, captured_paths: &BTreeSet<PathBuf>) -> bool {
+    path.as_os_str().is_empty()
+        || captured_paths
+            .iter()
+            .any(|captured| captured.starts_with(path))
 }
 
 #[cfg(unix)]
