@@ -3468,7 +3468,12 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, it)| {
-                    fuzzy(&p.query, &format!("{} {}", it.label, it.search)).map(|s| {
+                    let haystack = format!("{} {}", it.label, it.search);
+                    fuzzy(&p.query, &haystack).map(|s| {
+                        // Hidden search terms find a row but must not change
+                        // the length tiebreak: only the visible label counts.
+                        let s = s + haystack.chars().count() as i32 / 4
+                            - it.label.chars().count() as i32 / 4;
                         let safe_default =
                             matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
                         (s - if safe_default { 10_000 } else { 0 }, i)
