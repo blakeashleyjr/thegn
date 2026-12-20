@@ -21,6 +21,15 @@ const MAX_SAMPLES_PER_SERIES: usize = 1 << 21;
 /// Timestamp changes larger than three mean sample intervals break a line.
 const GAP_FACTOR: f64 = 3.0;
 
+/// Result of plotting a time series, including the finite-sample count needed
+/// to compute the gap threshold without scanning the timestamps again.
+struct TimePlot {
+    points: Vec<(f64, f64)>,
+    domain: Option<[f64; 2]>,
+    gap_finite_count: usize,
+    gap_sample_count: usize,
+}
+
 /// The points to draw as `(index, value)`, bounded by the panel width.
 ///
 /// A series of at most `SAMPLES_PER_PIXEL` samples per horizontal braille pixel
@@ -84,29 +93,50 @@ fn plot_time_points(
 /// samples before domain calculation, bucketing, and gap estimation. Invalid
 /// windows are treated as absent. Input order is retained, including for
 /// duplicate and out-of-order timestamps.
+#[cfg(test)]
 fn plot_time_points_in(
     times: &[f64],
     values: &[f64],
     width: usize,
     window: Option<[f64; 2]>,
 ) -> (Vec<(f64, f64)>, Option<[f64; 2]>) {
+    let TimePlot { points, domain, .. } =
+        plot_time_points_in_counted(times, values, width, window);
+    (points, domain)
+}
+
+fn plot_time_points_in_counted(
+    times: &[f64],
+    values: &[f64],
+    width: usize,
+    window: Option<[f64; 2]>,
+) -> TimePlot {
     let window = window.filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi);
     let samples = times.len().min(values.len());
     let start = samples.saturating_sub(MAX_SAMPLES_PER_SERIES);
     let times = &times[start..samples];
     let values = &values[start..samples];
     if let Some(window) = window {
-        return plot_time_points_in_window(times, values, width, window);
+        return plot_time_points_in_window_counted(times, values, width, window);
     }
-    let domain: Option<[f64; 2]> = times.iter().copied().filter(|time| time.is_finite()).fold(
-        None,
-        |domain, time| match domain {
-            None => Some([time, time]),
-            Some([min, max]) => Some([min.min(time), max.max(time)]),
-        },
-    );
+    let (domain, finite_count) = times
+        .iter()
+        .copied()
+        .filter(|time| time.is_finite())
+        .fold((None, 0usize), |(domain, count), time| {
+            let domain = match domain {
+                None => Some([time, time]),
+                Some([min, max]) => Some([min.min(time), max.max(time)]),
+            };
+            (domain, count + 1)
+        });
     let Some([mut min_time, mut max_time]) = domain else {
-        return (Vec::new(), None);
+        return TimePlot {
+            points: Vec::new(),
+            domain: None,
+            gap_finite_count: 0,
+            gap_sample_count: times.len(),
+        };
     };
     if min_time == max_time {
         min_time -= 0.5;
@@ -114,15 +144,20 @@ fn plot_time_points_in(
     }
     let domain = Some([min_time, max_time]);
     let pixels = width.saturating_mul(2).max(1);
-    let samples = times.len();
-    if samples <= pixels.saturating_mul(SAMPLES_PER_PIXEL) {
+    let sample_count = times.len();
+    if sample_count <= pixels.saturating_mul(SAMPLES_PER_PIXEL) {
         let points = times
             .iter()
             .copied()
             .zip(values.iter().copied())
             .filter(|(time, _)| time.is_finite())
             .collect();
-        return (points, domain);
+        return TimePlot {
+            points,
+            domain,
+            gap_finite_count: finite_count,
+            gap_sample_count: sample_count,
+        };
     }
 
     let mut buckets: Vec<[Option<usize>; 5]> = vec![[None; 5]; pixels];
@@ -159,39 +194,67 @@ fn plot_time_points_in(
         .into_iter()
         .map(|index| (times[index], values[index]))
         .collect();
-    (points, domain)
+    TimePlot {
+        points,
+        domain,
+        gap_finite_count: finite_count,
+        gap_sample_count: sample_count,
+    }
 }
 
+#[cfg(test)]
 fn plot_time_points_in_window(
     times: &[f64],
     values: &[f64],
     width: usize,
     window: [f64; 2],
 ) -> (Vec<(f64, f64)>, Option<[f64; 2]>) {
+    let TimePlot { points, domain, .. } =
+        plot_time_points_in_window_counted(times, values, width, window);
+    (points, domain)
+}
+
+fn plot_time_points_in_window_counted(
+    times: &[f64],
+    values: &[f64],
+    width: usize,
+    window: [f64; 2],
+) -> TimePlot {
     let [min_time, max_time] = window;
     let pixels = width.saturating_mul(2).max(1);
     let samples = times.len().min(values.len());
-    let in_window_count = times
-        .iter()
-        .take(samples)
-        .filter(|time| time.is_finite() && **time >= min_time && **time <= max_time)
-        .count();
-    if in_window_count <= pixels.saturating_mul(SAMPLES_PER_PIXEL) {
-        let points = times
-            .iter()
-            .copied()
-            .zip(values.iter().copied())
-            .take(samples)
-            .filter(|(time, _)| time.is_finite() && *time >= min_time && *time <= max_time)
-            .collect();
-        return (points, Some(window));
+    let limit = pixels.saturating_mul(SAMPLES_PER_PIXEL);
+    let mut points = Vec::new();
+    let mut exceeded = false;
+    for (&time, &value) in times.iter().zip(values).take(samples) {
+        if !time.is_finite() || time < min_time || time > max_time {
+            continue;
+        }
+        if points.len() < limit {
+            points.push((time, value));
+        } else {
+            exceeded = true;
+            break;
+        }
     }
+    if !exceeded {
+        let in_window_count = points.len();
+        return TimePlot {
+            points,
+            domain: Some(window),
+            gap_finite_count: in_window_count,
+            gap_sample_count: in_window_count,
+        };
+    }
+    drop(points);
 
+    let mut in_window_count = 0usize;
     let mut buckets: Vec<[Option<usize>; 5]> = vec![[None; 5]; pixels];
     for (index, (&time, &value)) in times.iter().zip(values).enumerate() {
         if !time.is_finite() || time < min_time || time > max_time {
             continue;
         }
+        in_window_count += 1;
         let bucket =
             (((time - min_time) / (max_time - min_time) * pixels as f64) as usize).min(pixels - 1);
         let picks = &mut buckets[bucket];
@@ -218,7 +281,12 @@ fn plot_time_points_in_window(
         .into_iter()
         .map(|index| (times[index], values[index]))
         .collect();
-    (points, Some(window))
+    TimePlot {
+        points,
+        domain: Some(window),
+        gap_finite_count: in_window_count,
+        gap_sample_count: in_window_count,
+    }
 }
 
 /// Convert ordered samples into drawable line segments, breaking at every
@@ -242,6 +310,7 @@ fn gap_threshold(times: &[f64], domain: [f64; 2], width: usize) -> Option<f64> {
     gap_threshold_in(times, domain, width, None)
 }
 
+#[cfg(test)]
 fn gap_threshold_in(
     times: &[f64],
     domain: [f64; 2],
@@ -257,6 +326,20 @@ fn gap_threshold_in(
             time.is_finite() && window.is_none_or(|[lo, hi]| **time >= lo && **time <= hi)
         })
         .count();
+    let sample_count = if window.is_some() {
+        finite_count
+    } else {
+        times.len()
+    };
+    gap_threshold_from_count(finite_count, domain, width, sample_count)
+}
+
+fn gap_threshold_from_count(
+    finite_count: usize,
+    domain: [f64; 2],
+    width: usize,
+    sample_count: usize,
+) -> Option<f64> {
     if finite_count < 2 {
         return None;
     }
@@ -267,11 +350,6 @@ fn gap_threshold_in(
     let mean_interval = span / (finite_count - 1) as f64;
     let mut threshold = GAP_FACTOR * mean_interval;
     let pixels = width.saturating_mul(2).max(1);
-    let sample_count = if window.is_some() {
-        finite_count
-    } else {
-        times.len()
-    };
     if sample_count > pixels.saturating_mul(SAMPLES_PER_PIXEL) {
         let bucket_width = span / pixels as f64;
         threshold = threshold.max(2.0 * bucket_width);
@@ -344,13 +422,20 @@ pub fn reduce(
         (Some(time), Some(y)) => {
             let times = time.floats();
             let times = &times[..times.len().min(y.floats().len())];
-            let (points, domain) = plot_time_points_in(times, y.floats(), width, window);
-            let x_bounds = domain.unwrap_or([bounds[0], bounds[1]]);
-            (
+            let TimePlot {
                 points,
+                domain,
+                gap_finite_count,
+                gap_sample_count,
+            } = plot_time_points_in_counted(times, y.floats(), width, window);
+            let x_bounds = domain.unwrap_or([bounds[0], bounds[1]]);
+            let gap = gap_threshold_from_count(
+                gap_finite_count,
                 x_bounds,
-                gap_threshold_in(times, x_bounds, width, window),
-            )
+                width,
+                gap_sample_count,
+            );
+            (points, x_bounds, gap)
         }
         (_, Some(y)) => (plot_points(y.floats(), width), [bounds[0], bounds[1]], None),
         (_, None) => (Vec::new(), [bounds[0], bounds[1]], None),
@@ -388,15 +473,16 @@ fn draw_reduced(
     reduced: &ReducedSeries,
     colors: crate::RenderColors,
 ) {
-    let finite_points: Vec<(f64, f64)> = reduced
+    let mut finite = reduced
         .points
         .iter()
         .copied()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .collect();
-    if finite_points.len() == 1 {
+        .filter(|(x, y)| x.is_finite() && y.is_finite());
+    if let Some(only) = finite.next()
+        && finite.next().is_none()
+    {
         ctx.draw(&Points {
-            coords: &finite_points,
+            coords: std::slice::from_ref(&only),
             color: colors.series,
         });
     }
@@ -490,6 +576,61 @@ mod tests {
         .render(area, &mut buffer);
 
         assert!(buffer.content.iter().any(|cell| cell.fg == colors.series));
+    }
+
+    #[test]
+    fn singleton_finite_sample_among_missing_values_draws_marker() {
+        let frame = Frame::new(vec![
+            Field::new("time", FieldType::Time, vec![0.0, 42.0, 100.0]),
+            Field::new("value", FieldType::Float64, vec![f64::NAN, 1.0, f64::NAN]),
+        ]);
+        let colors = crate::RenderColors {
+            series: ratatui::style::Color::Rgb(1, 2, 3),
+            ..crate::RenderColors::default()
+        };
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buffer = Buffer::empty(area);
+
+        render_reduced(
+            &reduce(&frame, [0.0, 100.0, 0.0, 2.0], None, 20),
+            "Instant",
+            &colors,
+        )
+        .render(area, &mut buffer);
+
+        assert!(buffer.content.iter().any(|cell| cell.fg == colors.series));
+    }
+
+    #[test]
+    fn reduce_gap_matches_direct_gap_threshold() {
+        let times: Vec<f64> = (0..200).map(|index| index as f64).collect();
+        let values: Vec<f64> = (0..times.len())
+            .map(|index| {
+                if (120..=140).contains(&index) {
+                    f64::NAN
+                } else {
+                    (index % 11) as f64
+                }
+            })
+            .collect();
+        let frame = Frame::new(vec![
+            Field::new("time", FieldType::Time, times.clone()),
+            Field::new("value", FieldType::Float64, values),
+        ]);
+        let bounds = [0.0, 199.0, 0.0, 10.0];
+        let windows = [
+            None,
+            Some([10.0, 190.0]),
+            Some([300.0, 400.0]),
+            Some([5.0, 5.0]),
+        ];
+        for window in windows {
+            for width in [1usize, 20, 120] {
+                let reduced = reduce(&frame, bounds, window, width);
+                let expected = gap_threshold_in(&times, reduced.x_bounds, width, window);
+                assert_eq!(reduced.gap, expected, "{window:?} width {width}");
+            }
+        }
     }
 
     /// The pre-borrow walk: every sample, cloned vec.
