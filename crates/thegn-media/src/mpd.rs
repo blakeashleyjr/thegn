@@ -264,7 +264,10 @@ impl MpdConn {
                     let s = tokio::net::TcpStream::connect((host.as_str(), *port))
                         .await
                         .map_err(|e| {
-                            MediaError::Unavailable(format!("mpd tcp {host}:{port}: {e}"))
+                            MediaError::Unavailable(format!(
+                                "mpd tcp {}:{port}: {e}",
+                                sanitize_diag(host)
+                            ))
                         })?;
                     Box::new(s)
                 }
@@ -299,9 +302,9 @@ impl MpdConn {
             )));
         }
         if let Some(pw) = &ep.password {
-            // Best-effort auth; a rejection surfaces on the first real command. Never
-            // propagate the peer's ACK text here: a buggy or hostile server could echo
-            // the password into the returned error and its logs.
+            // Authenticate before returning the connection; a rejection fails the dial.
+            // Never propagate the peer's ACK text here: a buggy or hostile server could
+            // echo the password into the returned error and its logs.
             let mut auth_command = zeroize::Zeroizing::new(String::from("password "));
             quote_into(&mut auth_command, pw.expose())?;
             conn.command(&auth_command)
@@ -501,7 +504,7 @@ fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
 async fn dial_unix(path: &str) -> Result<Box<dyn Duplex>, MediaError> {
     let s = tokio::net::UnixStream::connect(path)
         .await
-        .map_err(|e| MediaError::Unavailable(format!("mpd unix {path}: {e}")))?;
+        .map_err(|e| MediaError::Unavailable(format!("mpd unix {}: {e}", sanitize_diag(path))))?;
     Ok(Box::new(s))
 }
 #[cfg(not(unix))]
@@ -1088,6 +1091,25 @@ mod tests {
         assert!(MpdEndpoint::resolve("/run/my mpd/socket", None).is_ok());
     }
 
+    #[tokio::test]
+    async fn dial_error_sanitizes_unix_socket_path() {
+        for path in [
+            "/nonexistent-thegn-mpd/\u{2028}socket",
+            "/nonexistent-thegn-mpd/\u{202e}socket",
+        ] {
+            let ep = MpdEndpoint::resolve(path, None).unwrap();
+            let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+            assert!(!err.contains('\u{2028}'), "{err:?}");
+            assert!(!err.contains('\u{202e}'), "{err:?}");
+            assert!(err.contains("mpd unix"), "{err:?}");
+            #[cfg(unix)]
+            {
+                let sanitized = sanitize_diag(path);
+                assert!(err.contains(sanitized.as_str()), "{err:?}");
+            }
+        }
+    }
+
     #[test]
     fn quote_escapes_only_when_needed() {
         assert_eq!(quote("hunter2"), "hunter2");
@@ -1207,26 +1229,23 @@ mod tests {
         let sentinel = "mpd-auth-secret-sentinel";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let Ok((sock, _)) = listener.accept().await else {
-                return;
-            };
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept MPD client");
             let (r, mut w) = tokio::io::split(sock);
-            if w.write_all(b"OK MPD 0.23.0\n").await.is_err() {
-                return;
-            }
+            w.write_all(b"OK MPD 0.23.0\n")
+                .await
+                .expect("write MPD greeting");
             let mut r = BufReader::new(r);
-            if read_bounded_line(&mut r, 1024).await.is_err() {
-                return;
-            }
-            if w.write_all(
+            let line = read_bounded_line(&mut r, 1024)
+                .await
+                .expect("read password command")
+                .expect("password command line present");
+            assert_eq!(line, format!("password {sentinel}"));
+            w.write_all(
                 b"ACK [3@0] {password} incorrect password mpd-auth-secret-sentinel\n",
             )
             .await
-            .is_err()
-            {
-                return;
-            }
+            .expect("write authentication ACK");
         });
         let ep = MpdEndpoint::resolve(
             &format!("127.0.0.1:{port}"),
@@ -1236,6 +1255,7 @@ mod tests {
         let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
         assert!(err.contains("authentication failed"), "{err}");
         assert!(!err.contains(sentinel), "{err}");
+        server.await.expect("fake MPD server task failed");
     }
 
     #[tokio::test]
