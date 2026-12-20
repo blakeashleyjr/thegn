@@ -33,6 +33,8 @@ use thegn_core::remote::GitLoc;
 
 mod git_owner;
 pub use git_owner::{GitOwnerCapability, Registration};
+#[cfg(test)]
+mod test_alloc;
 
 /// Maximum concurrent stateless bridge RPCs across all connections.
 const MAX_BRIDGE_WORK: usize = 8;
@@ -1688,15 +1690,29 @@ fn reader_loop(
             }
         };
         {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body) else {
                 continue;
             };
             // A server→client notification (no `id`): route to its subscriber.
-            match v.get("method").and_then(|m| m.as_str()) {
-                Some("fs.event") => {
+            // Take `params` out of the parsed value instead of cloning large
+            // streamed payloads (proc.out base64 chunks can be megabytes).
+            enum InboundFrame {
+                FsEvent,
+                ProcOut,
+                ProcExit,
+                Response,
+            }
+            let kind = match v.get("method").and_then(|m| m.as_str()) {
+                Some("fs.event") => InboundFrame::FsEvent,
+                Some("proc.out") => InboundFrame::ProcOut,
+                Some("proc.exit") => InboundFrame::ProcExit,
+                _ => InboundFrame::Response,
+            };
+            match kind {
+                InboundFrame::FsEvent => {
                     if let Some(note) = v
-                        .get("params")
-                        .cloned()
+                        .as_object_mut()
+                        .and_then(|object| object.remove("params"))
                         .and_then(|p| serde_json::from_value::<FsEventNote>(p).ok())
                         && let Some(tx) = subs.lock().unwrap().get(&note.watch_id)
                     {
@@ -1708,10 +1724,10 @@ fn reader_loop(
                     }
                     continue;
                 }
-                Some("proc.out") => {
+                InboundFrame::ProcOut => {
                     if let Some(note) = v
-                        .get("params")
-                        .cloned()
+                        .as_object_mut()
+                        .and_then(|object| object.remove("params"))
                         .and_then(|p| serde_json::from_value::<ProcOutNote>(p).ok())
                     {
                         // A malformed payload is a protocol violation; drop the
@@ -1747,10 +1763,10 @@ fn reader_loop(
                     }
                     continue;
                 }
-                Some("proc.exit") => {
+                InboundFrame::ProcExit => {
                     if let Some(note) = v
-                        .get("params")
-                        .cloned()
+                        .as_object_mut()
+                        .and_then(|object| object.remove("params"))
                         .and_then(|p| serde_json::from_value::<ProcExitNote>(p).ok())
                     {
                         // Final event, then drop the sub so the receiver ends.
@@ -1764,7 +1780,7 @@ fn reader_loop(
                     }
                     continue;
                 }
-                _ => {}
+                InboundFrame::Response => {}
             }
             // Otherwise a response to a pending request.
             if let Ok(resp) = serde_json::from_value::<Response>(v)
@@ -2619,9 +2635,18 @@ fn cancellable_exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Respons
 }
 
 fn batch_deadline(req: &Request) -> Instant {
-    let budget = serde_json::from_value::<BatchParams>(req.params.clone())
-        .ok()
-        .and_then(|p| p.deadline_ms)
+    let deadline_ms = match &req.params {
+        serde_json::Value::Object(fields) => fields
+            .get("deadline_ms")
+            .and_then(serde_json::Value::as_u64),
+        // serde_json also accepts a struct as a positional array: fields are
+        // `[cmds, env, deadline_ms]` in declaration order.
+        serde_json::Value::Array(fields) => {
+            fields.get(2).and_then(serde_json::Value::as_u64)
+        }
+        _ => None,
+    };
+    let budget = deadline_ms
         .map_or(DEFAULT_BATCH_DEADLINE, Duration::from_millis)
         .min(MAX_BATCH_DEADLINE);
     Instant::now() + budget
@@ -2649,33 +2674,52 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
     if budget.is_zero() {
         return resp_err(req.id, "exec.batch exceeded its total deadline".into());
     }
+    exec_batch_commands(req.id, p, cancel, batch_end, budget, |params, until| {
+        do_exec_until(params, cancel, until)
+    })
+}
+
+fn exec_batch_commands<F>(
+    req_id: u64,
+    p: BatchParams,
+    cancel: &Arc<AtomicBool>,
+    batch_end: Instant,
+    budget: Duration,
+    mut exec: F,
+) -> Response
+where
+    F: FnMut(&ExecParams, Instant) -> Result<ExecResult>,
+{
     let per_command = exec_deadline();
     // Each command runs independently; a spawn failure becomes a synthetic
     // exit=-1 result rather than failing the whole batch, so one bad subcommand
-    // never masks its siblings' output.
-    let mut results = Vec::with_capacity(p.cmds.len());
-    for argv in p.cmds {
+    // never masks its siblings' output. Reuse one params shell so the shared
+    // environment is not cloned per command.
+    let BatchParams { cmds, env, .. } = p;
+    let mut params = ExecParams {
+        argv: Vec::new(),
+        cwd: None,
+        env,
+    };
+    let mut results = Vec::with_capacity(cmds.len());
+    for argv in cmds {
         if cancel.load(Ordering::Acquire) {
             break;
         }
         let remaining = batch_end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return resp_err(
-                req.id,
+                req_id,
                 format!(
                     "exec.batch exceeded its {} ms total deadline",
                     budget.as_millis()
                 ),
             );
         }
+        params.argv = argv;
         results.push(
-            do_exec_until(
-                &ExecParams {
-                    argv,
-                    cwd: None,
-                    env: p.env.clone(),
-                },
-                cancel,
+            exec(
+                &params,
                 (Instant::now() + per_command.min(remaining)).min(batch_end),
             )
             .unwrap_or_else(|_error| ExecResult {
@@ -2691,14 +2735,14 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
     if Instant::now() >= batch_end {
         // The last command ran into the budget (and was killed by it).
         return resp_err(
-            req.id,
+            req_id,
             format!(
                 "exec.batch exceeded its {} ms total deadline",
                 budget.as_millis()
             ),
         );
     }
-    let mut response = resp_ok(req.id, results);
+    let mut response = resp_ok(req_id, results);
     shrink_batch_for_frame(&mut response);
     response
 }
@@ -3502,7 +3546,16 @@ fn drain_capture_inner(
         let available = MAX_CAPTURE_BYTES - output.bytes.len();
         let kept = count.min(available);
         if kept > 0 {
-            output.bytes.reserve_exact(kept);
+            // Grow geometrically instead of exact-fitting every 8 KiB read,
+            // but never reserve past the capture ceiling.
+            let needed = output.bytes.len() + kept;
+            if needed > output.bytes.capacity() {
+                let capacity = needed
+                    .max(output.bytes.capacity().saturating_mul(2))
+                    .min(MAX_CAPTURE_BYTES);
+                let additional = capacity - output.bytes.len();
+                output.bytes.reserve_exact(additional);
+            }
             output.bytes.extend_from_slice(&chunk[..kept]);
         }
         output.truncated |= kept < count;
@@ -4876,6 +4929,82 @@ mod tests {
     }
 
     #[test]
+    fn positional_batch_params_preserve_zero_deadline() {
+        let marker = std::env::temp_dir().join(format!(
+            "tg-batch-positional-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!([
+                [["touch", marker.to_string_lossy()]],
+                [],
+                0
+            ]),
+        };
+        let started = Instant::now();
+        let deadline = batch_deadline(&req);
+        assert!(
+            deadline.duration_since(started) < Duration::from_secs(2),
+            "positional deadline_ms fell back to the 20s default"
+        );
+        let response = exec_batch_response(
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            deadline,
+        );
+        assert!(
+            response
+                .err
+                .as_deref()
+                .is_some_and(|e| e.contains("total deadline")),
+            "unexpected response: {response:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "command started despite a zero batch deadline"
+        );
+    }
+
+    #[test]
+    fn batch_deadline_reads_the_field_without_cloning_valid_params() {
+        use super::test_alloc::measure;
+        let env: Vec<(String, String)> = (0..4)
+            .map(|index| (format!("K{index}"), "e".repeat(15_000)))
+            .collect();
+        let long_arg = "a".repeat(2_000);
+        let cmds: Vec<Vec<String>> = (0..MAX_BATCH_CMDS)
+            .map(|_| vec!["true".to_string(), long_arg.clone()])
+            .collect();
+        let payload_bytes = (env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            + cmds.iter().flatten().map(String::len).sum::<usize>())
+            as u64;
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!({
+                "cmds": cmds,
+                "env": env,
+                "deadline_ms": 25,
+            }),
+        };
+        let started = Instant::now();
+        let (deadline, counts) = measure(|| batch_deadline(&req));
+        assert!(
+            deadline.duration_since(started) < Duration::from_secs(2),
+            "batch_deadline fell back to the 20s default"
+        );
+        assert!(
+            counts.requested_bytes < payload_bytes,
+            "batch_deadline allocated {} bytes for {} bytes of valid params",
+            counts.requested_bytes,
+            payload_bytes
+        );
+    }
+
+    #[test]
     fn exec_batch_within_its_deadline_returns_every_result() {
         let req = Request {
             id: 1,
@@ -4894,6 +5023,54 @@ mod tests {
         assert_eq!(
             results.iter().map(|r| r.exit).collect::<Vec<_>>(),
             vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn exec_batch_reuses_the_shared_env_instead_of_cloning_it_per_command() {
+        use super::test_alloc::measure;
+        let env: Vec<(String, String)> = (0..4)
+            .map(|index| (format!("K{index}"), "x".repeat(15_000)))
+            .collect();
+        let env_bytes = (env.len() * 15_000) as u64;
+        let params = BatchParams {
+            cmds: vec![vec!["true".to_string()]; MAX_BATCH_CMDS],
+            env,
+            deadline_ms: Some(10_000),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let batch_end = Instant::now() + Duration::from_secs(10);
+        let (response, counts) = measure(|| {
+            exec_batch_commands(
+                1,
+                params,
+                &cancel,
+                batch_end,
+                Duration::from_secs(10),
+                |_params, _until| {
+                    Ok(ExecResult {
+                        stdout: String::new(),
+                        stdout_b64: Some(String::new()),
+                        stderr: String::new(),
+                        exit: 0,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    })
+                },
+            )
+        });
+        assert!(response.err.is_none(), "{:?}", response.err);
+        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        assert_eq!(results.len(), MAX_BATCH_CMDS);
+        assert!(results.iter().all(|result| result.exit == 0));
+        // The loop reuses one ExecParams shell; cloning the shared env per
+        // command would allocate one extra env copy for each of the five commands.
+        assert!(
+            counts.requested_bytes < env_bytes,
+            "batch loop allocated {} bytes for {} env bytes across {} commands",
+            counts.requested_bytes,
+            env_bytes,
+            MAX_BATCH_CMDS
         );
     }
 
@@ -5414,6 +5591,43 @@ mod tests {
             ProcEvent::Exit { .. } => panic!("exited before echo"),
         }
         c.proc_kill(chan).unwrap();
+    }
+
+    #[test]
+    fn proc_out_notification_moves_large_payload_without_cloning() {
+        use super::test_alloc::measure;
+        const PAYLOAD_LEN: usize = 3_000_000;
+        let payload = vec![b'x'; PAYLOAD_LEN];
+        let body = serde_json::json!({
+            "method": "proc.out",
+            "params": { "chan": 1, "stream": "stdout", "data": B64.encode(&payload) }
+        })
+        .to_string();
+        let wire = framing::encode(&body);
+        drop(body);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = sync_channel(PROC_EVENT_DEPTH);
+        let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, tx)])));
+        let closed = Arc::new(AtomicBool::new(false));
+        let ((), counts) = measure(|| {
+            reader_loop(
+                std::io::Cursor::new(wire),
+                pending,
+                subs,
+                procs,
+                closed,
+            );
+        });
+        match rx.recv_timeout(Duration::from_secs(2)).expect("proc.out event") {
+            ProcEvent::Out { data, .. } => assert_eq!(data.len(), PAYLOAD_LEN),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            counts.requested_bytes < PAYLOAD_LEN as u64 * 7,
+            "reader allocated {} bytes for a {PAYLOAD_LEN} byte proc.out payload",
+            counts.requested_bytes
+        );
     }
 
     #[test]
@@ -6057,6 +6271,68 @@ mod tests {
         assert!(result.stdout_truncated);
         assert!(result.stderr_truncated);
         assert_eq!(result.exit, 0, "readers drain excess output so child exits");
+    }
+
+    #[test]
+    fn drain_capture_grows_amortized_instead_of_exact_fit_each_chunk() {
+        let captured = Arc::new(Mutex::new(CapturedOutput::default()));
+        drain_capture(
+            std::io::Cursor::new(vec![b'x'; 3 * 8192]),
+            captured.clone(),
+        );
+        let output = captured.lock().unwrap();
+        assert_eq!(output.bytes.len(), 3 * 8192);
+        assert!(!output.truncated);
+        assert!(
+            output.bytes.capacity() > output.bytes.len(),
+            "capture capacity {} equals len {}; exact-fit growth copies every chunk",
+            output.bytes.capacity(),
+            output.bytes.len()
+        );
+    }
+
+    #[test]
+    fn drain_capture_clamps_uneven_growth_to_the_capture_ceiling() {
+        struct UnevenReader {
+            first: usize,
+            remaining: usize,
+        }
+        impl Read for UnevenReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let size = if self.first > 0 {
+                    self.first
+                } else {
+                    buf.len()
+                };
+                let count = size.min(buf.len()).min(self.remaining);
+                if self.first > 0 {
+                    self.first -= count;
+                }
+                buf[..count].fill(b'x');
+                self.remaining -= count;
+                Ok(count)
+            }
+        }
+        let captured = Arc::new(Mutex::new(CapturedOutput::default()));
+        drain_capture(
+            UnevenReader {
+                first: 8191,
+                remaining: MAX_CAPTURE_BYTES + 8192,
+            },
+            captured.clone(),
+        );
+        let output = captured.lock().unwrap();
+        assert_eq!(output.bytes.len(), MAX_CAPTURE_BYTES);
+        assert!(output.truncated);
+        assert!(
+            output.bytes.capacity() <= MAX_CAPTURE_BYTES,
+            "capture capacity {} exceeds the {} byte ceiling",
+            output.bytes.capacity(),
+            MAX_CAPTURE_BYTES
+        );
     }
 
     #[test]
