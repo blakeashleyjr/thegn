@@ -52,25 +52,32 @@ fn decoding_request_env_moves_chunks_instead_of_cloning_them() {
         profile_name: None,
         status_path: None,
     };
-    let keep = [("KEEP".to_owned(), "value".to_owned())];
+    // Enough retained workload entries that rebuilding the environment would
+    // allocate roughly 96 KiB of tuple storage on a 64-bit target.
+    let mut keep = vec![("KEEP".to_owned(), "value".to_owned())];
+    for index in 0..2048 {
+        keep.push((format!("WORKLOAD_{index}"), format!("value-{index}")));
+    }
 
     // A duplicate key fails before JSON assembly, isolating the chunk scrub:
-    // cloning the 512 KiB of chunk values would allocate hundreds of KiB.
-    let mut env = keep.to_vec();
+    // cloning the 512 KiB of chunk values would allocate hundreds of KiB, and
+    // rebuilding the retained environment would allocate about 96 KiB more.
+    let mut env = keep.clone();
     env.extend(encode_request_env(&request).unwrap());
-    assert!(env.len() > 3, "expected a multi-chunk transport");
-    env[2].0 = env[1].0.clone();
+    let first_chunk = keep.len();
+    assert!(env.len() > first_chunk + 3, "expected a multi-chunk transport");
+    env[first_chunk + 1].0 = env[first_chunk].0.clone();
     let (result, duplicate_allocated) = allocated_bytes(|| decode_request_env(&mut env));
     assert_eq!(result, Err(ProtoError::DuplicateChunk(0)));
     assert_eq!(env, keep);
     assert!(
         duplicate_allocated < 64 * 1024,
-        "decoding cloned the 512 KiB chunk values: allocated {duplicate_allocated} bytes"
+        "decoding copied chunks or rebuilt retained env: allocated {duplicate_allocated} bytes"
     );
 
     // A valid request also streams the moved chunks into one preallocated JSON
     // string instead of regrowing it chunk by chunk.
-    let mut env = keep.to_vec();
+    let mut env = keep.clone();
     env.extend(encode_request_env(&request).unwrap());
     let (result, decode_allocated) = allocated_bytes(|| decode_request_env(&mut env));
     assert_eq!(result, Ok(request));
