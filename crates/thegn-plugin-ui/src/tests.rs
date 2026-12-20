@@ -179,6 +179,46 @@ fn refresh_prunes_baseline_of_removed_clean_field() {
 }
 
 #[test]
+fn pending_refresh_prunes_baseline_before_submission_acknowledgment() {
+    let mut initial = form("a", "1", "");
+    if let Widget::Form { fields, .. } = &mut initial.root {
+        fields.push(Field {
+            id: "old".into(),
+            label: "Old".into(),
+            value: "stale".into(),
+            ..Field::default()
+        });
+    }
+    let mut ui = ui(initial);
+    assert_eq!(ui.retained_bytes(), "stale".len() * 2);
+    let output = ui.input(ctrl(Key::Enter));
+    let submission = output
+        .intents
+        .into_iter()
+        .find_map(|e| {
+            if let AppEvent::Submit(s) = e {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    ui.mark_submitted("edit", "1");
+    ui.replace_view(form("a", "1", "")).unwrap();
+    assert_eq!(ui.retained_bytes(), 0);
+    ui.acknowledge(
+        "a",
+        "edit",
+        "1",
+        submission.draft_version,
+        &submission.values,
+        &AppEventResult::default(),
+        true,
+    );
+    assert_eq!(ui.retained_bytes(), 0);
+}
+
+#[test]
 fn grid_paste_normalizes_line_endings_before_delivery() {
     let view: AppView = serde_json::from_value(json!({
         "state_scope":"a",

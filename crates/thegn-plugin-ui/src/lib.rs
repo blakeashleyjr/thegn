@@ -470,7 +470,9 @@ impl UiEngine {
             form.pending = false;
             if accepted && result.field_errors.is_empty() {
                 for (id, value) in submitted {
-                    form.baseline.insert(id.clone(), value.clone());
+                    if form.fields.contains_key(id) {
+                        form.baseline.insert(id.clone(), value.clone());
+                    }
                 }
                 if form.version == draft_version {
                     form.errors.clear();

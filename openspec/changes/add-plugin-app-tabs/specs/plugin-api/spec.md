@@ -112,3 +112,9 @@ size, undo history and recovery storage (8 records, 8 MiB).
 - **WHEN** a `Date` field has a nonempty editable value
 - **THEN** the value is accepted only when it is a valid calendar date with
   ASCII digits in the `YYYY-MM-DD` format
+
+#### Scenario: Grid paste normalizes line endings
+
+- **WHEN** a grid receives a paste containing CRLF or bare CR line endings
+- **THEN** the delivered paste event contains LF line endings and the 32 KiB
+  event limit applies to the normalized payload
