@@ -171,7 +171,11 @@ min_free_gib=${THEGN_REMOTE_MIN_FREE_GIB:-40}
 case "$min_free_gib" in
 '' | *[!0-9]*) echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must be a non-negative integer" >&2; exit 2 ;;
 esac
-[ "$min_free_gib" -le 100000 ] || {
+# Strip leading zeroes before any arithmetic: Bash otherwise treats a leading
+# zero as octal, while the setting is documented as decimal.
+min_free_gib=$(printf '%s' "$min_free_gib" | sed 's/^0*//')
+min_free_gib=${min_free_gib:-0}
+[ "${#min_free_gib}" -le 6 ] && [ "$min_free_gib" -le 100000 ] || {
   echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must not exceed 100000" >&2
   exit 2
 }
@@ -222,14 +226,14 @@ if ! command -v nix >/dev/null 2>&1 && [ -r /nix/var/nix/profiles/default/etc/pr
   . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 fi
 cd '$remote_dir/src'
-min_free_bytes=\$(( $min_free_gib * 1024 * 1024 * 1024 ))
-disk_free_bytes=\$(df -Pk . | awk 'NR==2 {print $4 * 1024}')
-case "\$disk_free_bytes" in
+min_free_kib=\$(( $min_free_gib * 1024 * 1024 ))
+disk_free_kib=\$(df -Pk . | awk 'NR==2 {print \$4}')
+case "\$disk_free_kib" in
 '' | *[!0-9]*) echo 'test-remote: cannot read free space on remote build host' >&2; exit 1 ;;
 esac
-echo "test-remote: remote build host has \$((disk_free_bytes / 1073741824)) GiB free (minimum ${min_free_gib} GiB)" >&2
-if [ "\$disk_free_bytes" -lt "\$min_free_bytes" ]; then
-  echo "test-remote: refusing heavy run on $host: less than ${min_free_gib} GiB free on remote build host" >&2
+echo "test-remote: remote build host has \$((disk_free_kib / 1048576)) GiB free (minimum ${min_free_gib} GiB)" >&2
+if [ "\$disk_free_kib" -lt "\$min_free_kib" ]; then
+  echo 'test-remote: refusing heavy run: less than configured floor free on remote build host' >&2
   exit 1
 fi
 export CARGO_TARGET_DIR="\$(cd .. && pwd)/target"
@@ -291,7 +295,7 @@ Set-Location -LiteralPath '$winpath\\src'
 if (-not \$disk) { [Console]::Error.WriteLine('test-remote: cannot read free space on remote build host'); exit 1 }
 [Console]::Error.WriteLine("test-remote: remote build host has {0:N0} GiB free (minimum $min_free_gib GiB)" -f [Math]::Floor(\$disk.Free / 1GB))
 if ([UInt64]\$disk.Free -lt \$minFreeBytes) {
-  [Console]::Error.WriteLine("test-remote: refusing heavy run on $host: less than $min_free_gib GiB free on remote build host")
+  [Console]::Error.WriteLine('test-remote: refusing heavy run: less than configured floor free on remote build host')
   exit 1
 }
 \$env:CARGO_TARGET_DIR = (Join-Path (Resolve-Path ..).Path 'target')

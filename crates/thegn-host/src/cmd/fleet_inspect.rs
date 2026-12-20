@@ -382,13 +382,18 @@ pub(crate) fn health_lines(health: &HealthReport) -> Vec<String> {
             .map(|p| format!("  pressure {p:.1}%"))
             .unwrap_or_default();
         let disk = match (s.disk_used_kib, s.disk_total_kib) {
-            (Some(used), Some(total)) => format!(
-                "{} / {} ({}% used, {} free)",
-                remote_health::gb(used.saturating_mul(1024)),
-                remote_health::gb(total.saturating_mul(1024)),
-                s.disk_percent().unwrap_or(0),
-                remote_health::gb(s.disk_avail_kib.unwrap_or(0).saturating_mul(1024))
-            ),
+            (Some(used), Some(total)) => {
+                let available = s
+                    .disk_avail_kib
+                    .map(|kib| remote_health::gb(kib.saturating_mul(1024)))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                format!(
+                    "{} / {} ({}% used, {available} free)",
+                    remote_health::gb(used.saturating_mul(1024)),
+                    remote_health::gb(total.saturating_mul(1024)),
+                    s.disk_percent().unwrap_or(0),
+                )
+            }
             _ => dash(),
         };
         lines.push(format!(
@@ -720,7 +725,15 @@ mod tests {
         let lines = health_lines(&report);
         assert_eq!(lines[0], "health warn  uptime 2m  boot b1");
         assert_eq!(lines[2], "memory 3.8 GB / 4.0 GB (95%)");
-        assert!(lines[3].contains(" free)"), "{lines:?}");
+        assert!(lines[3].contains("0.1 GB free)"), "{lines:?}");
+
+        let unknown_disk = health_report(
+            Ok((0, probe.replace("51200 50% /", "- 50% /"))),
+            None,
+            "sprite",
+        );
+        let unknown_lines = health_lines(&unknown_disk);
+        assert!(unknown_lines[3].contains("unknown free)"), "{unknown_lines:?}");
         assert!(
             lines.contains(&"lifetime left 20m".to_string()),
             "{lines:?}"
