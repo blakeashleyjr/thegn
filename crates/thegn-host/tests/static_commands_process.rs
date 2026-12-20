@@ -250,6 +250,10 @@ fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes a Git fixture and probes bwrap"
+)]
 fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() {
     let mut fixture = Fixture::new();
     let init = thegn_core::util::git_cmd(&fixture.path("cwd"))

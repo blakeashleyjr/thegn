@@ -712,10 +712,12 @@ mod tests {
         assert!(outcome.listed);
         assert!(!outcome.changed);
         let loaded = load_repo_map(&root, 100, &db, None);
-        assert!(loaded
-            .unavailable
-            .as_ref()
-            .is_some_and(|reason| matches!(reason, GitListUnavailable::UnsupportedPath(_)));
+        assert!(
+            loaded
+                .unavailable
+                .as_ref()
+                .is_some_and(|reason| matches!(reason, GitListUnavailable::UnsupportedPath(_)))
+        );
         assert_eq!(loaded.map.rows(10)[0].name, "cached_entity");
         assert_eq!(db.entities_under(&root.to_string_lossy()).unwrap().len(), 1);
     }
