@@ -37,6 +37,110 @@ const OWNER_NAME_MAX_BYTES: usize = 1_900;
 const OWNER_MANIFEST_TEMP_PREFIX: &str = ".secret.tmp-";
 static ACCOUNT_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+mod test_probe {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    thread_local! {
+        static REGISTRY_READS: Cell<usize> = const { Cell::new(0) };
+        static LEGACY_OWNER_SCANS: Cell<usize> = const { Cell::new(0) };
+        static FULL_REGISTRY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOME_LOCK_HOOK: Mutex<Option<(String, String, Hook)>> = Mutex::new(None);
+    static MIGRATION_PERSIST_HOOK: Mutex<Option<(String, String, Hook)>> = Mutex::new(None);
+
+    pub(super) fn reset_metrics() {
+        REGISTRY_READS.with(|cell| cell.set(0));
+        LEGACY_OWNER_SCANS.with(|cell| cell.set(0));
+        FULL_REGISTRY_CHECKS.with(|cell| cell.set(0));
+    }
+
+    pub(super) fn note_registry_read() {
+        REGISTRY_READS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn registry_reads() -> usize {
+        REGISTRY_READS.with(|cell| cell.get())
+    }
+
+    pub(super) fn note_legacy_owner_scan() {
+        LEGACY_OWNER_SCANS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn legacy_owner_scans() -> usize {
+        LEGACY_OWNER_SCANS.with(|cell| cell.get())
+    }
+
+    pub(super) fn note_full_registry_check() {
+        FULL_REGISTRY_CHECKS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn full_registry_checks() -> usize {
+        FULL_REGISTRY_CHECKS.with(|cell| cell.get())
+    }
+
+    pub(super) fn set_home_lock_hook(
+        provider: &str,
+        name: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *HOME_LOCK_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((provider.to_owned(), name.to_owned(), Box::new(hook)));
+    }
+
+    pub(super) fn before_home_lock(provider: &str, name: &str) {
+        let hook = {
+            let mut slot = HOME_LOCK_HOOK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot.as_ref().is_some_and(|(hook_provider, hook_name, _)| {
+                hook_provider.as_str() == provider && hook_name.as_str() == name
+            }) {
+                slot.take().map(|(_, _, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn set_migration_persist_hook(
+        provider: &str,
+        name: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *MIGRATION_PERSIST_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((provider.to_owned(), name.to_owned(), Box::new(hook)));
+    }
+
+    pub(super) fn before_migration_persist(provider: &str, name: &str) {
+        let hook = {
+            let mut slot = MIGRATION_PERSIST_HOOK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot.as_ref().is_some_and(|(hook_provider, hook_name, _)| {
+                hook_provider.as_str() == provider && hook_name.as_str() == name
+            }) {
+                slot.take().map(|(_, _, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// A managed credential home could not be safely established or verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountHomeError {
@@ -992,13 +1096,31 @@ fn marked_authed(provider_id: &str, dir: &std::path::Path) -> bool {
     }
 }
 
+fn list_accounts_snapshot(
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<(String, String, bool)>> {
+    #[cfg(test)]
+    test_probe::note_registry_read();
+    db.list_accounts(provider_id)
+}
+
 /// The credential-home dir for a named account: config entries first
 /// (adopted `dir`, or its managed dir), then the DB-managed table.
 pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Option<PathBuf> {
     if validate_account_name(name).is_err() {
         return None;
     }
-    let accounts = match db.list_accounts(provider_id) {
+    #[cfg(test)]
+    test_probe::before_home_lock(provider_id, name);
+    let _guard = match ACCOUNT_HOME_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            crate::msg::warn(&format!("account-home lock unavailable: {error}"));
+            return None;
+        }
+    };
+    let accounts = match list_accounts_snapshot(db, provider_id) {
         Ok(accounts) => accounts,
         Err(error) => {
             crate::msg::warn(&format!(
@@ -1008,13 +1130,6 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
         }
     };
     let entries = resolved_entries_from_accounts(cfg, provider_id, &accounts);
-    let _guard = match ACCOUNT_HOME_LOCK.lock() {
-        Ok(guard) => guard,
-        Err(error) => {
-            crate::msg::warn(&format!("account-home lock unavailable: {error}"));
-            return None;
-        }
-    };
     account_dir_from_entries(cfg, db, provider_id, name, &accounts, entries)
 }
 
@@ -1058,19 +1173,21 @@ fn account_dir_from_entries(
         let aliases = legacy_aliases(&owners, provider_id, name);
         match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
             Ok(verified) => {
-                if dir != verified
-                    && let Err(error) = db.put_account(
+                if dir != verified {
+                    #[cfg(test)]
+                    test_probe::before_migration_persist(provider_id, name);
+                    if let Err(error) = db.put_account(
                         provider_id,
                         name,
                         &verified.to_string_lossy(),
                         true,
                         util::now(),
-                    )
-                {
-                    crate::msg::warn(&format!(
-                        "could not persist migrated coding-agent account home for {provider_id}:{name}: {error}"
-                    ));
-                    return None;
+                    ) {
+                        crate::msg::warn(&format!(
+                            "could not persist migrated coding-agent account home for {provider_id}:{name}: {error}"
+                        ));
+                        return None;
+                    }
                 }
                 Some(verified)
             }
@@ -1111,7 +1228,12 @@ pub fn account_dir_checked(
     if validate_account_name(name).is_err() {
         return Ok(None);
     }
-    let accounts = db.list_accounts(provider_id)?;
+    #[cfg(test)]
+    test_probe::before_home_lock(provider_id, name);
+    let _guard = ACCOUNT_HOME_LOCK
+        .lock()
+        .map_err(|error| anyhow::anyhow!("account-home lock unavailable: {error}"))?;
+    let accounts = list_accounts_snapshot(db, provider_id)?;
     let entries = resolved_entries_from_accounts(cfg, provider_id, &accounts);
     if !entries.iter().any(|(entry_name, _, _)| entry_name == name) {
         // A configured mapping with a refused adopted dir is still registered
@@ -1125,9 +1247,6 @@ pub fn account_dir_checked(
         }
         return Ok(None);
     }
-    let _guard = ACCOUNT_HOME_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("account-home lock unavailable: {error}"))?;
     account_dir_from_entries(cfg, db, provider_id, name, &accounts, entries)
         .map(Some)
         .ok_or_else(|| {
@@ -1162,6 +1281,8 @@ fn raw_owner_entries(
     provider_id: &str,
     accounts: &[(String, String, bool)],
 ) -> Vec<(String, PathBuf, bool)> {
+    #[cfg(test)]
+    test_probe::note_legacy_owner_scan();
     let mut entries = Vec::new();
     for account in cfg
         .accounts
@@ -1220,7 +1341,7 @@ fn resolved_entries(
     db: &Db,
     provider_id: &str,
 ) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
-    let accounts = db.list_accounts(provider_id)?;
+    let accounts = list_accounts_snapshot(db, provider_id)?;
     Ok(resolved_entries_from_accounts(cfg, provider_id, &accounts))
 }
 
@@ -1288,6 +1409,8 @@ fn has_conflicting_name(entries: &[(String, PathBuf, bool)], name: &str) -> bool
 
 /// Exact names with more than one declared home or ownership mode.
 fn conflicting_names(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
     let mut mappings: std::collections::HashMap<&str, HashSet<(&Path, bool)>> =
         std::collections::HashMap::new();
     for (name, dir, managed) in entries {
@@ -1325,6 +1448,8 @@ fn dir_key(dir: &Path) -> DirKey {
 /// Repeated records for the same exact logical name do not constitute a
 /// collision.
 fn shared_dirs(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
     let mut owners: std::collections::HashMap<DirKey, HashSet<&str>> =
         std::collections::HashMap::new();
     for (name, dir, _) in entries {
@@ -1362,6 +1487,8 @@ fn shares_dir_with_other(entries: &[(String, PathBuf, bool)], name: &str) -> boo
 /// picker and config file, so neither alias may select credentials: thegn
 /// refuses both rather than guess which one the user meant.
 fn normalization_ambiguous(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
     let mut forms: std::collections::HashMap<std::borrow::Cow<'_, str>, HashSet<&str>> =
         std::collections::HashMap::new();
     for (name, _, _) in entries {
@@ -2490,6 +2617,188 @@ mod tests {
                 normalization_conflicts(&entries, name),
                 ambiguous.contains(name)
             );
+        }
+    }
+
+    fn run_concurrent_migration_race(checked: bool, suffix: &str) {
+        use std::sync::{Arc, Barrier};
+
+        let db = Db::open_memory().unwrap();
+        let managed_name = format!("WorkRace{suffix}");
+        let adopted_name = format!("AdoptedRace{suffix}");
+        let legacy = managed_root()
+            .join("codex")
+            .join(util::slugify(&managed_name));
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        db.put_account("codex", &managed_name, &legacy.to_string_lossy(), true, 1)
+            .unwrap();
+        let canonical = managed_dir("codex", &managed_name);
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: adopted_name.clone(),
+            provider: "codex".into(),
+            dir: Some(canonical.to_string_lossy().into_owned()),
+        });
+
+        let migration_entered = Arc::new(Barrier::new(2));
+        let migration_release = Arc::new(Barrier::new(2));
+        {
+            let entered = migration_entered.clone();
+            let release = migration_release.clone();
+            test_probe::set_migration_persist_hook("codex", &managed_name, move || {
+                entered.wait();
+                release.wait();
+            });
+        }
+        let competitor_entered = Arc::new(Barrier::new(2));
+        let competitor_release = Arc::new(Barrier::new(2));
+        {
+            let entered = competitor_entered.clone();
+            let release = competitor_release.clone();
+            test_probe::set_home_lock_hook("codex", &adopted_name, move || {
+                entered.wait();
+                release.wait();
+            });
+        }
+
+        let migration_db = db.open_peer().unwrap();
+        let migration_cfg = cfg.clone();
+        let migration_name = managed_name.clone();
+        let migration = std::thread::spawn(move || -> Result<bool, String> {
+            if checked {
+                account_dir_checked(&migration_cfg, &migration_db, "codex", &migration_name)
+                    .map(|dir| dir.is_some())
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(account_dir(&migration_cfg, &migration_db, "codex", &migration_name).is_some())
+            }
+        });
+        migration_entered.wait();
+
+        let competitor_db = db.open_peer().unwrap();
+        let competitor_cfg = cfg.clone();
+        let competitor_name = adopted_name.clone();
+        let competitor = std::thread::spawn(move || -> Result<Option<PathBuf>, String> {
+            if checked {
+                account_dir_checked(&competitor_cfg, &competitor_db, "codex", &competitor_name)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(account_dir(
+                    &competitor_cfg,
+                    &competitor_db,
+                    "codex",
+                    &competitor_name,
+                ))
+            }
+        });
+        competitor_entered.wait();
+
+        migration_release.wait();
+        assert!(migration.join().unwrap().unwrap());
+        assert!(!legacy.exists());
+        assert!(canonical.exists());
+        competitor_release.wait();
+        let outcome = competitor.join().unwrap();
+        if checked {
+            assert!(
+                outcome.is_err(),
+                "checked lookup used a pre-migration snapshot: {outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                Ok(None),
+                "lookup accepted a home shared with the migrated account"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_migration_makes_competing_lookup_refuse_the_shared_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        run_concurrent_migration_race(false, "A");
+        run_concurrent_migration_race(true, "B");
+    }
+
+    #[test]
+    fn named_lookups_read_registry_once_and_skip_full_registry_checks() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        for index in 0..8 {
+            db.put_account(
+                "codex",
+                &format!("db{index}"),
+                &format!("/creds/db{index}"),
+                true,
+                index,
+            )
+            .unwrap();
+        }
+        cfg.accounts.push(Account {
+            name: "adopted".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/adopted".into()),
+        });
+        let adopted = PathBuf::from("/creds/adopted");
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "adopted"),
+            Some(adopted.clone())
+        );
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 0);
+        assert_eq!(test_probe::legacy_owner_scans(), 0);
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir_checked(&cfg, &db, "codex", "adopted").unwrap(),
+            Some(adopted.clone())
+        );
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 0);
+        assert_eq!(test_probe::legacy_owner_scans(), 0);
+
+        test_probe::reset_metrics();
+        assert_eq!(list_checked(&cfg, &db, "codex").unwrap().len(), 9);
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 3);
+    }
+
+    #[test]
+    fn managed_lookup_runs_legacy_owner_scan() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Managed".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "Managed"),
+            Some(managed_dir("codex", "Managed"))
+        );
+        assert_eq!(test_probe::legacy_owner_scans(), 1);
+    }
+
+    #[test]
+    fn nfc_form_borrows_ascii_names() {
+        let ascii = "account_name_1";
+        match nfc_form(ascii) {
+            std::borrow::Cow::Borrowed(form) => {
+                assert_eq!(form.as_ptr(), ascii.as_ptr());
+            }
+            std::borrow::Cow::Owned(_) => panic!("ASCII name allocated an NFC-normalized copy"),
+        }
+        let decomposed = "cafe\u{301}";
+        match nfc_form(decomposed) {
+            std::borrow::Cow::Owned(form) => assert_eq!(form, "caf\u{e9}"),
+            std::borrow::Cow::Borrowed(_) => panic!("non-ASCII name was not NFC-normalized"),
         }
     }
 
