@@ -645,16 +645,19 @@ leak spend between windows.
 When enabled, the host SHALL launch and supervise the proxy off the UI event
 loop (never before the first frame), restarting crashes with backoff. The
 listen endpoint SHALL be the single-instance lock: a process that loses the
-bind exits successfully, deferring to the winner. `thegn proxy stop` SHALL
-terminate gracefully, and disabling the feature SHALL stop the daemon.
-Supervision events surface through the existing status/notification paths with
-waker delivery, adding zero idle wakes.
+bind fails closed rather than claiming the listener, and the supervisor SHALL
+verify an incumbent's authenticated identity before reusing it. `thegn proxy
+stop` SHALL terminate gracefully, and disabling the feature SHALL stop the
+daemon. Supervision events surface through the existing status/notification
+paths with waker delivery, adding zero idle wakes.
 
-#### Scenario: Second instance defers
+#### Scenario: Second instance fails closed
 
 - **WHEN** a proxy is already bound and another launch attempt occurs for the
-  same state dir
-- **THEN** the newcomer exits 0 without disturbing the incumbent
+  same listen address
+- **THEN** the newcomer exits unsuccessfully without disturbing the incumbent,
+  and the supervisor reuses the incumbent only when its authenticated identity
+  probe succeeds
 
 #### Scenario: Crash restarts with backoff
 
