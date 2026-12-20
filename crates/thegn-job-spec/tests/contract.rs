@@ -231,6 +231,119 @@ fn an_indeterminate_receipt_with_attempt_identity_survives_the_route() {
 }
 
 #[test]
+fn an_indeterminate_receipt_without_a_usable_attempt_identity_is_unproven() {
+    struct Pending(Option<String>);
+    impl SelectedRunner for Pending {
+        fn submit(
+            &self,
+            runner_alias: &str,
+            recipe: Recipe,
+            source: &Digest,
+            _deadline: Duration,
+            _cancel: &SelectedCancel,
+        ) -> Result<SelectedJobResult, RunnerRefusal> {
+            Ok(SelectedJobResult {
+                attempt_id: self.0.clone(),
+                runner: runner_alias.to_owned(),
+                recipe,
+                source: source.clone(),
+                completion: SelectedCompletion::Indeterminate,
+                log_tail: String::new(),
+                truncated: false,
+            })
+        }
+    }
+    struct Directory(Pending);
+    impl RunnerDirectory for Directory {
+        fn resolve(&self, alias: &str) -> Option<&dyn SelectedRunner> {
+            (alias == "fixture-linux").then_some(&self.0)
+        }
+    }
+
+    let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
+    for attempt_id in [
+        None,
+        Some(String::new()),
+        Some("   ".into()),
+        Some(" \t".into()),
+        Some("attempt\nid".into()),
+    ] {
+        let failure = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(Pending(attempt_id)),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            SelectedFailure::Unproven(RunnerRefusal::Indeterminate)
+        );
+    }
+}
+
+#[test]
+fn a_terminal_receipt_rejects_an_unusable_attempt_identity_when_present() {
+    struct Finished(Option<String>);
+    impl SelectedRunner for Finished {
+        fn submit(
+            &self,
+            runner_alias: &str,
+            recipe: Recipe,
+            source: &Digest,
+            _deadline: Duration,
+            _cancel: &SelectedCancel,
+        ) -> Result<SelectedJobResult, RunnerRefusal> {
+            Ok(SelectedJobResult {
+                attempt_id: self.0.clone(),
+                runner: runner_alias.to_owned(),
+                recipe,
+                source: source.clone(),
+                completion: SelectedCompletion::Exited(0),
+                log_tail: String::new(),
+                truncated: false,
+            })
+        }
+    }
+    struct Directory(Finished);
+    impl RunnerDirectory for Directory {
+        fn resolve(&self, alias: &str) -> Option<&dyn SelectedRunner> {
+            (alias == "fixture-linux").then_some(&self.0)
+        }
+    }
+
+    let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
+    for attempt_id in [
+        Some(String::new()),
+        Some("   ".into()),
+        Some("attempt\nid".into()),
+    ] {
+        let failure = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(Finished(attempt_id)),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            SelectedFailure::Unproven(RunnerRefusal::Indeterminate)
+        );
+    }
+    for attempt_id in [None, Some("attempt-1".into())] {
+        let result = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(Finished(attempt_id.clone())),
+            &SelectedCancel::new(),
+        )
+        .unwrap();
+        assert_eq!(result.completion, SelectedCompletion::Exited(0));
+        assert_eq!(result.attempt_id, attempt_id);
+    }
+}
+
+#[test]
 fn portable_example_requires_one_offering_to_support_every_feature() {
     let spec = JobSpec::parse_yaml(EXAMPLE).unwrap();
     assert_eq!(spec.shards.get(), 8);
@@ -741,6 +854,53 @@ fn blank_padded_and_dot_only_paths_are_rejected() {
     ] {
         JobSpec::parse_yaml(&valid).unwrap();
     }
+}
+
+#[test]
+fn control_characters_are_rejected_in_paths_and_identifiers() {
+    let cases = [
+        MINIMAL.replace(
+            "metadata: {name: build}",
+            "metadata: {name: \"bad\\nname\"}",
+        ),
+        MINIMAL.replace(
+            "metadata: {name: build}",
+            "metadata: {name: build, labels: {env: \"bad\\nlabel\"}}",
+        ),
+        MINIMAL.replace(
+            "environment: {image: ci}",
+            "environment: {image: \"ci\\n\"}",
+        ),
+        MINIMAL.replace(
+            "environment: {image: ci}",
+            "environment: {nix: {flake: \".#ci\\n\"}}",
+        ),
+        MINIMAL.replace("steps: [{name: build,", "steps: [{name: \"bad\\nstep\","),
+        format!("{MINIMAL}artifacts: [\"bad\\npath\"]"),
+        format!("{MINIMAL}source: {{exclude: [\"bad\\npath\"]}}"),
+        format!("{MINIMAL}caches: [{{key: \"k\\n\", paths: [dir]}}]"),
+        format!("{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [\"r\\n\"]}}]"),
+        format!("{MINIMAL}services: [{{name: \"db\\n\", image: postgres}}]"),
+        format!("{MINIMAL}services: [{{name: db, image: \"postgres\\n\"}}]"),
+    ];
+    for invalid in cases {
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn guest_paths_are_bounded_by_length() {
+    let component_too_long = "a".repeat(256);
+    let total_too_long = vec!["a".repeat(255); 5].join("/");
+    for invalid in [
+        format!("{MINIMAL}artifacts: [{component_too_long}]"),
+        format!("{MINIMAL}source: {{exclude: [{total_too_long}]}}"),
+        format!("{MINIMAL}caches: [{{key: k, paths: [{component_too_long}]}}]"),
+    ] {
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    let bounded = vec!["a".repeat(255); 4].join("/");
+    JobSpec::parse_yaml(&format!("{MINIMAL}artifacts: [{bounded}]")).unwrap();
 }
 
 #[test]
