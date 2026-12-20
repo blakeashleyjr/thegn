@@ -537,11 +537,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn dotfile_resolution_skips_content_reads_the_strategy_ignores() {
         use thegn_core::config::{HomeConfig, ShellStrategy};
         let home_dir = tempfile::tempdir().unwrap();
         let big = vec![b'#'; 512 * 1024];
-        std::fs::write(home_dir.path().join(".bigrc"), &big).unwrap();
+        let source = home_dir.path().join(".bigrc");
+        std::fs::write(&source, &big).unwrap();
+
+        let canonical_home = home_dir.path().canonicalize().unwrap();
+        let selected = select_dotfile_source(&source, Some(&canonical_home))
+            .expect("fixture dotfile must be selectable")
+            .expect("fixture dotfile must resolve to a regular file");
+        use std::io::Read;
+        let mut probe = Vec::new();
+        selected
+            .open()
+            .expect("fixture dotfile must open")
+            .read_to_end(&mut probe)
+            .expect("fixture dotfile must be readable");
+        assert_eq!(probe, big);
 
         let clean = HomeConfig {
             strategy: ShellStrategy::Clean,

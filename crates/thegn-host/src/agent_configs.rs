@@ -248,6 +248,32 @@ fn tar_octal(field: &mut [u8], value: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static USTAR_HEADER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_LIST_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_ustar_header_constructions() {
+    USTAR_HEADER_BUILDS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn ustar_header_constructions() -> usize {
+    USTAR_HEADER_BUILDS.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn reset_member_list_clones() {
+    MEMBER_LIST_CLONES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn member_list_clones() -> usize {
+    MEMBER_LIST_CLONES.with(|count| count.get())
+}
+
 /// Build the 512-byte ustar header for a regular file (type `'0'`, uid/gid 0,
 /// mtime 0, mode from `SandboxFileMode`: 0755 executable, 0600 otherwise —
 /// extraction keeps agent secrets owner-only). A path over 100 bytes is split across the
@@ -296,6 +322,8 @@ fn ustar_header(rel: &str, size: usize, exec: bool) -> Result<[u8; TAR_BLOCK], S
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
     tar_octal(&mut h[148..155], sum)?;
     h[155] = b' ';
+    #[cfg(test)]
+    USTAR_HEADER_BUILDS.with(|count| count.set(count.get() + 1));
     Ok(h)
 }
 
@@ -315,6 +343,7 @@ impl TarPack {
         Self { buf: Vec::new() }
     }
 
+    #[cfg(test)]
     fn add(&mut self, rel: &str, data: &[u8], exec: bool) -> Result<(), String> {
         let header = ustar_header(rel, data.len(), exec)?;
         self.add_with_header(&header, data);
@@ -335,11 +364,64 @@ impl TarPack {
     }
 }
 
+// Indices of packed entries. Test builds wrap the vector so cloning it (the
+// eager clone removed from `close`) is observable.
+#[cfg(not(test))]
+type MemberIndices = Vec<usize>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct MemberIndices(Vec<usize>);
+
+#[cfg(test)]
+impl MemberIndices {
+    fn push(&mut self, idx: usize) {
+        self.0.push(idx);
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for MemberIndices {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Clone for MemberIndices {
+    fn clone(&self) -> Self {
+        MEMBER_LIST_CLONES.with(|count| count.set(count.get() + 1));
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+impl IntoIterator for MemberIndices {
+    type Item = usize;
+    type IntoIter = std::vec::IntoIter<usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+#[cfg(test)]
+impl<'a> IntoIterator for &'a MemberIndices {
+    type Item = &'a usize;
+    type IntoIter = std::slice::Iter<'a, usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// One gzip'd tar archive and the indices (into the packed entry slice) of the
 /// files it carries.
 struct PackedArchive {
     bytes: Vec<u8>,
-    members: Vec<usize>,
+    members: MemberIndices,
 }
 
 /// Worst-case slack for the gzip header/footer plus the compressed tar trailer.
@@ -357,7 +439,7 @@ struct ArchiveBuilder {
     tar: TarPack,
     gz: flate2::write::GzEncoder<Vec<u8>>,
     fed: usize,
-    members: Vec<usize>,
+    members: MemberIndices,
 }
 
 impl ArchiveBuilder {
@@ -366,7 +448,7 @@ impl ArchiveBuilder {
             tar: TarPack::new(),
             gz: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()),
             fed: 0,
-            members: Vec::new(),
+            members: MemberIndices::default(),
         }
     }
 
@@ -391,7 +473,7 @@ impl ArchiveBuilder {
         Ok(())
     }
 
-    fn finish(self) -> Result<PackedArchive, Vec<usize>> {
+    fn finish(self) -> Result<PackedArchive, MemberIndices> {
         use std::io::Write as _;
         let Self {
             tar,
@@ -3178,7 +3260,9 @@ mod tests {
             let mut seen = 0usize;
             for entry in std::fs::read_dir(dir.path()).unwrap() {
                 let path = entry.unwrap().path();
+                let metadata = std::fs::metadata(&path).unwrap();
                 std::hint::black_box(path);
+                std::hint::black_box(metadata);
                 seen += 1;
             }
             seen
@@ -3405,16 +3489,56 @@ mod tests {
         let entries: Vec<PackEntry> = (0..128)
             .map(|i| (format!(".claude/file-{i:03}.json"), vec![b'x'; 32], false))
             .collect();
+        reset_ustar_header_constructions();
+        reset_member_list_clones();
         let ((archives, leftover), counts) = crate::proc_workload_alloc::measure(|| {
             pack_batches(&entries, AGENT_CONFIG_ARCHIVE_CAP)
         });
         assert!(leftover.is_empty(), "leftover={leftover:?}");
         assert_eq!(archives.len(), 1);
         assert_eq!(archives[0].members.len(), entries.len());
+        assert_eq!(
+            ustar_header_constructions(),
+            entries.len(),
+            "pack_batches must build one header per packable entry"
+        );
+        assert_eq!(
+            member_list_clones(),
+            0,
+            "closing an archive must move its member list, not clone it"
+        );
         assert!(
             counts.allocation_calls < 512,
             "packing 128 entries allocated {} times; header formatting must not allocate per entry",
             counts.allocation_calls
+        );
+    }
+
+    #[test]
+    fn closing_an_archive_moves_its_member_list() {
+        let data = b"member";
+        let header = ustar_header(".claude/member.json", data.len(), false).unwrap();
+        let mut builder = ArchiveBuilder::new();
+        builder.push_with_header(7, &header, data).unwrap();
+        let members_ptr = builder.members.as_ptr();
+        let members_len = builder.members.len();
+        reset_member_list_clones();
+        let copy = builder.members.clone();
+        assert_eq!(copy.len(), members_len);
+        std::hint::black_box(copy);
+        assert_eq!(
+            member_list_clones(),
+            1,
+            "test instrumentation must observe member-list clones"
+        );
+        let Ok(archive) = builder.finish() else {
+            panic!("in-memory gzip archive finish failed");
+        };
+        assert_eq!(archive.members.len(), members_len);
+        assert_eq!(
+            archive.members.as_ptr(),
+            members_ptr,
+            "closing an archive must move its member list, not clone it"
         );
     }
 
