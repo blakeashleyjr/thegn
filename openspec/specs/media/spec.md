@@ -118,3 +118,49 @@ their existing error classification.
   that password
 - **THEN** the connection fails with an error that says authentication failed
   and does not contain the password
+### Requirement: MPD endpoint and authentication diagnostics are redacted
+
+MPD endpoint resolution SHALL reject unix socket paths containing control
+characters. Authentication failures SHALL report a fixed failure diagnostic
+that does not echo the peer's ACK text or the configured password. Dial
+failure diagnostics SHALL display-filter embedded endpoint text without
+changing the address actually used to connect.
+
+#### Scenario: Unix socket path with control characters is rejected
+
+- **WHEN** the configured MPD socket is a unix path containing a control
+  character such as CR, LF, NUL, or ESC
+- **THEN** endpoint resolution returns an invalid socket path error and never
+  dials the path
+
+#### Scenario: MPD authentication ACK cannot echo the password
+
+- **WHEN** MPD rejects authentication with an ACK that includes the password
+  or other peer-supplied text
+- **THEN** the connection error reports only that MPD authentication failed
+  and contains neither the password nor the ACK text
+
+#### Scenario: Invisible endpoint characters do not reach dial diagnostics
+
+- **WHEN** dialing an endpoint whose unix path or TCP host contains line
+  separators or invisible format characters fails
+- **THEN** the error normalizes or removes those characters from the endpoint
+  text while the connection still addresses the configured endpoint
+
+### Requirement: Queue labels use display-filtered fields
+
+Queue row labels SHALL treat an artist or title containing no visible text
+after display filtering as missing. When both fields are missing, the label
+SHALL fall back to the item id instead of rendering a dangling separator or an
+empty label.
+
+#### Scenario: Invisible-only queue title keeps a clean artist label
+
+- **WHEN** a queue row has a visible artist and a title made only of
+  invisible format characters
+- **THEN** the label contains the artist without a trailing separator
+
+#### Scenario: Invisible-only queue fields fall back to the id
+
+- **WHEN** a queue row's artist and title both contain no visible text
+- **THEN** the label falls back to the display-filtered row id

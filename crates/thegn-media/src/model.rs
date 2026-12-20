@@ -863,6 +863,32 @@ mod tests {
     }
 
     #[test]
+    fn queue_item_invisible_only_fields_fall_back_without_dangling_separator() {
+        let hidden_title = QueueItem {
+            id: "q1".into(),
+            artist: "Artist".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_title.label(), "Artist");
+
+        let hidden_artist = QueueItem {
+            id: "q1".into(),
+            artist: "\u{202e}".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_artist.label(), "Title");
+
+        let hidden_fields = QueueItem {
+            id: "q1".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_fields.label(), "q1");
+    }
+
+    #[test]
     fn badge_hidden_when_stopped() {
         let mut s = MediaState {
             title: "X".into(),
