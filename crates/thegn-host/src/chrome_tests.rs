@@ -7698,3 +7698,69 @@ fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
     assert_eq!(forge_repo_from_url("https://github.com/owner/pull/7"), None);
     assert_eq!(forge_repo_from_url("not a url"), None);
 }
+
+mod statusbar_fit_parity_tests {
+    use super::*;
+    use crate::seg::{Line, Tok, seg, seg_width};
+
+    fn row(items: &[(BarItemId, Vec<crate::seg::Seg>)]) -> String {
+        let (segs, _) = statusbar_right_layout(items, None);
+        let width = seg_width(&segs);
+        let mut surface = Surface::new(width, 1);
+        crate::seg::draw_line(
+            &mut surface,
+            0,
+            0,
+            width,
+            &Line::segs(segs),
+            Tok::Slot(S::Panel),
+        );
+        surface.screen_chars_to_string().trim_end().to_string()
+    }
+
+    fn fixture() -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
+        vec![
+            (
+                BarItemId::Widget("loc".into()),
+                vec![seg(Tok::Slot(S::Dim), "12.3k LOC")],
+            ),
+            (
+                BarItemId::Widget("status".into()),
+                vec![seg(Tok::Slot(S::Dim), "A界BCDEFGHIJKLMNOPQRSTUVWXYZ")],
+            ),
+            (
+                BarItemId::Badge(BarBadge::Persist),
+                vec![crate::seg::Seg::chip(Tok::Slot(S::Dim), " ◆ ")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn terminal_fit_preserves_fitting_rows_and_widget_separators() {
+        let items = fixture();
+        let fitted = crate::statusbar_fit::fit(items, 80);
+        assert_eq!(
+            row(&fitted),
+            "12.3k LOC │ A界BCDEFGHIJKLMNOPQRSTUVWXYZ  ◆"
+        );
+    }
+
+    #[test]
+    fn terminal_fit_preserves_unicode_and_ascii_clipped_rows() {
+        let items = fixture();
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let fitted = crate::statusbar_fit::fit(items.clone(), 25);
+                assert_eq!(row(&fitted), "A界BCDEFGHIJKLM…  ◆");
+            },
+        );
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Ascii,
+            || {
+                let fitted = crate::statusbar_fit::fit(items, 25);
+                assert_eq!(row(&fitted), "A界BCDEFGHIJK...  ◆");
+            },
+        );
+    }
+}

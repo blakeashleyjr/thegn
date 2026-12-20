@@ -472,61 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn notification_scope_is_per_hydrated_panel() {
-        use thegn_core::store::WorkspaceStore;
-
-        let db = Db::open_memory().unwrap();
-        db.put_worktree("pane-a", "/repo-a", "/repo-a/wt", "main", None, None)
-            .unwrap();
-        db.put_worktree("pane-b", "/repo-b", "/repo-b/wt", "main", None, None)
-            .unwrap();
-        db.put_notification("assigned", "A-1", "repo a", "/repo-a/wt")
-            .unwrap();
-        db.put_notification("assigned", "B-1", "repo b", "/repo-b/wt")
-            .unwrap();
-
-        let config = thegn_core::config::Config::default();
-        let mut pane_a = crate::panel::PanelData::default();
-        let mut pane_b = crate::panel::PanelData::default();
-        let scope_a = crate::panel::scope::PanelScope::default();
-        let scope_b = crate::panel::scope::PanelScope::default();
-        populate_notifications(
-            &db,
-            std::path::Path::new("/repo-a"),
-            &config,
-            &scope_a,
-            &mut pane_a,
-        );
-        populate_notifications(
-            &db,
-            std::path::Path::new("/repo-b"),
-            &config,
-            &scope_b,
-            &mut pane_b,
-        );
-        assert_eq!(pane_a.notifications.len(), 1);
-        assert_eq!(pane_a.notifications[0].source_ref, "A-1");
-        assert_eq!(pane_b.notifications.len(), 1);
-        assert_eq!(pane_b.notifications[0].source_ref, "B-1");
-
-        let mut widened_a = crate::panel::PanelData::default();
-        let widened_scope = crate::panel::scope::PanelScope {
-            system_all: true,
-            ..Default::default()
-        };
-        populate_notifications(
-            &db,
-            std::path::Path::new("/repo-a"),
-            &config,
-            &widened_scope,
-            &mut widened_a,
-        );
-        assert_eq!(widened_a.notifications.len(), 2);
-        assert_eq!(pane_b.notifications.len(), 1);
-        assert_eq!(pane_b.notifications[0].source_ref, "B-1");
-    }
-
-    #[test]
     fn last_logged_error_count_parses_newest_first() {
         // `get_all_notifications` returns newest-first; the first `log:thegn`
         // match is authoritative.

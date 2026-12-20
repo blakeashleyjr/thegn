@@ -4823,3 +4823,60 @@ fn forget_requires_confirmed_absence_and_accepts_git_listed_remnants() {
         Some(false)
     ));
 }
+
+#[test]
+fn notification_scope_is_per_hydrated_panel() {
+    // Lives here, not in hydrate_feed.rs: the UI-writer ratchet scans non-test
+    // sources, and this fixture seeds worktree rows.
+    use thegn_core::store::{NotificationStore, WorkspaceStore};
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("pane-a", "/repo-a", "/repo-a/wt", "main", None, None)
+        .unwrap();
+    db.put_worktree("pane-b", "/repo-b", "/repo-b/wt", "main", None, None)
+        .unwrap();
+    db.put_notification("assigned", "A-1", "repo a", "/repo-a/wt")
+        .unwrap();
+    db.put_notification("assigned", "B-1", "repo b", "/repo-b/wt")
+        .unwrap();
+
+    let config = thegn_core::config::Config::default();
+    let mut pane_a = crate::panel::PanelData::default();
+    let mut pane_b = crate::panel::PanelData::default();
+    let scope_a = crate::panel::scope::PanelScope::default();
+    let scope_b = crate::panel::scope::PanelScope::default();
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-a"),
+        &config,
+        &scope_a,
+        &mut pane_a,
+    );
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-b"),
+        &config,
+        &scope_b,
+        &mut pane_b,
+    );
+    assert_eq!(pane_a.notifications.len(), 1);
+    assert_eq!(pane_a.notifications[0].source_ref, "A-1");
+    assert_eq!(pane_b.notifications.len(), 1);
+    assert_eq!(pane_b.notifications[0].source_ref, "B-1");
+
+    let mut widened_a = crate::panel::PanelData::default();
+    let widened_scope = crate::panel::scope::PanelScope {
+        system_all: true,
+        ..Default::default()
+    };
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-a"),
+        &config,
+        &widened_scope,
+        &mut widened_a,
+    );
+    assert_eq!(widened_a.notifications.len(), 2);
+    assert_eq!(pane_b.notifications.len(), 1);
+    assert_eq!(pane_b.notifications[0].source_ref, "B-1");
+}
