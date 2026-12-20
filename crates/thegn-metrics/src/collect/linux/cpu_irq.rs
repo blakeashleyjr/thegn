@@ -551,7 +551,7 @@ mod tests {
     use std::{fs, os::unix::fs::FileExt};
     #[test]
     fn held_files_prime_then_publish_rates_and_backwards_cells_are_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");
         let irq = dir.path().join("interrupts");
         fs::write(&soft, b" CPU0 CPU1\nTIMER: 10 20\nNET_RX: 20 40\n").unwrap();
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn truncated_cpu_columns_keep_cell_rates_but_omit_incomplete_totals() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");
         let irq = dir.path().join("interrupts");
         let capture = |last: u32| {
@@ -881,7 +881,7 @@ mod tests {
 
     #[test]
     fn ranks_all_softirq_types_for_top_three_and_core_rates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");
         let irq = dir.path().join("interrupts");
         fs::write(&soft, b" CPU0 CPU1\nHI: 0 0\nTIMER: 0 0\nNET_TX: 0 0\nNET_RX: 0 0\nBLOCK: 0 0\nIRQ_POLL: 0 0\nTASKLET: 0 0\nSCHED: 0 0\nHRTIMER: 0 0\nRCU: 0 0\n").unwrap();
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn maps_interrupt_columns_to_real_cpu_ids_after_hotplug_gap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");
         let irq = dir.path().join("interrupts");
         fs::write(&soft, b" CPU0 CPU1 CPU2\nTIMER: 1 2 3\n").unwrap();
@@ -997,7 +997,7 @@ mod tests {
         assert_eq!(super::counter_delta(big + 10, big + 20), None);
         assert_eq!(super::counter_delta(5, big + 20), None);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");
         let irq = dir.path().join("interrupts");
         fs::write(&soft, b" CPU0 CPU1\nTIMER: 4294967296 20\n").unwrap();
