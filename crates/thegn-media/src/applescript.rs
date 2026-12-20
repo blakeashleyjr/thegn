@@ -29,17 +29,15 @@ impl AppleScript {
 
     /// Read one app; `Ok(None)` when it isn't running or is stopped.
     async fn read_one(&self, app: &str) -> Result<Option<String>, MediaError> {
-        let line = osascript(&crate::applescript_parse::read_script(app)).await?;
+        let script = crate::applescript_parse::read_script(app);
+        let line = osascript(script.as_ref()).await?;
         Ok(if line.is_empty() { None } else { Some(line) })
     }
 
     /// The first running + non-stopped player (the control target).
     async fn active_app(&self) -> Result<Option<(&'static str, String)>, MediaError> {
-        let mut reads = Vec::with_capacity(APPS.len());
-        for app in APPS {
-            reads.push((*app, self.read_one(app).await));
-        }
-        crate::applescript_parse::pick_active(reads)
+        let reads = APPS.iter().map(|app| (*app, self.read_one(*app))).collect();
+        crate::applescript_parse::pick_active_concurrent(reads).await
     }
 
     pub async fn list_players(&self) -> Result<Vec<String>, MediaError> {

@@ -10,6 +10,8 @@
 //! `player · state · title · artist · album · length_secs · position_secs ·
 //! shuffle · loop · volume(0–100)`.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::MediaError;
@@ -37,6 +39,22 @@ pub(crate) fn pick_active(
         Some(error) => Err(error),
         None => Ok(None),
     }
+}
+
+/// Run every app read concurrently, then fold the results in priority order.
+pub(crate) async fn pick_active_concurrent<Fut>(
+    reads: Vec<(&'static str, Fut)>,
+) -> Result<Option<(&'static str, String)>, MediaError>
+where
+    Fut: std::future::Future<Output = Result<Option<String>, MediaError>>,
+{
+    let results = futures::future::join_all(
+        reads
+            .into_iter()
+            .map(|(app, read)| async move { (app, read.await) }),
+    )
+    .await;
+    pick_active(results)
 }
 
 pub(crate) fn parse_line(line: &str) -> Result<MediaState, MediaError> {
@@ -130,7 +148,17 @@ pub(crate) fn loop_body(app: &str, mode: LoopMode) -> Result<&'static str, Media
     }
 }
 
-pub(crate) fn read_script(app: &str) -> String {
+pub(crate) fn read_script(app: &str) -> Cow<'static, str> {
+    static SPOTIFY: OnceLock<String> = OnceLock::new();
+    static MUSIC: OnceLock<String> = OnceLock::new();
+    match app {
+        "Spotify" => Cow::Borrowed(SPOTIFY.get_or_init(|| build_read_script(app)).as_str()),
+        "Music" => Cow::Borrowed(MUSIC.get_or_init(|| build_read_script(app)).as_str()),
+        _ => Cow::Owned(build_read_script(app)),
+    }
+}
+
+fn build_read_script(app: &str) -> String {
     // Spotify reports `duration` in ms and uses `shuffling`/`repeating`; Music
     // reports `duration` in seconds and uses `shuffle enabled`/`song repeat`.
     let (duration_expr, shuffle_expr, repeat_expr) = if app == "Spotify" {
@@ -323,6 +351,45 @@ mod tests {
             assert!(script.contains("on esc(v)"));
             assert_eq!(script.matches("my esc(").count(), FIELDS);
         }
+    }
+
+    #[test]
+    fn read_script_reuses_the_cached_script_for_the_same_app() {
+        for app in ["Spotify", "Music"] {
+            let first = read_script(app);
+            let second = read_script(app);
+            assert!(
+                std::ptr::eq(first.as_ptr(), second.as_ptr()),
+                "{app} read script was rebuilt instead of reused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn active_reads_run_concurrently_and_keep_priority_order() {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let spotify = {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                Ok::<_, MediaError>(Some("Spotify\u{1f}playing".to_owned()))
+            }
+        };
+        let music = {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                Ok::<_, MediaError>(Some("Music\u{1f}playing".to_owned()))
+            }
+        };
+        let picked = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pick_active_concurrent(vec![("Spotify", spotify), ("Music", music)]),
+        )
+        .await
+        .expect("app reads must overlap instead of running one after another")
+        .unwrap();
+        assert_eq!(picked, Some(("Spotify", "Spotify\u{1f}playing".to_owned())));
     }
 
     #[test]
