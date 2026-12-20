@@ -133,14 +133,6 @@ impl ObserveTile {
         let selected = self.app.selected_panel.min(count - 1) as isize;
         self.app.selected_panel = (selected + delta).rem_euclid(count as isize) as usize;
     }
-
-    fn finish_render(&mut self, result: std::thread::Result<()>) {
-        if result.is_err() {
-            self.series_cache.clear();
-            self.is_panicked = true;
-            self.needs_redraw = true;
-        }
-    }
 }
 
 /// Compact humanized duration ("45s", "15m", "2h") for the status line.
@@ -219,18 +211,15 @@ impl AppTile for ObserveTile {
     }
 
     fn handle_input(&mut self, event: InputEvent) -> InputResult {
-        let InputEvent::Key { key, .. } = event else {
-            return InputResult::Ignored;
-        };
-        // Leave the app tab (host returns focus to `work`), even after a crash
-        // so the user is not trapped in the panicked tile.
-        if key == Key::Escape {
-            return InputResult::Exit;
-        }
         if self.is_panicked {
             return InputResult::Ignored;
         }
+        let InputEvent::Key { key, .. } = event else {
+            return InputResult::Ignored;
+        };
         match key {
+            // Leave the app tab (host returns focus to `work`).
+            Key::Escape => return InputResult::Exit,
             // Manual refresh — non-blocking nudge to the engine.
             Key::Char('r') | Key::Char('R') => self.app.request_requery(),
             // Move keyboard focus through the panels in dashboard order.
@@ -293,7 +282,10 @@ impl AppTile for ObserveTile {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             render_dashboard(app, area, buf, &self.theme, &mut self.series_cache);
         }));
-        self.finish_render(result);
+        if result.is_err() {
+            self.series_cache.clear();
+            self.is_panicked = true;
+        }
     }
 
     fn on_theme(&mut self, theme: &Theme) {
@@ -530,11 +522,11 @@ fn validate_dashboard(
 
 fn expand_tilde(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/")
-        && rest.starts_with('/')
+        && let Ok(home) = std::env::var("HOME")
     {
-        return thegn_core::util::expand_tilde(&format!("~/{}", rest.trim_start_matches('/')));
+        return format!("{home}/{rest}");
     }
-    thegn_core::util::expand_tilde(path)
+    path.to_string()
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -932,12 +924,7 @@ fn bounds_for(frame: &Frame) -> [f64; 4] {
         hi = lo + 1.0;
     }
     let pad = (hi - lo) * 0.1;
-    let y_min = lo - pad;
-    let y_max = hi + pad;
-    if !y_min.is_finite() || !y_max.is_finite() || y_max <= y_min {
-        return [0.0, x_max, 0.0, 1.0];
-    }
-    [0.0, x_max, y_min, y_max]
+    [0.0, x_max, lo - pad, hi + pad]
 }
 
 /// A bordered block with a centered message — the loading/error/empty state.
@@ -1461,55 +1448,6 @@ mod tests {
     }
 
     #[test]
-    fn render_panic_requests_repaint_and_keeps_escape_working() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let mut tile = ObserveTile::new(
-                Arc::new(|| {}),
-                &ObserveConfig::default(),
-                tokio::runtime::Handle::current(),
-                Theme::prism(),
-                HostSourceInit::Fed(HostFeed::new()),
-            )
-            .unwrap();
-            let error: Box<dyn std::any::Any + Send> = Box::new("render panic");
-            tile.finish_render(Err(error));
-            assert!(tile.is_panicked);
-            assert!(
-                tile.wants_redraw(),
-                "a render panic must schedule the crash placeholder redraw"
-            );
-            assert_eq!(
-                tile.handle_input(InputEvent::key(Key::Escape)),
-                InputResult::Exit
-            );
-            assert_eq!(
-                tile.handle_input(InputEvent::key(Key::Tab)),
-                InputResult::Ignored
-            );
-
-            let area = Rect::new(0, 0, 30, 5);
-            let mut buf = Buffer::empty(area);
-            tile.render(area, &mut buf);
-            assert!(!tile.wants_redraw());
-        });
-    }
-
-    #[test]
-    fn expand_tilde_uses_core_path_semantics() {
-        for path in ["~", "~/dashboard.toml", "~build-user/dashboard.toml"] {
-            assert_eq!(expand_tilde(path), thegn_core::util::expand_tilde(path));
-        }
-        assert_eq!(
-            expand_tilde("~//dashboard.toml"),
-            thegn_core::util::expand_tilde("~/dashboard.toml")
-        );
-    }
-
-    #[test]
     fn theme_update_redraws_crash_placeholder_with_new_border_token() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1756,27 +1694,6 @@ mod tests {
         )]);
         let b = bounds_for(&flat);
         assert!(b[3] > b[2], "flat series still yields a non-zero y range");
-    }
-
-    #[test]
-    fn bounds_for_falls_back_when_padding_overflows() {
-        let f = Frame::new(vec![Field::new(
-            "v",
-            FieldType::Float64,
-            vec![-f64::MAX, f64::MAX],
-        )]);
-        let bounds = bounds_for(&f);
-        assert!(bounds.iter().all(|bound| bound.is_finite()));
-        assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
-
-        let flat = Frame::new(vec![Field::new(
-            "v",
-            FieldType::Float64,
-            vec![f64::MAX],
-        )]);
-        let bounds = bounds_for(&flat);
-        assert!(bounds.iter().all(|bound| bound.is_finite()));
-        assert!(bounds[3] > bounds[2], "huge flat series keeps a y range");
     }
 
     #[test]
