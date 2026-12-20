@@ -38,13 +38,14 @@ pub fn parse_state(s: &str) -> PlaybackState {
     }
 }
 
-/// MPD repeat/single flags → [`LoopMode`]: `single` means repeat-one, `repeat`
-/// alone means repeat-all.
+/// MPD repeat/single flags → [`LoopMode`]: `repeat` with `single` means
+/// repeat-one, `repeat` alone means repeat-all; `single` without `repeat`
+/// stops after one song and is not a repeat mode.
 pub fn parse_loop(repeat: bool, single: bool) -> LoopMode {
     match (repeat, single) {
-        (_, true) => LoopMode::Track,
+        (true, true) => LoopMode::Track,
         (true, false) => LoopMode::Playlist,
-        (false, false) => LoopMode::None,
+        (false, _) => LoopMode::None,
     }
 }
 
@@ -193,7 +194,7 @@ mod tests {
         let s = to_state(&status, &[]);
         assert_eq!(s.volume, None);
         assert_eq!(s.state, PlaybackState::Stopped);
-        // single overrides repeat → repeat-one.
+        // repeat with single → repeat-one.
         assert_eq!(s.loop_mode, Some(LoopMode::Track));
         assert!(!s.state.is_active());
     }
@@ -225,6 +226,25 @@ mod tests {
 
         let random = to_state(&pairs(&["random: x"]), &[]);
         assert_eq!(random.shuffle, None);
+    }
+
+    #[test]
+    fn repeat_one_requires_repeat_enabled() {
+        assert_eq!(parse_loop(false, false), LoopMode::None);
+        assert_eq!(parse_loop(false, true), LoopMode::None);
+        assert_eq!(parse_loop(true, false), LoopMode::Playlist);
+        assert_eq!(parse_loop(true, true), LoopMode::Track);
+
+        let cases = [
+            ("repeat: 0", "single: 0", LoopMode::None),
+            ("repeat: 0", "single: 1", LoopMode::None),
+            ("repeat: 1", "single: 0", LoopMode::Playlist),
+            ("repeat: 1", "single: 1", LoopMode::Track),
+        ];
+        for (repeat, single, expected) in cases {
+            let status = pairs(&["state: play", repeat, single]);
+            assert_eq!(to_state(&status, &[]).loop_mode, Some(expected));
+        }
     }
 
     #[test]

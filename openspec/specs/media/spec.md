@@ -80,3 +80,14 @@ succeeds.
   write
 - **THEN** the operation returns an error identifying that the loop mode was
   partially applied
+
+### Requirement: MPD loop mode reflects repeat and single flags
+
+MPD `single` mode MUST report repeat-one (`LoopMode::Track`) only when
+`repeat` is also enabled. `single` without `repeat` stops after one song and
+MUST report `LoopMode::None`.
+
+#### Scenario: Single flag without repeat is not repeat-one
+
+- **WHEN** an MPD status reports `repeat: 0` and `single: 1`
+- **THEN** the decoded loop mode is `None`, not `Track`
