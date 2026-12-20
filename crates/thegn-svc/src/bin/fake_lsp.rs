@@ -93,17 +93,41 @@ fn deep_symbol_result() -> Value {
 
 /// Pull the next complete message body out of `buf`, draining it. A header
 /// block with no usable `Content-Length` is dropped (not left at the head of
-/// the buffer, where it would wedge every later message).
-fn next_message(buf: &mut Vec<u8>) -> Option<String> {
+/// the buffer, where it would wedge every later message). A header longer than
+/// `MAX_HEADER_LENGTH` is discarded through its terminating separator, with
+/// `discarding_header` carrying that discard state across reads.
+fn next_message(buf: &mut Vec<u8>, discarding_header: &mut bool) -> Option<String> {
     loop {
-        let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            if buf.len() > MAX_HEADER_LENGTH {
-                buf.clear();
+        if *discarding_header {
+            match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                Some(sep) => {
+                    buf.drain(..sep + 4);
+                    *discarding_header = false;
+                    continue;
+                }
+                None => {
+                    let keep = buf.len().saturating_sub(3);
+                    buf.drain(..keep);
+                    return None;
+                }
             }
-            return None;
+        }
+        let sep = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(sep) => sep,
+            None => {
+                // A separator may straddle this read boundary, so a valid
+                // at-limit header can still be missing up to three of its bytes.
+                if buf.len() > MAX_HEADER_LENGTH + 3 {
+                    *discarding_header = true;
+                    let keep = buf.len().saturating_sub(3);
+                    buf.drain(..keep);
+                }
+                return None;
+            }
         };
+        let start = sep + 4;
         if sep > MAX_HEADER_LENGTH {
-            buf.drain(..sep + 4);
+            buf.drain(..start);
             continue;
         }
         let len: Option<usize> = std::str::from_utf8(&buf[..sep]).ok().and_then(|header| {
@@ -115,7 +139,6 @@ fn next_message(buf: &mut Vec<u8>) -> Option<String> {
                     .flatten()
             })
         });
-        let start = sep + 4;
         let Some(len) = len else {
             buf.drain(..start);
             continue;
@@ -137,6 +160,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flags = Flags::from_args(&args);
     let mut buf: Vec<u8> = Vec::new();
+    let mut discarding_header = false;
     let mut input = stdin().lock();
     let mut out = stdout().lock();
     let mut chunk = [0u8; 4096];
@@ -148,7 +172,7 @@ fn main() {
         };
         buf.extend_from_slice(&chunk[..n]);
 
-        while let Some(body) = next_message(&mut buf) {
+        while let Some(body) = next_message(&mut buf, &mut discarding_header) {
             let Ok(msg) = serde_json::from_str::<Value>(&body) else {
                 continue;
             };
@@ -339,8 +363,59 @@ mod tests {
     #[test]
     fn headerless_frame_does_not_wedge_later_messages() {
         let mut buf = b"X-Junk: 1\r\n\r\nContent-Length: 2\r\n\r\n{}".to_vec();
-        assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        let mut discarding_header = false;
+        assert_eq!(
+            next_message(&mut buf, &mut discarding_header).as_deref(),
+            Some("{}")
+        );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn unterminated_header_is_discarded_without_unbounded_growth() {
+        let mut buf = vec![b'X'; MAX_HEADER_LENGTH + 4];
+        let mut discarding_header = false;
+        assert!(next_message(&mut buf, &mut discarding_header).is_none());
+        assert!(discarding_header);
+        assert!(buf.len() <= 3);
+        buf.extend_from_slice(&[b'X'; 4096]);
+        assert!(next_message(&mut buf, &mut discarding_header).is_none());
+        assert!(buf.len() <= 3);
+    }
+
+    #[test]
+    fn at_limit_header_with_split_separator_is_accepted() {
+        let mut buf = b"Content-Length: 2\r\nX-Pad: ".to_vec();
+        buf.resize(MAX_HEADER_LENGTH, b'X');
+        let mut discarding_header = false;
+        assert!(next_message(&mut buf, &mut discarding_header).is_none());
+        assert_eq!(buf.len(), MAX_HEADER_LENGTH);
+        for byte in b"\r\n\r\n{}" {
+            buf.push(*byte);
+            let message = next_message(&mut buf, &mut discarding_header);
+            if *byte == b'}' {
+                assert_eq!(message.as_deref(), Some("{}"));
+            } else {
+                assert!(message.is_none());
+            }
+        }
+        assert!(buf.is_empty());
+        assert!(!discarding_header);
+    }
+
+    #[test]
+    fn overlong_header_with_valid_looking_tail_is_discarded() {
+        let mut buf = Vec::new();
+        let mut discarding_header = false;
+        for _ in 0..17 {
+            buf.extend_from_slice(&[b'X'; 4096]);
+            assert!(next_message(&mut buf, &mut discarding_header).is_none());
+        }
+        assert!(discarding_header);
+        buf.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
+        assert!(next_message(&mut buf, &mut discarding_header).is_none());
+        assert!(!discarding_header);
+        assert_eq!(buf.as_slice(), b"{}");
     }
 
     #[test]
@@ -350,18 +425,27 @@ mod tests {
             usize::MAX
         )
         .into_bytes();
-        assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        let mut discarding_header = false;
+        assert_eq!(
+            next_message(&mut buf, &mut discarding_header).as_deref(),
+            Some("{}")
+        );
         assert!(buf.is_empty());
     }
 
     #[test]
     fn unterminated_oversized_header_does_not_grow_unbounded() {
-        let mut buf = vec![b'x'; MAX_HEADER_LENGTH + 1];
-        assert_eq!(next_message(&mut buf), None);
-        assert!(buf.is_empty());
+        let mut buf = vec![b'x'; MAX_HEADER_LENGTH + 4];
+        let mut discarding_header = false;
+        assert_eq!(next_message(&mut buf, &mut discarding_header), None);
+        assert!(discarding_header);
+        assert_eq!(buf.len(), 3);
 
-        buf.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
-        assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        buf.extend_from_slice(b"\r\n\r\nContent-Length: 2\r\n\r\n{}");
+        assert_eq!(
+            next_message(&mut buf, &mut discarding_header).as_deref(),
+            Some("{}")
+        );
         assert!(buf.is_empty());
     }
 
