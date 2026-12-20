@@ -441,8 +441,9 @@ response: a usable success is served; a request-specific failure falls through
 with no penalty; an availability failure (rate limit, auth/credit exhaustion,
 upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
 and reset-window hints, with recovery probing after cooldown. Absolute reset
-hints in provider response bodies in the past SHALL be ignored and future hints
-SHALL be capped to the maximum supported duration from the current time. For
+hints in provider response bodies or HTTP-date `Retry-After` headers in the past
+SHALL be ignored and future hints SHALL be capped to the maximum supported
+duration from the current time. For
 streaming requests the proxy SHALL wait a bounded first-byte window before
 falling through to the next lane, cap each buffered SSE line at 1 MiB, and
 enforce the total stream deadline while sending to the client. Anthropic
@@ -470,6 +471,12 @@ otherwise it MUST return a classified error to the client rather than hanging.
   window
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
+
+#### Scenario: A committed stream still accounts after client disconnect
+
+- **WHEN** a client disconnects after a streaming lane has committed
+- **THEN** already-buffered SSE events are still parsed for usage and the
+  request finalizes once with the observed usage and cost information
 
 #### Scenario: Oversized SSE lines and blocked clients stay bounded
 

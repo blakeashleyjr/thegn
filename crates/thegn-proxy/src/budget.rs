@@ -482,6 +482,28 @@ mod tests {
     }
 
     #[test]
+    fn enclosing_kill_switch_refuses_when_child_scope_breaches_softly() {
+        let db = db();
+        db.lock()
+            .unwrap()
+            .set_model_proxy_kill_switch("workspace:/repo", true)
+            .unwrap();
+        let id = Identity {
+            scope: "agent:x".into(),
+            workspace: Some("workspace:/repo".into()),
+            ..Default::default()
+        };
+        record_spend(&db, &BudgetSettings::default(), &id, 5, 0.0, 0);
+        for on_breach in [BudgetBreach::Warn, BudgetBreach::Downgrade] {
+            let s = settings(on_breach, &[("agent:x", Some(1), None)]);
+            assert!(
+                matches!(check_budget(&db, &s, &id, 0), BudgetVerdict::Refuse(_)),
+                "{on_breach:?} child breach masked the enclosing kill-switch"
+            );
+        }
+    }
+
+    #[test]
     fn spend_rolls_into_enclosing_scopes() {
         let db = db();
         let id = Identity {
