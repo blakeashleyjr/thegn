@@ -67,23 +67,42 @@ impl std::error::Error for BodyTooLarge {}
 
 /// Buffers an upstream body under the idle deadline. Non-2xx bodies are
 /// truncated at [`ERROR_BODY_CAP`]; a 2xx body larger than `success_cap` fails
-/// with [`BodyTooLarge`] so the router falls through to the next lane.
+/// with [`BodyTooLarge`] so the router falls through to the next lane. A
+/// non-2xx read failure or idle timeout stops the read and returns the partial
+/// bytes together with the failure reason so the status can still drive lane
+/// health while observability retains the read error.
 async fn read_buffered_body(
     resp: reqwest::Response,
     status: u16,
     success_cap: usize,
     idle: std::time::Duration,
     what: &'static str,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<(&'static str, anyhow::Error)>)> {
     let success = (200..300).contains(&status);
     let cap = if success { success_cap } else { ERROR_BODY_CAP };
     let mut stream = resp.bytes_stream();
     let mut bytes = Vec::new();
+    let mut read_error = None;
     loop {
         match tokio::time::timeout(idle, stream.next()).await {
-            Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
+            Err(_) => {
+                if success {
+                    return Err(anyhow::Error::new(DispatchTimeout::Idle));
+                }
+                read_error = Some((
+                    "idle_timeout",
+                    anyhow::anyhow!("{what}: error body idle timeout"),
+                ));
+                break;
+            }
             Ok(None) => break,
-            Ok(Some(Err(error))) => return Err(error).context(what),
+            Ok(Some(Err(error))) => {
+                if success {
+                    return Err(error).context(what);
+                }
+                read_error = Some(("network_error", anyhow::Error::new(error).context(what)));
+                break;
+            }
             Ok(Some(Ok(chunk))) => {
                 let remaining = cap - bytes.len();
                 if chunk.len() > remaining {
@@ -100,7 +119,7 @@ async fn read_buffered_body(
             }
         }
     }
-    Ok(bytes)
+    Ok((bytes, read_error))
 }
 
 /// A normalized backend reply in OpenAI shape. `headers` carries the upstream
@@ -109,6 +128,10 @@ pub struct BackendResponse {
     pub status: u16,
     pub body: Vec<u8>,
     pub headers: reqwest::header::HeaderMap,
+    /// Set when a non-2xx body stalled or broke mid-read. The status and partial
+    /// body are still returned for classification so the lane health decision
+    /// is preserved while the router can report the read failure separately.
+    pub body_read_error: Option<(&'static str, anyhow::Error)>,
 }
 
 /// Capability bits a wire adapter advertises (caps ⇔ optional ops).
@@ -241,7 +264,7 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let bytes = read_buffered_body(
+            let (bytes, body_read_error) = read_buffered_body(
                 resp,
                 status,
                 SUCCESS_BODY_CAP,
@@ -253,6 +276,7 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 status,
                 body: bytes,
                 headers,
+                body_read_error,
             })
         })
     }
@@ -312,7 +336,7 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let bytes = read_buffered_body(
+            let (bytes, body_read_error) = read_buffered_body(
                 resp,
                 status,
                 SUCCESS_BODY_CAP,
@@ -324,6 +348,7 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 status,
                 body: bytes,
                 headers,
+                body_read_error,
             })
         })
     }
@@ -500,7 +525,7 @@ impl ModelUpstream for AnthropicUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let raw = read_buffered_body(
+            let (raw, body_read_error) = read_buffered_body(
                 resp,
                 status,
                 SUCCESS_BODY_CAP,
@@ -514,6 +539,7 @@ impl ModelUpstream for AnthropicUpstream {
                     status,
                     body: raw,
                     headers,
+                    body_read_error,
                 });
             }
             let mut openai =
@@ -526,6 +552,7 @@ impl ModelUpstream for AnthropicUpstream {
                 status,
                 body: serde_json::to_vec(&openai)?,
                 headers,
+                body_read_error: None,
             })
         })
     }
@@ -1037,10 +1064,138 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Sends HTTP error headers and then stalls without the promised body.
+    async fn stalled_error_body_server(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 128\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_ok() {
+                std::future::pending::<()>().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Sends HTTP headers promising 128 bytes, writes a prefix, then closes early.
+    async fn truncated_body_server(status: &'static str, prefix: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_ok()
+                && let Err(error) = socket.write_all(prefix).await
+            {
+                tracing::debug!(%error, "fixture truncated response write failed");
+            }
+        });
+        format!("http://{addr}")
+    }
+
     fn quick_deadlines() -> DispatchDeadlines {
         DispatchDeadlines {
             first_byte: std::time::Duration::from_secs(5),
             idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn error_status_survives_a_stalled_error_body() {
+        for wire in [Wire::OpenAi, Wire::Anthropic] {
+            let backend = test_backend(
+                stalled_error_body_server("429 Too Many Requests").await,
+                wire,
+            );
+            let upstreams = Upstreams::new();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                upstreams.for_backend(&backend).dispatch(
+                    &thegn_svc::reqwest_client(),
+                    &backend,
+                    br#"{"model":"m","messages":[]}"#,
+                    DispatchDeadlines {
+                        first_byte: std::time::Duration::from_secs(2),
+                        idle: std::time::Duration::from_millis(50),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{wire:?}: {error:#}"));
+            assert_eq!(response.status, 429);
+            assert!(response.body.is_empty());
+            assert_eq!(
+                response.body_read_error.as_ref().map(|pair| pair.0),
+                Some("idle_timeout")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn error_status_survives_a_truncated_error_body() {
+        for wire in [Wire::OpenAi, Wire::Anthropic] {
+            let backend = test_backend(
+                truncated_body_server("429 Too Many Requests", b"{\"error\":").await,
+                wire,
+            );
+            let upstreams = Upstreams::new();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                upstreams.for_backend(&backend).dispatch(
+                    &thegn_svc::reqwest_client(),
+                    &backend,
+                    br#"{\"model\":\"m\",\"messages\":[]}"#,
+                    DispatchDeadlines {
+                        first_byte: std::time::Duration::from_secs(2),
+                        idle: std::time::Duration::from_millis(50),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{wire:?}: {error:#}"));
+            assert_eq!(response.status, 429);
+            assert_eq!(response.body, b"{\"error\":");
+            assert_eq!(
+                response.body_read_error.as_ref().map(|pair| pair.0),
+                Some("network_error")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_success_body_fails_as_a_network_error() {
+        for wire in [Wire::OpenAi, Wire::Anthropic] {
+            let backend = test_backend(
+                truncated_body_server("200 OK", b"{\"choices\":").await,
+                wire,
+            );
+            let upstreams = Upstreams::new();
+            let error = upstreams
+                .for_backend(&backend)
+                .dispatch(
+                    &thegn_svc::reqwest_client(),
+                    &backend,
+                    br#"{\"model\":\"m\",\"messages\":[]}"#,
+                    quick_deadlines(),
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{wire:?}: a truncated 2xx body must fail"));
+            assert!(error.downcast_ref::<DispatchTimeout>().is_none());
+            assert!(error.downcast_ref::<BodyTooLarge>().is_none());
         }
     }
 

@@ -421,7 +421,7 @@ async fn try_chain(
         )
         .await;
 
-        let resp = match attempt {
+        let mut resp = match attempt {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(backend = %ident, error = %e, "backend request error");
@@ -438,6 +438,10 @@ async fn try_chain(
             }
         };
 
+        let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+            tracing::debug!(backend = %ident, %error, "upstream error body read failed");
+            read_reason
+        });
         let (kind, reason) = classify_response(resp.status, &resp.body);
         match kind {
             FailKind::Serve => {
@@ -470,12 +474,14 @@ async fn try_chain(
                 state
                     .health
                     .mark_exhausted(&ident, &backend.model, &reason, until, now);
-                state.metrics.inc_backend_attempt(&ident, "exhausted");
-                state.metrics.inc_fallthrough(&ident, "exhausted");
+                let fallthrough = read_reason.unwrap_or("exhausted");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
             FailKind::Soft => {
-                state.metrics.inc_backend_attempt(&ident, "soft_fail");
-                state.metrics.inc_fallthrough(&ident, "soft_fail");
+                let fallthrough = read_reason.unwrap_or("soft_fail");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
         }
     }
@@ -629,7 +635,11 @@ async fn try_stream_chain(
             )
             .await;
             match attempt {
-                Ok(Ok(resp)) => {
+                Ok(Ok(mut resp)) => {
+                    let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+                        tracing::debug!(backend = %ident, %error, "anthropic error body read failed");
+                        read_reason
+                    });
                     let (kind, reason) = classify_response(resp.status, &resp.body);
                     match kind {
                         FailKind::Serve => {
@@ -681,9 +691,15 @@ async fn try_stream_chain(
                                 until,
                                 now,
                             );
-                            state.metrics.inc_fallthrough(&ident, "exhausted");
+                            state.metrics.inc_fallthrough(
+                                &ident,
+                                read_reason.unwrap_or("exhausted"),
+                            );
                         }
-                        FailKind::Soft => state.metrics.inc_fallthrough(&ident, "soft_fail"),
+                        FailKind::Soft => state.metrics.inc_fallthrough(
+                            &ident,
+                            read_reason.unwrap_or("soft_fail"),
+                        ),
                     }
                 }
                 Ok(Err(e)) => {
@@ -1088,6 +1104,9 @@ fn apply_transforms(backend: &Backend, mut body: Value, original: &[u8]) -> Vec<
         }
         transform::ensure_max_tokens(&mut body);
         transform::apply_backend_defaults(&mut body, &backend.defaults);
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            transform::ensure_stream_usage(&mut body);
+        }
         serde_json::to_vec(&body).unwrap_or_else(|_| original.to_vec())
     } else {
         original.to_vec()
@@ -1792,6 +1811,96 @@ mod tests {
                 assert_eq!(result.served_by, fallback_ident);
             }
         }
+    async fn per_route_last_resort_does_not_enable_fallback_for_other_routes() {
+        use thegn_core::config_model_proxy::{
+            ModelProviderKind, ModelProxyConfig, ProviderEntry, RouteBackend, RouteEntry,
+        };
+
+        let healthy_url = completion_server().await;
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken.local_addr().unwrap();
+        drop(broken);
+        let raw = ModelProxyConfig {
+            enabled: true,
+            providers: vec![
+                ProviderEntry {
+                    name: "healthy".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: healthy_url,
+                    subscription: true,
+                    ..Default::default()
+                },
+                ProviderEntry {
+                    name: "broken".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: format!("http://{broken_addr}"),
+                    subscription: true,
+                    ..Default::default()
+                },
+            ],
+            routes: vec![
+                RouteEntry {
+                    name: "primary".into(),
+                    last_resort: true,
+                    backends: vec![RouteBackend {
+                        provider: "healthy".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+                RouteEntry {
+                    name: "other".into(),
+                    backends: vec![RouteBackend {
+                        provider: "broken".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let config = crate::config::build(&raw).unwrap();
+        assert!(!config.last_resort);
+        let other = config
+            .routes
+            .iter()
+            .find(|route| route.name == "other")
+            .unwrap()
+            .clone();
+        let state = crate::state::AppState::new(
+            config,
+            Arc::new(Mutex::new(Db::open_memory().unwrap())),
+            0,
+        );
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &other,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.served_by, "none");
+        assert_eq!(result.status, 503);
+    }
+
+    #[test]
+    fn apply_transforms_requests_usage_on_streaming_bodies() {
+        let backend = lane("openai", "", None);
+        let streaming = br#"{"model":"client","stream":true,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(streaming).unwrap();
+        let transformed = apply_transforms(&backend, &parsed, streaming);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert_eq!(sent["stream_options"]["include_usage"], Value::Bool(true));
+
+        let buffered = br#"{"model":"client","stream":false,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(buffered).unwrap();
+        let transformed = apply_transforms(&backend, &parsed, buffered);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert!(sent.get("stream_options").is_none());
     }
 
     #[test]
