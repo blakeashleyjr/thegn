@@ -105,7 +105,8 @@ fn handle(
     } else if method == "GET" && path.starts_with("/v1/apps/") && !path.contains("/machines") {
         // The app of a sandbox this test never created is absent remotely, so
         // destroying it with no scoped ownership row is an idempotent no-op.
-        let never_created = path == format!("/v1/apps/{}", thegn_svc::fly::app_name("never-existed"));
+        let never_created =
+            path == format!("/v1/apps/{}", thegn_svc::fly::app_name("never-existed"));
         if never_created || deleted.lock().unwrap().contains(&path) {
             let _ = writer.write_all(
                 b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}",

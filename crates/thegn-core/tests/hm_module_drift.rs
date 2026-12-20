@@ -1377,9 +1377,9 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         );
     }
     assert!(rendered.contains("notifications.modes.*.label"));
-    assert!(src.contains(
-        "boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule"
-    ));
+    assert!(
+        src.contains("boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule")
+    );
     let enums = enum_lists(&src);
     let route = enums
         .iter()
