@@ -66,18 +66,23 @@ deadline, `128 + n` for signal `n`, and `1` when no outcome was proven.
 The route MUST validate returned runner, recipe and source identity. A successful
 exit, nonzero exit, cancellation, deadline timeout and signal termination SHALL
 read back through the existing `JobResult` shape as succeeded, failed,
-cancelled, timed out and failed respectively. A refusal raised before the runner
-call SHALL read back as rejected. A runner call that yields no trustworthy
-terminal receipt — a transport failure, an unproven completion, or a mismatched
-receipt — SHALL read back as indeterminate, never as rejected, because the
-recipe may already have run. The retained log tail SHALL be bounded and SHALL
-report truncation when earlier output is discarded. Provider qualification and
-stock interactive command interception are outside this contract.
+cancelled, timed out and failed respectively. A receipt whose `attempt_id` is
+present MUST be nonblank with no control characters, and an indeterminate
+receipt MUST carry an attempt identity; a receipt with a missing or malformed
+identity SHALL be treated as unproven and read back as indeterminate, never as
+a terminal outcome. A refusal raised before the runner call SHALL read back as
+rejected. A runner call that yields no trustworthy terminal receipt — a
+transport failure, an unproven completion, or a mismatched receipt — SHALL read
+back as indeterminate, never as rejected, because the recipe may already have
+run. The retained log tail SHALL be bounded and SHALL report truncation when
+earlier output is discarded. Provider qualification and stock interactive
+command interception are outside this contract.
 
 #### Scenario: Runner cannot prove completion
 
-- **WHEN** the runner call fails after submission or a runner returns no
-  terminal exit code
+- **WHEN** the runner call fails after submission, a runner returns no terminal
+  exit code, or a receipt carries a missing, blank, whitespace-only or
+  control-bearing attempt identity
 - **THEN** the result is reported as indeterminate rather than rejected or
   succeeded
 

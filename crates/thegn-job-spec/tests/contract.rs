@@ -260,7 +260,9 @@ fn an_indeterminate_receipt_without_a_usable_attempt_identity_is_unproven() {
 
     let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
     for attempt_id in [
+        None,
         Some(String::new()),
+        Some("   ".into()),
         Some(" \t".into()),
         Some("attempt\nid".into()),
     ] {
@@ -275,6 +277,67 @@ fn an_indeterminate_receipt_without_a_usable_attempt_identity_is_unproven() {
             failure,
             SelectedFailure::Unproven(RunnerRefusal::Indeterminate)
         );
+    }
+}
+
+#[test]
+fn a_terminal_receipt_rejects_an_unusable_attempt_identity_when_present() {
+    struct Finished(Option<String>);
+    impl SelectedRunner for Finished {
+        fn submit(
+            &self,
+            runner_alias: &str,
+            recipe: Recipe,
+            source: &Digest,
+            _deadline: Duration,
+            _cancel: &SelectedCancel,
+        ) -> Result<SelectedJobResult, RunnerRefusal> {
+            Ok(SelectedJobResult {
+                attempt_id: self.0.clone(),
+                runner: runner_alias.to_owned(),
+                recipe,
+                source: source.clone(),
+                completion: SelectedCompletion::Exited(0),
+                log_tail: String::new(),
+                truncated: false,
+            })
+        }
+    }
+    struct Directory(Finished);
+    impl RunnerDirectory for Directory {
+        fn resolve(&self, alias: &str) -> Option<&dyn SelectedRunner> {
+            (alias == "fixture-linux").then_some(&self.0)
+        }
+    }
+
+    let spec = JobSpec::parse_yaml(SELECTED_BUILD).unwrap();
+    for attempt_id in [
+        Some(String::new()),
+        Some("   ".into()),
+        Some("attempt\nid".into()),
+    ] {
+        let failure = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(Finished(attempt_id)),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            SelectedFailure::Unproven(RunnerRefusal::Indeterminate)
+        );
+    }
+    for attempt_id in [None, Some("attempt-1".into())] {
+        let result = submit_selected(
+            &spec,
+            &Digest::of(b""),
+            &Directory(Finished(attempt_id.clone())),
+            &SelectedCancel::new(),
+        )
+        .unwrap();
+        assert_eq!(result.completion, SelectedCompletion::Exited(0));
+        assert_eq!(result.attempt_id, attempt_id);
     }
 }
 
