@@ -3468,12 +3468,12 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, it)| {
-                    let haystack = format!("{} {}", it.label, it.search);
-                    fuzzy(&p.query, &haystack).map(|s| {
-                        // Hidden search terms find a row but must not change
-                        // the length tiebreak: only the visible label counts.
-                        let s = s + haystack.chars().count() as i32 / 4
-                            - it.label.chars().count() as i32 / 4;
+                    // A row whose visible label matches ranks by the label
+                    // alone; the hidden search terms only find rows the label
+                    // misses, so they never reorder label matches.
+                    fuzzy(&p.query, &it.label)
+                        .or_else(|| fuzzy(&p.query, &format!("{} {}", it.label, it.search)))
+                        .map(|s| {
                         let safe_default =
                             matches!(&it.action, UiAction::GitPull | UiAction::GitPush);
                         (s - if safe_default { 10_000 } else { 0 }, i)
@@ -3603,7 +3603,9 @@ impl App {
     }
 
     fn send_input(&mut self, bytes: Vec<u8>, mirror: bool, paste: bool, fx: &mut Vec<Effect>) {
-        if bytes.is_empty() || self.focus != Focus::Center {
+        // An empty paste still goes out: a bracketed-paste program sees the
+        // bracket pair (some read it as "paste from the clipboard").
+        if (bytes.is_empty() && !paste) || self.focus != Focus::Center {
             return;
         }
         let layout = self.layout();
