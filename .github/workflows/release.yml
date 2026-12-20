@@ -276,6 +276,71 @@ jobs:
           name: bridge-binary
           path: ${{ runner.temp }}/bridge/thegn-musl
           if-no-files-found: error
+  # Build the transferable OCI archive from the immutable commit accepted by
+  # `admit`. This job has read-only repository permissions and no registry
+  # credentials; host recipes retrieve the retained artifact to publish it.
+  server-image:
+    if: github.event_name == 'push' || inputs.operation == 'build'
+    needs: [admit, create-release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admit.outputs.sha }}
+          persist-credentials: false
+      - name: Verify tag still names the admitted commit
+        env:
+          TAG: ${{ needs.admit.outputs.tag }}
+          ADMITTED_SHA: ${{ needs.admit.outputs.sha }}
+          ADMITTED_TAG_OBJECT: ${{ needs.admit.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          remote="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          tag_object="$(awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' <<< "$remote")"
+          peeled="$(awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1}' <<< "$remote")"
+          [ "$tag_object" = "$ADMITTED_TAG_OBJECT" ] \
+            && [ "${peeled:-$tag_object}" = "$ADMITTED_SHA" ] || {
+            echo "::error::release tag moved after admission"
+            exit 1
+          }
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Build versioned OCI archive
+        env:
+          TAG: ${{ needs.admit.outputs.tag }}
+          RELEASE_SHA: ${{ needs.admit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          cargo_version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          [ "$version" = "$cargo_version" ] || {
+            echo "::error::admitted tag and checked-out image version differ"
+            exit 1
+          }
+          nix build .#thegn-server-image --print-build-logs
+          out="$RUNNER_TEMP/server-image"
+          mkdir -p "$out"
+          archive="$out/thegn-server-$TAG.tar.gz"
+          cp -- ./result "$archive"
+          digest="$(sha256sum "$archive" | awk '{print $1}')"
+          python3 - "$out/manifest.json" "$TAG" "$version" "$RELEASE_SHA" "$digest" "$(basename "$archive")" <<'PY'
+          import json, pathlib, sys
+          path, tag, version, commit, digest, archive = sys.argv[1:]
+          pathlib.Path(path).write_text(json.dumps({
+              "release_tag": tag,
+              "image_tag": version,
+              "commit": commit,
+              "sha256": digest,
+              "archive": archive,
+          }, sort_keys=True) + "\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-image-${{ needs.admit.outputs.tag }}
+          path: ${{ runner.temp }}/server-image/
+          if-no-files-found: error
+          retention-days: 90
   # The matrix builds and stages archives with read-only permissions. The upload
   # broker below accepts only the complete, verified artifact set.
   build:

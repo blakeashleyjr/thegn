@@ -2659,6 +2659,13 @@
       "changes": [
         "select-sprites-api-generation"
       ]
+    },
+    {
+      "issue": "THE-3710",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3710-server-image"
+      ]
     }
   ]
 }

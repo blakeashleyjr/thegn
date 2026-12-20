@@ -2124,6 +2124,17 @@ fly-image-publish registry tag="v1":
     echo "  [env.fly.provider]"
     echo "  template = \"image:$ref\"   # boots from the baked image (fast path)"
 
+# Build and smoke the host-neutral server image with an isolated /data mount.
+server-image-smoke:
+    bash test/server-image-smoke.sh
+
+# Publish a release-train artifact selected by its admitted tag. Download the
+# `server-image-<tag>` artifact from the release run first; add `--dry-run` to
+# load and tag it without pushing.
+[positional-arguments]
+server-image-publish *args:
+    bash test/server-image-publish.sh "$@"
+
 # Live Sprites run (real spend; plan-only without `--env <name> --i-accept-spend`
 # and THEGN_CHANNEL=dev). Not part of ci/ci-local/smoke.
 [positional-arguments]
