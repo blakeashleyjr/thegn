@@ -990,10 +990,12 @@ fn replay_scrubbing_and_exit_leave_live_output_available() {
     );
     tap(&mut a, Key::Escape);
     assert!(a.overlay().is_none(), "exit closes playback");
+    // Two short lines never leave the screen, so read the screen too
+    // (`scrollback_text` answers nothing until there is history).
     let lines = a.panes[&pane]
         .term
         .lock()
-        .scrollback_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE, true)
+        .search_text(crate::surfaces::pane_search::MAX_LINES_PER_PANE)
         .unwrap_or_default();
     assert!(
         lines
