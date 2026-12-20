@@ -686,7 +686,19 @@ async fn authed_with(
             }
         };
         match verified {
-            Some(ctx) => ctx,
+            Some(ctx) => {
+                if let Some(device) = &ctx.device
+                    && !device_peer_matches(device, headers.peer.as_ref())
+                {
+                    audit(&ctx, verb, audit_target, AuditOutcome::DevicePolicy);
+                    return Err(error_json(
+                        StatusCode::UNAUTHORIZED,
+                        ControlErrorCode::Unauthorized,
+                        "invalid or revoked token",
+                    ));
+                }
+                ctx
+            }
             None => {
                 audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
                 return Err(error_json(
@@ -839,6 +851,14 @@ async fn device_target_gate(
         audit(ctx, verb, audit_resource(session), AuditOutcome::Ok);
     }
     Ok(())
+}
+
+/// A copied device bearer is useless without the phone's bound Iroh key.
+fn device_peer_matches(device: &auth::DeviceCtx, peer: Option<&PeerIdentity>) -> bool {
+    match (device.bound_peer.as_deref(), peer) {
+        (Some(bound), Some(PeerIdentity::IrohEndpointId(id))) => bound == id.as_str(),
+        _ => false,
+    }
 }
 
 /// Small adapter helper shared by the split-out CI handlers.

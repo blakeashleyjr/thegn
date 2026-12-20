@@ -1865,6 +1865,50 @@ async fn call_response(
     router(rig.state.clone()).oneshot(req).await.unwrap()
 }
 
+const DEVICE_PEER: &str = "device-peer";
+
+async fn device_call(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> StatusCode {
+    call_as(
+        rig,
+        method,
+        path,
+        bearer,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(
+            DEVICE_PEER.into(),
+        )),
+    )
+    .await
+}
+
+async fn device_call_response(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let body = body.unwrap_or_else(|| default_body(path));
+    let mut req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    router(rig.state.clone()).oneshot(req).await.unwrap()
+}
+
 fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
     device_token_with_scopes(rig, label, "read,admin", policy)
 }
@@ -1900,7 +1944,7 @@ fn device_token_with_scopes(rig: &Rig, label: &str, scopes: &str, policy: Option
     );
     minted.row.device_kind = Some("phone".into());
     minted.row.device_policy = policy.map(str::to_string);
-    minted.row.bound_peer = Some("device-peer".into());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
     rig.db.lock().unwrap().put_pairing(&minted.row).unwrap();
     minted.token
 }
@@ -1915,6 +1959,11 @@ async fn device_row_with_corrupt_policy_is_401() {
         assert_eq!(
             call_as(&r, "GET", "/v1/me", Some(token), None).await,
             StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            device_call(&r, "GET", "/v1/me", Some(token)).await,
+            StatusCode::UNAUTHORIZED,
+            "matching Iroh peer must not bypass a missing or corrupt device policy"
         );
         assert_eq!(
             call_as(
@@ -1942,8 +1991,7 @@ async fn device_token_allowed_verbs_pass() {
         .unwrap();
     let token = device_token(&r, "lead", Some(&policy));
 
-    // Presented device credentials take precedence over implicit same-UID
-    // Admin and remain outside Lead confinement, including on the Lead listener.
+    // Device labels and the Lead listener do not confine a bearer device token.
     let mut lead_state = r.state.clone();
     lead_state.lead_listener = true;
     let request = Request::builder()
@@ -1952,28 +2000,28 @@ async fn device_token_allowed_verbs_pass() {
         .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
     let response = router(lead_state).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        call(&r, "GET", "/v1/me", Some(&token)).await,
+        device_call(&r, "GET", "/v1/me", Some(&token)).await,
         StatusCode::OK
     );
     assert_eq!(
-        call(&r, "GET", "/v1/sessions", Some(&token)).await,
+        device_call(&r, "GET", "/v1/sessions", Some(&token)).await,
         StatusCode::OK
     );
 
     // Policy permission does not grant the read scope required by `me`.
     let under_scoped = device_token_with_scopes(&r, "phone-readless", "merge_add", Some(&policy));
     assert_eq!(
-        call_as(
-            &r,
-            "GET",
-            "/v1/me",
-            Some(&under_scoped),
-            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
-        )
-        .await,
+        device_call(&r, "GET", "/v1/me", Some(&under_scoped)).await,
         StatusCode::FORBIDDEN
     );
     let records = captured.records();
@@ -2197,7 +2245,7 @@ async fn device_token_open_session_is_403() {
         .to_json()
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
-    let response = call_response(&r, "POST", "/v1/sessions", Some(&token), None).await;
+    let response = device_call_response(&r, "POST", "/v1/sessions", Some(&token), None).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let error: super::ErrorBody = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 64 * 1024)
@@ -2221,7 +2269,7 @@ async fn device_token_kill_session_is_403() {
     let token = device_token(&r, "phone", Some(&policy));
 
     assert_eq!(
-        call(&r, "DELETE", "/v1/sessions/s1", Some(&token)).await,
+        device_call(&r, "DELETE", "/v1/sessions/s1", Some(&token)).await,
         StatusCode::FORBIDDEN
     );
     assert!(r.api.calls().is_empty());
@@ -2239,7 +2287,7 @@ async fn device_token_with_admin_scope_still_cannot_issue_pairings() {
     let pairings_before = r.db.lock().unwrap().pairings().unwrap();
 
     assert_eq!(
-        call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        device_call(&r, "POST", "/v1/pairings", Some(&token)).await,
         StatusCode::FORBIDDEN
     );
     assert!(r.api.calls().is_empty());
@@ -2258,7 +2306,7 @@ async fn device_token_input_over_cap_is_403() {
     // Enter is appended as one carriage-return byte and counts toward the cap.
     let at_cap = serde_json::json!({"text": "x".repeat(511), "enter": true}).to_string();
     assert_eq!(
-        call_response(
+        device_call_response(
             &r,
             "POST",
             "/v1/sessions/s1/input",
@@ -2271,7 +2319,7 @@ async fn device_token_input_over_cap_is_403() {
     );
 
     let over_cap = serde_json::json!({"text": "x".repeat(512), "enter": true}).to_string();
-    let response = call_response(
+    let response = device_call_response(
         &r,
         "POST",
         "/v1/sessions/s1/input",
@@ -2308,7 +2356,7 @@ async fn device_refusal_is_audited_with_device_policy_outcome() {
     let pairings_before = r.db.lock().unwrap().pairings().unwrap();
 
     assert_eq!(
-        call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        device_call(&r, "POST", "/v1/pairings", Some(&token)).await,
         StatusCode::FORBIDDEN
     );
 
@@ -2737,6 +2785,214 @@ async fn ordinary_token_snapshot_does_not_call_session_facts() {
         StatusCode::OK
     );
     assert_eq!(*r.api.wait_timeouts.lock().unwrap(), [None]);
+}
+
+#[tokio::test]
+async fn device_token_from_tcp_is_401() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let response = call_response(&r, "GET", "/v1/me", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response_body: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let unknown = call_response(&r, "GET", "/v1/me", Some("tgc1_garbage"), None).await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    let unknown_body: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(response_body.code, super::ControlErrorCode::Unauthorized);
+    assert_eq!(response_body.error, "invalid or revoked token");
+    assert_eq!(response_body.code, unknown_body.code);
+    assert_eq!(response_body.error, unknown_body.error);
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_from_unix_socket_is_401_even_with_local_admin_off() {
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    for local_admin in [false, true] {
+        let r = rig(local_admin);
+        let token = device_token(&r, "phone", Some(&policy));
+        assert_eq!(
+            call_as(
+                &r,
+                "GET",
+                "/v1/me",
+                Some(&token),
+                Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "local_admin={local_admin}"
+        );
+    }
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn device_token_from_other_iroh_peer_is_401() {
+    use super::iroh::{bind_direct, direct_address, serve};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let bound_client = bind_direct([7; 32]).await.unwrap();
+    let mut row = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+        .unwrap()
+        .unwrap();
+    row.bound_peer = Some(bound_client.id().to_string());
+    r.db.lock().unwrap().put_pairing(&row).unwrap();
+
+    let endpoint = bind_direct([9; 32]).await.unwrap();
+    let address = direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(serve(endpoint, r.state));
+
+    async fn request(
+        client: &iroh::Endpoint,
+        address: &iroh::EndpointAddr,
+        token: &str,
+    ) -> (u16, String) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let connection = client.connect(address.clone(), super::iroh::CONTROL_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let request = format!(
+            "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        send.write_all(request.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let response = recv.read_to_end(64 * 1024).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    let (bound_status, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&bound_client, &address, &token),
+    )
+    .await
+    .expect("bound Iroh request finishes within its timeout");
+    assert_eq!(bound_status, StatusCode::OK.as_u16());
+
+    let other_client = bind_direct([8; 32]).await.unwrap();
+    assert_ne!(bound_client.id(), other_client.id());
+    let (other_status, other_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&other_client, &address, &token),
+    )
+    .await
+    .expect("other-peer Iroh request finishes within its timeout");
+    assert_eq!(other_status, StatusCode::UNAUTHORIZED.as_u16());
+    let other_error: super::ErrorBody = serde_json::from_str(&other_body).unwrap();
+    assert_eq!(other_error.error, "invalid or revoked token");
+
+    bound_client.close().await;
+    other_client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_token_from_bound_peer_is_ok() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions", Some(&token)).await,
+        StatusCode::OK
+    );
+
+    let unbound = device_token(&r, "unbound-phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&unbound).unwrap().1.id;
+    let mut row = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&pairing_id)
+        .unwrap()
+        .unwrap();
+    row.bound_peer = None;
+    r.db.lock().unwrap().put_pairing(&row).unwrap();
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&unbound)).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn peer_mismatch_is_audited_with_pairing_id() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+
+    assert_eq!(
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&token),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("pairing_id").map(String::as_str),
+        Some(pairing_id.as_str())
+    );
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(
+        records[0].get("capability").map(String::as_str),
+        Some("me")
+    );
 }
 
 #[tokio::test]

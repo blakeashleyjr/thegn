@@ -480,6 +480,9 @@ stream termination behavior.
 A phone sees only sessions and overview worktrees in its allowlist; pid, cwd,
 recording paths and fork lineage are hidden.
 
+A device token works only from the Iroh endpoint it is bound to, so a copied
+token is refused from any other connection.
+
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
 > use `[serve] topology = "tls-terminated"` with a same-host TLS proxy, or

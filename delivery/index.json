@@ -1912,6 +1912,18 @@
       "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
     },
     {
+      "change": "device-token-peer-binding",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3149",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device bearer authentication is bound to its Iroh endpoint; remote verification remains open."
+    },
+    {
       "change": "disable-unsafe-plugin-merge-add",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
