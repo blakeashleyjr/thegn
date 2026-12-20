@@ -2953,10 +2953,14 @@ mod tests {
         .with_destroy_confirm(Duration::from_secs(1), Duration::from_millis(5));
         *account.lock().unwrap() = provider.account().unwrap();
         let original = install_scoped_ready(&provider, "destroy-race").await;
+        // Destroy admits by moving the row to `destroying` before it polls the
+        // app, so the replacement races that admitted snapshot.
+        let mut admitted = original.clone();
+        admitted.record.state = "destroying".into();
         let mut next = original.clone();
         next.record.instance_id = "replacement-machine".into();
         next.record.ip = "192.0.2.99".into();
-        *replacement.lock().unwrap() = Some((original.key.clone(), original.clone(), next.clone()));
+        *replacement.lock().unwrap() = Some((original.key.clone(), admitted, next.clone()));
         let custody_account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
         thegn_core::managed_ssh::record_authorized(
             "fly",

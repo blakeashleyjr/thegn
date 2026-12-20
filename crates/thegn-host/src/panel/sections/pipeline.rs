@@ -11,8 +11,6 @@ use crate::seg::{Line, seg};
 
 use super::{PanelHit, PanelRow, Section, SectionCtx, d, f, g, g2, hue};
 
-const CLEAR_SCOPE: usize = usize::MAX;
-
 pub(super) fn summary(model: &crate::chrome::FrameModel) -> Vec<crate::seg::Seg> {
     let lanes = &model.dispatches.lanes;
     let blocked = model
@@ -118,6 +116,8 @@ fn half(
             .with_hit(PanelHit::Row(Section::Pipeline, index)),
         );
     }
+    // The clear-scope row sits at cursor `lanes.len()` (list_len is
+    // lanes + 1; Enter there selects no lane), so hits stay contiguous.
     out.push(
         PanelRow::plain(Line::segs(vec![seg(
             g2(),
@@ -127,7 +127,7 @@ fn half(
                 "↵ select lane"
             },
         )]))
-        .with_hit(PanelHit::Row(Section::Pipeline, CLEAR_SCOPE)),
+        .with_hit(PanelHit::Row(Section::Pipeline, lanes.len())),
     );
     if ctx.model.dispatches.stale.is_some() {
         out.push(stale_notice());
@@ -208,7 +208,7 @@ fn full(
     }
     out.push(
         PanelRow::plain(Line::segs(vec![seg(g2(), "↵ select lane · clear scope")]))
-            .with_hit(PanelHit::Row(Section::Pipeline, CLEAR_SCOPE)),
+            .with_hit(PanelHit::Row(Section::Pipeline, lanes.len())),
     );
     if ctx.model.dispatches.stale.is_some() {
         out.push(stale_notice());

@@ -664,7 +664,15 @@ fn schema_field(path: &str) -> Value {
     let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
-        current = common::resolve(defs, current)
+        // Like `schema_has_path`: a list of tables (`notifications.rules`)
+        // descends into its item schema.
+        let mut resolved = common::resolve(defs, current);
+        if resolved.get("properties").is_none()
+            && let Some(items) = resolved.get("items")
+        {
+            resolved = common::resolve(defs, items);
+        }
+        current = resolved
             .get("properties")
             .and_then(Value::as_object)
             .and_then(|properties| properties.get(segment))
@@ -1387,7 +1395,7 @@ fn hm_notification_rules_and_modes_cover_safe_fields() {
         ]
     );
     let route_impl = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/notification_route.rs"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/notification_route.rs"),
     )
     .expect("notification route implementation");
     for channel in ["inbox", "desktop", "toast", "sound"] {
@@ -2644,7 +2652,13 @@ fn every_nix_enum_matches_its_destination_enum() {
         }
         let schema = schema_field(path);
         if name == "notificationRuleSubmodule.route" {
-            assert_eq!(schema["type"].as_str(), Some("array"), "{path} is a list");
+            // `Option<Vec<String>>` renders as `["array", "null"]`.
+            let is_array = match &schema["type"] {
+                Value::String(kind) => kind == "array",
+                Value::Array(kinds) => kinds.iter().any(|kind| kind == "array"),
+                _ => false,
+            };
+            assert!(is_array, "{path} is a list: {schema}");
             assert_eq!(
                 values,
                 vec![

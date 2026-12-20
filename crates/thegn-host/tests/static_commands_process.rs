@@ -322,6 +322,11 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
             "--ro-bind",
             "/",
             "/",
+            // A fresh /dev: the read-only bind of the host /dev is nodev inside
+            // the user namespace, so /dev/null (stdio of every child, Git
+            // included) would refuse to open.
+            "--dev",
+            "/dev",
             "--chdir",
         ])
         .arg(cwd)

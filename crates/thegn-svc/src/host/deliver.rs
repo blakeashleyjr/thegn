@@ -1025,7 +1025,7 @@ fn stream_archive_from_probe(
     if !out.ok {
         return Err(out.msg("offset query"));
     }
-    let destination_exists = out.stdout.lines().next() == Some("present");
+    let mut destination_exists = out.stdout.lines().next() == Some("present");
     let mut offset = checked_offset(&out.stdout)?;
     let local_sha = sha256_file_local(local)?;
     let mut used_clean_resend = false;
@@ -1033,6 +1033,7 @@ fn stream_archive_from_probe(
         // A stale, longer file from a different source: it can never become
         // this file by appending, so restart clean rather than report done.
         discard_remote_file(runner, remote_path, "stale remote discard")?;
+        destination_exists = false;
         offset = 0;
         used_clean_resend = true;
     }
