@@ -1782,23 +1782,24 @@ impl CiProvider for GithubCi {
             .get("databaseId")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        let run = gh_run_from_value(&value)
+        let (run, discarded_jobs) = gh_run_and_jobs_from_value(&value)
             .ok_or_else(|| CiError::Other(format!("invalid provider run identifier {observed}")))?;
-        let jobs = value
+        if value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                CiError::Other(format!("malformed GitHub job rows in run {}", run.id))
-            })?;
-        let (parsed_jobs, discarded_jobs) = parse_provider_row(jobs, gh_job_from_value);
+            .is_none()
+        {
+            return Err(CiError::Other(format!(
+                "malformed GitHub job rows in run {}",
+                run.id
+            )));
+        }
         if discarded_jobs > 0 {
             return Err(CiError::Other(format!(
                 "malformed GitHub job/step rows in run {} ({discarded_jobs} row(s))",
                 run.id
             )));
         }
-        let mut run = run;
-        run.jobs = parsed_jobs;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
             return Err(CiError::Other(format!(
@@ -1892,25 +1893,26 @@ pub fn parse_gh_run_detail(json: &str) -> Result<Option<CiRun>, CiError> {
     if !v.is_object() {
         return Ok(None);
     }
-    let Some(run) = gh_run_from_value(&v) else {
+    let Some((run, discarded_jobs)) = gh_run_and_jobs_from_value(&v) else {
         return Ok(None);
     };
-    let Some(jobs) = v.get("jobs").and_then(serde_json::Value::as_array) else {
-        return Ok(None);
-    };
-    if jobs.iter().any(|job| gh_job_from_value(job).is_none()) {
+    if v.get("jobs").and_then(serde_json::Value::as_array).is_none() || discarded_jobs > 0 {
         return Ok(None);
     }
     Ok(Some(run))
 }
 
 fn gh_run_from_value(v: &serde_json::Value) -> Option<CiRun> {
+    gh_run_and_jobs_from_value(v).map(|(run, _)| run)
+}
+
+fn gh_run_and_jobs_from_value(v: &serde_json::Value) -> Option<(CiRun, usize)> {
     let id = json_id(v, "databaseId")?;
     let status = nonempty(v, "status")?;
     let conclusion = nonempty(v, "conclusion");
     warn_unknown_github_state("run", &status, conclusion.as_deref());
     let completed = status.eq_ignore_ascii_case("completed");
-    Some(CiRun {
+    let mut run = CiRun {
         id,
         name: nonempty(v, "workflowName").or_else(|| nonempty(v, "name"))?,
         title: nonempty(v, "displayTitle").unwrap_or_default(),
@@ -1928,8 +1930,11 @@ fn gh_run_from_value(v: &serde_json::Value) -> Option<CiRun> {
             .filter(|n| *n > 0),
         started_at: nonempty(v, "createdAt"),
         finished_at: completed.then(|| nonempty(v, "updatedAt")).flatten(),
-        jobs: gh_jobs_with_discarded(v.get("jobs")).0,
-    })
+        jobs: Vec::new(),
+    };
+    let (jobs, discarded_jobs) = gh_jobs_with_discarded(v.get("jobs"));
+    run.jobs = jobs;
+    Some((run, discarded_jobs))
 }
 
 fn gh_jobs_with_discarded(value: Option<&serde_json::Value>) -> (Vec<CiJob>, usize) {
@@ -6228,6 +6233,93 @@ esac
         assert!(parse_gh_run_detail(r#"{"databaseId":1,"status":"completed","jobs":[{"databaseId":2,"status":"completed","steps":[{}]}]}"#)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn github_detail_parses_jobs_once() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        impl Capture {
+            fn install(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+                let keep_multi =
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(self.clone())
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                tracing::callsite::rebuild_interest_cache();
+                (keep_multi, guard)
+            }
+
+            fn warnings(&self) -> usize {
+                let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+                text.matches("unknown GitHub CI state").count()
+            }
+        }
+
+        let capture = Capture::default();
+        let _guard = capture.install();
+        let run = parse_gh_run_detail(
+            r#"{"databaseId":123,"workflowName":"CI","status":"completed","jobs":[{"databaseId":1,"name":"build","status":"future_state","steps":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.jobs.len(), 1);
+        assert_eq!(capture.warnings(), 1);
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r##"#!/bin/sh
+printf '%s\n' '{"databaseId":123,"workflowName":"CI","status":"completed","jobs":[{"databaseId":456,"name":"build","status":"future_state","steps":[]}]}'
+"##,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(parse_github_remote("https://github.com/owner/repo.git").unwrap()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let detail = client.run_detail(&loc, "123").unwrap();
+        assert_eq!(detail.run.jobs.len(), 1);
+        assert_eq!(capture.warnings(), 2);
     }
 
     #[test]
