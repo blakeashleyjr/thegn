@@ -218,7 +218,8 @@ pub fn read_frame(reader: &mut impl Read, limit: u32) -> io::Result<Envelope> {
     check_frame(size, limit)?;
     let mut payload = vec![0; size];
     reader.read_exact(&mut payload)?;
-    let message = Envelope::decode(&*payload)?;
+    let message = Envelope::decode(&*payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if message.body.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
