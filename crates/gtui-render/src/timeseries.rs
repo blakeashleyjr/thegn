@@ -8,6 +8,9 @@ pub struct TimeseriesRenderer;
 #[derive(Clone, Debug)]
 pub struct ReducedSeries {
     points: Vec<(f64, f64)>,
+    /// `breaks[i]` is true when the original samples between `points[i]` and
+    /// `points[i + 1]` contained a gap that bucket reduction omitted.
+    breaks: Vec<bool>,
     x_bounds: [f64; 2],
     y_bounds: [f64; 2],
     gap: Option<f64>,
@@ -21,6 +24,11 @@ const MAX_SAMPLES_PER_SERIES: usize = 1 << 21;
 /// Timestamp changes larger than three mean sample intervals break a line.
 const GAP_FACTOR: f64 = 3.0;
 
+/// A usable requested window: finite, ordered, and with a finite span.
+fn valid_window(window: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    window.filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi && (hi - lo).is_finite())
+}
+
 /// The points to draw as `(index, value)`, bounded by the panel width.
 ///
 /// A series of at most `SAMPLES_PER_PIXEL` samples per horizontal braille pixel
@@ -29,18 +37,24 @@ const GAP_FACTOR: f64 = 3.0;
 /// in index order, so extrema and the original X positions survive, plus the
 /// first non-finite sample of a bucket so gaps keep their position. Work and
 /// scratch are O(width), after one linear pass over the borrowed slice.
+#[cfg(test)]
 fn plot_points(values: &[f64], width: usize) -> Vec<(f64, f64)> {
+    plot_points_with_breaks(values, width).0
+}
+
+fn plot_points_with_breaks(values: &[f64], width: usize) -> (Vec<(f64, f64)>, Vec<bool>) {
     let start = values.len().saturating_sub(MAX_SAMPLES_PER_SERIES);
     let values = &values[start..];
     let pixels = width.saturating_mul(2).max(1);
     if values.len() <= pixels.saturating_mul(SAMPLES_PER_PIXEL) {
-        return values
+        let points = values
             .iter()
             .enumerate()
             .map(|(i, &v)| ((start + i) as f64, v))
             .collect();
+        return (points, Vec::new());
     }
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut kept = Vec::with_capacity(pixels.saturating_mul(5));
     let n = values.len();
     for b in 0..pixels {
         let (lo_i, hi_i) = (b * n / pixels, (b + 1) * n / pixels);
@@ -62,9 +76,23 @@ fn plot_points(values: &[f64], width: usize) -> Vec<(f64, f64)> {
         let mut idx: Vec<usize> = picks.iter().flatten().copied().collect();
         idx.sort_unstable();
         idx.dedup();
-        out.extend(idx.into_iter().map(|i| ((start + i) as f64, values[i])));
+        kept.extend(idx);
     }
-    out
+    let breaks = omitted_breaks(&kept, |i| !values[i].is_finite());
+    let points = kept
+        .into_iter()
+        .map(|i| ((start + i) as f64, values[i]))
+        .collect();
+    (points, breaks)
+}
+
+/// For each adjacent retained index pair, report whether an omitted sample
+/// between them is a gap. The intervals are disjoint, so the scan is linear.
+fn omitted_breaks(indices: &[usize], mut is_gap: impl FnMut(usize) -> bool) -> Vec<bool> {
+    indices
+        .windows(2)
+        .map(|pair| (pair[0] + 1..pair[1]).any(|index| is_gap(index)))
+        .collect()
 }
 
 /// Plot samples by their timestamp, preserving their input order within each
@@ -84,19 +112,30 @@ fn plot_time_points(
 /// samples before domain calculation, bucketing, and gap estimation. Invalid
 /// windows are treated as absent. Input order is retained, including for
 /// duplicate and out-of-order timestamps.
+#[cfg(test)]
 fn plot_time_points_in(
     times: &[f64],
     values: &[f64],
     width: usize,
     window: Option<[f64; 2]>,
 ) -> (Vec<(f64, f64)>, Option<[f64; 2]>) {
-    let window = window.filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi);
+    let (points, domain, _) = plot_time_points_in_with_breaks(times, values, width, window);
+    (points, domain)
+}
+
+fn plot_time_points_in_with_breaks(
+    times: &[f64],
+    values: &[f64],
+    width: usize,
+    window: Option<[f64; 2]>,
+) -> (Vec<(f64, f64)>, Option<[f64; 2]>, Vec<bool>) {
+    let window = valid_window(window);
     let samples = times.len().min(values.len());
     let start = samples.saturating_sub(MAX_SAMPLES_PER_SERIES);
     let times = &times[start..samples];
     let values = &values[start..samples];
     if let Some(window) = window {
-        return plot_time_points_in_window(times, values, width, window);
+        return plot_time_points_in_window_with_breaks(times, values, width, window);
     }
     let domain: Option<[f64; 2]> = times.iter().copied().filter(|time| time.is_finite()).fold(
         None,
@@ -106,11 +145,18 @@ fn plot_time_points_in(
         },
     );
     let Some([mut min_time, mut max_time]) = domain else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, Vec::new());
     };
     if min_time == max_time {
         min_time -= 0.5;
         max_time += 0.5;
+        if min_time == max_time {
+            let original = min_time;
+            let lo = original.next_down();
+            let hi = original.next_up();
+            min_time = if lo.is_finite() { lo } else { original };
+            max_time = if hi.is_finite() { hi } else { original };
+        }
     }
     let domain = Some([min_time, max_time]);
     let pixels = width.saturating_mul(2).max(1);
@@ -122,7 +168,7 @@ fn plot_time_points_in(
             .zip(values.iter().copied())
             .filter(|(time, _)| time.is_finite())
             .collect();
-        return (points, domain);
+        return (points, domain, Vec::new());
     }
 
     let mut buckets: Vec<[Option<usize>; 5]> = vec![[None; 5]; pixels];
@@ -155,19 +201,33 @@ fn plot_time_points_in(
     }
     indices.sort_unstable();
     indices.dedup();
+    let breaks = omitted_breaks(&indices, |index| {
+        times[index].is_finite() && !values[index].is_finite()
+    });
     let points = indices
         .into_iter()
         .map(|index| (times[index], values[index]))
         .collect();
-    (points, domain)
+    (points, domain, breaks)
 }
 
+#[cfg(test)]
 fn plot_time_points_in_window(
     times: &[f64],
     values: &[f64],
     width: usize,
     window: [f64; 2],
 ) -> (Vec<(f64, f64)>, Option<[f64; 2]>) {
+    let (points, domain, _) = plot_time_points_in_window_with_breaks(times, values, width, window);
+    (points, domain)
+}
+
+fn plot_time_points_in_window_with_breaks(
+    times: &[f64],
+    values: &[f64],
+    width: usize,
+    window: [f64; 2],
+) -> (Vec<(f64, f64)>, Option<[f64; 2]>, Vec<bool>) {
     let [min_time, max_time] = window;
     let pixels = width.saturating_mul(2).max(1);
     let samples = times.len().min(values.len());
@@ -184,7 +244,7 @@ fn plot_time_points_in_window(
             .take(samples)
             .filter(|(time, _)| time.is_finite() && *time >= min_time && *time <= max_time)
             .collect();
-        return (points, Some(window));
+        return (points, Some(window), Vec::new());
     }
 
     let mut buckets: Vec<[Option<usize>; 5]> = vec![[None; 5]; pixels];
@@ -214,15 +274,22 @@ fn plot_time_points_in_window(
     }
     indices.sort_unstable();
     indices.dedup();
+    let breaks = omitted_breaks(&indices, |index| {
+        times[index].is_finite()
+            && times[index] >= min_time
+            && times[index] <= max_time
+            && !values[index].is_finite()
+    });
     let points = indices
         .into_iter()
         .map(|index| (times[index], values[index]))
         .collect();
-    (points, Some(window))
+    (points, Some(window), breaks)
 }
 
 /// Convert ordered samples into drawable line segments, breaking at every
 /// sample with a non-finite coordinate so missing values remain visible gaps.
+#[cfg(test)]
 fn segments(points: &[(f64, f64)]) -> impl Iterator<Item = [(f64, f64); 2]> + '_ {
     points.windows(2).filter_map(|pair| {
         let [left, right] = [pair[0], pair[1]];
@@ -248,7 +315,7 @@ fn gap_threshold_in(
     width: usize,
     window: Option<[f64; 2]>,
 ) -> Option<f64> {
-    let window = window.filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi);
+    let window = valid_window(window);
     let start = times.len().saturating_sub(MAX_SAMPLES_PER_SERIES);
     let times = &times[start..];
     let finite_count = times
@@ -279,11 +346,32 @@ fn gap_threshold_in(
     threshold.is_finite().then_some(threshold)
 }
 
+#[cfg(test)]
 fn segments_with_gap(
     points: &[(f64, f64)],
     gap: f64,
 ) -> impl Iterator<Item = [(f64, f64); 2]> + '_ {
     segments(points).filter(move |[left, right]| (right.0 - left.0).abs() <= gap)
+}
+
+/// Whether the segment starting at `points[index]` should be drawn.
+fn segment_drawn(points: &[(f64, f64)], breaks: &[bool], index: usize, gap: Option<f64>) -> bool {
+    let (Some(left), Some(right)) = (
+        points.get(index),
+        index.checked_add(1).and_then(|next| points.get(next)),
+    ) else {
+        return false;
+    };
+    let (left, right) = (*left, *right);
+    if !left.0.is_finite()
+        || !left.1.is_finite()
+        || !right.0.is_finite()
+        || !right.1.is_finite()
+        || breaks.get(index).copied().unwrap_or(false)
+    {
+        return false;
+    }
+    gap.is_none_or(|gap| (right.0 - left.0).abs() <= gap)
 }
 
 impl TimeseriesRenderer {
@@ -340,23 +428,29 @@ pub fn reduce(
             .iter()
             .find(|field| field.ty == FieldType::Time && field.len() == y.len())
     });
-    let (points, x_bounds, gap) = match (time_field, y_field) {
+    let (points, breaks, x_bounds, gap) = match (time_field, y_field) {
         (Some(time), Some(y)) => {
             let times = time.floats();
             let times = &times[..times.len().min(y.floats().len())];
-            let (points, domain) = plot_time_points_in(times, y.floats(), width, window);
+            let (points, domain, breaks) =
+                plot_time_points_in_with_breaks(times, y.floats(), width, window);
             let x_bounds = domain.unwrap_or([bounds[0], bounds[1]]);
             (
                 points,
+                breaks,
                 x_bounds,
                 gap_threshold_in(times, x_bounds, width, window),
             )
         }
-        (_, Some(y)) => (plot_points(y.floats(), width), [bounds[0], bounds[1]], None),
-        (_, None) => (Vec::new(), [bounds[0], bounds[1]], None),
+        (_, Some(y)) => {
+            let (points, breaks) = plot_points_with_breaks(y.floats(), width);
+            (points, breaks, [bounds[0], bounds[1]], None)
+        }
+        (_, None) => (Vec::new(), Vec::new(), [bounds[0], bounds[1]], None),
     };
     ReducedSeries {
         points,
+        breaks,
         x_bounds,
         y_bounds: [bounds[2], bounds[3]],
         gap,
@@ -388,31 +482,30 @@ fn draw_reduced(
     reduced: &ReducedSeries,
     colors: crate::RenderColors,
 ) {
-    let finite_points: Vec<(f64, f64)> = reduced
+    let isolated: Vec<(f64, f64)> = reduced
         .points
         .iter()
-        .copied()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .enumerate()
+        .filter_map(|(index, &(x, y))| {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let connected = (index > 0
+                && segment_drawn(&reduced.points, &reduced.breaks, index - 1, reduced.gap))
+                || segment_drawn(&reduced.points, &reduced.breaks, index, reduced.gap);
+            (!connected).then_some((x, y))
+        })
         .collect();
-    if finite_points.len() == 1 {
+    if !isolated.is_empty() {
         ctx.draw(&Points {
-            coords: &finite_points,
+            coords: &isolated,
             color: colors.series,
         });
     }
 
-    if let Some(gap) = reduced.gap {
-        for [(x1, y1), (x2, y2)] in segments_with_gap(&reduced.points, gap) {
-            ctx.draw(&Line {
-                x1,
-                y1,
-                x2,
-                y2,
-                color: colors.series,
-            });
-        }
-    } else {
-        for [(x1, y1), (x2, y2)] in segments(&reduced.points) {
+    for (index, pair) in reduced.points.windows(2).enumerate() {
+        if segment_drawn(&reduced.points, &reduced.breaks, index, reduced.gap) {
+            let [(x1, y1), (x2, y2)] = [pair[0], pair[1]];
             ctx.draw(&Line {
                 x1,
                 y1,
@@ -490,6 +583,34 @@ mod tests {
         .render(area, &mut buffer);
 
         assert!(buffer.content.iter().any(|cell| cell.fg == colors.series));
+    }
+
+    #[test]
+    fn isolated_finite_samples_between_gaps_draw_markers() {
+        let frame = Frame::new(vec![Field::new(
+            "val",
+            FieldType::Float64,
+            vec![1.0, f64::NAN, f64::NAN, 2.0],
+        )]);
+        let colors = crate::RenderColors {
+            series: ratatui::style::Color::Rgb(1, 2, 3),
+            ..crate::RenderColors::default()
+        };
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buffer = Buffer::empty(area);
+
+        TimeseriesRenderer::render(&frame, "Gaps", [0.0, 3.0, 0.0, 3.0], 20, &colors)
+            .render(area, &mut buffer);
+
+        let painted = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.fg == colors.series)
+            .count();
+        assert!(
+            painted >= 2,
+            "expected both isolated samples, got {painted} cells"
+        );
     }
 
     /// The pre-borrow walk: every sample, cloned vec.
@@ -782,6 +903,31 @@ mod tests {
     }
 
     #[test]
+    fn reduced_window_preserves_omitted_null_gaps() {
+        let times: Vec<f64> = (0..96).map(f64::from).collect();
+        let mut values = vec![1.0; times.len()];
+        values[0] = f64::NAN;
+        values[5] = f64::NAN;
+        let (points, domain, breaks) =
+            plot_time_points_in_with_breaks(&times, &values, 8, Some([0.0, 95.0]));
+        assert_eq!(domain, Some([0.0, 95.0]));
+        assert!(points.len() <= 8 * 2 * 5);
+        let left = points
+            .iter()
+            .position(|&(time, _)| time == 4.0)
+            .expect("t4 retained as last finite sample in bucket 0");
+        let right = points
+            .iter()
+            .position(|&(time, _)| time == 6.0)
+            .expect("t6 retained as first sample in bucket 1");
+        assert_eq!(right, left + 1);
+        assert!(
+            breaks[left],
+            "NaN at t5 between t4 and t6 must break the line"
+        );
+    }
+
+    #[test]
     fn empty_requested_window_keeps_window_domain() {
         let (points, domain) =
             plot_time_points_in(&[0.0, 1.0, 2.0], &[1.0; 3], 20, Some([5.0, 8.0]));
@@ -796,14 +942,13 @@ mod tests {
         let values = [1.0, 2.0, 3.0];
         let unbounded = plot_time_points(&times, &values, 20);
 
-        assert_eq!(
-            plot_time_points_in(&times, &values, 20, Some([2.0, 2.0])),
-            unbounded
-        );
-        assert_eq!(
-            plot_time_points_in(&times, &values, 20, Some([f64::NAN, 2.0])),
-            unbounded
-        );
+        for window in [[2.0, 2.0], [f64::NAN, 2.0], [-f64::MAX, f64::MAX]] {
+            assert_eq!(
+                plot_time_points_in(&times, &values, 20, Some(window)),
+                unbounded,
+                "invalid window {window:?}"
+            );
+        }
     }
 
     #[test]
@@ -842,6 +987,16 @@ mod tests {
     fn single_timestamp_domain_is_widened() {
         let (_, domain) = plot_time_points(&[42.0], &[1.0], 20);
         assert_eq!(domain, Some([41.5, 42.5]));
+    }
+
+    #[test]
+    fn single_large_timestamp_domain_stays_non_degenerate() {
+        for timestamp in [f64::MAX, -f64::MAX, 1.0e18, -1.0e18] {
+            let (_, domain) = plot_time_points(&[timestamp], &[1.0], 20);
+            let [min, max] = domain.expect("single timestamp has a domain");
+            assert!(min.is_finite() && max.is_finite(), "{timestamp}");
+            assert!(min < max, "degenerate domain for {timestamp}: {min} {max}");
+        }
     }
 
     #[test]
