@@ -5,18 +5,30 @@
 //! must not allocate extra temporary strings per frame or per snapshot.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Duration;
 
-use thegn_media::model::{LoopMode, MediaKind, MediaState, PlaybackState};
+use thegn_media::model::{display_text, LoopMode, MediaKind, MediaState, PlaybackState};
+
+// Const-initialized, non-dropping TLS only records allocations on the thread
+// running the measurement scope, not libtest or other harness threads.
+thread_local! {
+    static ACTIVE: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 struct Counting;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+fn record_allocation() {
+    let _active_thread = ACTIVE.try_with(|slot| {
+        if let Some(count) = slot.get() {
+            slot.set(Some(count.saturating_add(1)));
+        }
+    });
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        record_allocation();
         unsafe { System.alloc(layout) }
     }
 
@@ -28,10 +40,20 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+struct Scope;
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| slot.set(None));
+    }
+}
+
 fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    ALLOCS.store(0, Ordering::SeqCst);
+    ACTIVE.with(|slot| slot.set(Some(0)));
+    let _scope = Scope;
     let value = f();
-    (value, ALLOCS.load(Ordering::SeqCst))
+    let count = ACTIVE.with(|slot| slot.get()).unwrap_or(0);
+    (value, count)
 }
 
 #[test]
@@ -64,6 +86,14 @@ fn per_frame_model_formatting_avoids_temporary_allocations() {
     assert_eq!(
         wide_allocs, 1,
         "multibyte badge must reserve for the full label"
+    );
+
+    let long_label = "音".repeat(300);
+    let (displayed, display_allocs) = count_allocations(|| display_text(&long_label));
+    assert_eq!(displayed, format!("{}...", "音".repeat(256)));
+    assert_eq!(
+        display_allocs, 1,
+        "multibyte display text must reserve for the full label"
     );
 
     let (stamp, stamp_allocs) = count_allocations(|| state.position_stamp());
