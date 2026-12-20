@@ -515,7 +515,7 @@ impl QueueItem {
 
     /// `"Artist — Title"`, falling back to the title/id when fields are missing.
     pub fn label(&self) -> String {
-        match (self.artist.trim(), self.title.trim()) {
+        match (visible_field(&self.artist), visible_field(&self.title)) {
             ("", "") => display_text(&self.id),
             ("", title) => display_text(title),
             (artist, "") => display_text(artist),
@@ -780,6 +780,32 @@ mod tests {
         };
         assert_eq!(item.label(), "Artist");
         assert!(!item.label().contains('\u{2014}'));
+    }
+
+    #[test]
+    fn queue_item_invisible_only_fields_fall_back_without_dangling_separator() {
+        let hidden_title = QueueItem {
+            id: "q1".into(),
+            artist: "Artist".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_title.label(), "Artist");
+
+        let hidden_artist = QueueItem {
+            id: "q1".into(),
+            artist: "\u{202e}".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_artist.label(), "Title");
+
+        let hidden_fields = QueueItem {
+            id: "q1".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_fields.label(), "q1");
     }
 
     #[test]
