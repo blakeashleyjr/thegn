@@ -1165,15 +1165,10 @@ pub(crate) fn spawn_usage_with_generation(
             history,
             proxy_spend,
         };
-        let result = RefreshKind::Usage(Box::new(payload));
-        let result = generation_for_work
-            .as_ref()
-            .map_or(result.clone(), |(_, generation)| RefreshKind::Scheduled {
-                generation: *generation,
-                kind: Box::new(result),
-            });
-        if crate::hydrate_schedule::generation_is_current(generation_for_work.as_ref())
-            && tx.send(result).is_ok()
+        if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
+            generation_for_work.as_ref(),
+            RefreshKind::Usage(Box::new(payload)),
+        ) && tx.send(result).is_ok()
         {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
@@ -1232,15 +1227,10 @@ fn spawn_usage_rollup(
             rollup: r.rollup,
             skipped: r.skipped,
         };
-        let result = RefreshKind::UsageTokens(Box::new(view));
-        let result = generation
-            .as_ref()
-            .map_or(result.clone(), |(_, generation)| RefreshKind::Scheduled {
-                generation: *generation,
-                kind: Box::new(result),
-            });
-        if crate::hydrate_schedule::generation_is_current(generation.as_ref())
-            && tx.send(result).is_ok()
+        if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
+            generation.as_ref(),
+            RefreshKind::UsageTokens(Box::new(view)),
+        ) && tx.send(result).is_ok()
         {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
@@ -1893,6 +1883,67 @@ pub(crate) fn panel_pr_action_key(key: char, ctx: &mut PanelPrActionCtx<'_>) -> 
     true
 }
 
+/// Build the view payload without duplicating the large conversation/diff
+/// bodies. When the review snapshot carries them, leave the mirror fields
+/// `None`: `PrView::apply_data` takes both halves from the snapshot.
+#[allow(clippy::too_many_arguments)]
+fn build_pr_view_data(
+    generation: u64,
+    cache_key: String,
+    branch: String,
+    number: u64,
+    head_oid: String,
+    target: thegn_core::forge::PrRef,
+    live_complete: bool,
+    cached: Option<thegn_core::review::PrReviewSnapshot>,
+    conversation: Option<thegn_core::forge::model::PrConversation>,
+    diff: Option<thegn_core::forge::model::PrDiff>,
+) -> PrViewData {
+    use thegn_core::forge::PrRef;
+    let had_cached = cached.is_some();
+    let (conversation, diff, review) = match (conversation, diff) {
+        (Some(conversation), Some(diff)) if target == PrRef::Current => (
+            None,
+            None,
+            Some(thegn_core::review::PrReviewSnapshot {
+                worktree_key: cache_key,
+                branch,
+                pr_number: number,
+                head_oid,
+                fetched_at: thegn_core::util::now(),
+                conversation,
+                diff,
+            }),
+        ),
+        (conversation, diff) => {
+            let review = if target == PrRef::Current {
+                cached
+            } else {
+                None
+            };
+            let (conversation, diff) = if review.is_some() {
+                (None, None)
+            } else {
+                (conversation, diff)
+            };
+            (conversation, diff, review)
+        }
+    };
+    PrViewData {
+        generation,
+        conversation,
+        diff,
+        review,
+        review_status: if live_complete {
+            None
+        } else if had_cached {
+            Some("showing cached PR review".into())
+        } else {
+            Some("PR review unavailable or unsupported".into())
+        },
+    }
+}
+
 /// Fetch the full-screen PR view's async data (conversation + diff) off the
 /// loop and deliver it over `tx`. Single-flight via `generation` — the loop
 /// drops deliveries from a stale generation. Best-effort: a failed fetch leaves
@@ -1919,18 +1970,17 @@ pub(crate) fn spawn_pr_view_fetch(
         let wt = active_tab_path(&session);
         let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
         let cache_key = thegn_core::remote::GitLoc::worktree_cache_key(&wt);
-        let cached = (target == thegn_core::forge::PrRef::Current)
-            .then(|| {
-                thegn_core::db::Db::open()
-                    .ok()
-                    .and_then(|db| db.get_pr_review_cache(&cache_key).ok().flatten())
-                    .filter(|snapshot| {
-                        snapshot.branch == branch
-                            && snapshot.pr_number == number
-                            && snapshot.head_oid == head_oid
-                    })
-            })
+        let cache_db = (target == thegn_core::forge::PrRef::Current)
+            .then(|| thegn_core::db::Db::open().ok())
             .flatten();
+        let cached = cache_db
+            .as_ref()
+            .and_then(|db| db.get_pr_review_cache(&cache_key).ok().flatten())
+            .filter(|snapshot| {
+                snapshot.branch == branch
+                    && snapshot.pr_number == number
+                    && snapshot.head_oid == head_oid
+            });
         let forges = crate::forge_handle::get();
         let forge = forges.for_loc(&loc);
         let repo_ref = thegn_core::forge::RepoRef { owner, repo };
@@ -1949,57 +1999,30 @@ pub(crate) fn spawn_pr_view_fetch(
             }
         };
         let live_complete = conversation.is_some() && diff.is_some();
-        let review = if target == thegn_core::forge::PrRef::Current {
-            match (conversation.clone(), diff.clone()) {
-                (Some(conversation), Some(diff)) => {
-                    let snapshot = thegn_core::review::PrReviewSnapshot {
-                        worktree_key: cache_key,
-                        branch,
-                        pr_number: number,
-                        head_oid,
-                        fetched_at: thegn_core::util::now(),
-                        conversation,
-                        diff,
-                    };
-                    // Branch/head are filled by the panel identity in the loop;
-                    // an incomplete identity is intentionally not cached or
-                    // presented as a current snapshot.
-                    Some(snapshot)
-                }
-                _ => cached.clone(),
-            }
-        } else {
-            None
-        };
-        let data = PrViewData {
+        let data = build_pr_view_data(
             generation,
-            conversation: review
-                .as_ref()
-                .map(|r| r.conversation.clone())
-                .or(conversation),
-            diff: review.as_ref().map(|r| r.diff.clone()).or(diff),
-            review,
-            review_status: if live_complete {
-                None
-            } else if cached.is_some() {
-                Some("showing cached PR review".into())
-            } else {
-                Some("PR review unavailable or unsupported".into())
-            },
-        };
+            cache_key,
+            branch,
+            number,
+            head_oid,
+            target,
+            live_complete,
+            cached,
+            conversation,
+            diff,
+        );
         // A complete remote result is delivered to the modal. The identity
         // fields are stamped by the caller's current PR facts before the
         // cache write, so a transient/partial fetch leaves the old row intact.
         if target == thegn_core::forge::PrRef::Current
             && live_complete
-            && let Some(snapshot) = data
-                .review
-                .clone()
-                .filter(|s| !s.branch.is_empty() && !s.head_oid.is_empty())
-            && let Ok(db) = thegn_core::db::Db::open()
+            && let Some(snapshot) = data.review.as_ref()
+            && !snapshot.branch.is_empty()
+            && !snapshot.head_oid.is_empty()
+            && let Some(db) = cache_db.as_ref()
             && crate::hydrate_schedule::generation_is_current(schedule_fence.as_ref())
         {
-            let _ = db.put_pr_review_cache(&snapshot);
+            let _ = db.put_pr_review_cache(snapshot);
             if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
                 schedule_fence.as_ref(),
                 RefreshKind::Model,
@@ -3778,6 +3801,64 @@ mod tests {
             &panel,
             &remote_named_snapshot
         ));
+    }
+
+    #[test]
+    fn complete_pr_view_fetch_is_carried_once_by_the_review_snapshot() {
+        let data = build_pr_view_data(
+            9,
+            "wt-key".into(),
+            "feature".into(),
+            17,
+            "abc123".into(),
+            thegn_core::forge::PrRef::Current,
+            true,
+            None,
+            Some(thegn_core::forge::model::PrConversation::default()),
+            Some(thegn_core::forge::model::PrDiff::default()),
+        );
+        assert_eq!(data.generation, 9);
+        assert!(data.conversation.is_none());
+        assert!(data.diff.is_none());
+        assert!(data.review_status.is_none());
+        let review = data.review.expect("complete fetch builds a snapshot");
+        assert_eq!(review.worktree_key, "wt-key");
+        assert_eq!(review.branch, "feature");
+        assert_eq!(review.head_oid, "abc123");
+    }
+
+    #[test]
+    fn partial_pr_view_fetch_uses_the_cached_snapshot_without_duplicate_fields() {
+        let cached = thegn_core::review::PrReviewSnapshot {
+            worktree_key: "cached-key".into(),
+            branch: "feature".into(),
+            pr_number: 17,
+            head_oid: "head".into(),
+            fetched_at: 1,
+            ..Default::default()
+        };
+        let data = build_pr_view_data(
+            3,
+            "wt-key".into(),
+            "feature".into(),
+            17,
+            "head".into(),
+            thegn_core::forge::PrRef::Current,
+            false,
+            Some(cached),
+            Some(thegn_core::forge::model::PrConversation::default()),
+            None,
+        );
+        assert!(data.conversation.is_none());
+        assert!(data.diff.is_none());
+        assert_eq!(
+            data.review_status.as_deref(),
+            Some("showing cached PR review")
+        );
+        assert_eq!(
+            data.review.expect("cached snapshot").worktree_key,
+            "cached-key"
+        );
     }
 
     /// The shared reaper must actually reap, and must not park a thread per

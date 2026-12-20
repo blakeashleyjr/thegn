@@ -77,6 +77,24 @@ pub(crate) fn generation_is_current(generation: Option<&ScheduleFence>) -> bool 
     generation.is_none_or(|(current, expected)| current.load(Ordering::Acquire) == *expected)
 }
 
+fn wrap_scheduled<T>(
+    generation: Option<&ScheduleFence>,
+    kind: T,
+    into_refresh: impl FnOnce(T) -> crate::hydrate::RefreshKind,
+) -> Option<crate::hydrate::RefreshKind> {
+    if !generation_is_current(generation) {
+        return None;
+    }
+    let kind = into_refresh(kind);
+    Some(match generation {
+        Some((_, generation)) => crate::hydrate::RefreshKind::Scheduled {
+            generation: *generation,
+            kind: Box::new(kind),
+        },
+        None => kind,
+    })
+}
+
 /// Admit a scheduled child result only while its parent schedule is current.
 /// Untagged work passes through unchanged, preserving manual/event-driven
 /// refreshes. The event-loop envelope repeats the generation check on receipt.
@@ -84,15 +102,7 @@ pub(crate) fn scheduled_delivery(
     generation: Option<&ScheduleFence>,
     kind: crate::hydrate::RefreshKind,
 ) -> Option<crate::hydrate::RefreshKind> {
-    if !generation_is_current(generation) {
-        return None;
-    }
-    Some(generation.map_or(kind.clone(), |(_, generation)| {
-        crate::hydrate::RefreshKind::Scheduled {
-            generation: *generation,
-            kind: Box::new(kind),
-        }
-    }))
+    wrap_scheduled(generation, kind, std::convert::identity)
 }
 
 /// The configuration that actually changes the shared hydration schedule.
@@ -560,6 +570,26 @@ mod tests {
 
         old.profile_roots.push("/synthetic/usage-root".into());
         assert!(usage_config_changed(&same, &old));
+    }
+
+    #[test]
+    fn scheduled_delivery_does_not_clone_the_payload() {
+        struct NotClone;
+        let current = Arc::new(AtomicU64::new(7));
+        let fence = (current.clone(), 7);
+        assert!(matches!(
+            wrap_scheduled(Some(&fence), NotClone, |_| {
+                crate::hydrate::RefreshKind::Model
+            }),
+            Some(crate::hydrate::RefreshKind::Scheduled {
+                generation: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            wrap_scheduled(None, NotClone, |_| crate::hydrate::RefreshKind::Model),
+            Some(crate::hydrate::RefreshKind::Model)
+        ));
     }
 
     #[test]
