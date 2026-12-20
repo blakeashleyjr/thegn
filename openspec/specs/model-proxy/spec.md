@@ -442,10 +442,10 @@ snapshot.
 - **WHEN** every lane's account is past the critical threshold
 - **THEN** the request is still routed using plain strategy order
 
-#### Scenario: Out-of-range usage push is refused
+#### Scenario: Non-finite or out-of-range usage push is refused
 
-- **WHEN** a signed usage push reports a provider percentage below 0 or above
-  100
+- **WHEN** a signed usage push reports a non-finite or out-of-range provider
+  percentage (below 0 or above 100)
 - **THEN** the proxy rejects the push and lane ordering keeps the previous
   snapshot
 
@@ -690,8 +690,10 @@ a challenge response proves the listener's HMAC identity and matching identity
 protocol version. These keys establish the current caller attribution boundary;
 issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, token-estimate,
-metrics, resolved-route, stats, and usage-snapshot endpoints do not consume this
-request attribution key in the current implementation. The sandbox owner
+metrics, resolved-route, and stats endpoints do not consume this request
+attribution key in the current implementation. The usage-snapshot push endpoint
+(`POST /usage`) SHALL require a valid signed attribution key and reject a push
+whose key is missing, malformed, or expired. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
 non-loopback address is currently accepted with a doctor/config warning, so

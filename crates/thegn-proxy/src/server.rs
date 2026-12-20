@@ -884,6 +884,24 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
             assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
         }
+        let overflow = client
+            .post(format!("http://{address}/usage"))
+            .bearer_auth(test_key(
+                TEST_ATTRIBUTION_SECRET,
+                crate::shared::now_ms() + 60_000,
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"providers":{"anthropic":1e39}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for accepted in [0.0_f32, 100.0_f32] {
+            let response = push(accepted).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{accepted}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(accepted));
+        }
         service.abort();
     }
 

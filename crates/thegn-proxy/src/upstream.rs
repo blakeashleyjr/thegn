@@ -174,8 +174,13 @@ impl Upstreams {
 /// Credentials, query strings, and fragments in the base are refused: a secret
 /// embedded there would be sent upstream and echoed by request errors into logs.
 fn upstream_endpoint_url(base: &str, suffix: &str, label: &str) -> Result<reqwest::Url> {
-    let raw = format!("{}{}", base.trim().trim_end_matches('/'), suffix);
-    let url = reqwest::Url::parse(&raw).with_context(|| format!("parse {label} endpoint"))?;
+    let mut url = reqwest::Url::parse(base.trim())
+        .with_context(|| format!("parse {label} base_url"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| !host.is_empty()),
+        "{label} base_url must be an HTTP(S) URL with a host"
+    );
     anyhow::ensure!(
         url.username().is_empty()
             && url.password().is_none()
@@ -183,6 +188,19 @@ fn upstream_endpoint_url(base: &str, suffix: &str, label: &str) -> Result<reqwes
             && url.fragment().is_none(),
         "{label} base_url must not contain credentials, query, or fragment"
     );
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("{label} base_url must be a hierarchical URL"))?;
+        segments.pop_if_empty();
+        for segment in suffix
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+        {
+            segments.push(segment);
+        }
+    }
     Ok(url)
 }
 
@@ -1075,30 +1093,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_and_anthropic_endpoints_reject_credential_or_query_base_urls() {
+    async fn openai_and_anthropic_endpoints_reject_invalid_base_urls() {
         let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
-        for base in [
-            "http://user:secret@127.0.0.1:1/v1",
-            "http://127.0.0.1:1/v1?api-key=secret",
-            "http://127.0.0.1:1/v1#secret",
+        let client = thegn_svc::reqwest_client();
+        for (base, expected) in [
+            (
+                "http://user:secret@127.0.0.1:1/v1",
+                "must not contain credentials, query, or fragment",
+            ),
+            (
+                "http://127.0.0.1:1/v1?api-key=secret",
+                "must not contain credentials, query, or fragment",
+            ),
+            (
+                "http://127.0.0.1:1/v1#secret",
+                "must not contain credentials, query, or fragment",
+            ),
+            ("http:// ", "base_url"),
         ] {
             for wire in [Wire::OpenAi, Wire::Anthropic] {
                 let backend = test_backend(base.into(), wire);
                 let upstreams = Upstreams::new();
                 let error = upstreams
                     .for_backend(&backend)
-                    .dispatch(&thegn_svc::reqwest_client(), &backend, body, quick_deadlines())
+                    .dispatch(&client, &backend, body, quick_deadlines())
                     .await
                     .err()
-                    .expect("base_url with credentials, query, or fragment must be refused");
+                    .expect("malformed base_url must be refused");
                 let rendered = error.to_string();
-                assert!(
-                    rendered.contains("must not contain credentials, query, or fragment"),
-                    "{base} {wire:?}: {rendered}"
-                );
+                assert!(rendered.contains(expected), "{base} {wire:?}: {rendered}");
                 assert!(!rendered.contains("secret"), "{base} {wire:?}: {rendered}");
             }
+            let backend = test_backend(base.into(), Wire::OpenAi);
+            let error = OpenAiCompatUpstream
+                .open_stream(&client, &backend, body)
+                .await
+                .err()
+                .expect("malformed base_url must be refused on streaming dispatch");
+            let rendered = error.to_string();
+            assert!(rendered.contains(expected), "{base} streaming: {rendered}");
+            assert!(!rendered.contains("secret"), "{base} streaming: {rendered}");
         }
+    }
+
+    #[test]
+    fn openai_endpoint_url_preserves_base_path_and_rejects_missing_host() {
+        let with_v1 = upstream_endpoint_url(
+            "https://example.test/v1",
+            "/chat/completions",
+            "OpenAI-compatible",
+        )
+        .expect("a base URL with /v1 keeps its path and appends the API suffix");
+        assert_eq!(with_v1.as_str(), "https://example.test/v1/chat/completions");
+
+        let trailing_slash = upstream_endpoint_url(
+            "https://example.test/v1/",
+            "/chat/completions",
+            "OpenAI-compatible",
+        )
+        .expect("a trailing slash does not duplicate the path separator");
+        assert_eq!(
+            trailing_slash.as_str(),
+            "https://example.test/v1/chat/completions"
+        );
+
+        assert!(
+            upstream_endpoint_url("http:// ", "/chat/completions", "OpenAI-compatible").is_err(),
+            "a trimmed base URL with no host must be refused"
+        );
     }
 
     #[tokio::test]
@@ -1112,16 +1174,19 @@ mod tests {
         let target_hits = Arc::new(AtomicUsize::new(0));
         let hits = target_hits.clone();
         let target_task = tokio::spawn(async move {
-            if let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), target.accept()).await
-            {
+            loop {
+                let Ok((mut socket, _)) = target.accept().await else {
+                    break;
+                };
                 hits.fetch_add(1, Ordering::SeqCst);
                 if socket
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
                     .await
                     .is_err()
                 {
-                    return;
+                    break;
                 }
             }
         });
@@ -1129,15 +1194,38 @@ mod tests {
         let source_addr = source.local_addr().unwrap();
         let source_task = tokio::spawn(async move {
             let (mut socket, _) = source.accept().await.unwrap();
-            let mut scratch = [0_u8; 4096];
-            if socket.read(&mut scratch).await.is_err() {
-                return;
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "client closed before sending a complete request");
+                request.extend_from_slice(&chunk[..read]);
+                let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let content_length = {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                Some(value.trim().parse::<usize>().unwrap())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0)
+                };
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
             }
             let location = format!("http://{target_addr}/steal");
             let response = format!(
-                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             );
-            assert!(socket.write_all(response.as_bytes()).await.is_ok());
+            socket.write_all(response.as_bytes()).await.unwrap();
         });
         let config = crate::config::build(&thegn_core::config_model_proxy::ModelProxyConfig {
             enabled: true,
@@ -1151,16 +1239,27 @@ mod tests {
             )),
             crate::shared::now_ms(),
         );
-        let sent = state
-            .client
-            .post(format!("http://{source_addr}/v1/messages"))
-            .header("x-api-key", "fixture-secret")
-            .body("{}")
-            .send()
-            .await;
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state
+                .client
+                .post(format!("http://{source_addr}/v1/messages"))
+                .header("x-api-key", "fixture-secret")
+                .body("{}")
+                .send(),
+        )
+        .await
+        .expect("redirect request must finish within the test bound");
         source_task.abort();
         target_task.abort();
-        assert!(sent.is_err(), "upstream redirect must fail dispatch");
+        let error = match sent {
+            Ok(_) => panic!("upstream redirect must fail dispatch"),
+            Err(error) => error,
+        };
+        assert!(
+            error.is_redirect(),
+            "redirect must be refused as a redirect error: {error}"
+        );
         assert_eq!(
             target_hits.load(Ordering::SeqCst),
             0,
