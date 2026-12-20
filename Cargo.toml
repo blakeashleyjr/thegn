@@ -168,7 +168,7 @@ tower-http = { version = "0.6", default-features = false }
 # Native provider exec: PTY-over-WebSocket to a managed sandbox (Sprites WSS exec
 # API), so interactive panes need no vendor CLI. Uses the same ring-enabled
 # rustls and WebPKI roots configured by the shared reqwest client builders.
-tokio-tungstenite = { version = "0.29", default-features = false, features = [
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
   "connect",
   "handshake",
   "rustls-tls-webpki-roots",
