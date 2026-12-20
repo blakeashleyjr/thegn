@@ -175,21 +175,10 @@ impl Collector for DiskstatsCollector {
             Err((error, false)) => return Err(error.into()),
         };
         let mut rows = diskstats::lines(bytes);
-        let first = rows.next();
-        let empty = first.is_none();
-        let unknown = first.into_iter().chain(rows).any(|row| {
-            let Ok(name) = std::str::from_utf8(row.name) else {
-                return false;
-            };
-            !self.topology_indices.contains_key(name)
-        });
-        if empty {
+        let Some(first) = rows.next() else {
             return Err(CollectError::Parse("/proc/diskstats"));
-        }
-        let should_rescan = ctx.now_ms.saturating_sub(self.last_scan) >= 60_000
-            || (unknown
-                && (self.last_unknown_scan == 0
-                    || ctx.now_ms.saturating_sub(self.last_unknown_scan) >= 5_000));
+        };
+        let mut unknown = false;
         let part = &mut frame.parts.diskstats;
         part.devices.clear();
         part.topology_rev = self.topology_rev;
@@ -204,11 +193,12 @@ impl Collector for DiskstatsCollector {
         for rates in self.rates.values_mut() {
             rates.seen = false;
         }
-        for row in diskstats::lines(bytes) {
+        for row in std::iter::once(first).chain(rows) {
             let Ok(name) = std::str::from_utf8(row.name) else {
                 continue;
             };
             let Some(dev_index) = self.topology_indices.get(name).copied() else {
+                unknown = true;
                 continue;
             };
             let dev = &self.topology.devs[dev_index];
@@ -311,6 +301,10 @@ impl Collector for DiskstatsCollector {
             sectors_read_total,
             sectors_written_total,
         };
+        let should_rescan = ctx.now_ms.saturating_sub(self.last_scan) >= 60_000
+            || (unknown
+                && (self.last_unknown_scan == 0
+                    || ctx.now_ms.saturating_sub(self.last_unknown_scan) >= 5_000));
         if should_rescan {
             let previous_rev = self.topology_rev;
             self.scan(ctx.now_ms);
@@ -354,6 +348,7 @@ mod tests {
         env::Env,
         frame::MonitorFrame,
         health::{Absent, Health},
+        parse::diskstats::{parse_calls, reset_parse_calls},
     };
     use std::fmt::Write as _;
     use std::fs;
@@ -379,6 +374,60 @@ mod tests {
             ),
             Err(crate::collect::CollectError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parses_each_row_once_and_empty_input_still_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys/block");
+        for (name, dev) in [("sda", "8:0\n"), ("sdb", "8:16\n")] {
+            fs::create_dir_all(sys.join(name).join("device")).unwrap();
+            fs::write(sys.join(name).join("dev"), dev).unwrap();
+        }
+        let proc = dir.path().join("diskstats");
+        let row = |name: &str, minor: u32, sectors: u64| {
+            format!("8 {minor} {name} 1 0 {sectors} 1 1 0 {sectors} 1 0 10 10 0 0 0 0 0 0")
+        };
+        fs::write(
+            &proc,
+            format!(
+                "{}\n{}\n{}",
+                row("sda", 0, 10),
+                row("sdb", 16, 20),
+                row("sdz", 32, 30),
+            ),
+        )
+        .unwrap();
+        let mut collector = DiskstatsCollector::at(&proc, &sys);
+        collector.discover(&Env::default());
+        let mut frame = MonitorFrame::default();
+        reset_parse_calls();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1_000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(parse_calls(), 3, "every input row must be parsed once");
+        assert_eq!(frame.parts.diskstats.devices.len(), 2);
+        assert_eq!(collector.last_unknown_scan, 1_000);
+
+        fs::write(&proc, "").unwrap();
+        reset_parse_calls();
+        assert!(matches!(
+            collector.sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 2_000,
+                },
+                &mut frame,
+            ),
+            Err(crate::collect::CollectError::Parse(_))
+        ));
+        assert_eq!(parse_calls(), 1);
     }
 
     #[test]

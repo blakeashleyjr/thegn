@@ -7,6 +7,7 @@ use crate::collect::{
     health::{Absent, Health},
     model::cpu_irq::{CoreIrqSample, NumericIrqTop, SoftirqTop},
     parse::{
+        MAX_CPUS,
         interrupts::{self, InterruptsTable},
         softirqs::{self, SoftirqTable},
     },
@@ -22,8 +23,8 @@ pub struct CpuIrqCollector {
     irq_path: PathBuf,
     soft_file: Option<ProcFile>,
     irq_file: Option<ProcFile>,
-    soft: SoftirqTable,
-    previous_soft: SoftirqTable,
+    soft: Box<SoftirqTable>,
+    previous_soft: Box<SoftirqTable>,
     irq: InterruptsTable,
     previous_irq: InterruptsTable,
     previous_ms: Option<u64>,
@@ -43,8 +44,8 @@ impl CpuIrqCollector {
             irq_path: irq_path.as_ref().to_path_buf(),
             soft_file: None,
             irq_file: None,
-            soft: SoftirqTable::default(),
-            previous_soft: SoftirqTable::default(),
+            soft: Box::default(),
+            previous_soft: Box::default(),
             irq: InterruptsTable::with_capacity(),
             previous_irq: InterruptsTable::with_capacity(),
             previous_ms: None,
@@ -57,7 +58,7 @@ impl CpuIrqCollector {
     }
     fn read(&mut self) -> Result<(), CollectError> {
         let soft_file = self.soft_file.as_mut().ok_or(CollectError::Gone)?;
-        let soft = &mut self.soft;
+        let soft = &mut *self.soft;
         #[cfg(test)]
         {
             self.reads += 1;
@@ -163,12 +164,19 @@ impl Collector for CpuIrqCollector {
         part.dfr_per_s = None;
         let mut soft_order: [usize; 10] = std::array::from_fn(|row| row);
         let mut soft_totals = [None; 10];
+        let soft_old_columns =
+            columns_by_cpu(&self.previous_soft.cpu_ids[..self.previous_soft.cpu_count]);
+        let irq_current_columns =
+            columns_by_cpu(&self.irq.cpu_ids[..self.irq.cpu_count]);
+        let irq_old_columns =
+            columns_by_cpu(&self.previous_irq.cpu_ids[..self.previous_irq.cpu_count]);
         if self.primed {
             for (row, total) in soft_totals.iter_mut().enumerate() {
                 *total = soft_total_rate(
                     &self.soft,
                     &self.previous_soft,
                     row,
+                    &soft_old_columns,
                     previous_ms,
                     ctx.now_ms,
                 );
@@ -185,7 +193,10 @@ impl Collector for CpuIrqCollector {
                 };
             }
         }
-        for &cpu_id in &self.soft.cpu_ids[..self.soft.cpu_count] {
+        for (current_col, &cpu_id) in self.soft.cpu_ids[..self.soft.cpu_count]
+            .iter()
+            .enumerate()
+        {
             let mut core = CoreIrqSample {
                 id: cpu_id,
                 ..CoreIrqSample::default()
@@ -196,16 +207,20 @@ impl Collector for CpuIrqCollector {
                         &self.soft,
                         &self.previous_soft,
                         row,
-                        cpu_id,
+                        current_col,
+                        &soft_old_columns,
                         previous_ms,
                         ctx.now_ms,
                     );
                 }
+                let irq_current_col = column_of(&irq_current_columns, cpu_id);
+                let irq_old_col = column_of(&irq_old_columns, cpu_id);
                 core.res_per_s = named_cell_rate(
                     &self.irq,
                     &self.previous_irq,
                     b"RES",
-                    cpu_id,
+                    irq_current_col,
+                    irq_old_col,
                     previous_ms,
                     ctx.now_ms,
                 );
@@ -213,7 +228,8 @@ impl Collector for CpuIrqCollector {
                     &self.irq,
                     &self.previous_irq,
                     b"CAL",
-                    cpu_id,
+                    irq_current_col,
+                    irq_old_col,
                     previous_ms,
                     ctx.now_ms,
                 );
@@ -221,7 +237,8 @@ impl Collector for CpuIrqCollector {
                     &self.irq,
                     &self.previous_irq,
                     b"TLB",
-                    cpu_id,
+                    irq_current_col,
+                    irq_old_col,
                     previous_ms,
                     ctx.now_ms,
                 );
@@ -229,7 +246,8 @@ impl Collector for CpuIrqCollector {
                     &self.irq,
                     &self.previous_irq,
                     b"LOC",
-                    cpu_id,
+                    irq_current_col,
+                    irq_old_col,
                     previous_ms,
                     ctx.now_ms,
                 );
@@ -241,6 +259,7 @@ impl Collector for CpuIrqCollector {
                 &self.irq,
                 &self.previous_irq,
                 b"THR",
+                &irq_old_columns,
                 previous_ms,
                 ctx.now_ms,
             );
@@ -248,6 +267,7 @@ impl Collector for CpuIrqCollector {
                 &self.irq,
                 &self.previous_irq,
                 b"MCE",
+                &irq_old_columns,
                 previous_ms,
                 ctx.now_ms,
             );
@@ -255,6 +275,7 @@ impl Collector for CpuIrqCollector {
                 &self.irq,
                 &self.previous_irq,
                 b"DFR",
+                &irq_old_columns,
                 previous_ms,
                 ctx.now_ms,
             );
@@ -272,6 +293,7 @@ impl Collector for CpuIrqCollector {
                     &self.previous_irq,
                     row,
                     previous,
+                    &irq_old_columns,
                     previous_ms,
                     ctx.now_ms,
                 ) {
@@ -285,7 +307,7 @@ impl Collector for CpuIrqCollector {
                 }
             }
         }
-        self.previous_soft = self.soft.clone();
+        std::mem::swap(&mut self.soft, &mut self.previous_soft);
         std::mem::swap(&mut self.irq, &mut self.previous_irq);
         self.previous_ms = Some(ctx.now_ms);
         self.primed = true;
@@ -297,7 +319,7 @@ impl Collector for CpuIrqCollector {
         self.irq_file = None;
         self.previous_ms = None;
         self.primed = false;
-        self.previous_soft = SoftirqTable::default();
+        *self.previous_soft = SoftirqTable::default();
     }
 }
 /// Counter delta. Kernels that keep these counters in 32 bits wrap them at
@@ -318,20 +340,61 @@ fn rate_from_delta(delta: u64, previous_ms: Option<u64>, now_ms: u64) -> Option<
     delta::rate(delta, 0, previous_ms, now_ms)
 }
 
-fn cpu_column(ids: &[u16], cpu_id: u16) -> Option<usize> {
-    ids.iter().position(|id| *id == cpu_id)
+#[cfg(test)]
+thread_local! {
+    static CPU_COLUMN_BUILD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CPU_COLUMN_LOOKUP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_cpu_column_work() {
+    CPU_COLUMN_BUILD_WORK.with(|work| work.set(0));
+    CPU_COLUMN_LOOKUP_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+fn cpu_column_work() -> (usize, usize) {
+    (
+        CPU_COLUMN_BUILD_WORK.with(|work| work.get()),
+        CPU_COLUMN_LOOKUP_WORK.with(|work| work.get()),
+    )
+}
+
+fn columns_by_cpu(ids: &[u16]) -> [Option<u16>; MAX_CPUS] {
+    #[cfg(test)]
+    CPU_COLUMN_BUILD_WORK.with(|work| work.set(work.get().saturating_add(ids.len())));
+    let mut columns = [None; MAX_CPUS];
+    for (col, &id) in ids.iter().enumerate() {
+        if let Some(slot) = columns.get_mut(usize::from(id))
+            && let Ok(col) = u16::try_from(col)
+        {
+            *slot = Some(col);
+        }
+    }
+    columns
+}
+
+fn column_of(columns: &[Option<u16>; MAX_CPUS], id: u16) -> Option<usize> {
+    #[cfg(test)]
+    CPU_COLUMN_LOOKUP_WORK.with(|work| work.set(work.get().saturating_add(1)));
+    columns
+        .get(usize::from(id))
+        .copied()
+        .flatten()
+        .map(usize::from)
 }
 
 fn soft_cell_rate(
     current: &SoftirqTable,
     old: &SoftirqTable,
     row: usize,
-    id: u16,
+    current_col: usize,
+    old_columns: &[Option<u16>; MAX_CPUS],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
-    let current_col = cpu_column(&current.cpu_ids[..current.cpu_count], id)?;
-    let old_col = cpu_column(&old.cpu_ids[..old.cpu_count], id)?;
+    let id = current.cpu_ids[current_col];
+    let old_col = column_of(old_columns, id)?;
     rate_from_delta(
         counter_delta(current.counts[row][current_col], old.counts[row][old_col])?,
         then,
@@ -343,6 +406,7 @@ fn soft_total_rate(
     current: &SoftirqTable,
     old: &SoftirqTable,
     row: usize,
+    old_columns: &[Option<u16>; MAX_CPUS],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
@@ -351,7 +415,7 @@ fn soft_total_rate(
     }
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
-        let old_col = cpu_column(&old.cpu_ids[..old.cpu_count], id)?;
+        let old_col = column_of(old_columns, id)?;
         delta = delta.checked_add(counter_delta(
             current.counts[row][col],
             old.counts[row][old_col],
@@ -363,15 +427,16 @@ fn named_cell_rate(
     current: &InterruptsTable,
     previous: &InterruptsTable,
     name: &[u8],
-    cpu_id: u16,
+    current_col: Option<usize>,
+    old_col: Option<usize>,
     previous_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<f64> {
+    let current_col = current_col?;
+    let old_col = old_col?;
     let hash = interrupts::name_hash(name);
     let current_row = current.named.iter().find(|row| row.hash == hash)?;
     let old_row = previous.named.iter().find(|row| row.hash == hash)?;
-    let current_col = cpu_column(&current.cpu_ids[..current.cpu_count], cpu_id)?;
-    let old_col = cpu_column(&previous.cpu_ids[..previous.cpu_count], cpu_id)?;
     rate_from_delta(
         counter_delta(
             *current_row.counts.get(current_col)?,
@@ -385,6 +450,7 @@ fn named_total_rate(
     current: &InterruptsTable,
     previous: &InterruptsTable,
     name: &[u8],
+    old_columns: &[Option<u16>; MAX_CPUS],
     previous_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<f64> {
@@ -394,7 +460,15 @@ fn named_total_rate(
     let hash = interrupts::name_hash(name);
     let current_row = current.named.iter().find(|row| row.hash == hash)?;
     let old_row = previous.named.iter().find(|row| row.hash == hash)?;
-    irq_named_total_rate(current, previous, current_row, old_row, previous_ms, now_ms)
+    irq_named_total_rate(
+        current,
+        previous,
+        current_row,
+        old_row,
+        old_columns,
+        previous_ms,
+        now_ms,
+    )
 }
 
 fn irq_named_total_rate(
@@ -402,10 +476,19 @@ fn irq_named_total_rate(
     previous: &InterruptsTable,
     row: &interrupts::NamedRow,
     old: &interrupts::NamedRow,
+    old_columns: &[Option<u16>; MAX_CPUS],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
-    irq_columns_total_rate(current, previous, &row.counts, &old.counts, then, now)
+    irq_columns_total_rate(
+        current,
+        previous,
+        &row.counts,
+        &old.counts,
+        old_columns,
+        then,
+        now,
+    )
 }
 
 fn irq_row_total_rate(
@@ -413,10 +496,19 @@ fn irq_row_total_rate(
     previous: &InterruptsTable,
     row: &interrupts::IrqRow,
     old: &interrupts::IrqRow,
+    old_columns: &[Option<u16>; MAX_CPUS],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
-    irq_columns_total_rate(current, previous, &row.counts, &old.counts, then, now)
+    irq_columns_total_rate(
+        current,
+        previous,
+        &row.counts,
+        &old.counts,
+        old_columns,
+        then,
+        now,
+    )
 }
 
 fn irq_columns_total_rate(
@@ -424,6 +516,7 @@ fn irq_columns_total_rate(
     previous: &InterruptsTable,
     counts: &[u64],
     old_counts: &[u64],
+    old_columns: &[Option<u16>; MAX_CPUS],
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
@@ -432,7 +525,7 @@ fn irq_columns_total_rate(
     }
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
-        let old_col = cpu_column(&previous.cpu_ids[..previous.cpu_count], id)?;
+        let old_col = column_of(old_columns, id)?;
         delta = delta.checked_add(counter_delta(*counts.get(col)?, *old_counts.get(old_col)?)?)?;
     }
     rate_from_delta(delta, then, now)
@@ -543,9 +636,146 @@ mod tests {
             b" CPU0 CPU1\nTIMER: 5 50\n",
             &mut current,
         ));
+        let old_columns = super::columns_by_cpu(&previous.cpu_ids[..previous.cpu_count]);
         assert_eq!(
-            super::soft_cell_rate(&current, &previous, 1, 0, Some(6001), 11002),
+            super::soft_cell_rate(
+                &current,
+                &previous,
+                1,
+                0,
+                &old_columns,
+                Some(6001),
+                11002,
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn softirq_tables_swap_buffers_instead_of_copying_previous_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let soft = dir.path().join("softirqs");
+        let irq = dir.path().join("interrupts");
+        fs::write(&soft, b" CPU0\nTIMER: 1\n").unwrap();
+        fs::write(&irq, b" CPU0\nRES: 1\n").unwrap();
+        let mut collector = CpuIrqCollector::at(&soft, &irq);
+        assert_eq!(collector.discover(&Env::default()), Health::Warming);
+        let first_soft = collector.soft.counts.as_ptr();
+        let first_previous = collector.previous_soft.counts.as_ptr();
+        assert_ne!(first_soft, first_previous);
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(collector.soft.counts.as_ptr(), first_previous);
+        assert_eq!(collector.previous_soft.counts.as_ptr(), first_soft);
+        fs::write(&soft, b" CPU0\nTIMER: 2\n").unwrap();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 2000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(
+            collector.soft.counts.as_ptr(),
+            first_soft,
+            "softirq sample must reuse and swap the existing buffers instead of copying"
+        );
+        assert_eq!(collector.previous_soft.counts.as_ptr(), first_previous);
+    }
+
+    #[test]
+    fn cpu_column_work_is_independent_of_irq_rows() {
+        let cpus = crate::collect::parse::MAX_CPUS;
+        let capture = |rows: usize, value: u64| {
+            let mut soft = String::new();
+            let mut irq = String::new();
+            for cpu in 0..cpus {
+                soft.push_str(&format!(" CPU{cpu}"));
+                irq.push_str(&format!(" CPU{cpu}"));
+            }
+            soft.push_str("\nTIMER:");
+            irq.push('\n');
+            for _ in 0..cpus {
+                soft.push_str(&format!(" {value}"));
+            }
+            soft.push('\n');
+            for name in ["RES", "CAL", "TLB", "LOC", "THR", "MCE", "DFR"] {
+                irq.push_str(name);
+                irq.push(':');
+                for _ in 0..cpus {
+                    irq.push_str(&format!(" {value}"));
+                }
+                irq.push('\n');
+            }
+            for row in 0..rows {
+                irq.push_str(&format!("{}:", 100 + row));
+                for _ in 0..cpus {
+                    irq.push_str(&format!(" {value}"));
+                }
+                irq.push('\n');
+            }
+            (soft, irq)
+        };
+        let write = |path: &std::path::Path, text: &str| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(0).unwrap();
+            file.write_all_at(text.as_bytes(), 0).unwrap();
+        };
+        let measure = |rows: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let soft = dir.path().join("softirqs");
+            let irq = dir.path().join("interrupts");
+            let (soft_first, irq_first) = capture(rows, 1);
+            fs::write(&soft, soft_first).unwrap();
+            fs::write(&irq, irq_first).unwrap();
+            let mut collector = CpuIrqCollector::at(&soft, &irq);
+            assert_eq!(collector.discover(&Env::default()), Health::Warming);
+            let mut frame = MonitorFrame::default();
+            collector
+                .sample(
+                    &TickCtx {
+                        tick: 1,
+                        now_ms: 1000,
+                    },
+                    &mut frame,
+                )
+                .unwrap();
+            let (soft_next, irq_next) = capture(rows, 2);
+            write(&soft, &soft_next);
+            write(&irq, &irq_next);
+            super::reset_cpu_column_work();
+            collector
+                .sample(
+                    &TickCtx {
+                        tick: 2,
+                        now_ms: 2000,
+                    },
+                    &mut frame,
+                )
+                .unwrap();
+            super::cpu_column_work()
+        };
+        let (small_build, small_lookups) = measure(1);
+        let (large_build, large_lookups) = measure(64);
+        assert_eq!(small_build, 3 * cpus, "maps are built once per sample");
+        assert_eq!(
+            large_build, 3 * cpus,
+            "map building must not depend on the number of IRQ rows"
+        );
+        assert_eq!(
+            large_lookups - small_lookups,
+            (64 - 1) * cpus,
+            "each extra IRQ row costs one constant-time CPU-column lookup per CPU"
         );
     }
 
