@@ -353,7 +353,24 @@ fn stored_idempotency_key(namespace: &str, key: &str) -> String {
     format!("{}:{namespace}{key}", namespace.len())
 }
 
-fn validate_micro_amount(amount: &Option<String>, label: &str) -> Result<()> {
+/// Ledger and attempt columns read back to check a receipt against its legacy row.
+type CompatibilityRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+);
+
+fn validate_micro_amount(amount: Option<&String>, label: &str) -> Result<()> {
     if let Some(amount) = amount {
         amount
             .parse::<u128>()
@@ -510,10 +527,10 @@ impl ModelProxyStore for Db {
     }
 
     fn settle_model_proxy_attempt(&self, receipt: &ModelProxyAttemptReceipt) -> Result<bool> {
-        validate_micro_amount(&receipt.list_micro_usd, "list")?;
-        validate_micro_amount(&receipt.provider_actual_micro_usd, "provider actual")?;
-        validate_micro_amount(&receipt.estimate_micro_usd, "estimate")?;
-        validate_micro_amount(&receipt.local_billed_micro_usd, "local billed")?;
+        validate_micro_amount(receipt.list_micro_usd.as_ref(), "list")?;
+        validate_micro_amount(receipt.provider_actual_micro_usd.as_ref(), "provider actual")?;
+        validate_micro_amount(receipt.estimate_micro_usd.as_ref(), "estimate")?;
+        validate_micro_amount(receipt.local_billed_micro_usd.as_ref(), "local billed")?;
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<bool> {
@@ -609,21 +626,7 @@ impl ModelProxyStore for Db {
                     receipt.local_billed_micro_usd,
                 ],
             )?;
-            let compatibility: (
-                i64,
-                String,
-                String,
-                String,
-                String,
-                String,
-                String,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-            ) = conn.query_row(
+            let compatibility: CompatibilityRow = conn.query_row(
                 r#"SELECT lr.created_at_ms, lr.protocol, lr.route, lr.worktree,
                           lr.client_model, a.backend, a.backend_model,
                           a.input_tokens, a.output_tokens, a.cache_read_tokens,
@@ -776,7 +779,7 @@ impl ModelProxyStore for Db {
     }
 
     fn put_model_proxy_attempt_hold(&self, hold: &ModelProxyAttemptHold) -> Result<()> {
-        validate_micro_amount(&hold.amount_micro_usd, "hold")?;
+        validate_micro_amount(hold.amount_micro_usd.as_ref(), "hold")?;
         self.conn().execute(
             r#"INSERT INTO model_proxy_attempt_holds_v139
                (request_id, attempt_no, state, amount_micro_usd, updated_at_ms)
@@ -1029,15 +1032,15 @@ impl ModelProxyStore for Db {
         })();
         match result {
             Ok(balances) => match conn.execute_batch("COMMIT") {
-                Ok(()) => return Ok(balances),
+                Ok(()) => Ok(balances),
                 Err(error) => {
                     let _ = conn.execute_batch("ROLLBACK");
-                    return Err(error.into());
+                    Err(error.into())
                 }
             },
             Err(error) => {
                 let _ = conn.execute_batch("ROLLBACK");
-                return Err(error);
+                Err(error)
             }
         }
     }
@@ -1112,7 +1115,7 @@ impl ModelProxyStore for Db {
                 ],
             )?;
             let attempt_id = conn.last_insert_rowid();
-            let local = (row.cost_source == "subscription").then(|| "0");
+            let local = (row.cost_source == "subscription").then_some("0");
             conn.execute(
                 r#"INSERT INTO model_proxy_receipts
                (attempt_id, tariff_revision, tariff_effective_at_ms, tariff_source,

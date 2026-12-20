@@ -76,6 +76,8 @@ fn optional_system_info<T, E: std::fmt::Display>(
 /// Stateful sampler. Lives on the ticker thread; holds one reused instance of
 /// each sysinfo collector plus the GPU probe and timing/caches for rates.
 pub struct StatsSampler {
+    // Linux reads CPU and memory through the base collectors instead.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     sys: System,
     /// Process map for the targeted per-process refresh, kept apart from `sys`
     /// so it can be rebuilt without losing CPU/memory state. sysinfo only
@@ -463,8 +465,8 @@ impl StatsSampler {
                     .fold((0_u128, 0_u128), |(sum, count), (value, cores)| {
                         (sum + value, count + cores)
                     });
-                if count > 0 {
-                    snap.cpu_freq_mhz = Some((sum / count / 1000) as u64);
+                if let Some(mean_khz) = sum.checked_div(count) {
+                    snap.cpu_freq_mhz = Some((mean_khz / 1000) as u64);
                 }
             }
         }

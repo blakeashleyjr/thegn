@@ -290,7 +290,7 @@ fn directory_signatures(
 }
 
 fn unsupported_kind(metadata: &fs::Metadata) -> std::io::Error {
-    std::io::Error::other(
+    std::io::Error::new(
         if metadata.is_dir() {
             std::io::ErrorKind::NotADirectory
         } else {
