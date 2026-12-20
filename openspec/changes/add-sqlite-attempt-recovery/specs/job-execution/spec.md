@@ -19,3 +19,8 @@ host or execution pool.
 - **WHEN** a first publication acquires the SQLite writer lock after its lease has expired
 - **THEN** the authority fences it without storing a receipt or artifact references
 - **AND** an identical replay of a previously accepted publication remains available after lease expiry
+
+#### Scenario: Replay differs from an accepted publication
+
+- **WHEN** a replay carries the accepted attempt identity, fingerprint and receipt but a different artifact reference set
+- **THEN** the authority rejects it as a conflict and preserves the accepted artifact references

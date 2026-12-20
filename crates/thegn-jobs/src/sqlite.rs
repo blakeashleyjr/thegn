@@ -348,10 +348,22 @@ impl Queue {
             if old_fp != fingerprint || old_receipt != receipt {
                 return Err(QueueError::Conflict);
             }
+            let stored: HashSet<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1 AND epoch=?2")?;
+                let rows = stmt.query_map(params![attempt.run_id, epoch], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                rows.collect::<Result<HashSet<_>, _>>()?
+            };
+            let requested: HashSet<(String, String)> = artifacts.iter().cloned().collect();
+            if stored != requested {
+                return Err(QueueError::Conflict);
+            }
             tx.commit()?;
             return Ok(CommitOutcome::Replay(old_receipt));
         }
-        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
+        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.epoch=?2 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);
         }
@@ -439,6 +451,30 @@ mod publish_tests {
         assert!(matches!(
             queue.publish(&attempt, "fingerprint", "receipt", &artifacts),
             Err(QueueError::Conflict)
+        ));
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+
+    #[test]
+    fn publish_requires_matching_attempt_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+        queue
+            .conn
+            .execute("UPDATE job_run SET epoch=epoch+1 WHERE run_id='run'", [])
+            .unwrap();
+        let mismatched = Attempt {
+            run_id: attempt.run_id.clone(),
+            worker_id: attempt.worker_id.clone(),
+            pool_id: attempt.pool_id.clone(),
+            epoch: attempt.epoch + 1,
+        };
+
+        assert!(matches!(
+            queue.publish(&mismatched, "fingerprint", "receipt", &[]),
+            Err(QueueError::Fenced)
         ));
         assert_eq!(queue.history("run").unwrap()[0].state, "leased");
     }

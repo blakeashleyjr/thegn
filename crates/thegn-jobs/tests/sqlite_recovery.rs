@@ -528,6 +528,52 @@ fn publish_rejects_duplicate_artifact_names_without_sql_error() {
 }
 
 #[test]
+fn publish_replay_rejects_changed_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+    queue.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+    let original = vec![
+        ("a.json".to_string(), "sha256:a".to_string()),
+        ("b.json".to_string(), "sha256:b".to_string()),
+    ];
+    assert_eq!(
+        queue
+            .publish(&attempt, "fingerprint", "receipt", &original)
+            .unwrap(),
+        CommitOutcome::Published("receipt".into())
+    );
+
+    let changed = [
+        ("a.json".to_string(), "sha256:a".to_string()),
+        ("b.json".to_string(), "sha256:changed".to_string()),
+    ];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &changed),
+        Err(QueueError::Conflict)
+    ));
+    let extra = [
+        ("a.json".to_string(), "sha256:a".to_string()),
+        ("b.json".to_string(), "sha256:b".to_string()),
+        ("c.json".to_string(), "sha256:c".to_string()),
+    ];
+    assert!(matches!(
+        queue.publish(&attempt, "fingerprint", "receipt", &extra),
+        Err(QueueError::Conflict)
+    ));
+    assert_eq!(queue.artifacts("run").unwrap(), original);
+
+    let reordered = vec![original[1].clone(), original[0].clone()];
+    assert_eq!(
+        queue
+            .publish(&attempt, "fingerprint", "receipt", &reordered)
+            .unwrap(),
+        CommitOutcome::Replay("receipt".into())
+    );
+}
+
+#[test]
 fn admit_replay_after_deadline_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.db");
