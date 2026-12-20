@@ -17,7 +17,11 @@ request-prefixed entry from the supplied environment before it validates
 anything, including when decoding fails, so the request and any proxy URL or
 lease token it carries never reach the workload environment. A decoded request
 SHALL include an MXC policy if and only if its mode is `mxc`, and any CPU rate
-SHALL be in `1..=10000`.
+SHALL be in `1..=10000`. A decoded
+request SHALL also have a non-empty absolute Windows `argv[0]` and absolute
+Windows paths in `cwd` and every MXC filesystem policy list, no NUL in any
+string, no control characters in paths, profile, status or network policy
+strings, and non-empty environment names without `=` or control characters.
 
 #### Scenario: Request transport is bounded and scrubbed
 
@@ -36,15 +40,18 @@ SHALL be in `1..=10000`.
 #### Scenario: Invalid sandbox policy constraints are rejected
 
 - **WHEN** an MXC request omits its policy, a Job request carries an MXC policy,
-  or a request has a CPU rate outside `1..=10000`
+  a request has a CPU rate outside `1..=10000`, or a request carries a relative
+  path, a NUL, a control character in a path, profile, status or network policy
+  string, or an invalid environment name
 - **THEN** decoding fails with a fixed policy validation error after removing
   all request-prefixed values from the environment
 
 ### Requirement: Windows argv quoting matches the Windows parser contract
 
 `win_cmdline::join` SHALL apply the `CommandLineToArgvW` rules: quote an
-argument that is empty or contains a space, a tab or a quote; double the
-backslashes before an embedded quote and add one escape backslash; double
+argument that is empty or contains ASCII whitespace (space, tab, line feed,
+vertical tab, form feed, carriage return or `0x1C`..=`0x1F`) or a quote; double
+the backslashes before an embedded quote and add one escape backslash; double
 trailing backslashes inside a quoted argument; refuse NUL; and refuse a command
 line longer than 32,766 UTF-16 units. `win_cmdline::split` SHALL implement the
 fixture oracle for `CommandLineToArgvW` argument-tail parsing after `argv[0]`

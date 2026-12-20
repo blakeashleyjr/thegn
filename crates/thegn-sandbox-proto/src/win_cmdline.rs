@@ -5,7 +5,8 @@
 //! `CommandLineToArgvW` rules for arguments after `argv[0]`, matching Wine's
 //! shell parser:
 //!
-//! * arguments are separated by spaces and tabs;
+//! * arguments are separated by ASCII whitespace: space, tab, line feed,
+//!   vertical tab, form feed, carriage return and `0x1C`..=`0x1F`;
 //! * whitespace inside quotes is literal, and consecutive quotes are
 //!   interpreted modulo three with the opening quote counted in the run: one
 //!   literal quote is emitted per three quotes, and the remainder decides
@@ -58,9 +59,10 @@ impl std::error::Error for CmdlineError {}
 /// Join `argv` into one Windows command line that [`split`] (and
 /// `CommandLineToArgvW`) reads back as the same arguments.
 ///
-/// An argument is quoted when it is empty or contains a space, a tab or a quote.
-/// Quotes are included because an embedded quote is only literal inside a
-/// quoted argument, which is where the doubled backslashes apply.
+/// An argument is quoted when it is empty or contains an ASCII whitespace
+/// separator or a quote. Quotes are included because an embedded quote is only
+/// literal inside a quoted argument, which is where the doubled backslashes
+/// apply.
 pub fn join(argv: &[String]) -> Result<String, CmdlineError> {
     let mut command_line = String::new();
     for (index, arg) in argv.iter().enumerate() {
@@ -159,7 +161,7 @@ pub fn split(command_line: &str) -> Vec<String> {
 }
 
 fn needs_quotes(arg: &str) -> bool {
-    arg.is_empty() || arg.contains(' ') || arg.contains('\t') || arg.contains('"')
+    arg.is_empty() || arg.chars().any(|ch| is_separator(ch) || ch == '"')
 }
 
 fn push_quoted(out: &mut String, arg: &str) {
@@ -186,16 +188,21 @@ fn push_quoted(out: &mut String, arg: &str) {
 }
 
 fn is_separator(ch: char) -> bool {
-    ch == ' ' || ch == '\t'
+    matches!(
+        ch,
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f'
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Fragments the round-trip property draws from: plain text, both
+    /// Fragments the round-trip property draws from: plain text, whitespace
     /// separators, the escape characters, non-ASCII, and the empty piece.
-    const FRAGMENTS: [&str; 10] = ["a", "Z", "0", " ", "\t", "\\", "\"", "☃", "é", ""];
+    const FRAGMENTS: [&str; 13] = [
+        "a", "Z", "0", " ", "\t", "\n", "\x0b", "\x1f", "\\", "\"", "☃", "é", "",
+    ];
 
     fn next(state: &mut u64) -> u64 {
         *state = state
@@ -285,6 +292,17 @@ mod tests {
         assert_eq!(split("\"\"\" a"), ["\"", "a"]);
         // Four quotes emit one literal quote and leave the quoted region open.
         assert_eq!(split("\"\"\"\"a b\""), ["\"a b"]);
+    }
+
+    #[test]
+    fn join_and_split_treat_control_whitespace_as_separators() {
+        for separator in ['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x1f'] {
+            let arg = format!("one{separator}two");
+            let line = join(&[arg.clone()]).unwrap();
+            assert_eq!(line, format!("\"one{separator}two\""));
+            assert_eq!(split(&line), vec![arg]);
+            assert_eq!(split(&format!("one{separator}two")), ["one", "two"]);
+        }
     }
 
     #[test]
