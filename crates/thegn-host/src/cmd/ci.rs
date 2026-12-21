@@ -149,6 +149,8 @@ fn cancellable_client(
     }
 }
 
+/// How often the waiting thread re-checks the interrupt flag. A signal handler
+/// can only set an atomic, so that half stays a poll; completion does not.
 const INTERRUPT_POLL: Duration = Duration::from_millis(25);
 
 fn run_interruptible<T: Send + 'static>(
@@ -156,17 +158,34 @@ fn run_interruptible<T: Send + 'static>(
     fired: impl Fn() -> bool,
     op: impl FnOnce() -> T + Send + 'static,
 ) -> (T, bool) {
+    run_interruptible_every(INTERRUPT_POLL, cancel, fired, op)
+}
+
+/// `run_interruptible` with the interrupt re-check interval supplied. The
+/// worker wakes the waiter the moment it returns (or unwinds), so `poll` bounds
+/// only how late an interrupt is noticed, never how late completion is.
+fn run_interruptible_every<T: Send + 'static>(
+    poll: Duration,
+    cancel: &Arc<AtomicBool>,
+    fired: impl Fn() -> bool,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (T, bool) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let handle = thegn_core::thread_name::spawn_named("thegn-ci-mutate", move || {
+        // Dropped when `op` returns or panics: that disconnect is the wake-up.
+        let _done = done_tx;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Interactive);
         op()
     });
     let mut interrupted = false;
-    while !handle.is_finished() {
+    while matches!(
+        done_rx.recv_timeout(poll),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
         if !interrupted && fired() {
             cancel.store(true, Ordering::SeqCst);
             interrupted = true;
         }
-        std::thread::sleep(INTERRUPT_POLL);
     }
     match handle.join() {
         Ok(value) => (value, interrupted),
@@ -213,6 +232,43 @@ fn shared_cache_branch<'a>(requested: Option<&'a str>, current: Option<&str>) ->
 const NO_CI_PROVIDER_MESSAGE: &str =
     "no CI provider for this worktree (set [ci] provider, or check the remote)";
 
+/// The `ci_runs_cache` envelope for the rows just fetched, with the rows handed
+/// back for printing. The envelope owns its rows, so it takes the list by
+/// value and returns it instead of cloning up to `MAX_CI_RUNS` runs.
+fn run_cache_json(
+    runs: Vec<CiRun>,
+    discarded_rows: usize,
+    context: Option<&str>,
+) -> (String, Vec<CiRun>) {
+    let cache = thegn_core::ci::CiRunCache {
+        runs,
+        discarded_rows,
+        context: context.unwrap_or_default().to_string(),
+    };
+    let json = serde_json::to_string(&cache).unwrap_or_default();
+    (json, cache.runs)
+}
+
+/// Warm the cache the native panel reads from the same fetch; best-effort.
+fn warm_shared_cache(
+    wt: &std::path::Path,
+    cache_branch: &str,
+    runs: Vec<CiRun>,
+    discarded_rows: usize,
+    context: Option<&str>,
+) -> Vec<CiRun> {
+    let Ok(db) = Db::open() else {
+        return runs;
+    };
+    let (json, runs) = run_cache_json(runs, discarded_rows, context);
+    if let Err(error) =
+        crate::ci_refresh::put_ci_cache_write_through(&db, wt, cache_branch, &json, context)
+    {
+        tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
+    }
+    runs
+}
+
 fn no_provider_json() -> serde_json::Value {
     serde_json::json!({
         "error": NO_CI_PROVIDER_MESSAGE,
@@ -258,7 +314,7 @@ fn runs(
     let cache_branch = shared_cache_branch(branch_q, current_branch.as_deref());
     match client.runs(&loc, branch_q, limit) {
         Ok(result) => {
-            let runs = result.runs;
+            let mut runs = result.runs;
             if result.discarded_rows > 0 {
                 msg::warn(&format!(
                     "CI provider omitted {} malformed run row(s)",
@@ -273,24 +329,14 @@ fn runs(
                     }));
                 }
                 // Still warm the cache the native panel reads — same fetch.
-                if let Some(cache_branch) = cache_branch
-                    && let Ok(db) = Db::open()
-                {
-                    let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
-                        runs: runs.clone(),
-                        discarded_rows: result.discarded_rows,
-                        context: context.clone().unwrap_or_default(),
-                    })
-                    .unwrap_or_default();
-                    if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
-                        &db,
+                if let Some(cache_branch) = cache_branch {
+                    runs = warm_shared_cache(
                         &wt,
                         cache_branch,
-                        &json,
+                        runs,
+                        result.discarded_rows,
                         context.as_deref(),
-                    ) {
-                        tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
-                    }
+                    );
                 }
                 return super::emit_json(&runs);
             }
@@ -301,23 +347,14 @@ fn runs(
             // Warm the cache the native panel reads.
             if result.discarded_rows == 0
                 && let Some(cache_branch) = cache_branch
-                && let Ok(db) = Db::open()
             {
-                let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
-                    runs: runs.clone(),
-                    discarded_rows: result.discarded_rows,
-                    context: context.clone().unwrap_or_default(),
-                })
-                .unwrap_or_default();
-                if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
-                    &db,
+                runs = warm_shared_cache(
                     &wt,
                     cache_branch,
-                    &json,
+                    runs,
+                    result.discarded_rows,
                     context.as_deref(),
-                ) {
-                    tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
-                }
+                );
             }
             for r in &runs {
                 outln!("{}", format_run_row(r));
@@ -356,7 +393,7 @@ fn log_json(
         "worktree": entry.worktree,
         "run_id": entry.run_id,
         "job_id": entry.job_id,
-        "logs": [entry.clone()],
+        "logs": [entry],
         "source": source,
         "fetched_at": entry.fetched_at,
         "truncated": entry.truncated,
@@ -708,7 +745,7 @@ fn detect_lines(detected: &[ci::CiConfig]) -> Vec<String> {
 
 fn render_log_output(text: &str, truncated: bool, tail_lines: usize) -> String {
     let sanitized = inert_controls(text);
-    let mut output = String::new();
+    let mut output = String::with_capacity(sanitized.len() + 128);
     if truncated {
         if thegn_core::ci_log::is_failure_window(text) {
             writeln!(
@@ -721,11 +758,9 @@ fn render_log_output(text: &str, truncated: bool, tail_lines: usize) -> String {
                 .expect("writing to String cannot fail");
         }
     }
-    let log = thegn_core::ci::CiLog {
-        text: text.to_string(),
-        truncated,
-    };
-    if let Some(line) = log.first_failure_line() {
+    // Scan the borrowed text: building a `CiLog` to ask this copied the whole
+    // log (up to `HARD_MAX_LOG_BYTES`) for one line number.
+    if let Some(line) = text.lines().position(ci::line_is_failure) {
         writeln!(output, ">> first failure at line {}", line + 1)
             .expect("writing to String cannot fail");
     }
@@ -1005,6 +1040,99 @@ mod tests {
 
         assert_eq!(result, (7, false));
         assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn finished_mutation_does_not_wait_out_the_interrupt_poll() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let result = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || false,
+            || {
+                // Long enough that the waiter is already blocked.
+                std::thread::sleep(Duration::from_millis(50));
+                7
+            },
+        );
+
+        assert_eq!(result, (7, false));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "completion must wake the waiter, not the next poll: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ci mutation boom")]
+    fn panicking_mutation_wakes_the_waiter_and_propagates() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _: ((), bool) = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || false,
+            || panic!("ci mutation boom"),
+        );
+    }
+
+    #[test]
+    fn run_cache_json_hands_back_the_rows_it_serialized() {
+        let runs = vec![
+            CiRun {
+                id: "11".into(),
+                name: "build".into(),
+                ..Default::default()
+            },
+            CiRun {
+                id: "12".into(),
+                name: "test".into(),
+                ..Default::default()
+            },
+        ];
+        let (json, returned) = run_cache_json(runs.clone(), 0, Some("github:example.test/o/r"));
+        assert_eq!(returned, runs);
+        let cache = ci::decode_run_cache(&json).expect("cache envelope decodes");
+        assert_eq!(cache.runs, runs);
+        assert_eq!(cache.discarded_rows, 0);
+        assert_eq!(cache.context, "github:example.test/o/r");
+
+        let (json, _) = run_cache_json(Vec::new(), 0, None);
+        assert_eq!(ci::decode_run_cache(&json).unwrap().context, "");
+    }
+
+    #[test]
+    fn human_log_output_marks_the_first_failure_line() {
+        let text = "setup ok\nstill ok\nerror: boom\nerror: later\n";
+        let rendered = render_log_output(text, false, 20);
+        assert!(
+            rendered.starts_with(">> first failure at line 3\n"),
+            "{rendered:?}"
+        );
+        let expected = ci::CiLog {
+            text: text.to_string(),
+            truncated: false,
+        }
+        .first_failure_line();
+        assert_eq!(expected, Some(2));
+        assert!(rendered.ends_with(text));
+        assert!(!render_log_output("all good\n", false, 20).contains("first failure"));
+    }
+
+    #[test]
+    fn log_json_embeds_the_entry_once_with_its_text() {
+        let entry = thegn_core::ci_log::CiLogEntry {
+            run_id: "1".into(),
+            job_id: "2".into(),
+            text: "line one\nline two\n".into(),
+            truncated: true,
+            ..Default::default()
+        };
+        let value = log_json(&entry, "cache", &[]);
+        assert_eq!(value["logs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["logs"][0], serde_json::to_value(&entry).unwrap());
+        assert_eq!(value["truncated"], true);
     }
 
     #[test]
