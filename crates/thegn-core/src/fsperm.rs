@@ -2113,7 +2113,9 @@ impl PrivateDir {
 /// `size` bytes. A file already larger than `limit` is refused before any byte
 /// is read, so an oversized entry never costs a `limit`-sized read and
 /// allocation; a file that grows while it is read is still caught by the
-/// `limit + 1` bound. The buffer is sized from the handle's length up front.
+/// `limit + 1` bound. The buffer is sized from the handle's length up front with
+/// a fallible reservation, so an oversized or unrepresentable length reports an
+/// error instead of aborting.
 fn read_bounded(
     reader: impl std::io::Read,
     size: u64,
@@ -2125,7 +2127,10 @@ fn read_bounded(
     if size > limit {
         return Err(too_large());
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read buffer"))?;
     reader
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -5561,6 +5566,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "big");
+    }
+
+    #[test]
+    fn bounded_read_reports_capacity_overflow_without_panicking() {
+        let error = read_bounded(
+            &b""[..],
+            usize::MAX as u64,
+            usize::MAX as u64,
+            "big",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
     }
 
     #[test]
