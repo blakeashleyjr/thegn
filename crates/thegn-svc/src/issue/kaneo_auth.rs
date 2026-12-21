@@ -17,10 +17,19 @@ use anyhow::{Result, anyhow, bail};
 use reqwest::Client;
 use serde::Deserialize;
 
+use crate::http::{BodyReadError, read_bounded_response};
+
 /// The device-flow client id Kaneo allowlists by default.
 pub const DEFAULT_CLIENT_ID: &str = "kaneo-cli";
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Per-request timeout of the device-flow client.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest device-flow response body buffered in memory. The real payloads are
+/// a few hundred bytes; the server is whatever origin the user configured.
+const MAX_DEVICE_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// `POST /device/code` response.
 #[derive(Debug, Clone, Deserialize)]
@@ -45,7 +54,7 @@ fn default_interval() -> u64 {
 
 fn client() -> Client {
     crate::reqwest_client_builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_default()
@@ -65,7 +74,14 @@ pub async fn request_device_code(base_url: &str, client_id: &str) -> Result<Devi
         .send()
         .await?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let read_deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let body = match read_bounded_response(resp, read_deadline, MAX_DEVICE_RESPONSE_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(BodyReadError::Limit) => bail!(
+            "device/code: response body exceeds {MAX_DEVICE_RESPONSE_BYTES} bytes (HTTP {status})"
+        ),
+        Err(_) => String::new(),
+    };
     if !status.is_success() {
         bail!("device/code failed (HTTP {status}): {body}");
     }
@@ -156,9 +172,11 @@ pub async fn poll_access_token(
                 .send()
                 .await?;
             let status = response.status();
-            let body = response
-                .json::<serde_json::Value>()
+            // An oversized or unreadable body is treated like an unparsable one.
+            let body = read_bounded_response(response, deadline, MAX_DEVICE_RESPONSE_BYTES)
                 .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .unwrap_or(serde_json::Value::Null);
             Ok::<_, reqwest::Error>((status, body))
         })
@@ -315,6 +333,73 @@ mod tests {
             .to_string();
         assert!(error.contains("denied"), "{error}");
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    /// Serve one fixed `(status, body)` for every device-flow route.
+    async fn fixed_server(status: u16, body: String) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::http::StatusCode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let body = body.clone();
+            async move {
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn oversized_device_code_response_is_refused_not_buffered() {
+        // Regression: the whole body used to be buffered and echoed into the error.
+        let (base, server) = fixed_server(500, "x".repeat(MAX_DEVICE_RESPONSE_BYTES * 4)).await;
+        let error = request_device_code(&base, "kaneo-cli")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exceeds"),
+            "{}",
+            &error[..error.len().min(200)]
+        );
+        assert!(error.len() < 200, "error carried {} bytes", error.len());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn small_device_code_error_body_is_still_reported() {
+        let (base, server) = fixed_server(403, r#"{"error":"invalid_client"}"#.into()).await;
+        let error = request_device_code(&base, "nope")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 403"), "{error}");
+        assert!(error.contains("invalid_client"), "{error}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_token_response_is_not_buffered_or_accepted() {
+        // Regression: an unbounded body was parsed in full on every poll.
+        let body = json!({
+            "access_token": "tok",
+            "padding": "x".repeat(MAX_DEVICE_RESPONSE_BYTES * 4),
+        })
+        .to_string();
+        let (base, server) = fixed_server(200, body).await;
+        let error = poll_access_token(&base, "kaneo-cli", "dc", 1, Duration::from_secs(30), || {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unexpected token response"), "{error}");
         server.abort();
     }
 

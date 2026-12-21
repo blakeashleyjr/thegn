@@ -723,9 +723,17 @@ impl KaneoBackend {
         op: &mut TrackerHttpOperation<'_>,
         filter: &IssueFilter,
     ) -> Result<Vec<Issue>, IssueError> {
-        let projects = self.scope_project_ids(op).await?;
-        if projects.is_empty() {
-            return Ok(Vec::new());
+        // Resolve the user before enumerating workspace projects: under
+        // API-key auth every `assignee_me` listing ends unresolved, so the
+        // project listing would be a wasted request on each refresh.
+        match (&self.project_id, &self.workspace_id) {
+            (Some(pid), _) => {
+                checked_id(pid, "Kaneo project id")?;
+            }
+            (None, Some(ws)) => {
+                checked_id(ws, "Kaneo workspace id")?;
+            }
+            (None, None) => return Ok(Vec::new()),
         }
         let assignee = if filter.assignee_me {
             // Under API-key auth the session has no user. Listing without the
@@ -741,6 +749,10 @@ impl KaneoBackend {
         } else {
             None
         };
+        let projects = self.scope_project_ids(op).await?;
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
         let per_project = if filter.limit == 0 {
             100
         } else {
@@ -2061,6 +2073,44 @@ mod tests {
             }
             other => panic!("expected an unresolved-user partial list, got {other:?}"),
         }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["GET /api/auth/get-session"]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn assignee_me_without_a_session_user_skips_the_workspace_project_listing() {
+        // Regression: the workspace's projects were listed before the session
+        // lookup, a request thrown away on every refresh under API-key auth.
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::OK,
+                    json!({"session": null, "user": null}).to_string(),
+                ),
+                (
+                    "/api/project".into(),
+                    StatusCode::OK,
+                    json!([{"id": "p1"}, {"id": "p2"}]).to_string(),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let result = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(IssueError::PartialList { issues, .. }) if issues.is_empty()),
+            "{result:?}"
+        );
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             ["GET /api/auth/get-session"]
