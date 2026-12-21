@@ -1629,7 +1629,8 @@ impl Default for RecordingConfig {
 
 impl RecordingConfig {
     /// The directory `.cast` files are written to: the configured `dir` if set,
-    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. Shared by
+    /// (a leading `~` expanded, like `[log] dir`), else the per-profile default
+    /// `$XDG_STATE_HOME/thegn/recordings`. Shared by
     /// the daemon recorder and the replay-ring export so both land in one place.
     pub fn resolved_dir(&self) -> std::path::PathBuf {
         if self.dir.trim().is_empty() {
@@ -1637,7 +1638,7 @@ impl RecordingConfig {
                 .join("thegn")
                 .join("recordings")
         } else {
-            std::path::PathBuf::from(self.dir.trim())
+            std::path::PathBuf::from(crate::util::expand_tilde(self.dir.trim()))
         }
     }
 }
@@ -1657,6 +1658,17 @@ mod recording_config_tests {
         // Empty ⇒ the per-profile recordings dir.
         let cfg = RecordingConfig::default();
         assert!(cfg.resolved_dir().ends_with("thegn/recordings"));
+    }
+
+    #[test]
+    fn resolved_dir_expands_a_leading_tilde() {
+        // `dir = "~/casts"` used to become the literal relative path `~/casts`
+        // under the daemon's working directory.
+        let cfg = RecordingConfig {
+            dir: " ~/casts ".to_string(),
+            max_bytes: 0,
+        };
+        assert_eq!(cfg.resolved_dir(), crate::util::home().join("casts"));
     }
 }
 
@@ -4056,7 +4068,7 @@ impl LogConfig {
         if self.dir.trim().is_empty() {
             util::xdg_state_home().join("thegn/logs")
         } else {
-            PathBuf::from(util::expand_tilde(&self.dir))
+            PathBuf::from(util::expand_tilde(self.dir.trim()))
         }
     }
 }
@@ -6496,6 +6508,15 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
             }
         }
     };
+    // `n as u32` would wrap an oversized count (`4294967296` → `0`, which for
+    // `[disk] idle_clean_days` means "off"); warn and skip it like a bad number.
+    let parse_u32 = |raw: String, key: &str| -> Option<u32> {
+        let parsed = u32::try_from(parse_num(raw, key)?);
+        if parsed.is_err() {
+            crate::config_diagnostics::warn_supplied(key, "number");
+        }
+        parsed.ok()
+    };
     /// One env-provided enum override: warn on an invalid value instead of
     /// silently keeping the default (parity with `parse_float`/`parse_bool`).
     fn parse_enum_env<T>(raw: &str, key: &str, parse: fn(&str) -> Result<T, String>) -> Option<T> {
@@ -6737,7 +6758,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.disk_scan_interval_secs = parse_num(v, "THEGN_DISK_SCAN_INTERVAL_SECS");
     }
     if let Some(v) = env.get("THEGN_DISK_MAX_SCAN_PER_ROUND") {
-        o.disk_max_scan_per_round = parse_num(v, "THEGN_DISK_MAX_SCAN_PER_ROUND").map(|n| n as u32);
+        o.disk_max_scan_per_round = parse_u32(v, "THEGN_DISK_MAX_SCAN_PER_ROUND");
     }
     if let Some(v) = env.get("THEGN_DISK_AUTO_CLEAN_ON_MERGE") {
         o.disk_auto_clean_on_merge = parse_bool(&v, "THEGN_DISK_AUTO_CLEAN_ON_MERGE");
@@ -6746,11 +6767,10 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.disk_clean_on_pr_closed = parse_bool(&v, "THEGN_DISK_CLEAN_ON_PR_CLOSED");
     }
     if let Some(v) = env.get("THEGN_DISK_IDLE_CLEAN_DAYS") {
-        o.disk_idle_clean_days = parse_num(v, "THEGN_DISK_IDLE_CLEAN_DAYS").map(|n| n as u32);
+        o.disk_idle_clean_days = parse_u32(v, "THEGN_DISK_IDLE_CLEAN_DAYS");
     }
     if let Some(v) = env.get("THEGN_DISK_GENERATION_MIN_AGE_DAYS") {
-        o.disk_generation_min_age_days =
-            parse_num(v, "THEGN_DISK_GENERATION_MIN_AGE_DAYS").map(|n| n as u32);
+        o.disk_generation_min_age_days = parse_u32(v, "THEGN_DISK_GENERATION_MIN_AGE_DAYS");
     }
     if let Some(v) = env.get("THEGN_DISK_RECLAIM_ON_LOW_DISK") {
         o.disk_reclaim_on_low_disk = parse_bool(&v, "THEGN_DISK_RECLAIM_ON_LOW_DISK");
@@ -6769,7 +6789,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.loc_scan_interval_secs = parse_num(v, "THEGN_LOC_SCAN_INTERVAL_SECS");
     }
     if let Some(v) = env.get("THEGN_LOC_MAX_SCAN_PER_ROUND") {
-        o.loc_max_scan_per_round = parse_num(v, "THEGN_LOC_MAX_SCAN_PER_ROUND").map(|n| n as u32);
+        o.loc_max_scan_per_round = parse_u32(v, "THEGN_LOC_MAX_SCAN_PER_ROUND");
     }
     if let Some(v) = env.get("THEGN_LOC_WATCH_INVALIDATE_SECS") {
         o.loc_watch_invalidate_secs = parse_num(v, "THEGN_LOC_WATCH_INVALIDATE_SECS");
@@ -7540,7 +7560,13 @@ impl Config {
             .iter()
             .map(|r| paths.expand_tilde(r))
             .collect();
-        self.metrics.interval_secs = self.metrics.interval_secs.max(1.0);
+        // Capped as well as floored: the legacy loader retains an over-range
+        // cadence (`1e300`, `inf`), which `Duration::from_secs_f64` panics on.
+        self.metrics.interval_secs = self
+            .metrics
+            .interval_secs
+            .max(1.0)
+            .min(crate::time_policy::MAX_CADENCE_SECS as f64);
         self.metrics.timeout_ms = self.metrics.timeout_ms.clamp(100, 30_000);
         self.metrics.max_body_bytes = self.metrics.max_body_bytes.max(1);
         self.preview.normalize();
@@ -8433,7 +8459,15 @@ impl Config {
     /// The accent as "#rrggbb" (validated; falls back to the default teal).
     pub fn accent_hex(&self) -> String {
         match parse_hex_rgb(&self.theme.accent) {
-            Some(_) => self.theme.accent.to_ascii_lowercase(),
+            // Rebuild from the parsed channels: the raw spelling may be the
+            // `#rgb` shorthand or carry whitespace, neither of which is the
+            // `#rrggbb` consumers (the generated yazi theme) are promised.
+            Some(rgb) => rgb
+                .split(';')
+                .filter_map(|channel| channel.parse::<u8>().ok())
+                .fold(String::from("#"), |hex, channel| {
+                    format!("{hex}{channel:02x}")
+                }),
             None => "#6ee7d8".into(),
         }
     }
