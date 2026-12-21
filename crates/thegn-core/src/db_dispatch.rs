@@ -738,6 +738,36 @@ fn map_admission_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issu
     })
 }
 
+/// Read the admitted chunk-scope snapshots for the active sibling rows that
+/// need them during a scoped admission, in one statement.
+fn active_chunk_scopes(
+    conn: &rusqlite::Connection,
+    ids: &[i64],
+) -> Result<std::collections::HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = (1..=ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id, chunk_scope FROM agent_dispatches WHERE id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut scopes = std::collections::HashMap::new();
+    for row in rows {
+        let (id, scope) = row?;
+        if let Some(scope) = scope {
+            scopes.insert(id, scope);
+        }
+    }
+    Ok(scopes)
+}
+
 fn after_evidence_issue_alias_is_unambiguous(
     issue_id: &str,
     candidate: &str,
@@ -938,27 +968,23 @@ impl Db {
     }
 
     /// Read only active rows plus terminal rows for this issue/worktree pair.
-    /// Wide human and worker text is deliberately excluded from admission.
+    /// Wide human and worker text and chunk-scope snapshots are deliberately
+    /// excluded from admission; a scoped claim reads only its siblings' scopes.
     pub fn admission_rows(
         &self,
         issue_id: &str,
         worktree_path: &str,
     ) -> Result<Vec<crate::issue::AgentDispatch>> {
         let stored_issue_ids = self.pipeline_issue_spellings()?;
-        let (rows, _) =
-            self.admission_rows_with_scopes(issue_id, worktree_path, &stored_issue_ids)?;
-        Ok(rows)
+        self.admission_rows_with_spellings(issue_id, worktree_path, &stored_issue_ids)
     }
 
-    fn admission_rows_with_scopes(
+    fn admission_rows_with_spellings(
         &self,
         issue_id: &str,
         worktree_path: &str,
         stored_issue_ids: &[String],
-    ) -> Result<(
-        Vec<crate::issue::AgentDispatch>,
-        std::collections::HashMap<i64, String>,
-    )> {
+    ) -> Result<Vec<crate::issue::AgentDispatch>> {
         // Keep active rows on the status index, and load terminal payloads
         // only for stored issue spellings that conservatively alias this id.
         let mut stored_spellings = stored_issue_ids
@@ -976,7 +1002,7 @@ impl Db {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT {ADMISSION_DISPATCH_COLS}, chunk_scope FROM agent_dispatches \
+            "SELECT {ADMISSION_DISPATCH_COLS} FROM agent_dispatches \
              WHERE status IN (?1, ?2, ?3, ?4, ?5) \
              OR (worktree_path=?6 AND issue_id IN ({issue_placeholders})) \
              ORDER BY dispatched_at_ms DESC, id DESC"
@@ -994,22 +1020,18 @@ impl Db {
         );
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
-            Ok((map_admission_dispatch(row)?, row.get::<_, Option<String>>(13)?))
+            map_admission_dispatch(row)
         })?;
         let mut out = Vec::new();
-        let mut chunk_scopes = std::collections::HashMap::new();
         for row in rows {
-            let (row, chunk_scope) = row?;
+            let row = row?;
             if ADMISSION_ACTIVE_STATUSES.contains(&row.status)
                 || crate::pipeline_identity::same_issue(&row.issue_id, issue_id)
             {
-                if let Some(scope) = chunk_scope {
-                    chunk_scopes.insert(row.id, scope);
-                }
                 out.push(row);
             }
         }
-        Ok((out, chunk_scopes))
+        Ok(out)
     }
 
     pub fn pipeline_issue_spellings(&self) -> Result<Vec<String>> {
@@ -1962,7 +1984,7 @@ impl Db {
 
     /// Store the worker's structured handoff report on a roster row — UPDATE the
     /// nullable `report` column. Errors when the row does not exist (checks
-    /// `get_dispatch` first, naming the id).
+    /// with an existence query first, naming the id).
     pub fn set_dispatch_report(&self, id: i64, text: &str) -> Result<()> {
         self.set_dispatch_report_bound(id, text, None)
     }
@@ -2414,7 +2436,7 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let mut existing_issue_ids = self.pipeline_issue_spellings()?;
-            let (rows, chunk_scopes) = self.admission_rows_with_scopes(
+            let rows = self.admission_rows_with_spellings(
                 new.issue_id,
                 new.worktree_path,
                 &existing_issue_ids,
@@ -2459,6 +2481,20 @@ impl Db {
                     )));
                 }
                 if allow_scope.is_none() {
+                    let sibling_ids = rows
+                        .iter()
+                        .filter(|row| {
+                            crate::pipeline_identity::same_issue(&row.issue_id, new.issue_id)
+                                && row.worktree_path == new.worktree_path
+                                && row
+                                    .chunk_path
+                                    .as_deref()
+                                    .is_some_and(|path| !path.trim().is_empty())
+                                && row.status.is_active()
+                        })
+                        .map(|row| row.id)
+                        .collect::<Vec<_>>();
+                    let chunk_scopes = active_chunk_scopes(conn, &sibling_ids)?;
                     let mut active = Vec::new();
                     let mut snapshot_rows = std::collections::HashSet::new();
                     let mut after_candidates = Vec::new();
@@ -2494,10 +2530,9 @@ impl Db {
                         if !row.status.is_active() {
                             continue;
                         }
-                        let admitted_scope = chunk_scopes.get(&row.id).cloned();
-                        let files = if let Some(raw) = admitted_scope {
+                        let files = if let Some(raw) = chunk_scopes.get(&row.id) {
                             snapshot_rows.insert(row.id);
-                            decode_chunk_scope(&raw).map_err(|e| {
+                            decode_chunk_scope(raw).map_err(|e| {
                                 anyhow::anyhow!(
                                     "active sibling row {} has a corrupt admitted chunk scope: {e}",
                                     row.id
@@ -2767,7 +2802,7 @@ impl Db {
                 }
 
                 let mut existing_issue_ids = self.pipeline_issue_spellings()?;
-                let (rows, _) = self.admission_rows_with_scopes(
+                let rows = self.admission_rows_with_spellings(
                     new.issue_id,
                     new.worktree_path,
                     &existing_issue_ids,
@@ -3004,16 +3039,15 @@ impl Db {
     /// supervisor has closed, so its `target/` must survive even though nothing
     /// is running in it. Parked rows are included deliberately: liveness here
     /// is the redispatch/work-preservation predicate, not stage slot capacity.
-    /// Candidate rows are narrowed on the status index and re-checked through
-    /// the typed [`crate::issue::AgentDispatchStatus::is_active`] predicate.
+    /// Every stored status goes through the typed
+    /// [`crate::issue::AgentDispatchStatus::parse`] and `is_active` predicate so
+    /// whitespace-padded active statuses keep their worktree exempt.
     pub fn worktrees_with_active_dispatch(&self) -> Result<Vec<String>> {
         let conn = self.conn();
-        let statuses = ADMISSION_ACTIVE_STATUSES.map(AgentDispatchStatus::as_str);
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT worktree_path, status FROM agent_dispatches \
-             WHERE status IN (?1, ?2, ?3, ?4, ?5)",
+            "SELECT DISTINCT worktree_path, status FROM agent_dispatches",
         )?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(statuses))?;
+        let mut rows = stmt.query([])?;
         let mut out: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         while let Some(r) = rows.next()? {
@@ -10222,21 +10256,30 @@ mod tests {
     }
 
     #[test]
-    fn worktrees_with_active_dispatch_ignores_terminal_history_work() {
-        let mut db = Db::open_memory().unwrap();
+    fn worktrees_with_active_dispatch_preserves_padded_active_statuses() {
+        let db = Db::open_memory().unwrap();
         assert!(put_row(&db, "linear:W-ACTIVE", "/wt/active") > 0);
-        let (baseline, before) = counted_db_ops(&mut db, |db| {
-            db.worktrees_with_active_dispatch().unwrap()
-        });
-        assert_eq!(baseline, vec!["/wt/active".to_string()]);
-        seed_terminal_history(&db, "W-HISTORY", 300);
-        let (after, history) = counted_db_ops(&mut db, |db| {
-            db.worktrees_with_active_dispatch().unwrap()
-        });
-        assert_eq!(after, baseline);
-        assert!(
-            history <= before + 256,
-            "terminal history must not be scanned: before={before}, with-history={history}"
+        assert!(put_row(&db, "linear:W-DONE", "/wt/done") > 0);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status='done' WHERE worktree_path='/wt/done'",
+                [],
+            )
+            .unwrap();
+        assert!(put_row(&db, "linear:W-PADDED", "/wt/padded") > 0);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status=?1 WHERE worktree_path='/wt/padded'",
+                ["\trunning\n"],
+            )
+            .unwrap();
+        // A second active row on the same worktree is listed only once.
+        assert!(put_row(&db, "linear:W-PADDED-2", "/wt/padded") > 0);
+        let mut got = db.worktrees_with_active_dispatch().unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["/wt/active".to_string(), "/wt/padded".to_string()]
         );
     }
 
@@ -10293,6 +10336,64 @@ mod tests {
         assert!(
             delta <= scan_ops + scan_ops / 2,
             "claim must scan the spelling roster once: baseline={baseline_ops}, with-history={history_ops}, scan={scan_ops}"
+        );
+    }
+
+    #[test]
+    fn plain_claim_reads_no_chunk_scopes_and_ignores_unrelated_malformed_snapshots() {
+        let mut db = Db::open_memory().unwrap();
+        let worktree = "/wt/scope-plain";
+        let prepared = admitted_chunk("existing.md", vec!["src/existing.rs".into()], vec![]);
+        let mut existing =
+            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        existing.chunk_path = Some("existing.md");
+        assert!(
+            db.claim_dispatch_admitted(existing, 10, None, Some(&prepared), None)
+                .unwrap()
+                .is_ok()
+        );
+        let unrelated = put_row(&db, "linear:SCOPE-OTHER", "/wt/scope-other");
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET chunk_path='other.md', chunk_scope=?1 WHERE id=?2",
+                rusqlite::params![rusqlite::types::Value::Blob(vec![0xff, 0xfe]), unrelated],
+            )
+            .unwrap();
+        let (plain, reads) = dispatch_columns_read(&mut db, |db| {
+            db.claim_dispatch_admitted(
+                crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude"),
+                10,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        });
+        assert!(plain > 0);
+        assert!(
+            !reads.iter().any(|column| column.as_str() == "chunk_scope"),
+            "plain claim read chunk_scope: {reads:?}"
+        );
+        let (admitted, admission_reads) = dispatch_columns_read(&mut db, |db| {
+            db.admission_rows("linear:SCOPE-OTHER", "/wt/scope-other")
+                .unwrap()
+        });
+        assert_eq!(admitted.len(), 1);
+        assert!(
+            !admission_reads
+                .iter()
+                .any(|column| column.as_str() == "chunk_scope"),
+            "admission rows read chunk_scope: {admission_reads:?}"
+        );
+        let prepared = admitted_chunk("second.md", vec!["docs/second.md".into()], vec![]);
+        let mut second =
+            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        second.chunk_path = Some("second.md");
+        assert!(
+            db.claim_dispatch_admitted(second, 10, None, Some(&prepared), None)
+                .unwrap()
+                .is_ok()
         );
     }
 
