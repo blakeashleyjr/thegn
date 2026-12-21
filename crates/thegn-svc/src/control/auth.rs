@@ -1293,9 +1293,17 @@ mod tests {
         let wrong_secret = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
         let iroh_peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
         assert!(
-            redeem(&db, &wrong_secret, "phone", false, 0, Some(&iroh_peer), 2_000,)
-                .unwrap()
-                .is_none()
+            redeem(
+                &db,
+                &wrong_secret,
+                "phone",
+                false,
+                0,
+                Some(&iroh_peer),
+                2_000,
+            )
+            .unwrap()
+            .is_none()
         );
         let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
         assert_eq!(stored.redeemed_at, None);
@@ -1797,11 +1805,7 @@ mod tests {
         assert_eq!(ordinary.row.expires_at, None);
     }
 
-    fn stored_device_token(
-        db: &Db,
-        created_at: i64,
-        expires_at: Option<i64>,
-    ) -> (Minted, AuthCtx) {
+    fn stored_device_token(db: &Db, created_at: i64, expires_at: Option<i64>) -> (Minted, AuthCtx) {
         let policy =
             thegn_core::device_policy::DevicePolicy::phone_default(std::iter::empty::<&str>());
         let mut minted = mint(

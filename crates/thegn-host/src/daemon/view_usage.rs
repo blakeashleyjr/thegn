@@ -103,7 +103,8 @@ fn tokens_for(svc: &Arc<DaemonService>, cfg: &UsageConfig) -> Option<(TokenRollu
     }
     let mut scans = SCANS.lock().unwrap_or_else(|p| p.into_inner());
     let scan = scans.entry(svc.daemon_id.clone()).or_default();
-    scan.not_before.get_or_insert_with(|| Instant::now() + ROLLUP_STARTUP_DELAY);
+    scan.not_before
+        .get_or_insert_with(|| Instant::now() + ROLLUP_STARTUP_DELAY);
     if scan_due(scan, Instant::now()) {
         scan.running = true;
         scan.last_started = Some(Instant::now());

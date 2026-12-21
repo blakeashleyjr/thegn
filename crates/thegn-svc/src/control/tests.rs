@@ -440,9 +440,7 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         self.overview_bodies.lock().unwrap().push(request);
         let overview = self.overview.lock().unwrap().clone();
-        Box::pin(async move {
-            overview.ok_or(super::ControlError::Unimplemented("overview.get"))
-        })
+        Box::pin(async move { overview.ok_or(super::ControlError::Unimplemented("overview.get")) })
     }
     fn split<'a>(
         &'a self,
@@ -2316,20 +2314,13 @@ async fn call_response(
 
 const DEVICE_PEER: &str = "device-peer";
 
-async fn device_call(
-    rig: &Rig,
-    method: &str,
-    path: &str,
-    bearer: Option<&str>,
-) -> StatusCode {
+async fn device_call(rig: &Rig, method: &str, path: &str, bearer: Option<&str>) -> StatusCode {
     call_as(
         rig,
         method,
         path,
         bearer,
-        Some(crate::ipc::PeerIdentity::IrohEndpointId(
-            DEVICE_PEER.into(),
-        )),
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
     )
     .await
 }
@@ -2848,7 +2839,8 @@ async fn device_snapshot_outside_allowlist_is_403() {
     place(&r, "s2", Some("/wt-b"), false);
     let token = phone_token(&r);
 
-    let response = device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -3302,13 +3294,12 @@ async fn device_token_from_other_iroh_peer_is_401() {
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
     let bound_client = bind_direct([7; 32]).await.unwrap();
-    let mut row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
-        .unwrap()
-        .unwrap();
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+            .unwrap()
+            .unwrap();
     row.bound_peer = Some(bound_client.id().to_string());
     r.db.lock().unwrap().put_pairing(&row).unwrap();
 
@@ -3323,7 +3314,8 @@ async fn device_token_from_other_iroh_peer_is_401() {
     ) -> (u16, String) {
         use tokio::io::AsyncWriteExt as _;
 
-        let connection = client.connect(address.clone(), super::iroh::CONTROL_ALPN)
+        let connection = client
+            .connect(address.clone(), super::iroh::CONTROL_ALPN)
             .await
             .unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
@@ -3390,13 +3382,12 @@ async fn device_token_from_bound_peer_is_ok() {
 
     let unbound = device_token(&r, "unbound-phone", Some(&policy));
     let pairing_id = thegn_core::control::parse_token(&unbound).unwrap().1.id;
-    let mut row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&pairing_id)
-        .unwrap()
-        .unwrap();
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&pairing_id)
+            .unwrap()
+            .unwrap();
     row.bound_peer = None;
     r.db.lock().unwrap().put_pairing(&row).unwrap();
     assert_eq!(
@@ -3422,7 +3413,9 @@ async fn peer_mismatch_is_audited_with_pairing_id() {
             "GET",
             "/v1/me",
             Some(&token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
         )
         .await,
         StatusCode::UNAUTHORIZED
@@ -3438,10 +3431,7 @@ async fn peer_mismatch_is_audited_with_pairing_id() {
         records[0].get("outcome").map(String::as_str),
         Some("device_policy")
     );
-    assert_eq!(
-        records[0].get("capability").map(String::as_str),
-        Some("me")
-    );
+    assert_eq!(records[0].get("capability").map(String::as_str), Some("me"));
 }
 
 #[tokio::test]
@@ -6010,15 +6000,14 @@ async fn device_me_reports_expiry_fields() {
 
     let (status, body) = get_json(&r, "/v1/me", &minted.token).await;
     assert_eq!(status, StatusCode::OK);
-    let stored_expiry = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&minted.row.pairing_id)
-        .unwrap()
-        .unwrap()
-        .expires_at
-        .unwrap();
+    let stored_expiry =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
     assert!(stored_expiry > expires_at);
     assert_eq!(body["expires_at"], stored_expiry);
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
@@ -6048,8 +6037,7 @@ async fn legacy_device_at_hard_cap_is_unauthorized() {
     let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        r.db
-            .lock()
+        r.db.lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()

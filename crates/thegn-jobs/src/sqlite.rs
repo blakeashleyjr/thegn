@@ -394,9 +394,7 @@ impl Queue {
         }
         let mut artifact_names = HashSet::with_capacity(artifacts.len());
         if artifacts.iter().any(|(name, digest)| {
-            digest.is_empty()
-                || !valid_artifact_name(name)
-                || !artifact_names.insert(name.as_str())
+            digest.is_empty() || !valid_artifact_name(name) || !artifact_names.insert(name.as_str())
         }) {
             return Err(QueueError::Invalid);
         }
@@ -410,21 +408,17 @@ impl Queue {
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
             let stored_artifacts: HashSet<(String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT name,digest FROM job_artifact WHERE run_id=?1",
-                )?;
+                let mut stmt =
+                    tx.prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1")?;
                 stmt.query_map([attempt.run_id.as_str()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<Result<HashSet<_>, _>>()?
             };
             let same_artifacts = stored_artifacts.len() == artifacts.len()
-                && artifacts
-                    .iter()
-                    .all(|(name, digest)| stored_artifacts.contains(&(name.clone(), digest.clone())));
+                && artifacts.iter().all(|(name, digest)| {
+                    stored_artifacts.contains(&(name.clone(), digest.clone()))
+                });
             if old_fp != fingerprint || old_receipt != receipt || !same_artifacts {
                 return Err(QueueError::Conflict);
             }

@@ -304,13 +304,15 @@ impl MpdConn {
         if let Some(pw) = &ep.password {
             let mut auth_command = zeroize::Zeroizing::new(String::from("password "));
             quote_into(&mut auth_command, pw.expose())?;
-            conn.command(&auth_command).await.map_err(|error| match error {
-                // Never surface an ACK that may echo the credential.
-                MediaError::Backend(message) if message.starts_with("mpd ACK") => {
-                    MediaError::Backend("mpd authentication failed".into())
-                }
-                other => other,
-            })?;
+            conn.command(&auth_command)
+                .await
+                .map_err(|error| match error {
+                    // Never surface an ACK that may echo the credential.
+                    MediaError::Backend(message) if message.starts_with("mpd ACK") => {
+                        MediaError::Backend("mpd authentication failed".into())
+                    }
+                    other => other,
+                })?;
         }
         Ok(conn)
     }
@@ -487,10 +489,7 @@ fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
             let key_end = bytes.iter().position(|byte| *byte == b':');
             let is_display_tag = key_end.is_some_and(|end| {
                 let key = &bytes[..end];
-                key == b"Title"
-                    || key == b"Artist"
-                    || key == b"Album"
-                    || key == b"AlbumArtist"
+                key == b"Title" || key == b"Artist" || key == b"Album" || key == b"AlbumArtist"
             });
             if is_display_tag {
                 Ok(String::from_utf8_lossy(bytes).into_owned())
@@ -1080,7 +1079,11 @@ mod tests {
 
     #[test]
     fn resolve_rejects_control_chars_in_unix_path() {
-        for bad in ["/run/mpd/socket\nOK", "/run/mpd/\u{1b}socket", "/run/mpd/socket\0"] {
+        for bad in [
+            "/run/mpd/socket\nOK",
+            "/run/mpd/\u{1b}socket",
+            "/run/mpd/socket\0",
+        ] {
             assert!(
                 matches!(
                     MpdEndpoint::resolve(bad, None),
@@ -1242,11 +1245,9 @@ mod tests {
                 .expect("read password command")
                 .expect("password command line present");
             assert_eq!(line, format!("password {sentinel}"));
-            w.write_all(
-                b"ACK [3@0] {password} incorrect password mpd-auth-secret-sentinel\n",
-            )
-            .await
-            .expect("write authentication ACK");
+            w.write_all(b"ACK [3@0] {password} incorrect password mpd-auth-secret-sentinel\n")
+                .await
+                .expect("write authentication ACK");
         });
         let ep = MpdEndpoint::resolve(
             &format!("127.0.0.1:{port}"),
