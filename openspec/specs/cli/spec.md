@@ -217,6 +217,16 @@ machine-readable field values without applying display escaping.
 - **THEN** human output displays escaped, inert text without executing controls
 - **AND** JSON output retains the original field value
 
+#### Scenario: JSON is parseable
+
+- **WHEN** `thegn wt list --json` runs
+- **THEN** stdout parses as one JSON array and contains no escape sequences
+
+#### Scenario: Scripts can branch on exit codes
+
+- **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
+- **THEN** the process exits with code 3
+
 ### Requirement: Human CLI output neutralizes repository and container text
 
 Human-readable output that quotes untrusted repository or container text —
@@ -234,16 +244,6 @@ spoof additional rows; log output SHALL preserve ordinary line breaks and tabs.
   `thegn sandbox logs` line contains terminal control sequences or bidi controls
 - **THEN** human output makes them inert without executing them and keeps
   ordinary text intact
-
-#### Scenario: JSON is parseable
-
-- **WHEN** `thegn wt list --json` runs
-- **THEN** stdout parses as one JSON array and contains no escape sequences
-
-#### Scenario: Scripts can branch on exit codes
-
-- **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
-- **THEN** the process exits with code 3
 
 ### Requirement: Top-level failures hide internal error details
 
