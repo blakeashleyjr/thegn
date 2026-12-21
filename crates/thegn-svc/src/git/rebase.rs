@@ -299,12 +299,11 @@ fn rebase_with_todo_pinned(
         }
         // Panel-built todos carry abbreviated ids. Compare canonical commit ids
         // and ignore structural/no-op actions that have no commit identity.
-        let mut planned = Vec::new();
-        for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
-            let expression = format!("{}^{{commit}}", entry.sha);
-            let oid = run_read(loc, &["rev-parse", "--verify", &expression])?;
-            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
-        }
+        let planned = planned_commit_ids(todo, pinned_head.len(), &mut |expressions| {
+            let mut args = vec!["rev-parse"];
+            args.extend(expressions.iter().map(String::as_str));
+            run_read(loc, &args)
+        })?;
         let expected_set: std::collections::HashSet<_> =
             expected.iter().map(String::as_str).collect();
         let planned_set: std::collections::HashSet<_> =
@@ -405,6 +404,49 @@ fn rebase_with_todo_pinned(
         }
     }
     result
+}
+
+/// Abbreviated todo ids resolved per `git rev-parse` process. Keeps one argv
+/// far below the OS limit while a long todo still costs a handful of spawns.
+const PLANNED_ID_BATCH: usize = 512;
+
+/// Canonical commit ids of the todo's commit entries, in no particular order.
+///
+/// An entry that already carries a full object id (`full_len` hex digits, the
+/// repository's id length) needs no git process: the caller compares the
+/// result against the `rev-list` range, which proves it names a commit of the
+/// range or refuses. Abbreviated ids go to `resolve` in batches, one
+/// `<sha>^{commit}` expression per entry, and it must answer one id per line.
+/// Spawning one `rev-parse` per entry made a long plan cost a process per
+/// commit.
+fn planned_commit_ids(
+    todo: &[TodoEntry],
+    full_len: usize,
+    resolve: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Result<Vec<String>> {
+    let mut planned = Vec::new();
+    let mut abbreviated = Vec::new();
+    for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
+        if entry.sha.len() == full_len && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            planned.push(canonical_commit_id(&entry.sha, "planned todo")?);
+        } else if entry.sha.starts_with('-') {
+            // Never let a todo id reach git as an option.
+            bail!("planned todo entry {:?} is not a commit id", entry.sha);
+        } else {
+            abbreviated.push(format!("{}^{{commit}}", entry.sha));
+        }
+    }
+    for batch in abbreviated.chunks(PLANNED_ID_BATCH) {
+        let out = resolve(batch)?;
+        let before = planned.len();
+        for oid in out.lines() {
+            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
+        }
+        if planned.len() - before != batch.len() {
+            bail!("git did not resolve every planned todo entry to one commit");
+        }
+    }
+    Ok(planned)
 }
 
 fn canonical_commit_id(value: &str, source: &str) -> Result<String> {
@@ -1700,6 +1742,82 @@ mod tests {
                 .to_string()
                 .contains("marked base no longer exists; press B to re-mark")
         );
+    }
+
+    fn entry(action: TodoAction, sha: &str) -> TodoEntry {
+        TodoEntry {
+            action,
+            sha: sha.to_string(),
+            subject: "s".to_string(),
+        }
+    }
+
+    /// Regression: verifying a plan spawned one `git rev-parse` per todo
+    /// entry. Full ids need no process, and abbreviated ids share one.
+    #[test]
+    fn planned_commit_ids_resolve_without_a_process_per_entry() {
+        let full: Vec<String> = (0..300).map(|i| format!("{i:040x}")).collect();
+        let mut todo: Vec<TodoEntry> = full
+            .iter()
+            .map(|sha| entry(TodoAction::Pick, sha))
+            .collect();
+        todo.push(entry(TodoAction::Break, ""));
+        let mut calls = 0;
+        let planned = planned_commit_ids(&todo, 40, &mut |_| {
+            calls += 1;
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(calls, 0, "full ids must not spawn git");
+        assert_eq!(planned, full);
+
+        // Panel-style abbreviated ids: one batched resolve for all of them.
+        for item in &mut todo {
+            item.sha.truncate(8);
+        }
+        let mut batches = Vec::new();
+        let planned = planned_commit_ids(&todo, 40, &mut |expressions| {
+            batches.push(expressions.len());
+            Ok(expressions
+                .iter()
+                .map(|expression| {
+                    let short = expression.strip_suffix("^{commit}").unwrap();
+                    format!("{short:0>40}\n")
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(batches, [300], "300 entries must share one git process");
+        assert_eq!(planned.len(), 300);
+    }
+
+    #[test]
+    fn planned_commit_ids_refuse_unresolved_or_option_shaped_entries() {
+        let todo = [
+            entry(TodoAction::Pick, "abc1234"),
+            entry(TodoAction::Drop, "def5678"),
+        ];
+        // git answered for only one of the two expressions.
+        let error =
+            planned_commit_ids(&todo, 40, &mut |_| Ok(format!("{:040x}\n", 1))).unwrap_err();
+        assert!(error.to_string().contains("every planned todo entry"));
+        // A 40-digit id is still an abbreviation in a 64-digit repository.
+        let mut asked = 0;
+        let sha1_len = format!("{:040x}", 7);
+        planned_commit_ids(&[entry(TodoAction::Pick, &sha1_len)], 64, &mut |batch| {
+            asked += batch.len();
+            Ok(format!("{:064x}\n", 7))
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+        let mut calls = 0;
+        let error = planned_commit_ids(&[entry(TodoAction::Pick, "--all")], 40, &mut |_| {
+            calls += 1;
+            Ok(String::new())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("not a commit id"));
+        assert_eq!(calls, 0);
     }
 
     #[test]
