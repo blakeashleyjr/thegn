@@ -41,32 +41,68 @@ fn status_thread_limit(priority: ReadPriority, available: usize) -> Option<usize
     })
 }
 
+/// Cores a foreground status walk may spread over, probed once per process.
+///
+/// `available_parallelism` is not cached by std: on Linux every call re-reads
+/// the affinity mask and the cgroup CPU quota files. Status walks run several
+/// times per worktree per refresh, and the answer is clamped to four threads
+/// anyway, so one probe serves the whole process.
+fn foreground_parallelism() -> usize {
+    static AVAILABLE: OnceLock<usize> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        #[cfg(test)]
+        PARALLELISM_PROBE_COUNT.fetch_add(1, Ordering::SeqCst);
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    })
+}
+
 pub(super) fn budgeted_status<'repo>(
     repo: &'repo gix::Repository,
 ) -> anyhow::Result<gix::status::Platform<'repo, gix::progress::Discard>> {
-    let available = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
+    let priority = current_read_priority();
+    // A background walk is single-threaded whatever the machine has.
+    let available = match priority {
+        ReadPriority::Foreground => foreground_parallelism(),
+        ReadPriority::Background => 1,
+    };
     let status = repo
         .status(gix::progress::Discard)?
         .index_worktree_options_mut(|options| {
-            options.thread_limit = status_thread_limit(current_read_priority(), available);
+            options.thread_limit = status_thread_limit(priority, available);
         });
     Ok(status)
 }
 
+struct WatchdogState {
+    registrations: BTreeMap<(Instant, u64), Arc<AtomicBool>>,
+    /// When the worker next looks at the registrations without being told to.
+    /// `None` while it waits with no timeout (or has not started yet).
+    wake_at: Option<Instant>,
+}
+
 struct Watchdog {
-    registrations: Mutex<BTreeMap<(Instant, u64), Arc<AtomicBool>>>,
+    state: Mutex<WatchdogState>,
     changed: Condvar,
     next_id: AtomicU64,
+    /// Passes through the worker loop, so tests can prove fast reads leave the
+    /// worker asleep.
+    #[cfg(test)]
+    wakes: AtomicU64,
 }
 
 impl Watchdog {
     fn new() -> Self {
         Self {
-            registrations: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(WatchdogState {
+                registrations: BTreeMap::new(),
+                wake_at: None,
+            }),
             changed: Condvar::new(),
             next_id: AtomicU64::new(0),
+            #[cfg(test)]
+            wakes: AtomicU64::new(0),
         }
     }
 
@@ -74,17 +110,21 @@ impl Watchdog {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key = (deadline, id);
         let notify = {
-            let mut registrations = self
-                .registrations
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let was_earliest = registrations
-                .first_key_value()
-                .is_none_or(|(earliest, _)| key < *earliest);
-            if registrations.insert(key, flag).is_some() {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.registrations.insert(key, flag).is_some() {
                 unreachable!("deadline registration ids must be unique");
             }
-            was_earliest
+            // Wake the worker only for a deadline it would otherwise sleep
+            // past. Almost every read finishes long before its deadline, and
+            // the next read's deadline is later than the one the worker is
+            // already timed for, so the common case costs no wakeup at all.
+            let sleeps_past = state.wake_at.is_none_or(|wake_at| deadline < wake_at);
+            if sleeps_past {
+                // The worker recomputes this when it runs; recording it now
+                // keeps a burst of registrations down to one notification.
+                state.wake_at = Some(deadline);
+            }
+            sleeps_past
         };
         if notify {
             self.changed.notify_one();
@@ -103,21 +143,15 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let removed_earliest = {
-            let mut registrations = self
-                .watchdog
-                .registrations
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let was_earliest = registrations
-                .first_key_value()
-                .is_some_and(|(key, _)| *key == self.key);
-            let removed = registrations.remove(&self.key).is_some();
-            was_earliest && removed
-        };
-        if removed_earliest {
-            self.watchdog.changed.notify_one();
-        }
+        // No notification: a finished read needs nothing from the worker. It
+        // wakes at the deadline it was already timed for, finds this entry
+        // gone and re-arms for whatever is earliest then.
+        self.watchdog
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .registrations
+            .remove(&self.key);
     }
 }
 
@@ -147,37 +181,42 @@ fn watchdog() -> Option<&'static Arc<Watchdog>> {
 }
 
 fn run_watchdog(watchdog: Arc<Watchdog>) {
-    let mut registrations = watchdog
-        .registrations
+    let mut state = watchdog
+        .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     loop {
-        let Some((&(deadline, _), _)) = registrations.first_key_value() else {
-            registrations = watchdog
+        #[cfg(test)]
+        watchdog.wakes.fetch_add(1, Ordering::SeqCst);
+        let Some((&(deadline, _), _)) = state.registrations.first_key_value() else {
+            state.wake_at = None;
+            state = watchdog
                 .changed
-                .wait(registrations)
+                .wait(state)
                 .unwrap_or_else(|error| error.into_inner());
             continue;
         };
         let now = Instant::now();
         if deadline <= now {
-            let expired: Vec<_> = registrations
+            let expired: Vec<_> = state
+                .registrations
                 .range(..=(now, u64::MAX))
                 .map(|(key, _)| *key)
                 .collect();
             for key in expired {
-                if let Some(flag) = registrations.remove(&key) {
+                if let Some(flag) = state.registrations.remove(&key) {
                     flag.store(true, Ordering::SeqCst);
                 }
             }
             continue;
         }
+        state.wake_at = Some(deadline);
         let wait = deadline.saturating_duration_since(now);
         let (next, _) = watchdog
             .changed
-            .wait_timeout(registrations, wait)
+            .wait_timeout(state, wait)
             .unwrap_or_else(|error| error.into_inner());
-        registrations = next;
+        state = next;
     }
 }
 
@@ -201,13 +240,17 @@ pub(super) fn with_read_deadline<T>(
 static WATCHDOG_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
+static PARALLELISM_PROBE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
 fn registration_count() -> usize {
     watchdog()
         .map(|watchdog| {
             watchdog
-                .registrations
+                .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
+                .registrations
                 .len()
         })
         .unwrap_or(0)
@@ -216,10 +259,11 @@ fn registration_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReadPriority, WATCHDOG_SPAWN_COUNT, current_read_priority, registration_count,
+        PARALLELISM_PROBE_COUNT, ReadPriority, WATCHDOG_SPAWN_COUNT, Watchdog,
+        current_read_priority, foreground_parallelism, registration_count, run_watchdog,
         status_thread_limit, with_read_deadline, with_read_priority,
     };
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::{Duration, Instant};
 
@@ -235,6 +279,123 @@ mod tests {
             let foreground = status_thread_limit(ReadPriority::Foreground, available);
             assert!(foreground.is_some_and(|limit| (1..=4).contains(&limit)));
         }
+    }
+
+    #[test]
+    fn foreground_parallelism_is_probed_once_per_process() {
+        let first = foreground_parallelism();
+        assert!(first >= 1);
+        for _ in 0..100 {
+            assert_eq!(foreground_parallelism(), first);
+        }
+        assert_eq!(PARALLELISM_PROBE_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    /// A watchdog of the test's own, so wake counts are not disturbed by other
+    /// tests sharing the process-wide one. Its worker never exits and is left
+    /// parked when the test ends.
+    fn private_watchdog() -> Arc<Watchdog> {
+        let watchdog = Arc::new(Watchdog::new());
+        let worker = Arc::clone(&watchdog);
+        std::thread::spawn(move || run_watchdog(worker));
+        watchdog
+    }
+
+    /// Wait until the worker is asleep on a timed wait.
+    fn wait_until_armed(watchdog: &Watchdog) {
+        let start = Instant::now();
+        loop {
+            // `try_lock` fails while the worker is running; it only sets
+            // `wake_at` immediately before the timed wait releases the lock.
+            let armed = watchdog
+                .state
+                .try_lock()
+                .is_ok_and(|state| state.wake_at.is_some() && !state.registrations.is_empty());
+            if armed {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "watchdog worker never armed a deadline"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn reads_that_finish_in_time_do_not_wake_the_watchdog() {
+        let watchdog = private_watchdog();
+        let budget = Duration::from_secs(30);
+        // The first read arms the worker; hold it until the worker is asleep.
+        let first = watchdog.register(Instant::now() + budget, Arc::new(AtomicBool::new(false)));
+        wait_until_armed(&watchdog);
+        // Let the worker reach the condvar after releasing the lock.
+        std::thread::sleep(Duration::from_millis(20));
+        drop(first);
+        let before = watchdog.wakes.load(Ordering::SeqCst);
+        for _ in 0..200 {
+            let flag = Arc::new(AtomicBool::new(false));
+            let registration = watchdog.register(Instant::now() + budget, Arc::clone(&flag));
+            std::thread::yield_now();
+            drop(registration);
+            assert!(!flag.load(Ordering::SeqCst));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let woke = watchdog.wakes.load(Ordering::SeqCst) - before;
+        // Each read used to wake the worker twice (register, then drop). Two
+        // spare wakes allow for a spurious condvar return.
+        assert!(woke <= 2, "200 fast reads woke the watchdog {woke} times");
+    }
+
+    #[test]
+    fn deadline_behind_a_finished_earlier_read_still_fires() {
+        let watchdog = private_watchdog();
+        let early = watchdog.register(
+            Instant::now() + Duration::from_millis(40),
+            Arc::new(AtomicBool::new(false)),
+        );
+        wait_until_armed(&watchdog);
+        // Registered behind the armed deadline, so the worker is not woken...
+        let flag = Arc::new(AtomicBool::new(false));
+        let late = watchdog.register(
+            Instant::now() + Duration::from_millis(120),
+            Arc::clone(&flag),
+        );
+        // ...and the read it was armed for finishes without waking it either.
+        drop(early);
+        let start = Instant::now();
+        while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the later deadline must still interrupt its read"
+        );
+        drop(late);
+    }
+
+    #[test]
+    fn earlier_deadline_preempts_an_armed_later_one() {
+        let watchdog = private_watchdog();
+        let long = watchdog.register(
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(AtomicBool::new(false)),
+        );
+        wait_until_armed(&watchdog);
+        let flag = Arc::new(AtomicBool::new(false));
+        let short = watchdog.register(
+            Instant::now() + Duration::from_millis(30),
+            Arc::clone(&flag),
+        );
+        let start = Instant::now();
+        while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a deadline earlier than the armed one must wake the worker"
+        );
+        drop((short, long));
     }
 
     #[test]
