@@ -2352,8 +2352,17 @@ impl Db {
         // Schema verification can be memoized, but `quick_check` must run on
         // every open: another process can corrupt a data page in place while
         // leaving the schema stamp readable.
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && shared_path.is_some()
+        {
+            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            shared_path.and_then(|path| {
+                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
+            })
+        } else {
+            None
+        };
         let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && verification_key

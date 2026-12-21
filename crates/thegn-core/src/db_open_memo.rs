@@ -9,29 +9,42 @@ pub(super) struct VerificationKey {
     path: PathBuf,
     identity: String,
     version: i64,
+    schema_cookie: i64,
 }
 
 impl VerificationKey {
-    pub(super) fn for_path(path: &Path, version: i64) -> Option<Self> {
-        Self::for_path_with_identity(path, version, crate::util::file_identity_for_memo)
+    pub(super) fn for_path(path: &Path, version: i64, schema_cookie: i64) -> Option<Self> {
+        Self::for_path_with_identity(
+            path,
+            version,
+            schema_cookie,
+            crate::util::file_identity_for_memo,
+        )
     }
 
     fn for_path_with_identity(
         path: &Path,
         version: i64,
+        schema_cookie: i64,
         identity_for_path: impl FnOnce(&Path) -> Option<String>,
     ) -> Option<Self> {
         let path = std::fs::canonicalize(path).ok()?;
         let identity = identity_for_path(&path);
-        Self::from_canonical_path(path, version, identity)
+        Self::from_canonical_path(path, version, schema_cookie, identity)
     }
 
-    fn from_canonical_path(path: PathBuf, version: i64, identity: Option<String>) -> Option<Self> {
+    fn from_canonical_path(
+        path: PathBuf,
+        version: i64,
+        schema_cookie: i64,
+        identity: Option<String>,
+    ) -> Option<Self> {
         let identity = identity?;
         Some(Self {
             path,
             identity,
             version,
+            schema_cookie,
         })
     }
 }
@@ -53,7 +66,8 @@ pub(super) fn verify_once(
     verify: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     // Page integrity is checked separately on every open. This memo avoids
-    // repeating only the schema-shape probes for the same Unix file identity.
+    // repeating only the schema-shape probes for the same file identity, schema
+    // version and SQLite schema cookie.
     if is_verified(&key) {
         return Ok(());
     }
@@ -225,9 +239,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("schema.db");
         ready_db(&path);
-        let v1 = VerificationKey::for_path(&path, 1).unwrap();
-        let v2 = VerificationKey::for_path(&path, 2).unwrap();
+        let v1 = VerificationKey::for_path(&path, 1, 0).unwrap();
+        let v2 = VerificationKey::for_path(&path, 2, 0).unwrap();
+        let changed_cookie = VerificationKey::for_path(&path, 1, 1).unwrap();
         assert_ne!(v1, v2);
+        assert_ne!(v1, changed_cookie);
 
         let before = verification_count();
         verify_once(v1.clone(), || {
@@ -255,7 +271,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         assert!(
-            VerificationKey::for_path_with_identity(path, 1, |_| None).is_none(),
+            VerificationKey::for_path_with_identity(path, 1, 0, |_| None).is_none(),
             "a canonical path alone must not memoize schema verification"
         );
     }

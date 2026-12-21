@@ -1292,7 +1292,8 @@ impl Db {
         let conn = self.conn();
         let sql = format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path = ?1 AND stage IS NULL AND agent_name = ?2 \
+             WHERE worktree_path = ?1 AND (stage IS NULL OR TRIM(stage) = '') \
+             AND agent_name = ?2 \
              ORDER BY id DESC LIMIT 1"
         );
         Ok(conn
@@ -1449,7 +1450,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT parent_id, stage FROM agent_dispatches \
-             WHERE parent_id IS NOT NULL AND stage IS NOT NULL ORDER BY id",
+             WHERE parent_id IS NOT NULL AND stage IS NOT NULL AND TRIM(stage) <> '' \
+             ORDER BY id",
         )?;
         let mut children = std::collections::BTreeMap::<i64, Vec<String>>::new();
         let rows = stmt.query_map([], |row| {
@@ -1685,35 +1687,39 @@ impl Db {
         worktree_path: &str,
         message: &str,
     ) -> Result<Option<i64>> {
-        let newest: Option<(i64, String)> = self
-            .conn()
-            .query_row(
-                "SELECT id,message FROM notifications WHERE kind=?1 AND worktree_path=?2 AND read=0 \
-                 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
-                params![kind, worktree_path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, existing)) = newest else {
-            return Ok(None);
-        };
-        let (base, count) = split_repeat_count(&existing);
-        let (incoming_base, _) = split_repeat_count(message);
-        if base != incoming_base {
-            return Ok(None);
-        }
-        self.conn().execute(
-            "UPDATE notifications SET message=?2, created_at_ms=?3 WHERE id=?1",
-            // Saturating: the count is parsed from stored text, so a message
-            // already reading `(×4294967295)` must not overflow (a debug panic,
-            // and in release a wrap to 0 that silently drops the count).
-            params![
-                id,
-                with_repeat_count(base, count.saturating_add(1)),
-                util::now()
-            ],
-        )?;
-        Ok(Some(id))
+        self.transaction_immediate(|db| {
+            let newest: Option<(i64, String)> = db
+                .conn()
+                .query_row(
+                    "SELECT id,message FROM notifications \
+                     WHERE kind=?1 AND worktree_path=?2 AND read=0 \
+                     ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                    params![kind, worktree_path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, existing)) = newest else {
+                return Ok(None);
+            };
+            let (base, count) = split_repeat_count(&existing);
+            let (incoming_base, _) = split_repeat_count(message);
+            if base != incoming_base {
+                return Ok(None);
+            }
+            let changed = db.conn().execute(
+                "UPDATE notifications SET message=?2, created_at_ms=?3 \
+                 WHERE id=?1 AND read=0",
+                // Saturating: the count is parsed from stored text, so a message
+                // already reading `(×4294967295)` must not overflow (a debug panic,
+                // and in release a wrap to 0 that silently drops the count).
+                params![
+                    id,
+                    with_repeat_count(base, count.saturating_add(1)),
+                    util::now()
+                ],
+            )?;
+            Ok((changed == 1).then_some(id))
+        })
     }
 }
 
@@ -1863,6 +1869,57 @@ mod tests {
         );
         let rows = db.get_all_notifications(10).unwrap();
         assert_eq!(rows[0].message, full, "the count stays pinned at the max");
+    }
+
+    #[test]
+    fn collapse_repeat_notification_rechecks_unread_after_waiting_for_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collapse-race.sqlite");
+        let mut db = Db::open_at(&path).unwrap();
+        let id = db
+            .put_notification("process_failed", "p", "boom", "/wt")
+            .unwrap();
+
+        let lock_owner = rusqlite::Connection::open(&path).unwrap();
+        lock_owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        lock_owner
+            .execute(
+                "UPDATE notifications SET read=1 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        BUSY_SEEN.store(false, Ordering::Release);
+        db.conn_mut().busy_handler(Some(note_busy)).unwrap();
+        let collapse = std::thread::spawn(move || {
+            db.collapse_repeat_notification("process_failed", "/wt", "boom")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            BUSY_SEEN.load(Ordering::Acquire),
+            "collapse never contended for the write lock"
+        );
+        lock_owner.execute_batch("COMMIT").unwrap();
+        assert_eq!(collapse.join().unwrap().unwrap(), None);
+        let (message, read): (String, i64) = lock_owner
+            .query_row(
+                "SELECT message, read FROM notifications WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(message, "boom", "a read row must not be updated");
+        assert_eq!(read, 1);
     }
 
     #[test]
@@ -2608,6 +2665,52 @@ mod tests {
         assert_eq!(
             db.dispatch_child_stages().unwrap()[&parent],
             vec![String::from("test"), String::from("review")]
+        );
+    }
+
+    #[test]
+    fn blank_stage_dispatches_are_plain_not_pipeline_children() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let parent = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/parent",
+                agent_name: "codex",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        let blank = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/blank",
+                agent_name: "codex",
+                stage: Some("   "),
+                parent_id: Some(parent),
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        db.update_dispatch_status(blank, S::Running).unwrap();
+        assert_eq!(db.dispatch_kind(blank).unwrap().as_deref(), Some("plain"));
+        assert_eq!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/blank", "codex")
+                .unwrap()
+                .map(|row| row.id),
+            Some(blank)
+        );
+        assert!(
+            !db.dispatch_child_stages()
+                .unwrap()
+                .get(&parent)
+                .is_some_and(|stages| stages.iter().any(|stage| stage.trim().is_empty())),
+            "blank stages are plain, not pipeline children"
         );
     }
 
