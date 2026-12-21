@@ -1217,11 +1217,11 @@ pub fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
 /// separator or `.` component. `Path::components` already ignores those, but
 /// the kernel resolves `link/` and `link/.` through a leaf symlink even with
 /// `O_NOFOLLOW`; path-based helpers must pass the bare leaf name instead.
+/// Trim the ignored suffix from the original path slice instead of rebuilding
+/// it with `parent().join(name)`, which on Windows reparses a drive-relative
+/// leaf such as `C:other` as a new prefix and drops the parent.
 fn path_without_trailing_separator_or_dot(path: &Path) -> PathBuf {
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
-    }
+    path.components().as_path().to_path_buf()
 }
 
 /// Make `path` a private (owner-only) real directory, creating it if absent.
@@ -5902,5 +5902,27 @@ mod tests {
         assert!(!skip_directory_chmod(true, 6, 5, 0o700, 0o700));
         assert!(!skip_directory_chmod(false, 5, 5, 0o600, 0o600));
         assert!(!skip_directory_chmod(true, 5, 5, 0o750, 0o700));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::path_without_trailing_separator_or_dot;
+    use std::path::Path;
+
+    #[test]
+    fn path_trimming_preserves_the_original_windows_spelling() {
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\.")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"\\?\C:\safe\C:other\")),
+            Path::new(r"\\?\C:\safe\C:other")
+        );
     }
 }

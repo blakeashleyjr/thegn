@@ -1,8 +1,9 @@
-fix(core): harden fsperm path handling and log rotation
+fix(core): preserve Windows path spelling when trimming directory suffixes
 
-Handle bare relative log paths during startup rotation, reject trailing
-separator or dot spellings that resolve through leaf symlinks in path-based
-directory helpers, only skip directory chmod for owned directories, and drop
-a broken RootedDir doc link.
+Replace parent().join(name) in path_without_trailing_separator_or_dot with a
+filtered slice of the original path via Path::components().as_path(), so a
+drive-relative leaf such as C:other is not reparsed as a new prefix and
+verbatim paths keep their spelling. Add a Windows-gated regression comparing
+the raw path spelling.
 
 Refs: HUNT2-bug-core-51
