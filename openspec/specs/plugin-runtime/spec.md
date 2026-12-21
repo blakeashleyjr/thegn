@@ -97,10 +97,10 @@ entries override ambient values.
 
 Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON (`activate` on start, `render` per their cadence, `deactivate` on shutdown), with stdout parsed on a reader thread that forwards messages over a channel and pulses the terminal waker. One-shot plugins SHALL be executed on their `Interval` cadence by a scheduler thread through `spawn_ndjson`. No plugin work SHALL run on the event loop thread or before the first frame, and an idle session with plugins configured SHALL still make the loop block in `poll_input(None)`.
 
-#### Scenario: A one-shot plugin whose cwd is gone is not started
+#### Scenario: A plugin whose cwd is gone is not started
 
-- **WHEN** a one-shot plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
-- **THEN** the sandbox resolver or `spawn_ndjson` refuses the launch with an error naming the missing working directory, and never starts the program in thegn's own working directory
+- **WHEN** a plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
+- **THEN** the sandbox resolver, `spawn_ndjson`, or the resident session spawn refuses the launch with an error naming the missing working directory, and never starts the program in thegn's own working directory
 
 #### Scenario: A one-shot failure retains the stderr tail
 

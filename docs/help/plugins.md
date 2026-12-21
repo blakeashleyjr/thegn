@@ -22,8 +22,8 @@ Two equivalent homes:
   fields. Its `cwd` defaults to that directory, and a relative `cwd` is
   resolved against that directory. It must resolve inside the plugin directory;
   parent paths and symlinks that leave the directory are refused. A one-shot
-  launch refuses a configured or default `cwd` that no longer exists (say the
-  directory was renamed).
+  or resident launch refuses a configured or default `cwd` that no longer
+  exists (say the directory was renamed).
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system

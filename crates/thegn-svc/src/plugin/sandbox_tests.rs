@@ -551,15 +551,29 @@ fn sandbox_exec_keeps_relative_cwd_out_of_its_path_grants() {
     let fx = fixture();
     let plugin_dir = fx._root.path().join("plugins/demo");
     std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("run.sh"), "#!/bin/sh\n").unwrap();
     let here = std::env::current_dir().unwrap();
     let relative = plugin_dir.strip_prefix(&here).unwrap();
-    let mut plugin = loaded(spec("demo", &["/bin/sh", "-c", "true"], &[]));
+    let mut plugin = loaded(spec("demo", &["./run.sh"], &[]));
     plugin.spec.cwd = relative.display().to_string();
 
     let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
     let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
     let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
-    assert!(cwd.ends_with("plugins/demo"), "{}", cwd.display());
+    assert_eq!(
+        cwd,
+        std::path::absolute(relative).unwrap(),
+        "relative cwd must resolve against the host working directory"
+    );
+    let program = std::fs::canonicalize(plugin_dir.join("run.sh")).unwrap();
+    assert!(
+        launch.argv.iter().any(|arg| {
+            Path::new(arg).is_absolute()
+                && std::fs::canonicalize(arg).is_ok_and(|path| path == program)
+        }),
+        "resolved program is not absolute: {:?}",
+        launch.argv
+    );
     let canonical = std::fs::canonicalize(&plugin_dir).unwrap();
     assert!(
         !launch.argv[2].contains(&format!("(subpath \"{}\")", canonical.display())),
@@ -703,6 +717,41 @@ fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
 }
 
 #[test]
+fn sandboxed_launch_scrubs_every_repo_targeting_git_env_var() {
+    let fx = fixture();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let executable = fx.state.join("plugin");
+    std::fs::write(&executable, "fixture").unwrap();
+    let mut plugin = loaded(spec("scrub-git-env", &[executable.to_str().unwrap()], &[]));
+    let mut scrubbed = thegn_core::util::GIT_ENV_VARS.to_vec();
+    scrubbed.push("SSH_AUTH_SOCK");
+    for var in &scrubbed {
+        plugin
+            .spec
+            .env
+            .insert((*var).to_string(), "/tmp/redirected".to_string());
+    }
+
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    for var in &scrubbed {
+        assert!(
+            launch
+                .argv
+                .windows(2)
+                .any(|window| window[0] == "--unsetenv" && window[1].as_str() == *var),
+            "bwrap does not unset {var}: {:?}",
+            launch.argv
+        );
+        let assignment = format!("{var}=");
+        assert!(
+            !launch.argv.iter().any(|arg| arg.starts_with(&assignment)),
+            "manifest reintroduced {var} inside the sandbox: {:?}",
+            launch.argv
+        );
+    }
+}
+
+#[test]
 fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     let fx = fixture();
     let private = fx.home.join(".local/state/thegn");
@@ -801,6 +850,30 @@ fn plan_refuses_own_paths_inside_private_dirs() {
     )
     .unwrap_err();
 
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_refuses_own_path_spellings_inside_a_control_dir() {
+    let fx = fixture();
+    let control = fx._root.path().join("control");
+    let outside = fx._root.path().join("outside");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let alias = control.join("alias");
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+    let mut host = fx.host.clone();
+    host.control.push(control);
+
+    let why = mount_plan(
+        &host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&alias),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
     assert!(why.contains("which the plugin sandbox hides"), "{why}");
 }
 

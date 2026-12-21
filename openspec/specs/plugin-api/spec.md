@@ -242,6 +242,13 @@ manifest SHALL NOT grant trust.
   plugin in the resolved directory
 - **AND** the resolved plugin start directory is bound read-only
 
+#### Scenario: sandbox-exec starts in a relative plugin cwd
+
+- **WHEN** a macOS sandboxed plugin configures a relative `cwd`
+- **THEN** sandbox-exec starts the plugin in that directory resolved against
+  the host working directory
+- **AND** the relative `cwd` does not become an extra Seatbelt path grant
+
 For sandboxed plugins, manifest environment variables SHALL be applied only
 inside the operating-system sandbox. The outer launcher SHALL receive only the
 fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start

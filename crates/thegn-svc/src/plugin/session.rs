@@ -444,6 +444,14 @@ impl ResidentSession {
         if key.len() > 256 {
             return Err(PluginError::Spawn("resident identity exceeds limit".into()));
         }
+        if let Some(path) = cwd
+            && !path.is_dir()
+        {
+            return Err(PluginError::Spawn(format!(
+                "cwd not found: working directory {} does not exist",
+                path.display()
+            )));
+        }
         let shared = Shared::new();
         let held = Arc::new(Mutex::new(None));
         let task_state = Arc::new(tokio::sync::Mutex::new(TaskState {
@@ -509,15 +517,10 @@ impl ResidentSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         super::env::apply_plugin_env(&mut command, env);
-        if let Some(path) = cwd.filter(|path| path.is_dir()) {
+        if let Some(path) = cwd {
             command.current_dir(path);
         }
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-        ] {
+        for name in thegn_core::util::GIT_ENV_VARS {
             command.env_remove(name);
         }
         let entered = supervisor.0.runtime.enter();

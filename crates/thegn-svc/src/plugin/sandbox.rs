@@ -440,20 +440,25 @@ fn mount_plan_with_plugin_dir_and_config(
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
+        let in_plugin_dir = |p: &Path| plugin_dir.as_ref().is_some_and(|dir| p.starts_with(dir));
         let hidden = control
             .iter()
-            .find(|c| overlaps(&path, c))
+            .find(|c| overlaps(&path, c) || overlaps(given, c))
             .or_else(|| {
                 private.iter().find(|c| {
-                    overlaps(&path, c)
+                    (overlaps(&path, c) || overlaps(given, c))
                         && !(Some(*c) == config_dir.as_ref()
-                            && plugin_dir
-                                .as_ref()
-                                .is_some_and(|dir| path.starts_with(dir)))
+                            && (in_plugin_dir(&path) || in_plugin_dir(given)))
                 })
             })
-            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)))
-            .or_else(|| home.starts_with(&path).then_some(&home));
+            .or_else(|| {
+                masked_files
+                    .iter()
+                    .find(|m| overlaps(&path, m) || overlaps(given, m))
+            })
+            .or_else(|| {
+                (home.starts_with(&path) || home.starts_with(given.as_path())).then_some(&home)
+            });
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -771,7 +776,14 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
         if candidate.is_absolute() {
             Some(candidate)
         } else {
-            cwd.map(|cwd| cwd.join(candidate))
+            cwd.map(|cwd| {
+                let base = if cwd.is_absolute() {
+                    cwd.to_path_buf()
+                } else {
+                    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+                };
+                base.join(candidate)
+            })
         }
     } else {
         thegn_core::util::which_path(program).map(PathBuf::from)
@@ -891,23 +903,9 @@ pub fn resolve_launch_in(
     .map_err(refuse)?;
     // These names are deliberately removed from plugin environments by the
     // spawn sites. Do not let a manifest reintroduce them inside the sandbox.
-    plan.unset_env = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "SSH_AUTH_SOCK",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    let scrubbed = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "SSH_AUTH_SOCK",
-    ];
+    let mut scrubbed = thegn_core::util::GIT_ENV_VARS.to_vec();
+    scrubbed.push("SSH_AUTH_SOCK");
+    plan.unset_env = scrubbed.iter().map(|name| (*name).to_string()).collect();
     let inner_env: BTreeMap<String, String> = env
         .iter()
         .filter(|(key, _)| !scrubbed.contains(&key.as_str()))
@@ -937,7 +935,7 @@ pub fn resolve_launch_in(
         Backend::Missing(_) => unreachable!("missing backend returned above"),
     };
     let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
-        Some(chdir)
+        absolute_cwd(plugin).or(Some(chdir))
     } else {
         bwrap_cwd
     };
