@@ -178,20 +178,29 @@ impl StableClock {
     }
 }
 
-/// Last rendered screen keyed by snapshot `seq`. A repeated `seq` means the
-/// daemon repaint is unchanged (the same premise `stable:<ms>` uses), so
-/// polling a screen regex does not replay the ANSI into a fresh emulator.
+/// Last rendered screen keyed by the emulator's actual rendering inputs:
+/// geometry and ANSI bytes. Snapshot `seq` is an output-chunk counter, not a
+/// render version: a resize changes the grid without incrementing it, and ANSI
+/// bytes can change at the same `seq`, so neither alone identifies the render.
 #[derive(Default)]
 struct ScreenCache {
-    seq: Option<u64>,
+    key: Option<(u16, u16, Vec<u8>)>,
     text: String,
 }
 
 impl ScreenCache {
-    fn text(&mut self, seq: u64, rows: u16, cols: u16, ansi: &[u8]) -> &str {
-        if self.seq != Some(seq) {
+    fn text(&mut self, rows: u16, cols: u16, ansi: &[u8]) -> &str {
+        let unchanged = self
+            .key
+            .as_ref()
+            .is_some_and(|(cached_rows, cached_cols, cached_ansi)| {
+                *cached_rows == rows
+                    && *cached_cols == cols
+                    && cached_ansi.as_slice() == ansi
+            });
+        if !unchanged {
             self.text = super::snapshot_text(rows, cols, ansi);
-            self.seq = Some(seq);
+            self.key = Some((rows, cols, ansi.to_vec()));
         }
         &self.text
     }
@@ -223,7 +232,7 @@ pub(crate) async fn wait_screen(
         let (seq, rows, cols, ansi) = client.snapshot(session).await?;
         let matched = match wait {
             ScreenWait::Matches(regex) => {
-                let text = screen.text(seq, rows, cols, &ansi);
+                let text = screen.text(rows, cols, &ansi);
                 regex.is_match(text)
             }
             ScreenWait::Stable(need) => stable.observe(seq, Instant::now(), *need),
@@ -389,14 +398,32 @@ mod tests {
     }
 
     #[test]
-    fn screen_cache_reuses_the_render_for_an_unchanged_seq() {
+    fn screen_cache_renders_changed_snapshot_inputs_at_same_seq() {
+        let one = b"\x1b[H\x1b[2Jone";
+        let two = b"\x1b[H\x1b[2Jtwo";
         let mut cache = ScreenCache::default();
-        let first = cache.text(7, 2, 20, b"\x1b[H\x1b[2Jone").to_string();
-        let same_seq = cache.text(7, 2, 20, b"\x1b[H\x1b[2Jchanged").to_string();
-        assert_eq!(first, "one");
-        assert_eq!(same_seq, first, "a repeated seq must reuse the rendered text");
-        let next_seq = cache.text(8, 2, 20, b"\x1b[H\x1b[2Jtwo").to_string();
-        assert_eq!(next_seq, "two");
+        // Two rows keep the empty second row, and rows join with a newline.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+        // ANSI bytes can change at the same geometry and chunk seq.
+        assert_eq!(cache.text(2, 20, two), "two\n");
+        // A resize changes the grid at the same chunk seq.
+        assert_eq!(cache.text(3, 20, two), "two\n\n");
+        // Returning across an intervening resize renders the current inputs.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+    }
+
+    #[test]
+    fn screen_cache_reuses_an_identical_snapshot() {
+        let ansi = b"\x1b[H\x1b[2Jone";
+        let mut cache = ScreenCache::default();
+        assert_eq!(cache.text(2, 20, ansi), "one\n");
+        let (_, counts) = crate::proc_workload_alloc::measure(|| {
+            assert_eq!(cache.text(2, 20, ansi), "one\n");
+        });
+        assert_eq!(
+            counts.allocation_calls, 0,
+            "an identical snapshot must reuse the cached render"
+        );
     }
 
     #[test]
