@@ -60,13 +60,20 @@ pub fn is_audited(verb: Verb) -> bool {
 /// request-body-sized line into the audit log.
 pub const MAX_AUDIT_TARGET_BYTES: usize = 256;
 
-/// `target` cut to at most [`MAX_AUDIT_TARGET_BYTES`], on a char boundary.
-fn bounded_target(target: &str) -> &str {
-    let mut end = target.len().min(MAX_AUDIT_TARGET_BYTES);
-    while !target.is_char_boundary(end) {
-        end -= 1;
+/// Fixed stand-in emitted when the caller-supplied target exceeds
+/// [`MAX_AUDIT_TARGET_BYTES`]. An oversized target is never truncated: a raw
+/// prefix could cut a URL before the `@` that the log redactor needs to mask
+/// userinfo, persisting credentials into the log.
+pub const OVERSIZED_TARGET_MARKER: &str = "<oversized>";
+
+/// `target` when it fits within [`MAX_AUDIT_TARGET_BYTES`], otherwise
+/// [`OVERSIZED_TARGET_MARKER`].
+pub fn bounded_target(target: &str) -> &str {
+    if target.len() <= MAX_AUDIT_TARGET_BYTES {
+        target
+    } else {
+        OVERSIZED_TARGET_MARKER
     }
-    &target[..end]
 }
 
 /// One audit record. Borrows its strings — built at the handler and emitted
@@ -80,7 +87,9 @@ pub struct AuditRecord<'a> {
     /// The capability id being invoked (`<domain>.<action>`).
     pub capability: &'static str,
     /// The target resource (session id / worktree path / pairing id); may be "".
-    /// At most [`MAX_AUDIT_TARGET_BYTES`] when built by [`AuditRecord::for_verb`].
+    /// Either carried unchanged when at most [`MAX_AUDIT_TARGET_BYTES`] bytes,
+    /// or replaced with [`OVERSIZED_TARGET_MARKER`] when built by
+    /// [`AuditRecord::for_verb`].
     pub target: &'a str,
     /// The scope the capability requires — context for the outcome.
     pub scope: Scope,
@@ -89,8 +98,9 @@ pub struct AuditRecord<'a> {
 
 impl<'a> AuditRecord<'a> {
     /// Build a record for `verb`, resolving the capability id + required scope
-    /// from the catalog. `target` is the acted-on resource (or `""`),
-    /// truncated to [`MAX_AUDIT_TARGET_BYTES`].
+    /// from the catalog. `target` is the acted-on resource (or `""`); a target
+    /// longer than [`MAX_AUDIT_TARGET_BYTES`] bytes becomes
+    /// [`OVERSIZED_TARGET_MARKER`] rather than a truncated prefix.
     pub fn for_verb(
         pairing_id: &'a str,
         label: &'a str,
@@ -150,7 +160,8 @@ mod tests {
     /// Regression: the HTTP adapter capped only some of its audit targets, and
     /// the in-process and Lead paths none, so an authenticated caller could
     /// write a request-body-sized `resource` (an `actions.invoke` id it has no
-    /// scope for) into the audit log. The record now bounds every target.
+    /// scope for) into the audit log. The record now bounds every target with a
+    /// fixed marker rather than a raw prefix.
     #[test]
     fn record_bounds_an_oversized_target() {
         let huge = "a".repeat(2 * 1024 * 1024);
@@ -161,19 +172,49 @@ mod tests {
             &huge,
             AuditOutcome::NoScope,
         );
-        assert_eq!(r.target.len(), MAX_AUDIT_TARGET_BYTES);
-        assert!(huge.starts_with(r.target));
+        assert_eq!(r.target, OVERSIZED_TARGET_MARKER);
+        assert!(r.target.len() <= MAX_AUDIT_TARGET_BYTES);
 
-        // A multi-byte char straddling the limit is dropped whole, never split.
-        let straddling = format!("{}{}tail", "a".repeat(MAX_AUDIT_TARGET_BYTES - 1), '\u{e9}');
-        let r = AuditRecord::for_verb("", "", Verb::FolderAssign, &straddling, AuditOutcome::Ok);
-        assert_eq!(r.target.len(), MAX_AUDIT_TARGET_BYTES - 1);
-        assert!(r.target.bytes().all(|b| b == b'a'));
+        // A target one byte over the limit is replaced too, not truncated.
+        let over = "c".repeat(MAX_AUDIT_TARGET_BYTES + 1);
+        let r = AuditRecord::for_verb("", "", Verb::GitCommit, &over, AuditOutcome::Ok);
+        assert_eq!(r.target, OVERSIZED_TARGET_MARKER);
 
         // A target at or under the limit is carried unchanged.
         let exact = "b".repeat(MAX_AUDIT_TARGET_BYTES);
         let r = AuditRecord::for_verb("", "", Verb::GitCommit, &exact, AuditOutcome::Ok);
         assert_eq!(r.target, exact);
+    }
+
+    /// Regression: truncating a target before redaction can cut a URL before
+    /// the `@` that the log redactor needs to mask userinfo. An oversized URL
+    /// whose `@` sits just past the byte cap must become the fixed marker, so
+    /// no credential reaches the rendered/redacted audit text.
+    #[test]
+    fn oversized_target_cannot_expose_url_credentials() {
+        let id = format!("https://alice:{}@example.test", "p".repeat(242));
+        assert_eq!(id.find('@'), Some(MAX_AUDIT_TARGET_BYTES));
+        let r = AuditRecord::for_verb(
+            "pair_abc",
+            "phone",
+            Verb::ActionsInvoke,
+            &id,
+            AuditOutcome::NoScope,
+        );
+        assert_eq!(r.target, OVERSIZED_TARGET_MARKER);
+        let rendered = format!(
+            "pairing_id={} label={} capability={} scope={} resource={} outcome={}",
+            r.pairing_id,
+            r.label,
+            r.capability,
+            r.scope.as_str(),
+            r.target,
+            r.outcome.as_str(),
+        );
+        let redacted = crate::log_redact::redact_text(&rendered);
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("ppp"), "{redacted}");
+        assert!(redacted.contains(OVERSIZED_TARGET_MARKER), "{redacted}");
     }
 
     #[test]

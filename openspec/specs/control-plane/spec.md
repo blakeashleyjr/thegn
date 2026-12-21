@@ -854,8 +854,14 @@ Every control invocation whose required scope is `write`, `git`, `exec` or `admi
 and every authentication or scope rejection, SHALL emit one structured audit
 record on the tracing target `thegn::control::audit` carrying the caller's
 pairing id and label, the capability id, the target resource, and the
-outcome. Records MUST never contain a token secret, and emission MUST be free
-when no tracing subscriber is installed.
+outcome. The target resource SHALL be the caller-supplied resource when it is
+at most 256 bytes, and the fixed marker `<oversized>` when it is longer; it
+MUST NOT be a truncated prefix. Replacing an oversized target preserves the
+per-request output bound without cutting a URL before the `@` that log
+redaction relies on to mask userinfo, so credential material cannot escape
+redaction through truncation. This bound applies to refused calls and to
+successful calls on every transport. Records MUST never contain a token
+secret, and emission MUST be free when no tracing subscriber is installed.
 
 #### Scenario: A commit from a paired phone is attributable
 
@@ -869,6 +875,22 @@ when no tracing subscriber is installed.
 - **WHEN** a client whose token lacks `write` calls `sessions.input`
 - **THEN** the call is rejected and one audit record is captured with outcome
   `no_scope`, containing no secret material
+
+#### Scenario: An oversized resource is replaced rather than truncated
+
+- **WHEN** a client calls any mutating control verb, refused or successful,
+  with a target resource longer than 256 bytes, including a URL whose userinfo
+  `@` falls past byte 256
+- **THEN** the audit record's resource is the fixed marker `<oversized>` and
+  the rendered, redacted audit output contains no credential from the target
+
+#### Scenario: A keyed refusal is recorded once
+
+- **WHEN** a read-scoped client sends an `actions.invoke` request with a valid
+  `Idempotency-Key` for an action requiring a higher scope
+- **THEN** the call is refused before any key is claimed and one audit record
+  is captured with capability `actions.invoke`, the action id as resource, and
+  outcome `no_scope`
 
 #### Scenario: A body-addressed mutation names its resource on every transport
 

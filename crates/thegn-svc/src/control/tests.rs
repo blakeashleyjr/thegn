@@ -11259,8 +11259,8 @@ async fn http_branch_only_worktree_create_keeps_empty_audit_resource() {
     );
 }
 
-/// Rejected requests preserve a bounded audit resource even when the parsed
-/// request target is much larger than normal.
+/// Rejected requests replace an oversized audit resource with the fixed marker
+/// even when the parsed request target is much larger than normal.
 #[tokio::test]
 async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
     use thegn_core::control::Verb;
@@ -11280,7 +11280,64 @@ async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let resource = audit_resource(&captured.records(), Verb::FolderAssign, "unauthorized")
         .expect("unauthorized audit resource");
-    assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
+    assert_eq!(resource, thegn_core::control_audit::OVERSIZED_TARGET_MARKER);
+    assert!(resource.len() <= thegn_core::control_audit::MAX_AUDIT_TARGET_BYTES);
+}
+
+/// Regression: the idempotency middleware denies a keyed under-scoped call
+/// before the handler runs, so the middleware itself must emit the one
+/// `no_scope` audit record instead of passing a no-op sink.
+#[tokio::test]
+async fn keyed_no_scope_refusal_is_audited_once() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let read = token(&r, "read");
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("authorization", format!("Bearer {read}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "AbCdEfGhIjKlMnOpQrStUv")
+        .body(Body::from(r#"{"id":"git-fetch"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/worktrees")
+        .header("authorization", format!("Bearer {read}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "AbCdEfGhIjKlMnOpQrStUv")
+        .body(Body::from(r#"{"branch":"feature","repo":"/r"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let recs = captured.records();
+    let actions: Vec<_> = recs
+        .iter()
+        .filter(|m| {
+            m.get("capability").map(String::as_str) == Some("actions.invoke")
+                && m.get("outcome").map(String::as_str) == Some("no_scope")
+        })
+        .collect();
+    assert_eq!(actions.len(), 1, "{recs:?}");
+    assert_eq!(
+        actions[0].get("resource").map(String::as_str),
+        Some("git-fetch")
+    );
+    let creates: Vec<_> = recs
+        .iter()
+        .filter(|m| {
+            m.get("capability").map(String::as_str) == Some("worktrees.create")
+                && m.get("outcome").map(String::as_str) == Some("no_scope")
+        })
+        .collect();
+    assert_eq!(creates.len(), 1, "{recs:?}");
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
 
 /// Lists one live and one exited session; records every spec `open` gets.
