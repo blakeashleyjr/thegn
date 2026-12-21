@@ -71,7 +71,8 @@ pub trait ProjectStore {
     fn assign_workspace_project(&self, repo_path: &str, project: Option<i64>) -> Result<()>;
 
     /// Resolve the project named `name` and assign it to the workspace in one
-    /// statement. Returns `false` when no project currently has that name.
+    /// statement. Returns `false` when no project currently has that name or
+    /// when the workspace row does not exist (the update requires both rows).
     fn assign_workspace_project_by_name(&self, repo_path: &str, name: &str) -> Result<bool>;
 
     /// The project a workspace belongs to (by repo path), or `None` if

@@ -729,14 +729,24 @@ upstream SHALL be not measured only when no upstream is configured.
 
 `thegn program assign <name> [repo]` SHALL resolve an omitted path from the
 current directory and SHALL refuse an explicitly empty path instead of
-interpreting it as the current directory. `thegn program assign none [repo]`
-SHALL continue to unassign by the stored path when Git metadata for that
-checkout is unavailable.
+interpreting it as the current directory. It SHALL resolve the target program
+by name and register or refresh the workspace in the same immediate transaction
+as the membership update, so an unknown program name is refused without
+inserting or updating a workspace row or changing existing membership.
+`thegn program assign none [repo]` SHALL continue to unassign by the stored path
+when Git metadata for that checkout is unavailable.
 
 #### Scenario: Empty explicit path is refused
 
 - **WHEN** `thegn program assign <name> ""` runs from inside a checkout
 - **THEN** it refuses without assigning the current checkout
+
+#### Scenario: Unknown program name is refused atomically
+
+- **WHEN** `thegn program assign missing <repo>` runs for an unregistered
+  checkout or an existing workspace
+- **THEN** it fails without registering or refreshing the workspace and leaves
+  any existing workspace metadata and membership unchanged
 
 #### Scenario: Removed checkout metadata does not prevent unassignment
 

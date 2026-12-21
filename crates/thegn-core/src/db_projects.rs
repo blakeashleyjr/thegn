@@ -455,11 +455,27 @@ mod tests {
         );
         assert_eq!(db.delete_project_by_name("first", true).unwrap(), None);
         assert_eq!(db.list_projects().unwrap().len(), 1);
+
+        assert!(db.rename_project_by_name("replacement", "renamed").unwrap());
         assert_eq!(
-            db.delete_project_by_name("replacement", true).unwrap(),
+            db.project_of_workspace("/repo").unwrap().unwrap().name,
+            "renamed"
+        );
+        assert_eq!(
+            db.delete_project_by_name("renamed", false).unwrap(),
+            Some(ProjectDeleteOutcome::RefusedNonEmpty(1))
+        );
+        assert_eq!(db.list_projects().unwrap()[0].name, "renamed");
+        assert_eq!(
+            db.project_of_workspace("/repo").unwrap().unwrap().name,
+            "renamed"
+        );
+        assert_eq!(
+            db.delete_project_by_name("renamed", true).unwrap(),
             Some(ProjectDeleteOutcome::Deleted)
         );
         assert!(db.list_projects().unwrap().is_empty());
+        assert!(db.project_of_workspace("/repo").unwrap().is_none());
     }
 
     #[test]
