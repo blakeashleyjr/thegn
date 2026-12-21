@@ -158,6 +158,44 @@ its address or display name. A command stream that exceeds the subprocess
 output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
 terminate the command's process group, reap the direct child, and publish no
 partial page.
+A `command` item's optional fields (`title`, `url`, `from`, `labels`, `due`,
+`updated_at`, `priority`) SHALL accept `null` as omitted; a non-null value of
+the wrong type SHALL fail the run. An item `id` SHALL be a string: a non-string
+`id` SHALL fail the run, while a missing or empty string `id` SHALL drop that
+item without failing the run.
+An IMAP `UID FETCH` SHALL request at most 8192 octets of the `From`, `Subject`
+and `Message-ID` headers per message, so one oversized header cannot fail the
+poll. A truncated `From` or `Subject` SHALL keep its available prefix; an
+incomplete `Message-ID` SHALL be treated as unavailable rather than linked.
+
+#### Scenario: Null optional command item fields
+
+- **WHEN** a `command` backend prints an item whose `title`, `url`, `from` or
+  `labels` is `null`
+- **THEN** the fetch reads that field as omitted and keeps the item
+
+#### Scenario: Command item ids
+
+- **WHEN** a `command` backend prints an item with a missing or empty string
+  `id`
+- **THEN** that item is dropped and the run succeeds
+- **AND** a non-string `id`, including `null`, fails the run
+
+#### Scenario: Oversized IMAP headers
+
+- **WHEN** a message's `From`, `Subject` or `Message-ID` header exceeds 8192
+  octets
+- **THEN** the IMAP fetch requests only the first 8192 octets of those headers
+  and still returns the item
+- **AND** a truncated `From` or `Subject` uses its available prefix
+
+#### Scenario: Truncated IMAP Message-ID
+
+- **WHEN** the 8192-octet header prefix ends inside a `Message-ID` value
+  before its closing `>`
+- **THEN** the item has no message link
+- **AND** a complete `Message-ID` in the fetched prefix still produces the
+  Gmail link
 
 #### Scenario: Endless pagination
 

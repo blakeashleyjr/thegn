@@ -145,9 +145,10 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
             return Err(ProtoError::BodyLimit("response"));
         }
         // A continuation is a complete request line even when its text ends
-        // in braces. Literal announcements apply to server data responses,
-        // not to `+` continuation text (RFC 3501 section 9).
-        if pos == 0 && buf[pos..seg_end].starts_with(b"+") {
+        // in braces, and so is a status response. Literal announcements
+        // apply to server data responses, not to `+` continuation text or
+        // to `OK`/`NO`/`BAD`/`BYE`/`PREAUTH` text (RFC 3501 section 9).
+        if pos == 0 && (buf[..seg_end].starts_with(b"+") || is_status_line(&buf[..seg_end])) {
             let response = split_tag(&buf[..seg_end])?;
             return Ok(Some((response, seg_end + 2)));
         }
@@ -168,6 +169,16 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
             }
         }
     }
+}
+
+/// Whether `line` (a tag, then the response) is a status response: its
+/// first word after the tag is `OK`, `NO`, `BAD`, `BYE` or `PREAUTH`.
+fn is_status_line(line: &[u8]) -> bool {
+    let (_tag, rest) = first_word(line);
+    let (word, _text) = first_word(rest);
+    [b"OK".as_slice(), b"NO", b"BAD", b"BYE", b"PREAUTH"]
+        .iter()
+        .any(|kind| word.eq_ignore_ascii_case(kind))
 }
 
 fn split_tag(line: &[u8]) -> Result<Response, ProtoError> {
@@ -631,12 +642,15 @@ pub fn parse_headers(raw: &[u8]) -> Headers {
             *slot = Some(value.trim().to_owned());
         }
     }
-    out.message_id = out.message_id.map(|id| {
+    out.message_id = out.message_id.and_then(|id| {
         let id = id.trim();
-        match (id.find('<'), id.find('>')) {
-            (Some(open), Some(close)) if open < close => id[open + 1..close].trim().to_owned(),
-            _ => id.to_owned(),
-        }
+        let inner = if let Some(open) = id.find('<') {
+            let close = id[open + 1..].find('>')?;
+            id[open + 1..open + 1 + close].trim()
+        } else {
+            id
+        };
+        (!inner.is_empty()).then(|| inner.to_owned())
     });
     out
 }
@@ -1086,10 +1100,23 @@ pub fn cmd_uid_search_since(tag: &str, since: chrono::NaiveDate) -> Zeroizing<Ve
     )
 }
 
+/// The most header bytes asked of one message (the `<0.n>` partial in
+/// [`FETCH_ITEMS`]). The sender chooses how long a Subject is, so without the
+/// partial one message could exceed [`MAX_LITERAL`], or a batch
+/// [`MAX_RESPONSE`], and fail every poll that names it.
+pub const FETCH_HEADER_BYTES: usize = 8 * 1024;
+
+// One partial header fits a literal. A full MAX_UIDS batch of header
+// literals plus 1 KiB reserved per response for the fixed FETCH fields (UID,
+// short FLAGS, INTERNALDATE) fits one command's reply; longer FLAGS or many
+// unsolicited responses can still reach MAX_RESPONSE.
+const _: () = assert!(FETCH_HEADER_BYTES <= MAX_LITERAL);
+const _: () = assert!(MAX_UIDS * (FETCH_HEADER_BYTES + 1024) <= MAX_RESPONSE);
+
 /// The only FETCH the client sends: headers via `BODY.PEEK`, which never sets
-/// `\Seen`.
+/// `\Seen`, and at most [`FETCH_HEADER_BYTES`] of them per message.
 pub const FETCH_ITEMS: &str =
-    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])";
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]<0.8192>)";
 
 /// `UID FETCH <uids> (UID FLAGS INTERNALDATE BODY.PEEK[...])`; 1 to
 /// [`MAX_UIDS`] UIDs.
