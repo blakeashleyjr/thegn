@@ -12,7 +12,7 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 Config writes MAY retain existing legacy command definitions while validating every added or edited definition. In shell templates with placeholders, carriage return and form feed SHALL NOT delimit safe words.
 
-A selected file path that begins an argument and starts with `-` SHALL be passed as `./<path>`, and a branch name or upstream that begins an argument and starts with `-` SHALL fail closed, so neither is read as an option. Free text (commit subject and author, stash message, prompt answers) SHALL be passed unchanged.
+In argv and quoted shell expansion, a selected file path that begins an argument and starts with `-` SHALL be passed as `./<path>`, and a branch name or upstream that begins an argument and starts with `-` SHALL fail closed, so neither is read as an option; the explicit `dangerously_unquoted_shell` raw opt-in is unchanged. Free text (commit subject and author, stash message, prompt answers) SHALL be passed unchanged.
 
 #### Scenario: Hostile commit subject
 
