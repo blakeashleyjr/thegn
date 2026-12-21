@@ -157,9 +157,11 @@ or absolute filesystem paths.
 
 A daemon agent launch SHALL keep caller-supplied values from being read as
 options by the agent CLI. A resume session id that starts with `-` MUST be
-refused, as a fork session id already is. A prompt that starts with `-` SHALL
-be passed with one leading space, so the CLI reads it as the task text rather
-than a flag; shell quoting alone stops shell injection, not option injection.
+refused, as a fork session id already is. A prompt that starts with `-` and is
+transported as an argument SHALL be passed with one leading space, so the CLI
+reads it as the task text rather than a flag; shell quoting alone stops shell
+injection, not option injection. A prompt transported in a `{prompt_file}` file
+SHALL keep its exact bytes.
 
 #### Scenario: A flag-shaped resume id is refused
 

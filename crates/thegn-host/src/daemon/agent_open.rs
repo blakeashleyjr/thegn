@@ -814,10 +814,11 @@ fn command_for_with(
 ) -> Result<RenderedCommand> {
     use thegn_core::agent_task::{TaskVars, effective_agent_with, substitute_command};
 
-    // Every form below hands the prompt to the vendor CLI as one argv word;
-    // keep a leading `-` from being parsed as one of its options.
-    let prompt = option_safe_prompt(prompt);
-    let prompt: &str = &prompt;
+    // Every argv form below hands the prompt to the vendor CLI as one argv
+    // word; keep a leading `-` from being parsed as one of its options. The
+    // `{prompt_file}` writer keeps the original prompt bytes for the file.
+    let argv_prompt = option_safe_prompt(prompt);
+    let argv_prompt: &str = &argv_prompt;
 
     // Resume takes precedence over the normal launch form: the id is untrusted
     // (it crosses MCP/HTTP/CLI), so it is shape-validated and refused rather than
@@ -844,7 +845,7 @@ fn command_for_with(
         if headless && let Some(template) = harness.headless_resume_template(id) {
             let cmd = thegn_core::agent_task::substitute_command(
                 &template,
-                prompt,
+                argv_prompt,
                 &thegn_core::agent_task::TaskVars::new(),
             )
             .map_err(|e| anyhow::anyhow!("agent resume template is invalid: {e}"))?;
@@ -878,7 +879,7 @@ fn command_for_with(
         if prompt.trim().is_empty() {
             return Ok(cmd.into());
         }
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     // The continue form is the transport-retry relaunch (THE-86): same shape
@@ -909,7 +910,7 @@ fn command_for_with(
         if prompt.trim().is_empty() {
             return Ok(cmd.into());
         }
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     // The entry (or bare harness id) with the stage's model/env/permissions
@@ -947,7 +948,7 @@ fn command_for_with(
         }
         // Interactive *with* a task: hand it over as a final argument, which is
         // how every agent CLI accepts an opening message.
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     let template = eff
@@ -966,14 +967,18 @@ fn command_for_with(
             .to_str()
             .context("{prompt_file}: prompt file path is not valid UTF-8")?
             .to_owned();
-        let cmd = substitute_command(&template, prompt, &TaskVars::new().set("prompt_file", path))
-            .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))?;
+        let cmd = substitute_command(
+            &template,
+            argv_prompt,
+            &TaskVars::new().set("prompt_file", path),
+        )
+        .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))?;
         return Ok(RenderedCommand {
             cmd,
             prompt_file: Some(file),
         });
     }
-    substitute_command(&template, prompt, &TaskVars::new())
+    substitute_command(&template, argv_prompt, &TaskVars::new())
         .map(RenderedCommand::from)
         .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))
 }
@@ -2797,6 +2802,39 @@ mod tests {
         assert_eq!(file.path(), path.as_path());
         drop(file);
         assert!(!path.exists(), "the session's end removes its prompt file");
+    }
+
+    #[test]
+    fn headless_prompt_file_keeps_leading_dash_prompt_bytes_verbatim() {
+        // A prompt transported in the file never appears as an argv word, so
+        // it must not gain the argv option guard's leading space, even at the
+        // exact payload-size boundary where one extra byte is refused.
+        let _state = crate::testenv::IsolatedState::new();
+        let prompts = [
+            "- task".to_string(),
+            format!("-{}", "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)),
+        ];
+        for prompt in prompts {
+            assert!(prompt.starts_with('-'));
+            let worktree = prompt_file_worktree();
+            let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt.clone());
+            let result = resolve(&config, &db, &spec, &launch, None, None);
+            if crate::agent_run::headless_unsupported().is_some() {
+                assert!(result.is_err());
+                assert!(prompt_files(worktree.path()).is_empty());
+                continue;
+            }
+            let resolved = result.expect("prompt-file launch resolves");
+            let files = prompt_files(worktree.path());
+            assert_eq!(files.len(), 1, "exactly one prompt file: {files:?}");
+            assert_eq!(
+                std::fs::read_to_string(&files[0]).expect("read prompt"),
+                prompt,
+                "a {}-byte leading-dash prompt is written verbatim",
+                prompt.len()
+            );
+            drop(resolved);
+        }
     }
 
     #[test]
