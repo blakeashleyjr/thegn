@@ -1539,6 +1539,27 @@ fn rejection_detail_preserves_quoted_separator_keys_and_location() {
 }
 
 #[test]
+fn rejection_detail_keeps_ssh_destination_key_and_redacts_value() {
+    let env = TestEnv::default();
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("invalid SSH destination detail");
+    assert!(detail.contains("sandbox.remote.host"), "{detail}");
+    assert!(detail.contains("(line 2, column 8)"), "{detail}");
+    assert!(!detail.contains("ProxyCommand"), "{detail}");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];

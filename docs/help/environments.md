@@ -1043,10 +1043,12 @@ pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
 An SSH destination (`[sandbox.remote] host`, `[env.<name>.ssh] host`, and
-the `sandbox.remote.host` of a profile or env) may not start with `-` or
-contain whitespace or control characters. Such a value fails `thegn config
-validate` and the config is not loaded, because ssh would read it as an
-option, not a host.
+the `sandbox.remote.host` of a profile or env) is trimmed before the
+leading-dash and inner-whitespace checks: after trimming it may not start
+with `-` or contain whitespace, and control characters are rejected anywhere.
+Leading and trailing spaces are therefore accepted. Such a value fails
+`thegn config validate` and the config is not loaded, because ssh would read
+a leading-dash value as an option, not a host.
 
 **SSH panes require a persistence transport before launch.** Plain SSH panes
 start only when usable `dtach` is available. Mosh panes start with

@@ -1101,13 +1101,22 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             .as_ref()
             .and_then(|r| r.host.as_deref())
         {
-            destinations.push((format!("profiles.{name}.sandbox.remote.host"), host));
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("profiles", name)),
+                host,
+            ));
         }
     }
     for (name, env) in &cfg.env {
-        destinations.push((format!("env.{name}.ssh.host"), env.ssh.host.as_str()));
+        destinations.push((
+            format!("{}.ssh.host", join_key("env", name)),
+            env.ssh.host.as_str(),
+        ));
         if let Some(host) = env.sandbox.remote.as_ref().and_then(|r| r.host.as_deref()) {
-            destinations.push((format!("env.{name}.sandbox.remote.host"), host));
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("env", name)),
+                host,
+            ));
         }
     }
     for (key, host) in destinations {
@@ -1394,10 +1403,11 @@ pub fn validate_path_setting(key: &str, value: &str) -> Result<(), String> {
 }
 
 /// The minimum every configured SSH destination must satisfy before it is
-/// appended to an ssh argv: no leading `-` (ssh would read it as an option,
-/// e.g. `-oProxyCommand=…`), no whitespace inside it and no control
-/// characters. Surrounding whitespace is tolerated because consumers trim it;
-/// an empty value means "unset".
+/// appended to an ssh argv: no leading `-` after trimming (ssh would read it
+/// as an option, e.g. `-oProxyCommand=…`), no inner whitespace after trimming
+/// and no control characters. Surrounding whitespace is tolerated: some
+/// consumers trim it, while the global `[sandbox.remote] host` reaches ssh
+/// verbatim. An empty value means "unset".
 fn validate_ssh_destination_setting(key: &str, value: &str) -> Result<(), String> {
     let trimmed = value.trim();
     if value.chars().any(char::is_control)
@@ -1405,7 +1415,7 @@ fn validate_ssh_destination_setting(key: &str, value: &str) -> Result<(), String
         || trimmed.chars().any(char::is_whitespace)
     {
         Err(format!(
-            "{key} must be an SSH destination without a leading '-', whitespace or control characters"
+            "{key}: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace"
         ))
     } else {
         Ok(())
@@ -2685,6 +2695,25 @@ mod tests {
                 "{key}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_destination_errors_keep_key_and_location_for_quoted_map_names() {
+        assert_eq!(
+            validate_str("[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n"),
+            vec![
+                "sandbox.remote.host: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        let errors = validate_str("[env.\"a.b\".ssh]\nhost = \"-oProxyCommand=id\"\n");
+        assert!(
+            errors.iter().any(|error| {
+                error.starts_with("env.\"a.b\".ssh.host: must be an SSH destination")
+                    && error.contains("(line 2, column 8)")
+            }),
+            "{errors:?}"
+        );
     }
 
     #[test]
