@@ -288,10 +288,18 @@ fn split_classified_unknown_keys(
     if policy == UnknownKeys::Reject {
         return (messages, Vec::new());
     }
+    // A set, not `unknown_keys.contains`: a document may carry thousands of
+    // unknown keys, and a linear probe per message is quadratic in them.
+    let unknown_keys: std::collections::HashSet<&str> =
+        unknown_keys.iter().map(String::as_str).collect();
+    #[cfg(test)]
+    semantic_observation::record("split_unknown_key_index");
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for message in messages {
-        if !unknown_keys.contains(&message) {
+        #[cfg(test)]
+        semantic_observation::record("split_unknown_key_probe");
+        if !unknown_keys.contains(message.as_str()) {
             errors.push(message);
             continue;
         }
@@ -355,15 +363,21 @@ pub fn validate_diagnostics_with_policy(
             }];
         }
     };
+    let locator = SourceLocator::new(body);
     let mut diagnostics: Vec<_> = normalized
         .diagnostics
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: locate_compat_diagnostic(body, message.clone()),
+            message: locator.locate_compat_diagnostic(message.clone()),
         })
         .collect();
-    let (schema_errors, unknown_keys) = validate_normalized(&normalized.body);
+    let NormalizedValidation {
+        errors: schema_errors,
+        unknown_keys,
+        config,
+        raw,
+    } = validate_normalized(&normalized.body);
     let (errors, ignorable) = split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
     diagnostics.extend(ignorable.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Warning,
@@ -371,12 +385,13 @@ pub fn validate_diagnostics_with_policy(
     }));
     diagnostics.extend(errors.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Error,
-        message: locate_diagnostic(body, message),
+        message: locator.locate_diagnostic(message),
     }));
-    if let Ok(mut cfg) = toml::from_str::<Config>(&normalized.body) {
-        if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
-            crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
-        }
+    // The typed config and the raw tree were already built by
+    // `validate_normalized`; deserializing the document again here would
+    // repeat the most expensive step of the pass.
+    if let Some(mut cfg) = config {
+        crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
         diagnostics.extend(float_range_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -517,7 +532,7 @@ pub fn validate_diagnostics_with_policy(
         for message in invalid_deny_ref_patterns(&cfg) {
             diagnostics.push(ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
-                message: locate_diagnostic(body, message),
+                message: locator.locate_diagnostic(message),
             });
         }
         diagnostics.extend(network_audit_warnings(&cfg).into_iter().map(|message| {
@@ -603,71 +618,125 @@ fn source_location(body: &str, offset: usize) -> String {
     format!("line {line}, column {column}")
 }
 
-/// Attach a schema diagnostic to the value span in the original TOML syntax
-/// tree. This preserves locations through compatibility normalization and
-/// distinguishes repeated array elements.
-fn locate_diagnostic(body: &str, message: String) -> String {
-    let diagnostic = message
-        .strip_prefix("config would be rejected on load: ")
-        .map_or(message.as_str(), |detail| {
-            detail.split_once("; ").map_or(detail, |(_, raw)| raw)
-        });
-    let Some((path, _)) = split_diagnostic_path(diagnostic) else {
-        return message;
-    };
-    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
-        return message;
-    };
-    let mut candidates = vec![path.to_string()];
-    for (canonical, legacy) in [
-        ("projects_dir", "workspaces_dir"),
-        ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
-        ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
-    ] {
-        if path == canonical {
-            candidates.push(legacy.to_string());
-        }
-        if path == legacy {
-            candidates.push(canonical.to_string());
-        }
-    }
-    if let Some(rest) = path.strip_prefix("project.") {
-        candidates.push(format!("workspace.{rest}"));
-    } else if let Some(rest) = path.strip_prefix("workspace.") {
-        candidates.push(format!("project.{rest}"));
-    }
-    let offset = candidates
-        .iter()
-        .filter_map(|candidate| {
-            let parts = diagnostic_path_parts(candidate)?;
-            table_span_at_path(document.as_table(), &parts).map(|span| span.start)
-        })
-        .next();
-    match offset {
-        Some(offset) => format!("{message} ({})", source_location(body, offset)),
-        None => message,
-    }
+/// Source lookups shared by every located diagnostic of one validation pass.
+///
+/// A refused document can carry one diagnostic per key (thousands, within the
+/// source budget). Parsing the syntax tree or counting newlines from the top
+/// of the file once per diagnostic is quadratic in the document, so both are
+/// built at most once, on first use: a clean document pays for neither.
+struct SourceLocator<'a> {
+    body: &'a str,
+    document: std::cell::OnceCell<Option<toml_edit::Document<&'a str>>>,
+    line_starts: std::cell::OnceCell<Vec<usize>>,
 }
 
-/// Attach a compatibility warning to the original legacy key's value span.
-fn locate_compat_diagnostic(body: &str, message: String) -> String {
-    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
-        return message;
-    };
-    let Some((path, _)) = remainder.split_once('`') else {
-        return message;
-    };
-    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
-        return message;
-    };
-    let Some(parts) = diagnostic_path_parts(path) else {
-        return message;
-    };
-    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
-    else {
-        return message;
-    };
-    format!("{message} ({})", source_location(body, offset))
+impl<'a> SourceLocator<'a> {
+    fn new(body: &'a str) -> Self {
+        SourceLocator {
+            body,
+            document: std::cell::OnceCell::new(),
+            line_starts: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn document(&self) -> Option<&toml_edit::Document<&'a str>> {
+        self.document
+            .get_or_init(|| {
+                #[cfg(test)]
+                semantic_observation::record("locate_parse");
+                toml_edit::Document::<&str>::parse(self.body).ok()
+            })
+            .as_ref()
+    }
+
+    /// Same rendering as `source_location`, from a line index built once.
+    fn location(&self, offset: usize) -> String {
+        let offset = offset.min(self.body.len());
+        let line_starts = self.line_starts.get_or_init(|| {
+            #[cfg(test)]
+            semantic_observation::record("locate_line_index");
+            std::iter::once(0)
+                .chain(
+                    self.body
+                        .bytes()
+                        .enumerate()
+                        .filter(|(_, byte)| *byte == b'\n')
+                        .map(|(index, _)| index + 1),
+                )
+                .collect()
+        });
+        // `line_starts[0] == 0 <= offset`, so `line` is at least 1.
+        let line = line_starts.partition_point(|start| *start <= offset);
+        let column = self.body[line_starts[line - 1]..offset].chars().count() + 1;
+        format!("line {line}, column {column}")
+    }
+
+    /// Attach a schema diagnostic to the value span in the original TOML
+    /// syntax tree. This preserves locations through compatibility
+    /// normalization and distinguishes repeated array elements.
+    fn locate_diagnostic(&self, message: String) -> String {
+        let diagnostic = message
+            .strip_prefix("config would be rejected on load: ")
+            .map_or(message.as_str(), |detail| {
+                detail.split_once("; ").map_or(detail, |(_, raw)| raw)
+            });
+        let Some((path, _)) = split_diagnostic_path(diagnostic) else {
+            return message;
+        };
+        let Some(document) = self.document() else {
+            return message;
+        };
+        let mut candidates = vec![path.to_string()];
+        for (canonical, legacy) in [
+            ("projects_dir", "workspaces_dir"),
+            ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
+            ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
+        ] {
+            if path == canonical {
+                candidates.push(legacy.to_string());
+            }
+            if path == legacy {
+                candidates.push(canonical.to_string());
+            }
+        }
+        if let Some(rest) = path.strip_prefix("project.") {
+            candidates.push(format!("workspace.{rest}"));
+        } else if let Some(rest) = path.strip_prefix("workspace.") {
+            candidates.push(format!("project.{rest}"));
+        }
+        let offset = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let parts = diagnostic_path_parts(candidate)?;
+                table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+            })
+            .next();
+        match offset {
+            Some(offset) => format!("{message} ({})", self.location(offset)),
+            None => message,
+        }
+    }
+
+    /// Attach a compatibility warning to the original legacy key's value span.
+    fn locate_compat_diagnostic(&self, message: String) -> String {
+        let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+            return message;
+        };
+        let Some((path, _)) = remainder.split_once('`') else {
+            return message;
+        };
+        let Some(document) = self.document() else {
+            return message;
+        };
+        let Some(parts) = diagnostic_path_parts(path) else {
+            return message;
+        };
+        let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+        else {
+            return message;
+        };
+        format!("{message} ({})", self.location(offset))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -955,22 +1024,51 @@ pub(crate) fn has_invalid_deny_ref_patterns(body: &str) -> bool {
         .is_some_and(|cfg| !invalid_deny_ref_patterns(&cfg).is_empty())
 }
 
-fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
+/// What one walk of the normalized document produced. The typed config and
+/// the raw tree are handed back so the caller's typed warnings reuse them
+/// instead of deserializing the same document a second time.
+struct NormalizedValidation {
+    errors: Vec<String>,
+    unknown_keys: Vec<String>,
+    /// `None` when the document does not deserialize into `Config`.
+    config: Option<Config>,
+    /// The document as JSON (non-finite display floats replaced); key
+    /// presence matches the TOML source.
+    raw: serde_json::Value,
+}
+
+/// The single typed deserialization of a validation pass.
+fn parse_typed_config(body: &str) -> Option<Config> {
+    #[cfg(test)]
+    semantic_observation::record("config_parse");
+    toml::from_str::<Config>(body).ok()
+}
+
+fn validate_normalized(body: &str) -> NormalizedValidation {
     let mut errs = Vec::new();
     let raw: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
-        Err(e) => return (vec![format!("TOML syntax error: {e}")], Vec::new()),
+        Err(e) => {
+            // A body that is not TOML cannot deserialize into `Config` either.
+            return NormalizedValidation {
+                errors: vec![format!("TOML syntax error: {e}")],
+                unknown_keys: Vec::new(),
+                config: None,
+                raw: serde_json::Value::Null,
+            };
+        }
     };
     // The wholesale check load_layered enforces: if the body fails to
     // deserialize into `Config`, the entire file is discarded for defaults.
     // This catches shape/type errors; the schema walk below catches the
     // warn-and-default enum values `Deserialize` never rejects.
-    let load_error = match toml::from_str::<Config>(body) {
-        Err(_) => true,
+    let config = parse_typed_config(body);
+    let load_error = match &config {
+        None => true,
         // Templates are strings as far as the schema is concerned, so their
         // placeholders can only be checked once the file has deserialized.
-        Ok(cfg) => {
-            errs.extend(typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics));
+        Some(cfg) => {
+            errs.extend(typed_semantic_errors(cfg, SemanticMode::AllDiagnostics));
             false
         }
     };
@@ -1000,9 +1098,17 @@ fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
     errs.extend(render_schema_diagnostics(schema_diagnostics));
     if load_error {
         let schema_errors = &errs[before_schema..];
+        let unknown_key_set: std::collections::HashSet<&str> =
+            unknown_keys.iter().map(String::as_str).collect();
+        #[cfg(test)]
+        semantic_observation::record("load_unknown_key_index");
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| unknown_keys.contains(message))
+            .filter(|message| {
+                #[cfg(test)]
+                semantic_observation::record("load_unknown_key_probe");
+                unknown_key_set.contains(message.as_str())
+            })
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
@@ -1028,7 +1134,12 @@ fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
         }
         errs.extend(relay_url_load_errors);
     }
-    (errs, unknown_keys)
+    NormalizedValidation {
+        errors: errs,
+        unknown_keys,
+        config,
+        raw: val,
+    }
 }
 
 /// Retain diagnostics for every relay URL when a non-string array element
@@ -2474,6 +2585,183 @@ pub(crate) fn join_key(path: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_events(events: &[&'static str], name: &str) -> usize {
+        events.iter().filter(|event| **event == name).count()
+    }
+
+    /// Perf regression: a document with several located diagnostics used to
+    /// re-parse the whole source with `toml_edit` once per diagnostic and to
+    /// deserialize the normalized document into `Config` twice. One pass now
+    /// parses the syntax tree once, indexes lines once and builds the typed
+    /// config once, with every location unchanged.
+    #[test]
+    fn one_validation_pass_parses_the_source_once_for_all_located_diagnostics() {
+        let body = "workspaces_dir = \"/srv/projects\"\n\
+                    [sandbox]\n\
+                    backend = \"smol\"\n\
+                    bogus_one = 1\n\
+                    [sandbox.git]\n\
+                    deny_refs = [\"refs/heads/**/x\\\\\"]\n\
+                    [ui]\n\
+                    bogus_two = 2\n";
+        let (diagnostics, events) = semantic_observation::capture(|| validate_diagnostics(body));
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        for (needle, line) in [
+            (
+                "deprecated config key `workspaces_dir`",
+                "(line 1, column 18)",
+            ),
+            ("sandbox.backend: ", "(line 3, column 11)"),
+            ("sandbox.bogus_one: unknown key", "(line 4, column 13)"),
+            ("sandbox.git.deny_refs[0]: ", "(line 6, column 14)"),
+            ("ui.bogus_two: unknown key", "(line 8, column 13)"),
+        ] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.contains(needle) && message.ends_with(line)),
+                "{needle} at {line}: {messages:#?}"
+            );
+        }
+        assert_eq!(count_events(&events, "locate_parse"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "locate_line_index"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+    }
+
+    /// The located-diagnostic work is lazy: a clean document never builds the
+    /// syntax tree or the line index, and a document that fails to load still
+    /// attempts the typed deserialization only once.
+    #[test]
+    fn clean_and_unloadable_documents_do_no_repeated_source_work() {
+        let (diagnostics, events) =
+            semantic_observation::capture(|| validate_diagnostics("branch_prefix = \"safe/\"\n"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(count_events(&events, "locate_parse"), 0, "{events:?}");
+        assert_eq!(count_events(&events, "locate_line_index"), 0, "{events:?}");
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+
+        let (diagnostics, events) =
+            semantic_observation::capture(|| validate_diagnostics("branch_prefix = 7\n"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == ValidationSeverity::Error),
+            "{diagnostics:?}"
+        );
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "locate_parse"), 1, "{events:?}");
+    }
+
+    /// The indexed location is the same rendering `source_location` computes
+    /// by scanning the prefix, at every offset including past the end.
+    #[test]
+    fn indexed_source_locations_match_the_prefix_scan() {
+        for body in ["", "a = 1", "a = 1\n", "\n\na = \"é→\"\r\n[t]\nb = 2\n\n"] {
+            let locator = SourceLocator::new(body);
+            for offset in (0..=body.len() + 2)
+                .filter(|offset| *offset >= body.len() || body.is_char_boundary(*offset))
+            {
+                assert_eq!(
+                    locator.location(offset),
+                    source_location(body, offset),
+                    "{body:?} at {offset}"
+                );
+            }
+        }
+    }
+
+    /// Unknown-key classification is by set membership: a wide document keeps
+    /// every message, in order, split exactly as the per-message probe did
+    /// (security-relevant tables refuse, the rest are ignorable warnings, and
+    /// a non-unknown-key error is never relaxed). One index is built and each
+    /// message probes it once instead of scanning all keys.
+    #[test]
+    fn wide_unknown_key_documents_classify_every_key_once() {
+        const KEYS: usize = 3_000;
+        let mut messages = Vec::new();
+        let mut unknown_keys = Vec::new();
+        for index in 0..KEYS {
+            let table = if index % 2 == 0 { "sandbox" } else { "ui" };
+            let message = format!("{table}.extra_{index}: unknown key");
+            unknown_keys.push(message.clone());
+            messages.push(message);
+        }
+        messages.push("ui.theme: expected string, got integer".to_string());
+        let ((errors, warnings), events) = semantic_observation::capture(|| {
+            split_classified_unknown_keys(
+                messages.clone(),
+                &unknown_keys,
+                UnknownKeys::RejectSecurityRelevant,
+            )
+        });
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            messages.len(),
+            "{events:?}"
+        );
+        assert_eq!(errors.len(), KEYS / 2 + 1);
+        assert_eq!(warnings.len(), KEYS / 2);
+        assert_eq!(errors[0], "sandbox.extra_0: unknown key");
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("ui.theme: expected string, got integer")
+        );
+        assert_eq!(
+            warnings[0],
+            "ui.extra_1: unknown key (ignored by this build)"
+        );
+        let (errors, warnings) =
+            split_classified_unknown_keys(messages.clone(), &unknown_keys, UnknownKeys::Reject);
+        assert_eq!(errors, messages);
+        assert!(warnings.is_empty());
+    }
+
+    /// Perf regression: a wide unloadable document passes through the
+    /// load-error unknown-key filter in `validate_normalized` and then the
+    /// classification split, and each path builds one set and probes it once
+    /// per diagnostic instead of scanning the unknown keys per message.
+    #[test]
+    fn wide_unknown_key_load_error_filter_does_bounded_membership_work() {
+        const KEYS: usize = 3_000;
+        let mut body = String::from("branch_prefix = 7\n[ui]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_ui_{index} = {index}\n"));
+        }
+        body.push_str("[sandbox]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_sandbox_{index} = {index}\n"));
+        }
+        let (diagnostics, events) = semantic_observation::capture(|| {
+            validate_diagnostics_with_policy(&body, UnknownKeys::RejectSecurityRelevant)
+        });
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Warning)
+            .count();
+        assert_eq!(errors, KEYS / 2 + 1, "{diagnostics:#?}");
+        assert_eq!(warnings, KEYS / 2, "{diagnostics:#?}");
+        assert_eq!(count_events(&events, "load_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "load_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn jira_api_version_is_strict_on_both_config_surfaces_and_defaults_to_v3() {
