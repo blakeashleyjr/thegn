@@ -154,13 +154,14 @@ fn commit_in_with_policy(
     let raw = std::fs::read_to_string(msg_file)
         .with_context(|| format!("reading message file {}", msg_file.display()))?;
     let scrubbed = super::scrub::scrub_outgoing(cfg, worktree, "pre-commit-lane", &raw)?;
-    let mut temp = tempfile::NamedTempFile::new().context("creating scrubbed temp message file")?;
-    temp.write_all(scrubbed.as_bytes())?;
-    temp.flush()?;
-    commit_in(worktree, temp.path(), trailers)
+    // The scrubbed text goes straight to the commit: writing it to a scratch
+    // file only to read it back would add a file round trip per commit and
+    // name that scratch file, not the operator's, in an empty-message error.
+    commit_message_within(worktree, msg_file, &scrubbed, trailers, COMMIT_GIT_DEADLINE)
 }
 
 /// Stage everything in `worktree` and commit it; see the module docs.
+#[cfg(test)]
 pub(crate) fn commit_in(
     worktree: &Path,
     msg_file: &Path,
@@ -169,6 +170,7 @@ pub(crate) fn commit_in(
     commit_in_within(worktree, msg_file, trailers, COMMIT_GIT_DEADLINE)
 }
 
+#[cfg(test)]
 fn commit_in_within(
     worktree: &Path,
     msg_file: &Path,
@@ -177,6 +179,17 @@ fn commit_in_within(
 ) -> Result<CommitOutcome> {
     let raw = std::fs::read_to_string(msg_file)
         .with_context(|| format!("reading message file {}", msg_file.display()))?;
+    commit_message_within(worktree, msg_file, &raw, trailers, deadline)
+}
+
+/// Commit `raw` (the text of `msg_file`, which is named only in errors).
+fn commit_message_within(
+    worktree: &Path,
+    msg_file: &Path,
+    raw: &str,
+    trailers: &[String],
+    deadline: Duration,
+) -> Result<CommitOutcome> {
     if raw.trim().is_empty() {
         bail!("message file {} is empty", msg_file.display());
     }
@@ -184,7 +197,7 @@ fn commit_in_within(
         .iter()
         .map(|t| validate_trailer(t).map_err(anyhow::Error::msg))
         .collect::<Result<Vec<_>>>()?;
-    let message = with_trailers(&raw, &trailers);
+    let message = with_trailers(raw, &trailers);
     let mut tmp = tempfile::NamedTempFile::new().context("creating temp message file")?;
     tmp.write_all(message.as_bytes())
         .context("writing temp message file")?;
@@ -679,6 +692,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn dispatch_commit_scrubbed_message_is_committed_without_a_scratch_copy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let cfg = thegn_core::config::Config::default();
+        // An empty message is refused naming the operator's file: the scrubbed
+        // text is no longer copied to a scratch file and read back.
+        let empty = msg(dir.path(), "  \n");
+        let error = commit_in_with_policy(&cfg, &root, &empty, &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("message file {} is empty", empty.display()),
+            "{error}"
+        );
+        std::fs::write(root.join("b.txt"), "new\n").unwrap();
+        let m = msg(dir.path(), "feat: direct\n");
+        let out = commit_in_with_policy(&cfg, &root, &m, &["Claude-Session: s3".into()]).unwrap();
+        assert!(out.committed && !out.retried, "{out:?}");
+        let body = sh_git(&root, &["log", "-1", "--format=%B"]);
+        assert!(body.contains("feat: direct") && body.contains("Claude-Session: s3"));
     }
 
     #[test]

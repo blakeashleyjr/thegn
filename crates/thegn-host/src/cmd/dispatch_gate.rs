@@ -36,6 +36,17 @@ pub(super) fn trusted_gate_for(
     row: &thegn_core::issue::AgentDispatch,
     latest: Option<&StoredGateAttestation>,
 ) -> TrustedGate {
+    trusted_gate_with(row, latest, &observe_attestation_context)
+}
+
+fn trusted_gate_with(
+    row: &thegn_core::issue::AgentDispatch,
+    latest: Option<&StoredGateAttestation>,
+    observe: &dyn Fn(
+        &thegn_core::issue::AgentDispatch,
+        &GateAttestation,
+    ) -> std::result::Result<AttestationContext, String>,
+) -> TrustedGate {
     let Some(latest) = latest else {
         return evaluate_latest(None, Err("no attestation"));
     };
@@ -45,7 +56,16 @@ pub(super) fn trusted_gate_for(
             refusal: AttestationRefusal::UntrustedRunner,
         };
     };
-    let context = observe_attestation_context(row, &attestation);
+    // A gate that did not pass is refused on its outcome alone, so the Git
+    // subprocesses that observe the worktree would be thrown away. The
+    // periodic reaper asks this for every running row.
+    if latest.outcome != GateOutcome::Passed {
+        return evaluate_latest(
+            Some((latest.id, &attestation, latest.outcome, &latest.reason)),
+            Err("worktree not observed for a gate that did not pass"),
+        );
+    }
+    let context = observe(row, &attestation);
     evaluate_latest(
         Some((latest.id, &attestation, latest.outcome, &latest.reason)),
         context.as_ref().map_err(String::as_str),
@@ -259,12 +279,23 @@ fn observe_attestation_context(
         .map_err(|error| format!("cannot canonicalize repository common directory: {error}"))?
         .display()
         .to_string();
-    let dirty = git_text(&worktree, &["status", "--porcelain"])
-        .map_err(|error| format!("worktree status could not be observed: {error}"))?;
-    let has_gitlinks = has_gitlinks(&worktree)
-        .map_err(|error| format!("worktree gitlinks could not be observed: {error}"))?;
     let log_present = std::fs::metadata(&attestation.log_path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    // The status walk and the full index listing are the costly reads here.
+    // Evidence with no log, or bound to another commit or tree, is refused
+    // for that before cleanliness is consulted, so skip both and report the
+    // unscanned tree as dirty (fail closed).
+    let bound_to_head =
+        log_present && attestation.commit_oid == head_oid && attestation.tree_oid == head_tree_oid;
+    let tree_dirty = if bound_to_head {
+        let dirty = git_text(&worktree, &["status", "--porcelain"])
+            .map_err(|error| format!("worktree status could not be observed: {error}"))?;
+        let has_gitlinks = has_gitlinks(&worktree)
+            .map_err(|error| format!("worktree gitlinks could not be observed: {error}"))?;
+        !dirty.is_empty() || has_gitlinks
+    } else {
+        true
+    };
     Ok(AttestationContext {
         dispatch_row: row.id,
         repo,
@@ -272,7 +303,7 @@ fn observe_attestation_context(
         branch_ref,
         head_oid,
         head_tree_oid,
-        tree_dirty: !dirty.is_empty() || has_gitlinks,
+        tree_dirty,
         log_present,
     })
 }
@@ -658,7 +689,8 @@ fn valid_oid(value: &str) -> bool {
 mod tests {
     use super::{
         branch_ref_refusal, classify_branch_ref, gate_row, observed_branch_ref,
-        pipeline_merge_admission, trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
+        pipeline_merge_admission, trusted_gate_for, trusted_gate_with, trusted_land_gate,
+        trusted_land_gate_id,
     };
     use crate::integrate::{GateErrorClass, GatePhase, GateVerdict};
     use std::path::{Path, PathBuf};
@@ -1123,6 +1155,109 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn trusted_gate_skips_worktree_observation_when_the_gate_did_not_pass() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| {
+                Ok(GateVerdict::Failed {
+                    log: "failure output".to_string(),
+                })
+            },
+            &|| 100,
+        )
+        .unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_with(&row, Some(&latest), &|_, _| {
+            panic!("a gate that did not pass must not spawn Git to observe the worktree")
+        });
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::NotPassed {
+                    outcome: GateOutcome::Failed,
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict, trusted_gate_for(&row, Some(&latest)));
+    }
+
+    #[test]
+    fn trusted_gate_for_skips_the_cleanliness_scan_for_a_stale_commit() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        std::fs::write(repo_path.join("new.txt"), "new commit\n").unwrap();
+        git(&repo_path, &["add", "new.txt"]);
+        git(
+            &repo_path,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "new tip"],
+        );
+        // A corrupt index fails `git status` and `git ls-files` but not the
+        // ref reads. Evidence for another commit is stale whatever the tree
+        // holds, so those two scans must not run (they used to, and their
+        // failure hid the stale verdict).
+        std::fs::write(repo_path.join(".git/index"), b"not an index").unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_for(&row, Some(&latest));
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::Refused {
+                    refusal: AttestationRefusal::StaleCommit { .. },
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn trusted_gate_for_still_scans_cleanliness_when_bound_to_head() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        std::fs::write(repo_path.join("file.txt"), "dirty\n").unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_for(&row, Some(&latest));
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::Refused {
+                    refusal: AttestationRefusal::DirtyWorktree,
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
     }
 
     #[test]
