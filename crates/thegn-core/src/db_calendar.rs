@@ -96,7 +96,7 @@ impl CalendarStore for Db {
         let rows = stmt.query_map(refs.as_slice(), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-        Ok(rows.flatten().collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn put_calendar_events(&self, account: &str, rows: &[CalendarRow]) -> Result<()> {
@@ -1137,6 +1137,24 @@ mod tests {
         assert_eq!(
             last_token, "t40",
             "reader's final snapshot must include page 40"
+        );
+    }
+
+    #[test]
+    fn get_calendar_events_propagates_an_undecodable_row() {
+        let db = Db::open_memory().unwrap();
+        db.replace_calendar_account("acct", &[row("good")])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE calendar_events SET json = X'00' WHERE account = 'acct'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.get_calendar_events(0, i64::MAX, &["acct".to_owned()])
+                .is_err(),
+            "a corrupt event row must not disappear silently"
         );
     }
 

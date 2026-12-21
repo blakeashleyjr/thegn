@@ -378,7 +378,7 @@ impl ComputeLedgerStore for Db {
             "SELECT {METER_COLS} FROM compute_meters WHERE stopped_at_ms IS NULL"
         ))?;
         let rows = stmt.query_map([], meter_from)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn accrue_compute_meter(&self, resource: &str, now_ms: i64) -> Result<f64> {
@@ -621,6 +621,24 @@ mod tests {
             !db.admit_managed_host_meter(&meter("tg-auto-cx32-next", 1.0, ""), 1)
                 .unwrap(),
             "registered managed hosts consume the same ceiling as pending admissions"
+        );
+    }
+
+    #[test]
+    fn live_compute_meters_propagates_an_undecodable_row() {
+        let db = db();
+        db.start_compute_meter(&meter("host-a", 1.0, ""))
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_meters SET started_at_ms = 'not-a-timestamp' \
+                 WHERE resource = 'host-a'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.live_compute_meters().is_err(),
+            "a corrupt live meter must not disappear from the ledger"
         );
     }
 
