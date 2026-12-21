@@ -200,7 +200,7 @@ headless write request.
 
 #### Scenario: Apply requires the git scope
 
-- **WHEN** a caller holding only the read scope invokes the
-  `search.replace` verb
+- **WHEN** a caller holding only the read scope, or only the write scope,
+  invokes the `search.replace` verb
 - **THEN** the operation is refused by the scope check shared with every
   other catalog surface

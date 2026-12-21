@@ -1410,6 +1410,27 @@ mod tests {
     }
 
     #[test]
+    fn control_api_scope_table_documents_merge_add_enqueue_and_drain() {
+        let row = include_str!("../../../docs/superpowers/specs/control-api.md")
+            .lines()
+            .find_map(|line| line.strip_prefix("| `merge_add` |"))
+            .and_then(|rest| rest.split('|').next())
+            .expect("control-api.md documents the merge_add scope")
+            .trim();
+        for verb in [Verb::MergeAdd, Verb::MergeDrain] {
+            assert_eq!(required_scope(verb), Scope::MergeAdd, "{verb:?}");
+        }
+        assert!(
+            row.contains("enqueue") && row.contains("drain"),
+            "merge_add scope row must name enqueue and drain: {row}"
+        );
+        assert!(
+            row.contains("route-to-host binding"),
+            "merge_add scope row must name the worktree binding for narrow tokens: {row}"
+        );
+    }
+
+    #[test]
     fn attach_scope_depends_on_the_observer_flag() {
         // An observer is a read-only view; an interactive attach keeps the
         // verb's table row, which is the ceiling the catalog advertises.
