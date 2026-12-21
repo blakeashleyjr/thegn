@@ -348,8 +348,12 @@ fn proto_depends_only_on_wire_leaf_deps() {
     let members = members();
     let deps = &members["thegn-proto"];
     assert!(
-        deps.iter()
-            .all(|dep| matches!(dep.as_str(), "schemars" | "serde" | "serde_json")),
+        deps.iter().all(|dep| matches!(
+            dep.as_str(),
+            // unicode-width: `theme::agent_glyph` measures glyph cell width
+            // (a pure leaf crate with no dependencies of its own).
+            "schemars" | "serde" | "serde_json" | "unicode-width"
+        )),
         "thegn-proto normal dependencies must stay within the wire leaf set: {deps:?}"
     );
 }
