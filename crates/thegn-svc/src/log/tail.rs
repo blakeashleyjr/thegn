@@ -12,27 +12,13 @@ const LINE_LIMIT: usize = 1024 * 1024;
 
 /// Open `path` for following only when it names a regular file. The log path
 /// comes from configuration and its directory may be writable by others, so a
-/// FIFO, device or directory planted there must not reach the reader: a device
-/// such as `/dev/zero` never runs dry and would pin the tailer in its drain
-/// loop, and a FIFO would park it in `open` until a writer appeared.
+/// leaf symlink, FIFO, device or directory planted there must not reach the
+/// reader: a device such as `/dev/zero` never runs dry and would pin the
+/// tailer in its drain loop, and a FIFO would park it in `open` until a writer
+/// appeared. The shared opener refuses leaf symlinks and judges the opened
+/// descriptor, not the pathname.
 fn open_regular(path: &Path) -> std::io::Result<Handle> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Returns at once for a writerless FIFO; no effect on a regular file.
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    // Judge the opened descriptor, not the pathname, so a swap between a stat
-    // and the open cannot substitute another file type.
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "log path is not a regular file",
-        ));
-    }
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path)?;
     Handle::from_file(file)
 }
 
@@ -313,14 +299,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn device_at_the_log_path_is_never_followed() {
+        let mut reader = FileFollower::new(PathBuf::from("/dev/zero"));
+        for _ in 0..3 {
+            assert!(reader.poll().is_empty());
+            // An endless device reports a full budget on every poll, which
+            // would keep the tailer draining without ever waiting.
+            assert!(!reader.has_more());
+            assert!(reader.active.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_device_at_the_log_path_is_never_followed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("active.log");
         std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
         let mut reader = FileFollower::new(path.clone());
         for _ in 0..3 {
             assert!(reader.poll().is_empty());
-            // An endless device reports a full budget on every poll, which
-            // would keep the tailer draining without ever waiting.
             assert!(!reader.has_more());
             assert!(reader.active.is_none());
         }
@@ -332,17 +329,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn leaf_symlink_to_private_file_is_never_followed_across_rotation() {
+        let (dir, path, mut reader) = fixture();
+        let private = dir.path().join("private.txt");
+        fs::write(&private, b"private canary\n").unwrap();
+        fs::rename(&path, dir.path().join("retired.log")).unwrap();
+        std::os::unix::fs::symlink(&private, &path).unwrap();
+        append(&private, b"later private canary\n");
+        for _ in 0..3 {
+            let leaked = reader.poll();
+            assert!(
+                leaked.is_empty(),
+                "leaf symlink leaked its target: {leaked:?}"
+            );
+        }
+        // A regular file that later appears at the path is still followed.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"recovered\n").unwrap();
+        assert_eq!(reader.poll(), ["recovered"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fifo_at_the_log_path_does_not_block_or_attach() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("active.log");
-        let created = std::process::Command::new("mkfifo").arg(&path).status();
-        if !created.is_ok_and(|status| status.success()) {
-            return; // no mkfifo on this machine; the device test covers the type check
-        }
+        let raw_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let created = unsafe { libc::mkfifo(raw_path.as_ptr(), 0o600) };
+        assert_eq!(
+            created,
+            0,
+            "creating the FIFO fixture failed: {}",
+            std::io::Error::last_os_error()
+        );
         let (done, finished) = std::sync::mpsc::channel();
-        let follower_path = path.clone();
         std::thread::spawn(move || {
-            let mut reader = FileFollower::new(follower_path);
+            let mut reader = FileFollower::new(path);
             let lines = reader.poll();
             // best-effort: the receiver is gone only after the test already failed
             drop(done.send((lines, reader.active.is_none())));
