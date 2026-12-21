@@ -378,7 +378,7 @@ impl ComputeLedgerStore for Db {
             "SELECT {METER_COLS} FROM compute_meters WHERE stopped_at_ms IS NULL"
         ))?;
         let rows = stmt.query_map([], meter_from)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     fn accrue_compute_meter(&self, resource: &str, now_ms: i64) -> Result<f64> {
@@ -625,21 +625,23 @@ mod tests {
     }
 
     #[test]
-    fn live_compute_meters_propagates_an_undecodable_row() {
+    fn live_compute_meters_keeps_healthy_meters_beside_an_undecodable_one() {
         let db = db();
-        db.start_compute_meter(&meter("host-a", 1.0, ""))
-            .unwrap();
+        db.start_compute_meter(&meter("host-a", 1.0, "")).unwrap();
+        db.start_compute_meter(&meter("host-b", 1.0, "")).unwrap();
         db.conn()
             .execute(
                 "UPDATE compute_meters SET started_at_ms = 'not-a-timestamp' \
-                 WHERE resource = 'host-a'",
+                 WHERE resource = 'host-b'",
                 [],
             )
             .unwrap();
-        assert!(
-            db.live_compute_meters().is_err(),
-            "a corrupt live meter must not disappear from the ledger"
-        );
+        let live = db.live_compute_meters().unwrap();
+        assert_eq!(live.len(), 1, "one bad row must not hide healthy meters");
+        assert_eq!(live[0].resource, "host-a");
+        assert_eq!(db.accrue_compute_meter("host-a", 3_600_000).unwrap(), 1.0);
+        let spent = db.compute_budget("global").unwrap().unwrap().spent_cost;
+        assert!((spent - 1.0).abs() < 1e-9, "{spent}");
     }
 
     #[test]
