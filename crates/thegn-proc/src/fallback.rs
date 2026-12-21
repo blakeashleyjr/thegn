@@ -662,8 +662,14 @@ fn drain(
             Ok(Message::ReadError(which)) => {
                 drained = true;
                 match which {
-                    Which::Stdout => completion.stdout_failed = true,
-                    Which::Stderr => completion.stderr_failed = true,
+                    Which::Stdout => {
+                        completion.stdout_failed = true;
+                        run.stdout.read_error = true;
+                    }
+                    Which::Stderr => {
+                        completion.stderr_failed = true;
+                        run.stderr.read_error = true;
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
@@ -1976,10 +1982,16 @@ mod tests {
             stderr: Stream::Tail { cap: 8 },
             ..Limits::silent(Duration::from_secs(1))
         };
+        let status = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit", "0"]).status()
+        } else {
+            Command::new("true").status()
+        }
+        .unwrap();
         let mut run = Run {
             end: End::LeaderExited,
             group: GroupState::Drained,
-            leader: Leader::NotSpawned,
+            leader: Leader::Reaped(status),
             leader_exited_first: false,
             stdout: Capture::default(),
             stderr: Capture::default(),
@@ -1993,6 +2005,11 @@ mod tests {
         assert!(outcome.drained);
 
         assert_eq!(run.stdout.bytes, b"x");
+        assert!(run.stdout.read_error);
+        assert_eq!(
+            run.error(),
+            Some(crate::ProcError::Read { which: Which::Stdout })
+        );
         assert!(!run.stdout.eof);
         assert!(completion.stdout_failed);
         assert!(!streams_done(&run, &completion, &limits));

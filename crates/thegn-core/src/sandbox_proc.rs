@@ -23,7 +23,7 @@ pub(crate) struct Capture {
 pub(crate) struct Captured {
     bytes: Vec<u8>,
     truncated: bool,
-    read_incomplete: bool,
+    read_error: bool,
 }
 
 /// The complete set of outcomes from a bounded command.
@@ -139,11 +139,11 @@ fn captured_result(
     capture: Captured,
     which: thegn_proc::Which,
 ) -> Result<String, thegn_proc::ProcError> {
+    if capture.read_error {
+        return Err(thegn_proc::ProcError::Read { which });
+    }
     if capture.truncated {
         return Err(thegn_proc::ProcError::OutputLimit(which));
-    }
-    if capture.read_incomplete {
-        return Err(thegn_proc::ProcError::Read { which });
     }
     Ok(String::from_utf8_lossy(&capture.bytes).into_owned())
 }
@@ -197,16 +197,17 @@ fn stream_for(cap: Option<usize>) -> thegn_proc::Stream {
     }
 }
 
-fn captured(capture: thegn_proc::Capture, requested: bool) -> Captured {
+fn captured(capture: thegn_proc::Capture) -> Captured {
     Captured {
         bytes: capture.bytes,
         truncated: capture.truncated,
-        read_incomplete: requested && !capture.eof,
+        read_error: capture.read_error,
+        ..Captured::default()
     }
 }
 
 /// The complete mapping from a shared-runner `Run` to sandbox probe outcomes.
-fn map_run(run: thegn_proc::Run, capture: Capture) -> ProcOutcome {
+fn map_run(run: thegn_proc::Run, _capture: Capture) -> ProcOutcome {
     let error = run.error();
     let thegn_proc::Run {
         end,
@@ -232,13 +233,13 @@ fn map_run(run: thegn_proc::Run, capture: Capture) -> ProcOutcome {
             ProcOutcome::Cancelled(error.unwrap_or(thegn_proc::ProcError::Cancelled))
         }
         (thegn_proc::End::LeaderExited, thegn_proc::Leader::Reaped(status)) => {
-            let stdout = captured(stdout, capture.stdout.is_some());
-            let stderr = captured(stderr, capture.stderr.is_some());
-            let read_error = if stdout.read_incomplete {
+            let stdout = captured(stdout);
+            let stderr = captured(stderr);
+            let read_error = if stdout.read_error {
                 Some(thegn_proc::ProcError::Read {
                     which: thegn_proc::Which::Stdout,
                 })
-            } else if stderr.read_incomplete {
+            } else if stderr.read_error {
                 Some(thegn_proc::ProcError::Read {
                     which: thegn_proc::Which::Stderr,
                 })
@@ -572,10 +573,17 @@ mod tests {
             stderr: thegn_proc::Capture {
                 bytes: b"partial".to_vec(),
                 eof: false,
+                read_error: true,
                 ..Default::default()
             },
             containment: thegn_proc::Containment::ProcessGroup,
         };
+        assert_eq!(
+            partial.error(),
+            Some(thegn_proc::ProcError::Read {
+                which: thegn_proc::Which::Stderr,
+            })
+        );
         let outcome = map_run(partial, requested);
         assert!(matches!(
             &outcome,
@@ -590,7 +598,7 @@ mod tests {
         assert_eq!(
             outcome.try_into_stdout(),
             Ok((true, "complete".into())),
-            "an incomplete stderr must leave complete stdout usable"
+            "a stderr read failure must leave complete stdout usable"
         );
     }
 
@@ -601,7 +609,7 @@ mod tests {
                 Captured {
                     bytes: b"partial".to_vec(),
                     truncated: true,
-                    read_incomplete: false,
+                    read_error: false,
                 },
                 thegn_proc::Which::Stderr,
             ),
@@ -614,7 +622,7 @@ mod tests {
                 Captured {
                     bytes: b"partial".to_vec(),
                     truncated: false,
-                    read_incomplete: true,
+                    read_error: true,
                 },
                 thegn_proc::Which::Stdout,
             ),
@@ -626,7 +634,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn outcome_adapters_keep_output_limit_wait_and_nonzero_distinct() {
+    fn shared_run_maps_exit_status_timeout_and_read_failures() {
         assert_eq!(
             ProcOutcome::OutputLimit(thegn_proc::ProcError::OutputLimit(
                 thegn_proc::Which::Stdout,
@@ -645,12 +653,83 @@ mod tests {
         );
 
         let status = std::process::Command::new("false").status().unwrap();
-        let outcome = ProcOutcome::Exited {
-            status,
-            stdout: Captured::default(),
-            stderr: Captured::default(),
-        };
-        assert_eq!(outcome.into_stdout(), Ok((false, String::new())));
+        let outcome = map_run(
+            thegn_proc::Run {
+                end: thegn_proc::End::LeaderExited,
+                group: thegn_proc::GroupState::Drained,
+                leader: thegn_proc::Leader::Reaped(status),
+                leader_exited_first: true,
+                stdout: thegn_proc::Capture {
+                    eof: true,
+                    ..Default::default()
+                },
+                stderr: thegn_proc::Capture {
+                    eof: true,
+                    ..Default::default()
+                },
+                containment: thegn_proc::Containment::ProcessGroup,
+                idle_expired: false,
+            },
+            Capture {
+                stdout: Some(8),
+                stderr: Some(8),
+            },
+        );
+        assert!(matches!(outcome, ProcOutcome::Exited { status, .. } if !status.success()));
+
+        let timeout = map_run(
+            thegn_proc::Run {
+                end: thegn_proc::End::TimedOut,
+                group: thegn_proc::GroupState::Terminated,
+                leader: thegn_proc::Leader::Reaped(
+                    std::process::Command::new("true").status().unwrap(),
+                ),
+                leader_exited_first: false,
+                stdout: thegn_proc::Capture::default(),
+                stderr: thegn_proc::Capture::default(),
+                containment: thegn_proc::Containment::ProcessGroup,
+                idle_expired: false,
+            },
+            Capture {
+                stdout: Some(8),
+                stderr: Some(8),
+            },
+        );
+        assert!(matches!(
+            timeout,
+            ProcOutcome::Timeout(thegn_proc::ProcError::TimedOut)
+        ));
+
+        let read_failure = map_run(
+            thegn_proc::Run {
+                end: thegn_proc::End::LeaderExited,
+                group: thegn_proc::GroupState::Drained,
+                leader: thegn_proc::Leader::Reaped(
+                    std::process::Command::new("true").status().unwrap(),
+                ),
+                leader_exited_first: true,
+                stdout: thegn_proc::Capture {
+                    read_error: true,
+                    ..Default::default()
+                },
+                stderr: thegn_proc::Capture::default(),
+                containment: thegn_proc::Containment::ProcessGroup,
+                idle_expired: false,
+            },
+            Capture {
+                stdout: Some(8),
+                stderr: Some(8),
+            },
+        );
+        assert!(matches!(
+            read_failure,
+            ProcOutcome::Read {
+                error: thegn_proc::ProcError::Read {
+                    which: thegn_proc::Which::Stdout
+                },
+                ..
+            }
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -783,7 +862,7 @@ mod tests {
             ProcOutcome::Read {
                 status: std::process::Command::new("true").status().unwrap(),
                 stdout: Captured {
-                    read_incomplete: true,
+                    read_error: true,
                     ..Default::default()
                 },
                 stderr: Captured::default(),

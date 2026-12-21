@@ -302,6 +302,7 @@ impl Accumulator {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     return Ok((false, false));
                 }
+                self.capture.read_error = true;
                 return Err(error);
             }
             let bytes = &buf[..count as usize];
@@ -1103,6 +1104,7 @@ fn drain(
             Ok(result) => result,
             // A failed stdout read must not skip this call's stderr read.
             Err(_error) => {
+                out.capture.read_error = true;
                 pipes.out_open = false;
                 (false, false)
             }
@@ -1120,6 +1122,7 @@ fn drain(
         let (_, overflow) = match err.read(pipe.as_raw_fd(), &mut *pipes.consume) {
             Ok(result) => result,
             Err(_error) => {
+                err.capture.read_error = true;
                 pipes.err_open = false;
                 return Ok(result);
             }
@@ -3859,6 +3862,7 @@ mod tests {
         assert!(matches!(drain(&mut pipes, &mut out, &mut err), Ok(None)));
 
         assert!(!pipes.out_open);
+        assert!(out.capture.read_error);
         assert!(pipes.err_open);
         assert_eq!(err.capture.bytes, b"diagnostic");
     }

@@ -1,4 +1,4 @@
-fix(sandbox): preserve typed subprocess failures
+fix(proc): distinguish read errors from incomplete captures
 
-Keep cancellation, output-limit, wait and capture errors distinct through sandbox adapters.
+Keep actual stream read failures typed through the shared runner and sandbox adapter, and preserve successful lifecycle exits when only diagnostic stderr is truncated. Regression coverage includes shared-run mapping and oversized lifecycle stderr.
 Refs: THE-251

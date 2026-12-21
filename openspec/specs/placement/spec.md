@@ -40,6 +40,11 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+Successful lifecycle exits remain successful when diagnostic stderr exceeds
+its capture cap, because stderr is diagnostic and does not change the completed
+side effect. Actual supervision and pipe-read failures SHALL remain distinct
+from diagnostic truncation.
+
 ### Requirement: Selected worktree placement inspection is read-only and selection-bound
 
 thegn SHALL expose a fresh broker dry-run and the latest recorded placement

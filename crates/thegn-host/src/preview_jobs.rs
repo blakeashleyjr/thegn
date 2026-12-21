@@ -713,6 +713,7 @@ mod tests {
             total: bytes.len() as u64,
             truncated,
             eof: !truncated,
+            read_error: false,
         }
     }
 

@@ -913,7 +913,7 @@ impl Placement {
                 let argv = self.probe_argv(bin);
                 // Bounded: a wedged control transport (ssh/provider exec that
                 // connects then black-holes) must NOT block resolution forever.
-                // On timeout/spawn-failure we get `None` ⇒ `Unreachable`, which the
+                // On timeout/spawn-failure we get a typed error ⇒ `Unreachable`, which the
                 // caller's retry + backend chain already handle. A clean exit maps
                 // back through `classify_probe` (nonzero ⇒ transport failure ⇒
                 // Unreachable; exit 0 ⇒ the stdout sentinel decides present/absent).
@@ -1053,6 +1053,9 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         )),
         proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
         other => {
+            if other.exit_success() == Some(true) {
+                return Ok(());
+            }
             match other.into_stderr() {
                 Ok((true, _)) => Ok(()),
                 Ok((false, stderr)) => {

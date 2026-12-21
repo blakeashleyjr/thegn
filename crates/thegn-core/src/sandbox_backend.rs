@@ -95,7 +95,7 @@ fn pick_backend_with_notice_on(
 
     // Open the resolve phase so the splash's "sandbox" step names what the
     // resolver is probing (a wedged runtime probe otherwise freezes an opaque
-    // spinner — see `output_with_timeout`'s detached reap). A no-op when no
+    // spinner — see `output_with_timeout`'s bounded process-tree supervision. A no-op when no
     // progress sink is installed on this thread (CLI, tests).
     crate::progress::emit(crate::progress::SandboxPhase::Resolve);
 
