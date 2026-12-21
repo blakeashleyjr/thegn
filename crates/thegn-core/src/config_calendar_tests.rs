@@ -215,6 +215,11 @@ fn disabled_accounts_and_the_master_switch_both_silence_the_ticker() {
 
     cfg.accounts[0].enabled = true;
     cfg.enabled = false;
+    assert_eq!(
+        cfg.active_account_refs().size_hint(),
+        (0, Some(0)),
+        "master switch off must not walk the populated account list"
+    );
     assert!(cfg.active_accounts().is_empty(), "master switch wins");
 
     // A "none" provider is configuration in progress, not a source.
@@ -260,8 +265,7 @@ fn has_active_accounts_agrees_with_the_owning_accessor() {
 #[test]
 fn duplicate_account_names_are_each_reported_once_at_the_repeat() {
     // Every repeat is reported at its own index, the first use never is, and
-    // distinct names stay silent, across a list long enough that the lookup
-    // must not be a scan of everything seen so far.
+    // distinct names stay silent, including repeats separated by many others.
     let mut accounts: Vec<CalendarAccount> = (0..2_000)
         .map(|i| CalendarAccount {
             path: "/a.ics".into(),

@@ -155,9 +155,14 @@ impl CalendarConfig {
     /// Enabled accounts with a real provider, borrowed. The one definition of
     /// "active"; the owning and counting accessors below all go through it.
     fn active_account_refs(&self) -> impl Iterator<Item = &CalendarAccount> {
-        self.accounts
+        let selected: &[CalendarAccount] = if self.enabled {
+            self.accounts.as_slice()
+        } else {
+            &[]
+        };
+        selected
             .iter()
-            .filter(|a| self.enabled && a.enabled && a.provider != CalendarProviderKind::None)
+            .filter(|a| a.enabled && a.provider != CalendarProviderKind::None)
     }
 
     /// Enabled accounts with a real provider.
@@ -166,7 +171,7 @@ impl CalendarConfig {
     }
 
     /// Whether any account is active, without cloning the account list (each
-    /// account owns its URL, command, headers and environment). Prefer this
+    /// account owns its URL, token, command and environment). Prefer this
     /// over `active_accounts().is_empty()` on ticks and view builds.
     pub fn has_active_accounts(&self) -> bool {
         self.active_account_refs().next().is_some()
@@ -613,20 +618,20 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
             }
         }
     }
-    // A set, not a scanned list: the account array may hold as many entries as
-    // the config budget admits, and a linear probe per account is quadratic.
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut seen: Vec<&str> = Vec::new();
     for (i, a) in cfg.accounts.iter().enumerate() {
         if a.name.trim().is_empty() {
             out.push(format!(
                 "calendar.accounts[{i}].name: required (the cache key)"
             ));
-        } else if !seen.insert(a.name.as_str()) {
+        } else if seen.contains(&a.name.as_str()) {
             // Duplicates would silently share cache rows and clobber each other.
             out.push(format!(
                 "calendar.accounts[{i}].name: duplicate {:?} — names are cache keys and must be unique",
                 a.name
             ));
+        } else {
+            seen.push(&a.name);
         }
         match a.provider {
             CalendarProviderKind::Ics if a.path.trim().is_empty() => out.push(format!(

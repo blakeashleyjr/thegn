@@ -379,6 +379,66 @@ root = "legacy"
     }
 
     #[test]
+    fn normalize_project_tables_moves_legacy_values_without_copying_them() {
+        let mut value: toml::Value = toml::from_str(
+            r#"[workspace.zeta]
+root = "/z"
+[workspace.zeta.env]
+KEY = "nested-value"
+"#,
+        )
+        .unwrap();
+        let root_ptr = value["workspace"]["zeta"]["root"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let key_ptr = value["workspace"]["zeta"]["env"]["KEY"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let mut diagnostics = Vec::new();
+        normalize_project_tables(value.as_table_mut().unwrap(), &mut diagnostics);
+        assert!(value.get("workspace").is_none());
+        assert_eq!(
+            value["project"]["zeta"]["root"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            root_ptr,
+            "moving the legacy table must move its owned strings, not clone them"
+        );
+        assert_eq!(
+            value["project"]["zeta"]["env"]["KEY"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            key_ptr
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+
+        // Restoring a legacy table beside a malformed `project` moves it back
+        // without cloning while the original allocation is still live.
+        let mut value: toml::Value =
+            toml::from_str("project = 1\n[workspace.zeta]\nroot = \"/z\"\n").unwrap();
+        let root_ptr = value["workspace"]["zeta"]["root"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let mut diagnostics = Vec::new();
+        normalize_project_tables(value.as_table_mut().unwrap(), &mut diagnostics);
+        assert_eq!(value["project"].as_integer(), Some(1));
+        assert_eq!(
+            value["workspace"]["zeta"]["root"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            root_ptr,
+            "restoring the legacy table must move it, not clone it"
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn canonical_values_win_and_diagnose_exact_paths() {
         let out = normalize(
             r#"projects_dir = "canonical"
