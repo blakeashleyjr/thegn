@@ -553,16 +553,21 @@ pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow
         })
 }
 
+/// Whether the router would serve `path` at `template`. It matches segment for
+/// segment, as axum does: a trailing or doubled slash is a different path (a
+/// 404), and a `{param}` never matches an empty segment.
 fn path_matches(template: &str, path: &str) -> bool {
-    let template = template.split('/').filter(|s| !s.is_empty());
-    let path = path.split('/').filter(|s| !s.is_empty());
-    let mut template = template.peekable();
-    let mut path = path.peekable();
+    let mut template = template.split('/');
+    let mut path = path.split('/');
     loop {
         match (template.next(), path.next()) {
             (None, None) => return true,
-            (Some(part), Some(_)) if part.starts_with('{') && part.ends_with('}') => continue,
-            (Some(part), Some(value)) if part == value => continue,
+            (Some(part), Some(value)) if part.starts_with('{') && part.ends_with('}') => {
+                if value.is_empty() {
+                    return false;
+                }
+            }
+            (Some(part), Some(value)) if part == value => {}
             _ => return false,
         }
     }
@@ -1235,6 +1240,33 @@ mod tests {
                 "{method} {path} was claimed by another route"
             );
         }
+    }
+
+    #[test]
+    fn idempotency_adapter_matches_only_paths_the_router_serves() {
+        // axum routes a path segment for segment: a trailing slash, a doubled
+        // slash or an empty `{param}` is a 404. The adapter must not resolve
+        // such a path to a capability, or it claims the caller's key for a
+        // request no handler will ever run.
+        for (method, path) in [
+            ("POST", "/v1/worktrees/"),
+            ("POST", "//v1/worktrees"),
+            ("POST", "/v1//worktrees"),
+            ("POST", "v1/worktrees"),
+            ("POST", "/v1/sessions//split"),
+            ("POST", "/v1/issues/"),
+            ("POST", "/v1/issues//comment"),
+        ] {
+            assert_eq!(
+                route_row_for_request(method, path),
+                None,
+                "{method} {path} is not a served route"
+            );
+        }
+        let row = route_row_for_request("POST", "/v1/worktrees").unwrap();
+        assert_eq!(row.capability, "worktrees.create");
+        let row = route_row_for_request("POST", "/v1/sessions/s-1/split").unwrap();
+        assert_eq!(row.capability, "sessions.split");
     }
 
     #[test]

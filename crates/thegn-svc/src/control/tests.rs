@@ -7767,6 +7767,39 @@ fn keyed_create(
     builder.body(Body::from(body.to_string())).unwrap()
 }
 
+/// A keyed request to a path the router does not serve (here a trailing
+/// slash) is a plain 404: it must not claim the key, or the caller's corrected
+/// retry is refused as a reuse of that key for a different request.
+#[tokio::test]
+async fn idempotency_key_is_not_claimed_by_an_unrouted_path() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+
+    let send = |uri: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"branch": "feature-a", "repo": "/r"}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let unrouted = app.clone().oneshot(send("/v1/worktrees/")).await.unwrap();
+    assert_eq!(unrouted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(create_calls(&r), 0);
+
+    let corrected = app.clone().oneshot(send("/v1/worktrees")).await.unwrap();
+    assert_eq!(corrected.status(), StatusCode::OK);
+    assert!(corrected.headers().get("idempotent-replay").is_none());
+    assert_eq!(create_calls(&r), 1);
+}
+
 fn create_calls(r: &Rig) -> usize {
     r.api
         .calls()
