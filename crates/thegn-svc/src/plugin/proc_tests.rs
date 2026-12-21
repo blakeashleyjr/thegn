@@ -279,6 +279,36 @@ fn inherited_git_state_is_scrubbed() {
 }
 
 #[test]
+fn every_repo_targeting_git_env_var_is_scrubbed() {
+    // Configured env entries reach the child through `env`, bypassing the
+    // untrusted ambient allowlist; every repo-targeting variable must still be
+    // removed so a plugin's git cannot be aimed at thegn's repo.
+    let mut env = BTreeMap::new();
+    for var in thegn_core::util::GIT_ENV_VARS {
+        env.insert(var.to_string(), "/nonexistent/git-state".to_string());
+    }
+    let out = spawn_ndjson(
+        &sh(
+            r#"printf '{"method":"v","params":{"dir":"%s","index":"%s","work":"%s","common":"%s","ns":"%s","objects":"%s","alternates":"%s"}}\n' "${GIT_DIR:-unset}" "${GIT_INDEX_FILE:-unset}" "${GIT_WORK_TREE:-unset}" "${GIT_COMMON_DIR:-unset}" "${GIT_NAMESPACE:-unset}" "${GIT_OBJECT_DIRECTORY:-unset}" "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-unset}""#,
+        ),
+        &env,
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(out.messages.len(), 1, "junk: {:?}", out.junk);
+    let params = out.messages[0].params.as_object().expect("object params");
+    assert_eq!(params.len(), 7);
+    for (name, value) in params {
+        assert_eq!(
+            value.as_str(),
+            Some("unset"),
+            "{name} leaked into the plugin environment"
+        );
+    }
+}
+
+#[test]
 fn stdin_is_closed_so_a_reading_plugin_gets_eof() {
     // Otherwise a plugin that reads stdin would hang until its timeout.
     let out = run(r#"cat > /dev/null; echo '{"method":"done","params":{}}'"#).unwrap();
