@@ -341,7 +341,7 @@ fn profile_name(name: &str) -> Result<&str> {
 /// profile, so it can recognise the client across restarts.
 #[cfg(feature = "iroh")]
 fn client_identity(profile: &str) -> Result<[u8; 32]> {
-    client_identity_with(profile, crate::secret::resolve_stored, |account, value| {
+    client_identity_with(profile, crate::secret::resolve_stored_identity, |account, value| {
         let secret_ref = crate::secret::store(account, value)
             .context("persist Iroh client identity in keyring or owner-only secret file")?;
         crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
@@ -353,7 +353,7 @@ fn client_identity(profile: &str) -> Result<[u8; 32]> {
 #[cfg(feature = "iroh")]
 fn client_identity_with(
     profile: &str,
-    load: impl FnOnce(&str) -> Option<String>,
+    load: impl FnOnce(&str) -> Result<Option<String>>,
     save: impl FnOnce(&str, &str) -> Result<String>,
 ) -> Result<[u8; 32]> {
     fn decode(value: &str) -> Option<[u8; 32]> {
@@ -370,7 +370,7 @@ fn client_identity_with(
     }
 
     let account = format!("iroh-client-{profile}");
-    if let Some(existing) = load(&account) {
+    if let Some(existing) = load(&account)? {
         // Never replace a stored key that cannot be read: the daemon may
         // have bound this profile's pairing to it.
         return decode(&existing)
@@ -540,10 +540,14 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 token: String::new(),
             })
             .with_iroh_secret(&client_identity(name)?);
-            let result = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(client.pair(&invite.code, &invite.label))?;
+                .build()?;
+            let result = runtime.block_on(async {
+                let result = client.pair(&invite.code, &invite.label).await;
+                client.close_iroh_session().await;
+                result
+            })?;
             let token = result
                 .get("token")
                 .and_then(serde_json::Value::as_str)
@@ -594,10 +598,14 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 token,
             })
             .with_iroh_secret(&client_identity(name)?);
-            let reply = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(client.me_with_path())?;
+                .build()?;
+            let reply = runtime.block_on(async {
+                let reply = client.me_with_path().await;
+                client.close_iroh_session().await;
+                reply
+            })?;
             if json {
                 super::emit_json(&me_json(reply.me, reply.path.as_ref())?)?;
                 return Ok(());
@@ -686,7 +694,7 @@ mod direct_tests {
         let identity = |profile: &str| {
             client_identity_with(
                 profile,
-                |account| store.borrow().get(account).cloned(),
+                |account| Ok(store.borrow().get(account).cloned()),
                 |account, value| {
                     store.borrow_mut().insert(account.into(), value.into());
                     Ok(value.to_owned())
@@ -711,13 +719,45 @@ mod direct_tests {
     fn malformed_client_identity_is_refused_not_replaced() {
         let error = client_identity_with(
             "laptop",
-            |_| Some("not-a-key".into()),
+            |_| Ok(Some("not-a-key".into())),
             |_, _| panic!("a malformed stored key must not be overwritten"),
         )
         .unwrap_err();
         assert!(
             format!("{error:#}").contains("iroh-client-laptop is malformed"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn inaccessible_client_identity_is_not_replaced_and_recovers() {
+        use std::cell::Cell;
+
+        let writes = Cell::new(0);
+        let original = [7u8; 32];
+        let encoded: String = original.iter().map(|byte| format!("{byte:02x}")).collect();
+        let failed = client_identity_with(
+            "laptop",
+            |_| anyhow::bail!("temporary secret backend failure"),
+            |_, _| {
+                writes.set(writes.get() + 1);
+                Ok(String::new())
+            },
+        );
+        assert!(failed.is_err());
+        let recovered = client_identity_with(
+            "laptop",
+            |_| Ok(Some(encoded)),
+            |_, _| {
+                writes.set(writes.get() + 1);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 0);
+        assert_eq!(
+            iroh::SecretKey::from_bytes(&recovered).public(),
+            iroh::SecretKey::from_bytes(&original).public()
         );
     }
 

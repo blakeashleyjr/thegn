@@ -135,11 +135,7 @@ impl IrohSession {
         relay_mode: RelayMode,
         class: StreamClass,
     ) -> Result<(SendStream, RecvStream)> {
-        if self.note_use() {
-            // The peer dropped the connection while this machine slept, but
-            // QUIC would only notice at its idle timeout. Dial again now.
-            self.discard(None, b"client resumed from suspend").await;
-        }
+        self.check_wake().await;
         let (connection, fresh) = self.connection(addr, policy, relay_mode.clone()).await?;
         let error = match connection.open_bi().await {
             Ok(streams) => return Ok(prioritized(streams, class)),
@@ -158,6 +154,18 @@ impl IrohSession {
             .await
             .context("open Iroh control stream")?;
         Ok(prioritized(streams, class))
+    }
+
+    /// Check for a resume and invalidate the connection while holding the
+    /// same lock used to select it for an open. The clock mark is consumed
+    /// only after the connection has been closed synchronously.
+    pub(super) async fn check_wake(&self) {
+        let mut live = self.live.lock().await;
+        if self.note_use()
+            && let Some(connection) = live.as_mut().and_then(|live| live.connection.take())
+        {
+            connection.close(0u32.into(), b"client resumed from suspend");
+        }
     }
 
     /// The shared connection, and whether this call dialed it.
@@ -250,6 +258,18 @@ impl IrohSession {
             handshakes: self.handshakes.load(Ordering::Relaxed),
             path,
             rtt,
+        }
+    }
+
+    /// Gracefully close the connection and endpoint while the caller's
+    /// runtime is still available to drain Iroh's shutdown work.
+    pub(super) async fn shutdown(&self) {
+        let live = self.live.lock().await.take();
+        if let Some(live) = live {
+            if let Some(connection) = live.connection {
+                connection.close(0u32.into(), b"client closed");
+            }
+            live.endpoint.close().await;
         }
     }
 

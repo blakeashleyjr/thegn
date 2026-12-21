@@ -946,6 +946,14 @@ impl ControlClient {
         Some(self.iroh_session.as_ref()?.stats().await)
     }
 
+    /// Finish this client's Iroh session while its async runtime is available.
+    #[cfg(feature = "iroh")]
+    pub async fn close_iroh_session(&self) {
+        if let Some(session) = &self.iroh_session {
+            session.shutdown().await;
+        }
+    }
+
     /// Make this client's session see a suspend of `slept` since its last use.
     #[cfg(all(test, feature = "iroh"))]
     pub(super) fn simulate_iroh_suspend(&self, slept: Duration) {
@@ -972,11 +980,11 @@ impl ControlClient {
                 endpoint, relay, ..
             },
             Some(session),
-        ) = (&self.addr, self.iroh_session.as_deref())
+        ) = (&self.addr, self.iroh_session.as_ref())
         else {
             anyhow::bail!("not an Iroh control address");
         };
-        iroh_control_stream(session, endpoint, relay, class).await
+        iroh_control_stream(std::sync::Arc::clone(session), endpoint, relay, class).await
     }
 
     /// Override the request bounds (tests, or callers with a tighter budget).
@@ -2259,7 +2267,7 @@ impl ControlClient {
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = self.iroh_stream(StreamClass::Events).await?;
+                    let stream = self.iroh_stream(subscription_stream_class(&mode)).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -3136,7 +3144,7 @@ struct RequestPeer<'a> {
 /// on every call, before the session binds or dials anything.
 #[cfg(feature = "iroh")]
 async fn iroh_control_stream(
-    session: &IrohSession,
+    session: std::sync::Arc<IrohSession>,
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
     class: StreamClass,
@@ -3146,14 +3154,32 @@ async fn iroh_control_stream(
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        tokio::select! {
-            _ = tokio::io::copy(&mut client_read, &mut send) => {}
-            _ = tokio::io::copy(&mut recv, &mut client_write) => {}
+        let upstream = tokio::io::copy(&mut client_read, &mut send);
+        let downstream = tokio::io::copy(&mut recv, &mut client_write);
+        tokio::pin!(upstream, downstream);
+        let mut wake_check = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = wake_check.tick() => session.check_wake().await,
+                _ = &mut upstream => break,
+                _ = &mut downstream => break,
+            }
         }
         // End only this stream: the connection stays open for the next one.
         drop(send.finish());
+        drop(session);
     });
     Ok(client_io)
+}
+
+#[cfg(feature = "iroh")]
+fn subscription_stream_class(mode: &StreamMode) -> StreamClass {
+    match mode {
+        StreamMode::Views => StreamClass::Unary,
+        StreamMode::Events { .. } | StreamMode::Attach { .. } | StreamMode::Layout { .. } => {
+            StreamClass::Events
+        }
+    }
 }
 
 /// Refuse an address the relay policy does not allow, and return the relay
@@ -3352,6 +3378,18 @@ mod tests {
             selected_control_path(paths.iter().map(|(_, addr)| (false, addr))),
             None
         );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn view_subscriptions_get_unary_priority_and_events_stay_lower() {
+        let views = subscription_stream_class(&StreamMode::Views);
+        let events = subscription_stream_class(&StreamMode::Events {
+            filter: FeedFilter::default(),
+        });
+        assert_eq!(views, StreamClass::Unary);
+        assert_eq!(events, StreamClass::Events);
+        assert!(views.priority() > events.priority());
     }
 
     #[test]
