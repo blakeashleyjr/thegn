@@ -1058,8 +1058,8 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                             b"textDocument/publishDiagnostics",
                         );
                     } else if in_params && key_is(key, 2, b"uri") {
-                        env.params_uri = (!escaped
-                            || unescape_solidus(&input[start..end]).is_some())
+                        env.params_uri = (end < input.len()
+                            && (!escaped || unescape_solidus(&input[start..end]).is_some()))
                         .then_some((start, end));
                     }
                     key = None;
@@ -1069,7 +1069,19 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
             }
             b':' => {
                 if let Some((start, end, _)) = last_string.take() {
-                    key = Some((depth, start, end));
+                    let pending = Some((depth, start, end));
+                    if key_is(pending, 1, b"id") {
+                        env.id = None;
+                        env.string_id = None;
+                    } else if key_is(pending, 1, b"method") {
+                        env.has_method = false;
+                        env.publishes_diagnostics = false;
+                    } else if key_is(pending, 1, b"params")
+                        || (in_params && key_is(pending, 2, b"uri"))
+                    {
+                        env.params_uri = None;
+                    }
+                    key = pending;
                 }
                 i += 1;
             }
@@ -5879,6 +5891,41 @@ mod tests {
     }
 
     #[test]
+    fn envelope_scan_duplicate_fields_clear_stale_identity() {
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","method":"window/logMessage"}"#,
+        );
+        assert!(env.has_method);
+        assert!(!env.publishes_diagnostics);
+
+        let env = scan_envelope(br#"{"method":"textDocument/publishDiagnostics","method":true}"#);
+        assert!(!env.has_method);
+        assert!(!env.publishes_diagnostics);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":true}}"#,
+        );
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":"file:///b.rs"#,
+        );
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":"file:\u002Fb.rs"}}"#,
+        );
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs"},"params":{"version":1}}"#,
+        );
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+    }
+
+    #[test]
     fn envelope_scan_rejects_non_integer_id_tokens() {
         for body in [
             &br#"{"id":1.5,"result":null}"#[..],
@@ -6040,22 +6087,53 @@ mod tests {
     #[test]
     fn malformed_duplicate_id_does_not_fail_pending_request() {
         let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let bodies = [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"id":true,"result":"{big}"}}"#),
+            r#"{"jsonrpc":"2.0","id":1,"id":,"result":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"id":"#.to_string(),
+        ];
+        for body in bodies {
+            assert_eq!(scan_envelope(body.as_bytes()).id, None, "{body}");
+            let (waiter_tx, waiter_rx) = mpsc::channel();
+            let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
+            let mut wire = framing::encode(&body);
+            wire.extend(framing::encode(
+                r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#,
+            ));
+            reader_replies(pending, wire);
+            assert!(
+                matches!(
+                    waiter_rx.try_recv(),
+                    Ok(Ok(Value::String(value))) if value == "kept"
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_params_publication_marks_stream_lost() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
         let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"id":true,"result":"{big}"}}"#
+            r#"{{"method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/a.rs"}},"params":null,"x":"{big}"}}"#
         );
         assert!(preflight_json(body.as_bytes()).is_err());
-        assert_eq!(scan_envelope(body.as_bytes()).id, None);
-        let (waiter_tx, waiter_rx) = mpsc::channel();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
-        let mut wire = framing::encode(&body);
-        wire.extend(framing::encode(
-            r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#,
-        ));
-        reader_replies(pending, wire);
-        assert!(matches!(
-            waiter_rx.try_recv(),
-            Ok(Ok(Value::String(value))) if value == "kept"
-        ));
+        let env = scan_envelope(body.as_bytes());
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let mut ctx = fixture_ctx(
+            Arc::new(Mutex::new(HashMap::new())),
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.streams.len(), 1);
+        assert!(marks.documents.is_empty(), "{marks:?}");
+        assert_eq!(diag_rx.health().invalid, 1);
     }
 
     #[test]
