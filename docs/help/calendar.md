@@ -327,7 +327,9 @@ change instead of drifting an hour twice a year.
 An event's start remains an occurrence when it has no `RRULE`; `RDATE` adds
 dates and `EXDATE` removes matching occurrences. YEARLY rules support year-wide
 `BYDAY`, month-wide `BYMONTHDAY`, and `BYYEARDAY`/`BYWEEKNO` selectors combined
-with month and day limits.
+with month and day limits. HOURLY and MINUTELY rules expand each interval by
+`BYMINUTE` and `BYSECOND` as RFC 5545 describes, so `FREQ=HOURLY;BYMINUTE=0,30`
+repeats every half hour.
 
 ## Writing a plugin
 

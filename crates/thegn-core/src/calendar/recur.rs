@@ -481,10 +481,13 @@ fn is_rule_part(name: &str) -> bool {
 impl RRule {
     /// Parse an `RRULE` value (with or without the `RRULE:` prefix).
     pub fn parse(input: &str) -> Result<RRule, RecurError> {
-        let body = input
-            .trim()
-            .strip_prefix("RRULE:")
-            .unwrap_or_else(|| input.trim());
+        // Property names are case-insensitive (RFC 5545 §2), like the part
+        // names below, so `rrule:` is the same prefix as `RRULE:`.
+        let trimmed = input.trim();
+        let body = trimmed
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("RRULE:"))
+            .map_or(trimmed, |_| &trimmed[6..]);
         let mut r = RRule::default();
         let mut saw_freq = false;
         let mut seen_parts = BTreeSet::new();
@@ -1101,14 +1104,15 @@ struct DateWindow {
 
 /// Expand a SECONDLY/MINUTELY/HOURLY rule.
 ///
-/// These step the clock rather than the calendar, so the loop walks instants
-/// from DTSTART (fast-forwarded to the window when there is no COUNT). The
-/// current walk filters each stepped instant; RFC BYMINUTE/BYSECOND expansion
-/// is refused when BYSETPOS depends on its candidate set, as described below.
+/// These step the clock rather than the calendar, so the loop walks one
+/// interval of the frequency at a time from DTSTART (fast-forwarded to the
+/// window when there is no COUNT). Within each interval the parts finer than
+/// the frequency expand, per RFC 5545: `BYMINUTE` and `BYSECOND` for HOURLY,
+/// `BYSECOND` for MINUTELY, each defaulting to DTSTART's value. Every coarser
+/// part limits.
 ///
-/// BYSETPOS is applied per interval of the frequency, as RFC 5545 defines it.
-/// Rules whose BYMINUTE/BYSECOND parts expand a sub-daily interval are refused
-/// until selection over those full sets is supported.
+/// BYSETPOS is applied to each interval's expanded candidate set, as RFC 5545
+/// defines it, before DTSTART, UNTIL and COUNT are considered.
 fn expand_subdaily(
     r: &RRule,
     start: NaiveDateTime,
@@ -1118,9 +1122,6 @@ fn expand_subdaily(
     zone: Option<chrono_tz::Tz>,
     gap: super::GapPolicy,
 ) -> Result<Vec<NaiveDateTime>, ExpansionError> {
-    if !r.by_set_pos.is_empty() && subdaily_set_pos_needs_expansion(r) {
-        return Err(ExpansionError::UnsupportedRecurrence);
-    }
     let unit: i64 = match r.freq {
         Freq::Secondly => 1,
         Freq::Minutely => 60,
@@ -1130,6 +1131,11 @@ fn expand_subdaily(
         .checked_mul(i64::from(r.interval.max(1)))
         .ok_or(ExpansionError::Arithmetic)?;
     let step = chrono::Duration::try_seconds(step_secs).ok_or(ExpansionError::Arithmetic)?;
+    // The finer fields each interval expands into; `None` means the field is
+    // the stepped instant's own and the matching BY part (if any) limits it.
+    let minutes = (r.freq == Freq::Hourly).then(|| or_default(&r.by_minute, start.minute()));
+    let seconds = matches!(r.freq, Freq::Hourly | Freq::Minutely)
+        .then(|| or_default(&r.by_second, start.second()));
 
     let mut cur = start;
     if r.count.is_none()
@@ -1144,51 +1150,62 @@ fn expand_subdaily(
             .checked_add_signed(skip)
             .ok_or(ExpansionError::Arithmetic)?;
     }
+    // Resolved instants can move backwards around a DST gap for sub-hour
+    // intervals, so a candidate past a UTC UNTIL does not prove every later one
+    // is. Scan until the nominal wall time is safely beyond the projected bound.
+    let safe_end =
+        until_bound(r, zone).and_then(|bound| bound.checked_add_signed(chrono::Duration::days(1)));
 
     let mut out = Vec::new();
     let mut emitted: u32 = 0;
     let mut steps = 0usize;
+    let mut set: Vec<NaiveDateTime> = Vec::new();
     loop {
         if steps >= MAX_SUBDAILY_STEPS {
             return Err(work_exhausted());
         }
         steps += 1;
         budget.recurrence_work(cost.subdaily_filter)?;
-        if past_until(r, cur, zone, gap) {
-            // Resolved instants can move backwards around a DST gap for
-            // sub-hour intervals. Keep scanning until the nominal wall time
-            // is safely beyond the projected bound.
-            if until_bound(r, zone)
-                .and_then(|bound| bound.checked_add_signed(chrono::Duration::days(1)))
-                .is_some_and(|safe_end| cur > safe_end)
-            {
-                break;
-            }
-            let Some(next) = cur.checked_add_signed(step) else {
-                break;
-            };
-            cur = next;
-            continue;
-        }
-        if cur.date() > window.to {
+        // Every candidate of this interval shares `cur`'s date (and hour), so
+        // once the interval starts after the window or after UNTIL's safe end
+        // nothing later can be emitted.
+        if cur.date() > window.to || safe_end.is_some_and(|end| cur > end) {
             break;
         }
+        set.clear();
         let keep = day_matches(r, cur.date())
             && (r.by_month.is_empty() || r.by_month.contains(&cur.month()))
             && (r.by_hour.is_empty() || r.by_hour.contains(&cur.hour()))
-            && (r.by_minute.is_empty() || r.by_minute.contains(&cur.minute()))
-            && (r.by_second.is_empty() || r.by_second.contains(&cur.second()))
-            && subdaily_set_pos_selects(r);
+            && (minutes.is_some() || r.by_minute.is_empty() || r.by_minute.contains(&cur.minute()))
+            && (seconds.is_some() || r.by_second.is_empty() || r.by_second.contains(&cur.second()));
         if keep {
+            let own_minute = [cur.minute()];
+            let own_second = [cur.second()];
+            for mi in minutes.as_deref().unwrap_or(&own_minute) {
+                for s in seconds.as_deref().unwrap_or(&own_second) {
+                    // Charged before growth: BYMINUTE x BYSECOND is
+                    // attacker-sized.
+                    budget.candidate()?;
+                    if let Some(t) = cur.date().and_hms_opt(cur.hour(), *mi, *s) {
+                        set.push(t);
+                    }
+                }
+            }
+            // The lists are sorted and deduplicated, so `set` is ordered.
+        }
+        for t in select_set_pos(&r.by_set_pos, &set)? {
+            if t < start || past_until(r, t, zone, gap) {
+                continue;
+            }
             if let Some(c) = r.count {
                 if emitted >= c {
-                    break;
+                    return Ok(out);
                 }
                 emitted += 1;
             }
-            if cur.date() >= window.from {
+            if t.date() >= window.from {
                 budget.expanded_local()?;
-                out.push(cur);
+                out.push(t);
             }
         }
         // The end of the representable calendar: nothing later exists.
@@ -1200,18 +1217,31 @@ fn expand_subdaily(
     Ok(out)
 }
 
-/// Whether this sub-daily BYSETPOS rule needs an expanded interval candidate set.
-fn subdaily_set_pos_needs_expansion(r: &RRule) -> bool {
-    match r.freq {
-        Freq::Hourly => !r.by_minute.is_empty() || !r.by_second.is_empty(),
-        Freq::Minutely => !r.by_second.is_empty(),
-        _ => false,
+/// BYSETPOS over one interval's ordered candidate set; all of it when absent.
+fn select_set_pos(
+    by_set_pos: &[i32],
+    set: &[NaiveDateTime],
+) -> Result<Vec<NaiveDateTime>, ExpansionError> {
+    if by_set_pos.is_empty() {
+        return Ok(set.to_vec());
     }
-}
-
-/// Whether BYSETPOS keeps the lone candidate of a sub-daily interval's set.
-fn subdaily_set_pos_selects(r: &RRule) -> bool {
-    r.by_set_pos.is_empty() || r.by_set_pos.iter().any(|p| *p == 1 || *p == -1)
+    let n = i64::try_from(set.len()).map_err(|_| work_exhausted())?;
+    let picked: BTreeSet<usize> = by_set_pos
+        .iter()
+        .filter_map(|p| {
+            let p = i64::from(*p);
+            match p {
+                0 => None,
+                p if p > 0 && p <= n => usize::try_from(p - 1).ok(),
+                p if p < 0 && -p <= n => usize::try_from(n + p).ok(),
+                _ => None,
+            }
+        })
+        .collect();
+    Ok(picked
+        .into_iter()
+        .filter_map(|i| set.get(i).copied())
+        .collect())
 }
 
 /// Move to the next period start; `None` past the representable calendar.
@@ -1286,27 +1316,7 @@ fn period_candidates(
 
     // BYSETPOS selects from the period's ordered candidate list — "the last
     // weekday of the month" is BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1.
-    if !r.by_set_pos.is_empty() {
-        let n = i64::try_from(out.len()).map_err(|_| work_exhausted())?;
-        let picked: BTreeSet<usize> = r
-            .by_set_pos
-            .iter()
-            .filter_map(|p| {
-                let p = i64::from(*p);
-                match p {
-                    0 => None,
-                    p if p > 0 && p <= n => usize::try_from(p - 1).ok(),
-                    p if p < 0 && -p <= n => usize::try_from(n + p).ok(),
-                    _ => None,
-                }
-            })
-            .collect();
-        return Ok(picked
-            .into_iter()
-            .filter_map(|i| out.get(i).copied())
-            .collect());
-    }
-    Ok(out)
+    select_set_pos(&r.by_set_pos, &out)
 }
 
 fn or_default(v: &[u32], fallback: u32) -> Vec<u32> {

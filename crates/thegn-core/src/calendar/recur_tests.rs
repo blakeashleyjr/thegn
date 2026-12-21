@@ -60,6 +60,20 @@ fn a_rule_without_freq_is_rejected() {
 }
 
 #[test]
+fn the_rrule_prefix_is_case_insensitive_like_the_parts() {
+    // Part names are already matched case-insensitively; the property-name
+    // prefix used to be the one exception, so `rrule:` read as a missing FREQ.
+    let upper = RRule::parse("RRULE:FREQ=DAILY;COUNT=2").unwrap();
+    assert_eq!(RRule::parse("rrule:FREQ=DAILY;COUNT=2"), Ok(upper.clone()));
+    assert_eq!(RRule::parse("  Rrule:freq=daily;count=2"), Ok(upper));
+    // A multibyte prefix-length string is not sliced mid-character.
+    assert!(matches!(
+        RRule::parse("RRUL€FREQ=DAILY"),
+        Err(RecurError::BadFreq(_))
+    ));
+}
+
+#[test]
 fn a_zero_interval_is_rejected_not_rewritten() {
     // INTERVAL=0 is invalid; it neither advances nor may silently become 1.
     assert!(matches!(
@@ -1903,63 +1917,80 @@ fn subdaily_bysetpos_selects_within_each_frequency_interval() {
     assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=1"), all);
     assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=-1,2"), all);
 
-    // RFC expansion makes several candidates within each hourly interval.
-    // Until BYSETPOS can select from that full set, the fallible API refuses
-    // this rule instead of returning an incorrect empty result.
-    let rec = Recurrence {
-        rules: vec![RRule::parse("FREQ=HOURLY;BYHOUR=9,10;BYMINUTE=0,30;BYSETPOS=2").unwrap()],
-        ..Default::default()
-    };
-    let mut budget = ExpansionBudget::default();
-    assert_eq!(
-        expand_local_bounded(
-            &rec,
-            dt(2026, 8, 1, 9, 30),
-            d(2026, 8, 1),
-            d(2026, 8, 1),
-            &mut budget,
-        ),
-        Err(ExpansionError::UnsupportedRecurrence)
-    );
-
-    for rule in [
-        "FREQ=HOURLY;BYSECOND=0,30;BYSETPOS=2",
-        "FREQ=MINUTELY;BYSECOND=0,30;BYSETPOS=2",
-    ] {
+    // RFC expansion makes several candidates within each hourly interval, and
+    // BYSETPOS selects from that full set (this used to be a typed refusal).
+    let from_930 = |rule: &str| {
         let rec = Recurrence {
             rules: vec![RRule::parse(rule).unwrap()],
             ..Default::default()
         };
         let mut budget = ExpansionBudget::default();
-        assert_eq!(
-            expand_local_bounded(
-                &rec,
-                dt(2026, 8, 1, 9, 30),
-                d(2026, 8, 1),
-                d(2026, 8, 1),
-                &mut budget,
-            ),
-            Err(ExpansionError::UnsupportedRecurrence),
-            "{rule}"
-        );
-    }
-
-    // Even a single expanded minute can differ from DTSTART's minute, so it
-    // cannot be treated as a filter when BYSETPOS is requested.
-    let rec = Recurrence {
-        rules: vec![RRule::parse("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1").unwrap()],
-        ..Default::default()
-    };
-    let mut budget = ExpansionBudget::default();
-    assert_eq!(
         expand_local_bounded(
             &rec,
             dt(2026, 8, 1, 9, 30),
             d(2026, 8, 1),
             d(2026, 8, 1),
             &mut budget,
-        ),
-        Err(ExpansionError::UnsupportedRecurrence)
+        )
+    };
+    let hms = |h: u32, mi: u32, s: u32| d(2026, 8, 1).and_hms_opt(h, mi, s).unwrap();
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYHOUR=9,10;BYMINUTE=0,30;BYSETPOS=2"),
+        Ok(vec![hms(9, 30, 0), hms(10, 30, 0)])
+    );
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYSECOND=0,30;BYSETPOS=2;COUNT=3"),
+        Ok(vec![hms(9, 30, 30), hms(10, 30, 30), hms(11, 30, 30)])
+    );
+    assert_eq!(
+        from_930("FREQ=MINUTELY;BYSECOND=0,30;BYSETPOS=2;COUNT=3"),
+        Ok(vec![hms(9, 30, 30), hms(9, 31, 30), hms(9, 32, 30)])
+    );
+    // A single expanded minute that differs from DTSTART's is still the
+    // interval's candidate: the 09:00 of DTSTART's hour precedes DTSTART.
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1;COUNT=3"),
+        Ok(vec![hms(10, 0, 0), hms(11, 0, 0), hms(12, 0, 0)])
+    );
+}
+
+#[test]
+fn subdaily_byminute_and_bysecond_expand_each_interval() {
+    // RFC 5545: BYMINUTE expands HOURLY and BYSECOND expands HOURLY and
+    // MINUTELY. Treating them as filters on the stepped instant kept only the
+    // candidates that happened to share DTSTART's minute or second, so
+    // "every half hour" produced only the top of each hour.
+    let expand = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, dt(2026, 8, 1, 9, 0), d(2026, 8, 1), d(2026, 8, 1))
+    };
+    let hms = |h: u32, mi: u32, s: u32| d(2026, 8, 1).and_hms_opt(h, mi, s).unwrap();
+    assert_eq!(
+        expand("FREQ=HOURLY;BYMINUTE=0,30;COUNT=5"),
+        vec![
+            hms(9, 0, 0),
+            hms(9, 30, 0),
+            hms(10, 0, 0),
+            hms(10, 30, 0),
+            hms(11, 0, 0)
+        ]
+    );
+    assert_eq!(
+        expand("FREQ=MINUTELY;INTERVAL=20;BYSECOND=15,45;BYHOUR=9;COUNT=4"),
+        vec![hms(9, 0, 15), hms(9, 0, 45), hms(9, 20, 15), hms(9, 20, 45)]
+    );
+    // UNTIL bounds each expanded candidate, not just the interval's start.
+    assert_eq!(
+        expand("FREQ=HOURLY;INTERVAL=2;BYMINUTE=45,15;UNTIL=20260801T121500"),
+        vec![hms(9, 15, 0), hms(9, 45, 0), hms(11, 15, 0), hms(11, 45, 0)]
+    );
+    // A coarser part still limits: MINUTELY's own BYMINUTE.
+    assert_eq!(
+        expand("FREQ=MINUTELY;INTERVAL=15;BYMINUTE=30;BYHOUR=9,10"),
+        vec![hms(9, 30, 0), hms(10, 30, 0)]
     );
 }
 
