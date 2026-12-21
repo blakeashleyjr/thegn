@@ -666,6 +666,14 @@ leak spend between windows.
 - **THEN** subsequent requests in that scope receive a budget-exceeded error and
   other scopes are unaffected
 
+#### Scenario: Unreadable budget state fails closed
+
+- **WHEN** the pre-routing check cannot read a scope's budget state (the
+  database lock is poisoned or the read fails)
+- **THEN** the request is refused with a service-unavailable error under every
+  `on_breach` policy and with enforcement off, because the kill-switch cannot
+  be ruled out, and the failure is logged
+
 ### Requirement: The proxy lifecycle is supervised, single-instance, and off the UI loop
 
 When enabled, the host SHALL launch and supervise the proxy off the UI event
