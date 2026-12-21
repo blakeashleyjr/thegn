@@ -2723,11 +2723,13 @@ mod tests {
     /// resolver's answers.
     #[test]
     fn active_account_scope_reads_the_overlay_once_across_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = checkout(dir.path(), "repo");
         let db = Db::open_memory().unwrap();
-        db.slug_for_repo("/src/repo", "repo").unwrap();
+        db.slug_for_repo(&repo, "repo").unwrap();
         let mut cfg = Config::default();
         let block = cfg.workspace.entry("repo".into()).or_default();
-        block.repo_path = Some("/src/repo".into());
+        block.repo_path = Some(repo.clone());
         block.accounts.insert("codex".into(), "work".into());
         block.accounts.insert("claude".into(), "personal".into());
 
@@ -2747,7 +2749,7 @@ mod tests {
         );
         // Drop the registry row: a fresh resolver no longer finds the block,
         // but the scope reuses the overlay it already resolved.
-        db.del_repo_slug("/src/repo").unwrap();
+        db.del_repo_slug(&repo).unwrap();
         assert_eq!(
             active_name_checked(&cfg, &db, "/wt", Some("repo"), "claude").unwrap(),
             None
