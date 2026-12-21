@@ -528,6 +528,15 @@ pub fn validate_diagnostics_with_policy(
         }));
         diagnostics.extend(
             cfg.placement
+                .autoscale_warnings()
+                .into_iter()
+                .map(|message| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message,
+                }),
+        );
+        diagnostics.extend(
+            cfg.placement
                 .fleet_budget_warnings()
                 .into_iter()
                 .map(|message| ValidationDiagnostic {
@@ -661,10 +670,22 @@ fn locate_compat_diagnostic(body: &str, message: String) -> String {
     format!("{message} ({})", source_location(body, offset))
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum DiagnosticPathPart<'a> {
     Key(std::borrow::Cow<'a, str>),
     Index(usize),
+}
+
+/// Compare two rendered diagnostic or override paths, ignoring the TOML basic
+/// string quoting `join_key` adds around keys with path separators.
+pub(crate) fn same_diagnostic_path(left: &str, right: &str) -> bool {
+    let Some(left) = diagnostic_path_parts(left.trim()) else {
+        return false;
+    };
+    let Some(right) = diagnostic_path_parts(right.trim()) else {
+        return false;
+    };
+    left == right
 }
 
 /// Split a diagnostic into its rendered path and the rest at the first `": "`
@@ -1364,6 +1385,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[placement.fleet_budget]` is a free-form provider map: refuse a
     // negative or non-finite limit (warnings ride `validate_diagnostics`).
     batch!(cfg.placement.fleet_budget_errors());
+    // The spend cap and the price table are money too: a negative or `nan`
+    // value would silently uncap spend or meter a paid host at $0.
+    batch!(cfg.placement.spend_errors());
     errs
 }
 
@@ -2424,7 +2448,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// contains a path separator (`.`, `[`, `]`, `:`), a quote or a backslash, or
 /// is empty, is rendered as a TOML basic string (`env."a.b".host`) so the path
 /// stays unambiguous and `diagnostic_path_parts` can split it back.
-fn join_key(path: &str, key: &str) -> String {
+pub(crate) fn join_key(path: &str, key: &str) -> String {
     let needs_quotes = key.is_empty() || key.contains(['.', '[', ']', ':', '"', '\\']);
     let key = if needs_quotes {
         let mut quoted = String::with_capacity(key.len() + 2);

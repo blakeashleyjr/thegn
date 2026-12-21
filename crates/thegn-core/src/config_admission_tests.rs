@@ -1556,6 +1556,45 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
 }
 
 #[test]
+fn rejection_detail_names_invalid_spend_override() {
+    let clean = TestEnv::default();
+    for (override_value, expected) in [
+        (
+            "placement.max_monthly_spend=-5.0",
+            "--set placement.max_monthly_spend:",
+        ),
+        (
+            "placement.price.hetzner:cx32=-0.5",
+            "--set placement.price.hetzner:cx32:",
+        ),
+    ] {
+        let overrides = [override_value.to_string()];
+        let paths = path_context();
+        let inputs = || LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, b""),
+            profile: None,
+            env: &clean,
+            overrides: &overrides,
+            paths: &paths,
+        };
+        assert!(
+            matches!(
+                admit_layers(inputs()),
+                Err(ConfigAdmissionError::SemanticInvalid)
+            ),
+            "{override_value}"
+        );
+        let detail = rejection_detail(&inputs()).expect("invalid spend override detail");
+        assert!(detail.starts_with(expected), "{override_value}: {detail}");
+        assert!(
+            !detail.contains("configuration:"),
+            "{override_value}: {detail}"
+        );
+    }
+}
+
+#[test]
 fn rejection_detail_checks_semantics_after_all_cli_overrides() {
     let env = TestEnv::default();
     let overrides = [

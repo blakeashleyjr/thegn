@@ -190,6 +190,32 @@ per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
 the provider ceiling. An explicit provider refusal before submission retires
 the controller admission, while an ambiguous create result retains it.
 
+Config validation SHALL warn about a template lane that can never create a
+host: a provider that is not a sizable VPS kind, a `size` that is not a valid
+plan slug, or a `cpu` or `memory` that does not parse. It SHALL warn when an
+entry omits `size` or sets it to `"auto"`: the provider's default plan is
+created, the declared `cpu`/`memory` is still used for capacity accounting,
+and no concrete `provider:size` price entry can match. It SHALL also warn when
+two entries share a provider and size, because a lane is keyed by provider and
+size alone and the two entries then share one host count and one create-failure
+cooldown.
+
+#### Scenario: Inert template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry has an invalid `size`
+  slug, has an unparseable `cpu` or `memory`, names a provider that is not a
+  sizable VPS kind, or repeats an earlier entry's provider and size
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>]`
+
+#### Scenario: Default-size template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry omits `size` or sets it
+  to `"auto"`
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>].size` that the provider's default plan
+  is created and capacity/price accounting expects an explicit plan
+
 #### Scenario: Lane failure fails over and fails back
 
 - **WHEN** the first template lane's create call fails
@@ -722,6 +748,13 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The global `[placement] max_monthly_spend` cap and every `[placement.price]`
+rate MUST likewise be finite, non-negative amounts in USD. Config validation
+and checked host config admission MUST reject a negative or non-finite value
+and name `placement.max_monthly_spend` or `placement.price.<key>` in the
+diagnostic, because such a cap reads as uncapped and such a rate meters a paid
+host at zero.
+
 The background placement sync and `placement budget` CLI MUST apply the same
 config reconciliation: positive global and zone caps are written, while
 non-positive global caps, configured zones without a positive cap, and capped
@@ -777,6 +810,13 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 - **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
 - **THEN** config validation and checked host config admission reject it with
   `zone.<name>.budget.limit_compute_cost` in the diagnostic
+
+#### Scenario: Invalid global spend cap or price rate is refused by config validation
+
+- **WHEN** `[placement] max_monthly_spend` or a `[placement.price]` rate is
+  negative, NaN, or infinite
+- **THEN** config validation rejects it with `placement.max_monthly_spend` or
+  `placement.price.<key>` in the diagnostic
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 
