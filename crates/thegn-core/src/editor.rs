@@ -443,7 +443,8 @@ fn custom_program_launch(
 
 /// Quote a path for the legacy shell editor ladder without losing Unix path
 /// bytes. `printf` octal escapes are POSIX and the format contains no input
-/// supplied by the user.
+/// supplied by the user. The command substitution is double-quoted so the
+/// shell neither word-splits nor glob-expands the decoded bytes.
 fn shell_path(path: &Path, suffix: &str) -> String {
     #[cfg(unix)]
     {
@@ -457,7 +458,7 @@ fn shell_path(path: &Path, suffix: &str) -> String {
             .iter()
             .map(|byte| format!("\\{byte:03o}"))
             .collect::<String>();
-        format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")")
+        format!("\"$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")\"")
     }
     #[cfg(not(unix))]
     {
@@ -784,6 +785,26 @@ mod tests {
             target.path().as_os_str().as_bytes(),
             b"/work/tree/caf\xe9.txt"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_with_spaces_and_globs_stays_one_shell_word() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw: &[u8] = b"/work/caf\xe9 two  *.txt";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let word = shell_path(path, ":7");
+        // NUL-terminate every argument the shell sees: one argument, byte-exact.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {word}"))
+            .current_dir(std::env::temp_dir())
+            .output()
+            .expect("run sh");
+        assert!(out.status.success(), "{word}");
+        let mut expected = raw.to_vec();
+        expected.extend_from_slice(b":7\0");
+        assert_eq!(out.stdout, expected, "{word}");
     }
 
     #[test]

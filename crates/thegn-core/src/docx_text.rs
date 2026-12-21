@@ -109,7 +109,10 @@ fn push_text(out: &mut Out, text: &str) {
 /// Extract paragraph text from `word/document.xml` bytes.
 ///
 /// `<w:t>` text is accumulated; `</w:p>`, `<w:p/>`, `<w:br/>` and `<w:cr/>` end a line;
-/// `<w:tab/>` adds four spaces. Non-UTF-8 input is decoded lossily.
+/// `<w:tab/>` adds four spaces and `<w:noBreakHyphen/>` a `-`. Everything inside
+/// `<mc:Fallback>` is skipped: Word writes text boxes twice, once in
+/// `<mc:Choice>` and once in the legacy fallback, so reading both would show the
+/// text twice. Non-UTF-8 input is decoded lossily.
 pub fn document_xml_lines(
     xml: &[u8],
     max_lines: usize,
@@ -132,16 +135,17 @@ pub fn document_xml_lines(
     };
     let mut in_t = false;
     let mut in_tabs = false;
+    let mut fallback_depth = 0usize;
     let mut rest: &str = &text;
     'scan: while !rest.is_empty() {
         let Some(lt) = rest.find('<') else {
-            if in_t {
+            if in_t && fallback_depth == 0 {
                 push_text(&mut out, rest);
             }
             break;
         };
         let (before, from_tag) = rest.split_at(lt);
-        if in_t {
+        if in_t && fallback_depth == 0 {
             push_text(&mut out, before);
         }
         let Some(gt) = from_tag.find('>') else {
@@ -156,6 +160,9 @@ pub fn document_xml_lines(
             .unwrap_or("");
         // `</w:t>` splits to "" then "w:t" on '/', so test the raw prefix.
         match (tag.starts_with('/'), name) {
+            (false, "mc:Fallback") if !self_closing => fallback_depth += 1,
+            (true, "mc:Fallback") => fallback_depth = fallback_depth.saturating_sub(1),
+            _ if fallback_depth > 0 => {}
             (false, "w:t") => in_t = !self_closing,
             (true, "w:t") => in_t = false,
             // `<w:p/>` is an empty paragraph (Word writes blank lines this
@@ -169,6 +176,7 @@ pub fn document_xml_lines(
             (false, "w:tabs") => in_tabs = !self_closing,
             (true, "w:tabs") => in_tabs = false,
             (false, "w:tab") if !in_tabs => out.push_str("    "),
+            (false, "w:noBreakHyphen") => out.push_str("-"),
             (false, "w:br" | "w:cr") if !out.end_line() => break 'scan,
             _ => {}
         }
@@ -228,6 +236,28 @@ mod tests {
         let x = "<w:p><w:pPr><w:t2>no</w:t2></w:pPr><w:r><w:t xml:space=\"preserve\"> keep </w:t></w:r>\
                  <w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:t/><w:instrText>skip</w:instrText>between</w:p>";
         assert_eq!(lines(x), [" keep bold"]);
+    }
+
+    #[test]
+    fn text_box_fallback_is_not_read_twice() {
+        // Word's shape for a text box: the same paragraphs once under
+        // `mc:Choice` (DrawingML) and again under `mc:Fallback` (VML).
+        let x = "<w:body><w:p><w:r><w:t>before</w:t></w:r></w:p><w:p><w:r><mc:AlternateContent>\
+                 <mc:Choice Requires=\"wps\"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice>\
+                 <mc:Fallback><w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict></mc:Fallback>\
+                 </mc:AlternateContent></w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p></w:body>";
+        assert_eq!(lines(x), ["before", "boxed", "", "after"]);
+        // Nested fallbacks unwind correctly, and a self-closing one is inert.
+        let nested = "<w:p><mc:Fallback/><w:t>a</w:t><mc:Fallback><mc:Fallback><w:t>x</w:t></mc:Fallback>\
+                      <w:t>y</w:t></mc:Fallback><w:t>b</w:t></w:p>";
+        assert_eq!(lines(nested), ["ab"]);
+    }
+
+    #[test]
+    fn non_breaking_hyphen_is_kept() {
+        let x =
+            "<w:p><w:r><w:t>well</w:t></w:r><w:r><w:noBreakHyphen/><w:t>known</w:t></w:r></w:p>";
+        assert_eq!(lines(x), ["well-known"]);
     }
 
     #[test]
