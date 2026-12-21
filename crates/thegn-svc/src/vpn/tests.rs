@@ -298,6 +298,157 @@ fn running_sidecar_with_the_same_plan_is_reused() {
     );
 }
 
+/// Fake runtime that logs each subcommand and answers `inspect` with `reply`
+/// (or exits 1, "no such container", when `reply` is `None`).
+#[cfg(unix)]
+fn logging_runtime(dir: &std::path::Path, reply: Option<&str>) -> (OciRuntime, std::path::PathBuf) {
+    let script = dir.join("fake.sh");
+    let log = dir.join("log");
+    let inspect = match reply {
+        Some(reply) => format!("printf '%s\\n' '{reply}'"),
+        None => "exit 1".to_string(),
+    };
+    std::fs::write(
+        &script,
+        format!(
+            "printf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = inspect ]; then {inspect}; fi\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    (
+        OciRuntime::new(vec!["sh".into(), script.display().to_string()]),
+        log,
+    )
+}
+
+/// Regression: bring-up of an absent sidecar inspected it twice (once for the
+/// plan label, again before the stale-carcass removal) before `run`.
+#[cfg(unix)]
+#[test]
+fn absent_sidecar_bring_up_inspects_once() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, log) = logging_runtime(dir.path(), None);
+    let plan = for_provider(&spec(ts_cfg()))
+        .sidecar_plan("vpn-absent")
+        .unwrap();
+
+    run_sidecar(&rt, &plan).unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "inspect\nrun\n");
+    cleanup_staged("vpn-absent");
+}
+
+/// Regression: a stopped sidecar is removed on the first inspection's answer,
+/// without a second `inspect` subprocess.
+#[cfg(unix)]
+#[test]
+fn stopped_sidecar_is_removed_without_reinspecting() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, log) = logging_runtime(dir.path(), Some("false|stale"));
+    let plan = for_provider(&spec(ts_cfg()))
+        .sidecar_plan("vpn-stopped")
+        .unwrap();
+
+    run_sidecar(&rt, &plan).unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "inspect\nrm\nrun\n");
+    cleanup_staged("vpn-stopped");
+}
+
+/// Regression: `ready` rebuilt the full plan, resolving every credential a
+/// second time after `up`. An unresolvable secret must not stop the probe.
+#[cfg(unix)]
+#[test]
+fn readiness_probe_does_not_resolve_secrets() {
+    let mut c = ts_cfg();
+    c.tailscale.auth_key = "env:TG_TEST_DEFINITELY_UNSET_KEY".into();
+    let s = spec(c);
+    assert!(for_provider(&s).sidecar_plan("c-tgvpn").is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, log) = logging_runtime(dir.path(), None);
+    let script = dir.path().join("fake.sh");
+    // Answer the exec'd probe as a running tailnet node.
+    std::fs::write(
+        &script,
+        format!(
+            "printf '%s\\n' \"$1\" >> '{}'\nprintf '%s\\n' '{{\"BackendState\":\"Running\"}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+
+    for_provider(&s)
+        .ready(&rt, "c-tgvpn", Duration::from_secs(5))
+        .expect("probe runs without the auth key");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "exec\n");
+}
+
+/// The secret-free probe is exactly the one each provider's plan carries.
+#[test]
+fn readiness_probe_matches_every_plan() {
+    let mut configs = vec![ts_cfg()];
+    let mut proxy = ts_cfg();
+    proxy.mode = VpnMode::Proxy;
+    configs.push(proxy);
+    configs.push(VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        wireguard: WireguardConfig {
+            config: "[Interface]".into(),
+            ..WireguardConfig::default()
+        },
+        ..VpnConfig::default()
+    });
+    for auth_user_pass in ["", "user\npass"] {
+        configs.push(VpnConfig {
+            provider: VpnProviderKind::Openvpn,
+            openvpn: OpenvpnConfig {
+                config_path: "/etc/openvpn/client.ovpn".into(),
+                auth_user_pass: auth_user_pass.into(),
+                ..OpenvpnConfig::default()
+            },
+            ..VpnConfig::default()
+        });
+    }
+    configs.push(VpnConfig {
+        provider: VpnProviderKind::Netbird,
+        netbird: NetbirdConfig {
+            setup_key: "nb-key".into(),
+            ..NetbirdConfig::default()
+        },
+        ..VpnConfig::default()
+    });
+    configs.push(VpnConfig {
+        provider: VpnProviderKind::Zerotier,
+        zerotier: ZerotierConfig {
+            network_id: "8056c2e21c000001".into(),
+        },
+        ..VpnConfig::default()
+    });
+    for ready_check in ["", "test -e /run/{name}"] {
+        configs.push(VpnConfig {
+            provider: VpnProviderKind::Custom,
+            custom: CustomVpnConfig {
+                image: "example/tunnel:1".into(),
+                up: "tunnel up {name}".into(),
+                ready_check: ready_check.into(),
+                ..CustomVpnConfig::default()
+            },
+            ..VpnConfig::default()
+        });
+    }
+    for cfg in configs {
+        let s = spec(cfg);
+        let plan = plan_for(&s, "c-tgvpn").unwrap();
+        assert_eq!(
+            plan.ready,
+            ready_probe_for(&s, "c-tgvpn"),
+            "{}",
+            spec_kind(&s)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn sidecar_record_round_trips_owner_only() {

@@ -455,8 +455,14 @@ impl VpnProvider for BuiltinProvider<'_> {
     }
 
     fn ready(&self, rt: &OciRuntime, container: &str, timeout: Duration) -> Result<()> {
-        let plan = self.sidecar_plan(container)?;
-        poll_ready(rt, container, &plan.ready, timeout)
+        // The probe needs no secrets: building the full plan here would
+        // resolve every credential a second time right after `up`.
+        poll_ready(
+            rt,
+            container,
+            &ready_probe_for(self.spec, container),
+            timeout,
+        )
     }
 
     fn down(&self, rt: &OciRuntime, container: &str) -> Result<()> {
@@ -1097,13 +1103,43 @@ fn require_secret(value: &str, what: &str) -> Result<String> {
 fn plan_for(spec: &VpnSpec, container: &str) -> Result<SidecarPlan> {
     let image = default_image(spec)
         .ok_or_else(|| anyhow!("vpn: no sidecar image for provider '{}'", spec_kind(spec)))?;
+    let ready = ready_probe_for(spec, container);
     match &spec.params {
-        VpnParams::Tailscale(t) => plan_tailscale(spec, t, container, image),
-        VpnParams::Wireguard(w) => plan_wireguard(w, container, image),
-        VpnParams::Openvpn(o) => plan_openvpn(o, container, image),
-        VpnParams::Netbird(n) => plan_netbird(spec, n, container, image),
-        VpnParams::Zerotier(z) => plan_zerotier(z, container, image),
-        VpnParams::Custom(c) => plan_custom(spec, c, container, image),
+        VpnParams::Tailscale(t) => plan_tailscale(spec, t, container, image, ready),
+        VpnParams::Wireguard(w) => plan_wireguard(w, container, image, ready),
+        VpnParams::Openvpn(o) => plan_openvpn(o, container, image, ready),
+        VpnParams::Netbird(n) => plan_netbird(spec, n, container, image, ready),
+        VpnParams::Zerotier(z) => plan_zerotier(z, container, image, ready),
+        VpnParams::Custom(c) => plan_custom(spec, c, container, image, ready),
+    }
+}
+
+/// The readiness probe `exec`'d in the sidecar. Pure and secret-free, so
+/// [`VpnProvider::ready`] does not re-resolve credentials after `up`.
+fn ready_probe_for(spec: &VpnSpec, container: &str) -> ReadyProbe {
+    let stdout_contains = |argv: &[&str], needle: &str| ReadyProbe {
+        argv: argv.iter().map(|arg| arg.to_string()).collect(),
+        when: ReadyWhen::StdoutContains(needle.into()),
+    };
+    let sh_exit_zero = |script: String| ReadyProbe {
+        argv: vec!["sh".into(), "-c".into(), script],
+        when: ReadyWhen::ExitZero,
+    };
+    match &spec.params {
+        VpnParams::Tailscale(_) => {
+            stdout_contains(&["tailscale", "status", "--json"], "\"Running\"")
+        }
+        VpnParams::Wireguard(_) => stdout_contains(&["wg", "show"], "interface"),
+        VpnParams::Openvpn(_) => sh_exit_zero("ip link show tun0 >/dev/null 2>&1".into()),
+        VpnParams::Netbird(_) => stdout_contains(&["netbird", "status"], "Connected"),
+        VpnParams::Zerotier(_) => stdout_contains(&["zerotier-cli", "info"], "ONLINE"),
+        VpnParams::Custom(c) if c.ready_check.trim().is_empty() => ReadyProbe {
+            argv: vec!["true".into()],
+            when: ReadyWhen::ExitZero,
+        },
+        VpnParams::Custom(c) => {
+            sh_exit_zero(expand_templates(&c.ready_check, container, &spec.hostname))
+        }
     }
 }
 
@@ -1130,6 +1166,7 @@ fn plan_tailscale(
     t: &thegn_core::config::TailscaleConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     let auth = require_secret(&t.auth_key, "tailscale auth_key")?;
     let userspace = is_userspace(spec);
@@ -1195,10 +1232,7 @@ fn plan_tailscale(
         mounts: Vec::new(),
         files: Vec::new(),
         command: Vec::new(),
-        ready: ReadyProbe {
-            argv: vec!["tailscale".into(), "status".into(), "--json".into()],
-            when: ReadyWhen::StdoutContains("\"Running\"".into()),
-        },
+        ready,
         proxy: userspace.then(|| proxy_for_port(USERSPACE_SOCKS_PORT)),
     })
 }
@@ -1223,6 +1257,7 @@ fn plan_wireguard(
     w: &thegn_core::config::WireguardConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     let dest = "/etc/wireguard/wg0.conf".to_string();
     let (mounts, files) = if !w.config.trim().is_empty() {
@@ -1258,10 +1293,7 @@ fn plan_wireguard(
         mounts,
         files,
         command: Vec::new(),
-        ready: ReadyProbe {
-            argv: vec!["wg".into(), "show".into()],
-            when: ReadyWhen::StdoutContains("interface".into()),
-        },
+        ready,
         proxy: None,
     })
 }
@@ -1270,6 +1302,7 @@ fn plan_openvpn(
     o: &thegn_core::config::OpenvpnConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     if o.config_path.trim().is_empty() {
         bail!("vpn: openvpn requires config_path");
@@ -1305,14 +1338,7 @@ fn plan_openvpn(
                 command.extend(o.extra_args.iter().cloned());
                 command
             },
-            ready: ReadyProbe {
-                argv: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "ip link show tun0 >/dev/null 2>&1".into(),
-                ],
-                when: ReadyWhen::ExitZero,
-            },
+            ready,
             proxy: None,
         });
     }
@@ -1331,14 +1357,7 @@ fn plan_openvpn(
         mounts,
         files: Vec::new(),
         command,
-        ready: ReadyProbe {
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "ip link show tun0 >/dev/null 2>&1".into(),
-            ],
-            when: ReadyWhen::ExitZero,
-        },
+        ready,
         proxy: None,
     })
 }
@@ -1348,6 +1367,7 @@ fn plan_netbird(
     n: &thegn_core::config::NetbirdConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     let key = require_secret(&n.setup_key, "netbird setup_key")?;
     let userspace = is_userspace(spec);
@@ -1385,10 +1405,7 @@ fn plan_netbird(
         mounts: Vec::new(),
         files: Vec::new(),
         command: Vec::new(),
-        ready: ReadyProbe {
-            argv: vec!["netbird".into(), "status".into()],
-            when: ReadyWhen::StdoutContains("Connected".into()),
-        },
+        ready,
         proxy: userspace.then(|| proxy_for_port(USERSPACE_SOCKS_PORT)),
     })
 }
@@ -1397,6 +1414,7 @@ fn plan_zerotier(
     z: &thegn_core::config::ZerotierConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     if z.network_id.trim().is_empty() {
         bail!("vpn: zerotier requires network_id");
@@ -1415,10 +1433,7 @@ fn plan_zerotier(
         mounts: Vec::new(),
         files: Vec::new(),
         command: Vec::new(),
-        ready: ReadyProbe {
-            argv: vec!["zerotier-cli".into(), "info".into()],
-            when: ReadyWhen::StdoutContains("ONLINE".into()),
-        },
+        ready,
         proxy: None,
     })
 }
@@ -1428,6 +1443,7 @@ fn plan_custom(
     c: &thegn_core::config::CustomVpnConfig,
     container: &str,
     image: String,
+    ready: ReadyProbe,
 ) -> Result<SidecarPlan> {
     if c.up.trim().is_empty() {
         bail!("vpn: custom provider requires an `up` command");
@@ -1442,21 +1458,6 @@ fn plan_custom(
         })
         .collect::<Result<_>>()?;
     env.sort();
-    let ready = if c.ready_check.trim().is_empty() {
-        ReadyProbe {
-            argv: vec!["true".into()],
-            when: ReadyWhen::ExitZero,
-        }
-    } else {
-        ReadyProbe {
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                expand_templates(&c.ready_check, container, &spec.hostname),
-            ],
-            when: ReadyWhen::ExitZero,
-        }
-    };
     Ok(SidecarPlan {
         container: container.into(),
         image,
@@ -1523,12 +1524,15 @@ fn run_sidecar(rt: &OciRuntime, plan: &SidecarPlan) -> Result<()> {
                 found,
             }));
         }
-        ExistingSidecar::NotRunning => {}
+        // A container that EXISTS but isn't running (Exited/Created — crashed
+        // daemon, host reboot, thegn killed mid-teardown) also clashes on
+        // `--name`. Remove the stale carcass so bring-up self-heals rather than
+        // wedging forever. The inspection above already answered whether it
+        // exists; only an inconclusive one is asked again.
+        ExistingSidecar::Absent => {}
+        ExistingSidecar::NotRunning => force_remove_sidecar(rt, &plan.container),
+        ExistingSidecar::Unknown => remove_stale_sidecar(rt, &plan.container),
     }
-    // A container that EXISTS but isn't running (Exited/Created — crashed daemon,
-    // host reboot, thegn killed mid-teardown) also clashes on `--name`. Remove
-    // any stale carcass so bring-up self-heals rather than wedging forever.
-    remove_stale_sidecar(rt, &plan.container);
 
     let (staged, env_file) = stage_all(plan)?;
     // `-v host:dest:ro` is colon-delimited: a host path containing ':' would
@@ -1658,15 +1662,21 @@ fn remove_stale_sidecar(rt: &OciRuntime, container: &str) {
         }
     };
     if exists {
-        let argv = rt.argv(&["rm", "-f", container]);
-        match run_bounded(&argv, INSPECT_TIMEOUT, 0, STDERR_CAPTURE_CAP) {
-            Ok(out) if out.success => {}
-            Ok(out) => {
-                tracing::debug!(target: "thegn::vpn", stderr = %out.stderr.trim(), "stale sidecar removal failed")
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::vpn", %error, "stale sidecar removal failed")
-            }
+        force_remove_sidecar(rt, container);
+    }
+}
+
+/// `rm -f` a sidecar known to exist but not run. Best-effort, like
+/// `remove_stale_sidecar`.
+fn force_remove_sidecar(rt: &OciRuntime, container: &str) {
+    let argv = rt.argv(&["rm", "-f", container]);
+    match run_bounded(&argv, INSPECT_TIMEOUT, 0, STDERR_CAPTURE_CAP) {
+        Ok(out) if out.success => {}
+        Ok(out) => {
+            tracing::debug!(target: "thegn::vpn", stderr = %out.stderr.trim(), "stale sidecar removal failed")
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::vpn", %error, "stale sidecar removal failed")
         }
     }
 }
@@ -1789,8 +1799,15 @@ fn state_root_path() -> Result<PathBuf> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ExistingSidecar {
+    /// The runtime inspected the name and reported no such container.
+    Absent,
+    /// The container exists but is not running.
     NotRunning,
-    Running { plan: Option<String> },
+    /// The inspection itself could not run (spawn failure or timeout).
+    Unknown,
+    Running {
+        plan: Option<String>,
+    },
 }
 
 fn classify_existing(stdout: &str) -> ExistingSidecar {
@@ -1821,10 +1838,10 @@ fn existing_sidecar(rt: &OciRuntime, container: &str) -> ExistingSidecar {
     ]);
     match run_bounded(&argv, INSPECT_TIMEOUT, 128, 0) {
         Ok(out) if out.success => classify_existing(&out.stdout),
-        Ok(_) => ExistingSidecar::NotRunning,
+        Ok(_) => ExistingSidecar::Absent,
         Err(error) => {
             tracing::debug!(target: "thegn::vpn", %error, "sidecar inspect failed");
-            ExistingSidecar::NotRunning
+            ExistingSidecar::Unknown
         }
     }
 }
