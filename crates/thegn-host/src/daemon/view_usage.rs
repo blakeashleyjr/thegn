@@ -82,7 +82,7 @@ pub(crate) fn next_refresh(cfg: &Config) -> Option<Duration> {
         .then(|| Duration::from_secs(cfg.usage.effective_poll_secs()))
 }
 
-fn budget_alerts_on(cfg: &Config) -> bool {
+pub(crate) fn budget_alerts_on(cfg: &Config) -> bool {
     cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled
 }
 
