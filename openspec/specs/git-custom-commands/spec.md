@@ -12,10 +12,17 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 Config writes MAY retain existing legacy command definitions while validating every added or edited definition. In shell templates with placeholders, carriage return and form feed SHALL NOT delimit safe words.
 
+A selected file path that begins an argument and starts with `-` SHALL be passed as `./<path>`, and a branch name or upstream that begins an argument and starts with `-` SHALL fail closed, so neither is read as an option. Free text (commit subject and author, stash message, prompt answers) SHALL be passed unchanged.
+
 #### Scenario: Hostile commit subject
 
 - **WHEN** a selected subject contains quotes, newlines, backticks, redirections or command substitutions
 - **THEN** safe expansion passes it as one argument and executes no embedded shell syntax
+
+#### Scenario: Selected file named like an option
+
+- **WHEN** the selected file is `--output=x` and a template passes `{{.SelectedFile}}` as a whole argument
+- **THEN** the program receives `./--output=x`, and the same value embedded after literal text is unchanged
 
 #### Scenario: Legacy or quoted placeholder
 

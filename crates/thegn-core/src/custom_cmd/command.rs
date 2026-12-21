@@ -3,6 +3,7 @@
 
 use super::{TemplateCtx, TemplateError, resolve};
 use crate::config::{GitCmdOutput, GitCommand};
+use std::borrow::Cow;
 use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -180,6 +181,13 @@ fn substitute(
             if value.contains('\0') || value.len() > MAX_EXPANDED {
                 return Err(err("placeholder value is oversized or contains NUL"));
             }
+            // A shell placeholder is always a whole word; an argv placeholder
+            // starts its argument only when nothing precedes it.
+            let value = if !raw && (mode != Mode::Argv || out.is_empty()) {
+                option_guard(path, value)?
+            } else {
+                value
+            };
             if mode == Mode::Argv || raw {
                 append(&mut out, &value, budget)?;
             } else {
@@ -193,6 +201,29 @@ fn substitute(
     }
     append(&mut out, rest, budget)?;
     Ok(out)
+}
+
+/// Quoting keeps a value in one argument but cannot stop the program reading
+/// a leading `-` as an option (a tracked file named `--output=x`). A selected
+/// path is anchored with `./`, which names the same file from the worktree; a
+/// branch name git itself would refuse is refused. Free text (subjects,
+/// messages, prompt answers) is passed through unchanged.
+fn option_guard<'a>(path: &str, value: Cow<'a, str>) -> Result<Cow<'a, str>, TemplateError> {
+    if !value.starts_with('-') {
+        return Ok(value);
+    }
+    match path {
+        ".SelectedFile" | ".SelectedFile.Name" => Ok(Cow::Owned(format!("./{value}"))),
+        ".SelectedBranch.Name"
+        | ".SelectedLocalBranch.Name"
+        | ".SelectedBranch.Upstream"
+        | ".SelectedLocalBranch.Upstream"
+        | ".CheckedOutBranch.Name"
+        | ".CheckedOutBranch.Upstream" => Err(err(
+            "branch name starts with '-' and would be read as an option",
+        )),
+        _ => Ok(value),
+    }
 }
 
 /// The bytes `sh` splits words on. `u8::is_ascii_whitespace` also accepts CR
