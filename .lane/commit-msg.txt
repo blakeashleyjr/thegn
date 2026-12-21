@@ -1,1 +1,13 @@
-Security hunt over thegn-core config_theme.rs, config_ui.rs and config_tests_coverage.rs found no provable security defect, so no code changed. The [ui] and [theme] sections cannot be set from a repo overlay, free-form strings are sanitised at the paint boundary, colours are hex-validated, and numeric keys are clamped. One low finding is reported: [sidebar] harness_worktrees and [ui] sidebar_harness_worktree_patterns are parsed and documented but nothing consumes them.
+test(config): use tempfile for config test scratch directories
+
+The config test helper `tmpdir` built a predictable `tg-cfg-<pid>-<tag>`
+path under the shared temp directory and accepted an existing directory via
+`create_dir_all`, allowing a local attacker to pre-create a fixture path
+with a symlink. Use `tempfile` to atomically create a fresh private,
+randomly named directory (kept as a `PathBuf` so existing callers and their
+cleanup are unchanged). Add `tmpdir_same_tag_creates_distinct_dirs` to pin
+that a second directory with the same tag leaves the first and its sentinel
+file intact, and update the lane report with the fix and the
+`group-harness-worktrees` cross-reference.
+
+Refs: HUNT2-sec-core-24
