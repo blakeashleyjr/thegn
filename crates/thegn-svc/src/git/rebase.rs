@@ -299,13 +299,14 @@ fn rebase_with_todo_pinned(
         }
         // Panel-built todos carry abbreviated ids. Compare canonical commit ids
         // and ignore structural/no-op actions that have no commit identity.
-        let planned = planned_commit_ids(todo, pinned_head.len(), &mut |expressions| {
-            let mut args = vec!["rev-parse"];
-            args.extend(expressions.iter().map(String::as_str));
-            run_read(loc, &args)
-        })?;
         let expected_set: std::collections::HashSet<_> =
             expected.iter().map(String::as_str).collect();
+        let planned =
+            planned_commit_ids(todo, pinned_head.len(), &expected_set, &mut |expressions| {
+                let mut args = vec!["rev-parse"];
+                args.extend(expressions.iter().map(String::as_str));
+                run_read(loc, &args)
+            })?;
         let planned_set: std::collections::HashSet<_> =
             planned.iter().map(String::as_str).collect();
         if expected_set != planned_set
@@ -406,37 +407,61 @@ fn rebase_with_todo_pinned(
     result
 }
 
-/// Abbreviated todo ids resolved per `git rev-parse` process. Keeps one argv
-/// far below the OS limit while a long todo still costs a handful of spawns.
+/// Expressions passed to one `git rev-parse` process at most. Keeps a long
+/// todo to a handful of spawns.
 const PLANNED_ID_BATCH: usize = 512;
+
+/// Maximum total `<sha>^{commit}` expression bytes (including one separator
+/// per expression) passed to one `git rev-parse` process. Well below the
+/// Windows 32,767-character command-line limit once the executable, fixed
+/// options and worktree path are added. A longer expression goes alone.
+const PLANNED_ID_ARG_BUDGET: usize = 8 * 1024;
 
 /// Canonical commit ids of the todo's commit entries, in no particular order.
 ///
-/// An entry that already carries a full object id (`full_len` hex digits, the
-/// repository's id length) needs no git process: the caller compares the
-/// result against the `rev-list` range, which proves it names a commit of the
-/// range or refuses. Abbreviated ids go to `resolve` in batches, one
-/// `<sha>^{commit}` expression per entry, and it must answer one id per line.
-/// Spawning one `rev-parse` per entry made a long plan cost a process per
-/// commit.
+/// An entry that already carries a canonical full object id (`full_len` hex
+/// digits, the repository's id length) present in `expected` needs no git
+/// process: the caller's range comparison proves it names a commit of the
+/// range. Every other entry is resolved through `resolve` so abbreviated and
+/// full tag/peeled ids keep their commit-ish semantics. One
+/// `<sha>^{commit}` expression per entry, batched by count and total argument
+/// bytes, must answer one id per line. Spawning one `rev-parse` per entry
+/// made a long plan cost a process per commit.
 fn planned_commit_ids(
     todo: &[TodoEntry],
     full_len: usize,
+    expected: &std::collections::HashSet<&str>,
     resolve: &mut dyn FnMut(&[String]) -> Result<String>,
 ) -> Result<Vec<String>> {
     let mut planned = Vec::new();
     let mut abbreviated = Vec::new();
     for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
-        if entry.sha.len() == full_len && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            planned.push(canonical_commit_id(&entry.sha, "planned todo")?);
-        } else if entry.sha.starts_with('-') {
+        if entry.sha.starts_with('-') {
             // Never let a todo id reach git as an option.
             bail!("planned todo entry {:?} is not a commit id", entry.sha);
-        } else {
-            abbreviated.push(format!("{}^{{commit}}", entry.sha));
         }
+        if entry.sha.len() == full_len && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let canonical = entry.sha.to_ascii_lowercase();
+            if expected.contains(canonical.as_str()) {
+                planned.push(canonical);
+                continue;
+            }
+        }
+        abbreviated.push(format!("{}^{{commit}}", entry.sha));
     }
-    for batch in abbreviated.chunks(PLANNED_ID_BATCH) {
+    let mut start = 0;
+    while start < abbreviated.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < abbreviated.len() && end - start < PLANNED_ID_BATCH {
+            let next = abbreviated[end].len() + 1;
+            if end > start && bytes + next > PLANNED_ID_ARG_BUDGET {
+                break;
+            }
+            bytes += next;
+            end += 1;
+        }
+        let batch = &abbreviated[start..end];
         let out = resolve(batch)?;
         let before = planned.len();
         for oid in out.lines() {
@@ -445,6 +470,7 @@ fn planned_commit_ids(
         if planned.len() - before != batch.len() {
             bail!("git did not resolve every planned todo entry to one commit");
         }
+        start = end;
     }
     Ok(planned)
 }
@@ -1753,22 +1779,26 @@ mod tests {
     }
 
     /// Regression: verifying a plan spawned one `git rev-parse` per todo
-    /// entry. Full ids need no process, and abbreviated ids share one.
+    /// entry. Full ids already in the range need no process, and abbreviated
+    /// ids share one.
     #[test]
     fn planned_commit_ids_resolve_without_a_process_per_entry() {
-        let full: Vec<String> = (0..300).map(|i| format!("{i:040x}")).collect();
+        let full: Vec<String> = (0..300)
+            .map(|i| format!("{:08x}{:032x}", i + 1, 0))
+            .collect();
+        let expected: std::collections::HashSet<&str> = full.iter().map(String::as_str).collect();
         let mut todo: Vec<TodoEntry> = full
             .iter()
             .map(|sha| entry(TodoAction::Pick, sha))
             .collect();
         todo.push(entry(TodoAction::Break, ""));
         let mut calls = 0;
-        let planned = planned_commit_ids(&todo, 40, &mut |_| {
+        let planned = planned_commit_ids(&todo, 40, &expected, &mut |_| {
             calls += 1;
             Ok(String::new())
         })
         .unwrap();
-        assert_eq!(calls, 0, "full ids must not spawn git");
+        assert_eq!(calls, 0, "full ids in the range must not spawn git");
         assert_eq!(planned, full);
 
         // Panel-style abbreviated ids: one batched resolve for all of them.
@@ -1776,19 +1806,74 @@ mod tests {
             item.sha.truncate(8);
         }
         let mut batches = Vec::new();
-        let planned = planned_commit_ids(&todo, 40, &mut |expressions| {
+        let planned = planned_commit_ids(&todo, 40, &expected, &mut |expressions| {
             batches.push(expressions.len());
             Ok(expressions
                 .iter()
                 .map(|expression| {
                     let short = expression.strip_suffix("^{commit}").unwrap();
-                    format!("{short:0>40}\n")
+                    format!("{short:0<40}\n")
                 })
                 .collect())
         })
         .unwrap();
         assert_eq!(batches, [300], "300 entries must share one git process");
-        assert_eq!(planned.len(), 300);
+        assert_eq!(planned, full);
+    }
+
+    /// Regression: 512 long SHA-256 abbreviations overflow the Windows command
+    /// line. Batches are bounded by bytes and still resolve every entry.
+    #[test]
+    fn planned_commit_ids_bound_sha256_argument_batches() {
+        let count = 600;
+        let todo: Vec<TodoEntry> = (0..count)
+            .map(|i| entry(TodoAction::Pick, &format!("{:063x}", i + 1)))
+            .collect();
+        let expected_ids: Vec<String> = (0..count).map(|i| format!("{:064x}", i + 1)).collect();
+        let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut batch_sizes: Vec<usize> = Vec::new();
+        let planned = planned_commit_ids(&todo, 64, &none, &mut |expressions| {
+            for expression in expressions {
+                assert_eq!(expression.len(), 63 + "^{commit}".len());
+            }
+            let bytes: usize = expressions.iter().map(|expression| expression.len() + 1).sum();
+            assert!(bytes <= PLANNED_ID_ARG_BUDGET, "batch argv too large: {bytes}");
+            batch_sizes.push(bytes);
+            Ok(expressions
+                .iter()
+                .map(|expression| {
+                    let short = expression.strip_suffix("^{commit}").unwrap();
+                    let value = usize::from_str_radix(short, 16).unwrap();
+                    format!("{value:064x}\n")
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(planned, expected_ids);
+        assert!(batch_sizes.len() > 1, "must split into multiple processes");
+        assert!(batch_sizes.iter().all(|&bytes| bytes > 0));
+
+        // An over-budget expression still resolves, in its own process.
+        let long = format!("HEAD~{}", "a".repeat(PLANNED_ID_ARG_BUDGET));
+        let mut long_batches = Vec::new();
+        let planned = planned_commit_ids(
+            &[
+                entry(TodoAction::Pick, &long),
+                entry(TodoAction::Pick, "abc1234"),
+            ],
+            40,
+            &none,
+            &mut |expressions| {
+                long_batches.push(expressions.len());
+                Ok(expressions
+                    .iter()
+                    .map(|_| format!("{:040x}\n", 7))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(long_batches, [1, 1]);
+        assert_eq!(planned, [format!("{:040x}", 7), format!("{:040x}", 7)]);
     }
 
     #[test]
@@ -1797,21 +1882,43 @@ mod tests {
             entry(TodoAction::Pick, "abc1234"),
             entry(TodoAction::Drop, "def5678"),
         ];
+        let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // git answered for only one of the two expressions.
-        let error =
-            planned_commit_ids(&todo, 40, &mut |_| Ok(format!("{:040x}\n", 1))).unwrap_err();
+        let error = planned_commit_ids(&todo, 40, &none, &mut |_| Ok(format!("{:040x}\n", 1)))
+            .unwrap_err();
         assert!(error.to_string().contains("every planned todo entry"));
         // A 40-digit id is still an abbreviation in a 64-digit repository.
         let mut asked = 0;
         let sha1_len = format!("{:040x}", 7);
-        planned_commit_ids(&[entry(TodoAction::Pick, &sha1_len)], 64, &mut |batch| {
-            asked += batch.len();
-            Ok(format!("{:064x}\n", 7))
-        })
+        planned_commit_ids(
+            &[entry(TodoAction::Pick, &sha1_len)],
+            64,
+            &none,
+            &mut |batch| {
+                asked += batch.len();
+                Ok(format!("{:064x}\n", 7))
+            },
+        )
         .unwrap();
         assert_eq!(asked, 1);
+        // A full-length id outside the expected range still goes through git
+        // (it may be an annotated tag object id).
+        let full_not_in_range = format!("{:040x}", 9);
+        let mut resolved = 0;
+        let planned = planned_commit_ids(
+            &[entry(TodoAction::Pick, &full_not_in_range)],
+            40,
+            &none,
+            &mut |batch| {
+                resolved += batch.len();
+                Ok(format!("{:040x}\n", 7))
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        assert_eq!(planned, [format!("{:040x}", 7)]);
         let mut calls = 0;
-        let error = planned_commit_ids(&[entry(TodoAction::Pick, "--all")], 40, &mut |_| {
+        let error = planned_commit_ids(&[entry(TodoAction::Pick, "--all")], 40, &none, &mut |_| {
             calls += 1;
             Ok(String::new())
         })
@@ -1911,6 +2018,29 @@ mod tests {
         for entry in &mut todo {
             entry.sha.truncate(8);
         }
+
+        assert_eq!(
+            CliGit
+                .rebase_interactive(&r.loc(), &base, &todo, &opts())
+                .unwrap(),
+            RebaseOutcome::Done
+        );
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+    }
+
+    #[test]
+    fn interactive_rebase_resolves_annotated_tag_object_id_todo() {
+        let r = linear("annotated-tag-todo");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        r.out(&["tag", "-a", "-m", "tag c2", "tag-c2", &c2]);
+        let tag_oid = r.out(&["rev-parse", "tag-c2"]);
+        assert_ne!(tag_oid, c2);
+        let mut todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        todo.iter_mut()
+            .find(|entry| entry.sha == c2)
+            .expect("todo has c2")
+            .sha = tag_oid;
 
         assert_eq!(
             CliGit
