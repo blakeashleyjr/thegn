@@ -54,9 +54,14 @@ spawning the child.
 Stopping a tree owner SHALL use separate bounded graceful-stop, forced-stop
 and leader-reap phases. Each caller-supplied phase SHALL be capped at 30 seconds.
 A leader that exits before its descendants SHALL NOT release ownership of the
-remaining process group. The result SHALL distinguish a drained group, a
-terminated group and a group whose quiescence could not be verified. `Drained`
-and `Terminated` SHALL describe only members of the original process group.
+remaining process group. During forced-stop teardown on Unix, while the
+original process group remains live and the phase deadline has not expired,
+the implementation SHALL re-send the forced signal through the same
+spawn-generation identity check used for the initial signal, without extending
+the deadline; a zero-length forced-stop settle budget SHALL still send the
+initial signal. The result SHALL distinguish a drained group, a terminated
+group and a group whose quiescence could not be verified. `Drained` and
+`Terminated` SHALL describe only members of the original process group.
 Dropping the guard SHALL best-effort kill that group and reap its leader, and
 may block; callers that need a bounded outcome SHALL use explicit stop.
 
@@ -65,6 +70,14 @@ may block; callers that need a bounded outcome SHALL use explicit stop.
 - **WHEN** the owner is stopped after its leader exits but a descendant remains
 - **THEN** the descendant is signalled through the same spawn generation and
   the result is not reported as drained until group emptiness is verified
+
+#### Scenario: A member joins the group during the forced signal
+
+- **WHEN** a member of the original process group remains live after the first
+  forced signal and the forced-stop deadline has not expired
+- **THEN** the teardown re-sends the forced signal after re-confirming the
+  original group identity and reports `Terminated` if the group drains within
+  the budget
 
 #### Scenario: A process outlives the forced-stop deadline
 
