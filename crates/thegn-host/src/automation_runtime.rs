@@ -376,15 +376,16 @@ async fn process_event(
             rules.push(rule);
         }
         let now = thegn_core::util::now();
-        // One budget check per event, BEFORE admission, under a process-wide
-        // lock held through admission: admission writes each planned run's
-        // `started` row, which the next event's usage read counts, so two
-        // events processed concurrently cannot both see the same free slot.
-        let _admission = budget_admission_guard();
-        let rules = refuse_over_budget(&db, rules, &event, now, &|kind, pending| {
-            crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
-        })?;
-        let admissions = admit_and_prune(&db, &rules, &event, now, audit_retention_per_rule)?;
+        let admissions = admit_matching(
+            &db,
+            rules,
+            &event,
+            now,
+            audit_retention_per_rule,
+            &|kind, pending| {
+                crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
+            },
+        )?;
         Ok((event, admissions))
     })
     .await??;
@@ -688,6 +689,35 @@ fn admit_unless_paused(
         return Ok(Vec::new());
     }
     db.admit_automation_event(rules, event, now)
+}
+
+/// Budget, admit and prune one enriched event against the assembled rules.
+/// An event no rule matches writes no audit row on any path (admission,
+/// pause and budget audits all filter on `rule_matches_event`), so it returns
+/// before the process-wide budget lock, the `BEGIN IMMEDIATE` admission
+/// transaction, the per-rule ledger reads and the retention prune: most
+/// daemon facts (session exits, activity, notifications) match no rule.
+fn admit_matching(
+    db: &thegn_core::db::Db,
+    rules: Vec<thegn_core::automation::AutomationRule>,
+    event: &AutomationEvent,
+    now: i64,
+    retention: usize,
+    admit: &BudgetAdmit<'_>,
+) -> anyhow::Result<Vec<AutomationAdmission>> {
+    if !rules
+        .iter()
+        .any(|rule| thegn_core::automation::rule_matches_event(rule, event))
+    {
+        return Ok(Vec::new());
+    }
+    // One budget check per event, BEFORE admission, under a process-wide
+    // lock held through admission: admission writes each planned run's
+    // `started` row, which the next event's usage read counts, so two
+    // events processed concurrently cannot both see the same free slot.
+    let _admission = budget_admission_guard();
+    let rules = refuse_over_budget(db, rules, event, now, admit)?;
+    admit_and_prune(db, &rules, event, now, retention)
 }
 
 fn admit_and_prune(
@@ -1561,6 +1591,73 @@ mod tests {
             db.automation_runs(Some("healthy"), 1).unwrap()[0].outcome,
             "started"
         );
+    }
+
+    /// Three finished, prunable audit rows for `rule_id`.
+    fn seed_finished_runs(db: &thegn_core::db::Db, rule_id: &str) {
+        for started_at in [100, 101, 102] {
+            let run_id = db
+                .start_automation_run(&NewAutomationRun {
+                    rule_id: rule_id.into(),
+                    event_id: format!("seed-{started_at}"),
+                    event_key: format!("seed-{started_at}"),
+                    trigger_kind: "issue_matched".into(),
+                    event_summary: String::new(),
+                    action_cap: String::new(),
+                    action_summary: String::new(),
+                    started_at,
+                    autonomy: None,
+                })
+                .unwrap();
+            db.finish_automation_run(run_id, "succeeded", None, None, started_at)
+                .unwrap();
+        }
+    }
+
+    /// HUNT2-perf-host-9: an event no rule matches does no admission work:
+    /// no budget call, no write transaction and no retention prune (the
+    /// over-retention rows survive). Without the early return the prune runs
+    /// for every daemon fact and deletes them.
+    #[test]
+    fn unmatched_event_skips_budget_admission_and_prune() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let rule = issue_rule("a", "notify.push");
+        seed_finished_runs(&db, &rule.id);
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        assert!(!thegn_core::automation::rule_matches_event(&rule, &event));
+        let budget_calls = std::cell::Cell::new(0_u32);
+        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| {
+            budget_calls.set(budget_calls.get() + 1);
+            Ok(())
+        };
+        let admissions =
+            admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+        assert!(admissions.is_empty());
+        assert_eq!(budget_calls.get(), 0);
+        assert_eq!(
+            db.automation_runs(Some("a"), 10).unwrap().len(),
+            3,
+            "an unmatched event must not run the retention prune"
+        );
+    }
+
+    #[test]
+    fn matched_event_still_admits_and_prunes() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let rule = issue_rule("a", "notify.push");
+        seed_finished_runs(&db, &rule.id);
+        let event = autopilot_fixture();
+        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| Ok(());
+        let admissions =
+            admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+        assert!(matches!(
+            admissions.as_slice(),
+            [AutomationAdmission::Planned { .. }]
+        ));
+        let rows = db.automation_runs(Some("a"), 10).unwrap();
+        assert_eq!(rows.len(), 1, "retention 1 keeps only the new run");
+        assert_eq!(rows[0].outcome, "started");
     }
 
     #[test]
