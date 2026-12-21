@@ -1162,7 +1162,6 @@ mod tests {
             let plan =
                 plan_for(&mode_cfg(SandboxGitMode::CommitOnly), good, Some("main")).expect("plan");
             assert!(!plan.rw.contains(&common.join("refs/heads")), "{good}");
-            assert!(!plan.rw.contains(&common.join("refs/heads/.")), "{good}");
         }
     }
 
@@ -1480,8 +1479,9 @@ mod tests {
     }
 
     /// HUNT2-sec-core-23: glab also reads its token from
-    /// `GITLAB_ACCESS_TOKEN` and `OAUTH_TOKEN`, so a withheld-credential
-    /// policy must cover them like `GITLAB_TOKEN`.
+    /// `GITLAB_ACCESS_TOKEN` and `OAUTH_TOKEN`, and its CI auto-login uses
+    /// `CI_JOB_TOKEN`, so a withheld-credential policy must cover them like
+    /// `GITLAB_TOKEN`.
     #[test]
     fn every_forge_token_name_is_withheld_by_default() {
         let default = SandboxGitConfig::default();
@@ -1493,6 +1493,7 @@ mod tests {
             "GITLAB_TOKEN",
             "GITLAB_ACCESS_TOKEN",
             "OAUTH_TOKEN",
+            "CI_JOB_TOKEN",
             "GL_TOKEN",
         ] {
             assert!(!default.admits_env(key), "{key}");
@@ -1502,7 +1503,11 @@ mod tests {
             credential: GitCredential::UserToken,
             ..SandboxGitConfig::default()
         };
-        assert!(granted.admits_env("GITLAB_ACCESS_TOKEN") && granted.admits_env("OAUTH_TOKEN"));
+        assert!(
+            granted.admits_env("GITLAB_ACCESS_TOKEN")
+                && granted.admits_env("OAUTH_TOKEN")
+                && granted.admits_env("CI_JOB_TOKEN")
+        );
     }
 
     #[test]

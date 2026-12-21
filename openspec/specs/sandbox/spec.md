@@ -521,6 +521,25 @@ SHALL be treated as hostile data and SHALL not change the profile.
 - **THEN** the run is marked as a degraded credential-free host path and the
   opt-out cannot be supplied by checked-out repository content
 
+### Requirement: Forge credentials stay on the host unless the git policy grants them
+
+Sandbox and provider-provisioning environments SHALL withhold forge token
+variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`,
+`GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`,
+`OAUTH_TOKEN`, `CI_JOB_TOKEN` and `GL_TOKEN`) whenever the git policy does not
+grant a host token, even when a trusted `[sandbox] env_passthrough` explicitly
+lists them. Only `mode = "full"` with `credential = "repo-token"` or
+`"user-token"` SHALL forward them.
+
+#### Scenario: Explicit passthrough still withholds glab token names
+
+- **WHEN** a trusted `[sandbox] env_passthrough` explicitly lists
+  `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN` or `CI_JOB_TOKEN` and `[sandbox.git]`
+  keeps the default `credential = "none"`
+- **THEN** sandbox and provider-provisioning environments receive none of them,
+  and only `mode = "full"` with `credential = "repo-token"` or `"user-token"`
+  forwards them
+
 ### Requirement: Portable sandbox intents use a pinned, path-free wire
 
 A portable sandbox launch intent SHALL use wire version 1 until a separately
