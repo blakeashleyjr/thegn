@@ -41,7 +41,10 @@ struct HeldFile {
 /// file or scope that appears later is picked up. A held descriptor whose read
 /// fails (a removed cgroup answers `ENODEV`) is dropped and the path reopened
 /// once, so a vanished scope reports the open error and a recreated one is
-/// followed. [`CgroupFs::end_tick`] closes descriptors the pass did not read.
+/// followed. On descriptor exhaustion the held descriptors are released, the
+/// failed open is retried without retaining it, and the admission budget is
+/// reduced below the released headroom. [`CgroupFs::end_tick`] closes
+/// descriptors the pass did not read.
 #[derive(Debug, Default)]
 pub struct RealFs {
     fallback: bool,
@@ -50,6 +53,8 @@ pub struct RealFs {
     cap: Option<usize>,
     #[cfg(test)]
     opens: usize,
+    #[cfg(test)]
+    inject_open_error: Option<i32>,
 }
 
 impl RealFs {
@@ -74,6 +79,39 @@ impl RealFs {
             .cap
             .get_or_insert_with(|| (crate::procs_linux::kept_max_from_rlimit() / 2).min(HELD_CAP))
     }
+
+    /// Drops every held descriptor, e.g. on discovery or descriptor pressure.
+    fn clear(&mut self) {
+        self.held.clear();
+        self.generation = 0;
+    }
+
+    /// Releases held descriptors after `EMFILE`/`ENFILE` and shrinks the
+    /// admission budget so the cache does not immediately reclaim the released
+    /// headroom.
+    fn relieve_fd_pressure(&mut self) {
+        let released = self.held.len();
+        self.held.clear();
+        let cap = self.cap();
+        self.cap = Some((released / 2).min(cap));
+    }
+
+    #[cfg(test)]
+    fn open_file(&mut self, path: &Path) -> io::Result<File> {
+        if let Some(errno) = self.inject_open_error.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        File::open(path)
+    }
+
+    #[cfg(not(test))]
+    fn open_file(&self, path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+}
+
+fn fd_exhausted(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
 }
 
 impl CgroupFs for RealFs {
@@ -95,7 +133,16 @@ impl CgroupFs for RealFs {
         {
             self.opens = self.opens.saturating_add(1);
         }
-        let mut file = File::open(path)?;
+        let mut file = match self.open_file(path) {
+            Ok(file) => file,
+            Err(error) if fd_exhausted(&error) => {
+                self.relieve_fd_pressure();
+                let mut file = self.open_file(path)?;
+                let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
+                return Ok(length);
+            }
+            Err(error) => return Err(error),
+        };
         let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
         if self.held.len() < self.cap() {
             self.held.insert(
@@ -364,6 +411,7 @@ impl Collector for CgroupCollector {
     }
 
     fn discover(&mut self, env: &Env) -> Health {
+        self.fs.clear();
         self.held = HeldFiles::default();
         let root = env
             .cgroup_root
@@ -606,6 +654,50 @@ mod tests {
         assert!(fs.held.contains_key(&late));
     }
 
+    #[test]
+    fn real_fs_releases_held_descriptors_on_fd_exhaustion_without_reclaiming_headroom() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let third = temp.path().join("third");
+        let fourth = temp.path().join("fourth");
+        for (path, contents) in [
+            (&first, b"1\n" as &[u8]),
+            (&second, b"2\n"),
+            (&third, b"3\n"),
+            (&fourth, b"4\n"),
+        ] {
+            std::fs::write(path, contents).unwrap();
+        }
+        let mut fs = super::RealFs::with_cap(4);
+        let mut buf = Vec::new();
+        fs.read(&first, &mut buf).unwrap();
+        fs.read(&second, &mut buf).unwrap();
+        assert_eq!(fs.held.len(), 2);
+
+        // The next open hits EMFILE: held descriptors are released and the
+        // retried open succeeds without being retained.
+        fs.inject_open_error = Some(libc::EMFILE);
+        let length = fs.read(&third, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"3\n");
+        assert!(fs.held.is_empty());
+
+        // Admission drops to half of the released descriptor count (2 -> 1),
+        // so the freed headroom is not immediately reclaimed.
+        for (path, expected) in [
+            (&first, b"1\n" as &[u8]),
+            (&second, b"2\n"),
+            (&fourth, b"4\n"),
+        ] {
+            let length = fs.read(path, &mut buf).unwrap();
+            assert_eq!(&buf[..length], expected);
+        }
+        assert_eq!(fs.held.len(), 1);
+        assert!(fs.held.contains_key(&first));
+        fs.end_tick();
+        assert_eq!(fs.held.len(), 1);
+    }
+
     /// A directory descriptor fails every read, standing in for the `ENODEV`
     /// a held file of a removed cgroup returns.
     fn hold_dead_descriptor(fs: &mut super::RealFs, path: &Path, dir: &Path) {
@@ -672,6 +764,27 @@ mod tests {
                 .all(|path| path.starts_with(temp.path().join("second")))
         );
         collector.close();
+        assert!(collector.fs.held.is_empty());
+    }
+
+    #[test]
+    fn discovery_of_absent_root_releases_sampled_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory").unwrap();
+        write_group(&temp.path().join("group"), b"10\n");
+        let mut collector = CgroupCollector::default();
+        collector.set_targets(&[PathBuf::from("group")]);
+        let env = Env {
+            cgroup_root: Some(temp.path().to_path_buf()),
+            ..Env::default()
+        };
+        assert_eq!(collector.discover(&env), Health::Ok);
+        let mut frame = MonitorFrame::default();
+        collector.sample(&TickCtx::default(), &mut frame).unwrap();
+        assert_eq!(collector.fs.held.len(), GROUP_FILES.len());
+
+        std::fs::remove_file(temp.path().join("cgroup.controllers")).unwrap();
+        assert_eq!(collector.discover(&env), Health::Absent(Absent::NotOnThisOs));
         assert!(collector.fs.held.is_empty());
     }
 
