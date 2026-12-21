@@ -266,4 +266,35 @@ mod tests {
             "unverified request: linear:THE-2 coder @ abcdef0"
         );
     }
+
+    #[test]
+    fn describe_probes_the_roster_without_decoding_other_reports() {
+        use thegn_core::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        for (issue, worktree) in [("linear:THE-1", "/wt/lane"), ("linear:THE-2", "/wt/other")] {
+            db.put_agent_dispatch(thegn_core::issue::NewDispatch {
+                issue_id: issue,
+                worktree_path: worktree,
+                agent_name: "codex",
+                stage: Some("coder"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        }
+        // A report BLOB on another row fails a whole-roster read (`report` is
+        // decoded as `Option<String>`); the existence probe never reads it.
+        db.conn_for_test()
+            .execute(
+                "UPDATE agent_dispatches SET report = X'FF' WHERE issue_id = 'linear:THE-2'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            describe(&db, "linear:THE-1", "coder", "abcdef0123"),
+            "land linear:THE-1 after stage coder @ abcdef0"
+        );
+    }
 }

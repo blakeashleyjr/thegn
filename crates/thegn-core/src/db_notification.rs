@@ -2726,7 +2726,7 @@ mod tests {
     #[test]
     fn has_dispatch_for_issue_stage_probes_the_issue_index() {
         let db = Db::open_memory().unwrap();
-        // Many rows of other issues, plus report bodies the probe must not read.
+        // 500 rows of an unrelated issue, so the probe has to skip them all.
         seed_dispatch_rows(&db, 500, "done");
         db.put_agent_dispatch(crate::issue::NewDispatch {
             issue_id: "linear:THE-1",
