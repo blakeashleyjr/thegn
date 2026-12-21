@@ -4,6 +4,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use thegn_core::config::{Config, VoiceConfig, VoiceKind};
+use thegn_core::secretref::{BareAs, SecretRef};
 use thegn_core::{msg, outln};
 use thegn_svc::voice_models as models;
 
@@ -114,6 +115,14 @@ fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
                     "{error}; run `thegn voice setup --kind http --endpoint URL`"
                 ));
             }
+            if let Some(reference) = cfg.credential.as_deref()
+                && validate_credential_reference(reference).is_err()
+            {
+                return Some(
+                    "credential must be an env:, file:, or keyring: reference; run `thegn voice setup --kind http --credential env:NAME`"
+                        .into(),
+                );
+            }
         }
         VoiceKind::Command if cfg.command.is_empty() => {
             return Some("no [voice] command configured for kind = \"command\"".into());
@@ -184,11 +193,9 @@ fn validate_language(language: &str) -> Result<()> {
 }
 
 fn validate_credential_reference(reference: &str) -> Result<()> {
-    let operand = ["env:", "file:", "keyring:"]
-        .iter()
-        .find_map(|prefix| reference.strip_prefix(prefix));
+    let parsed = SecretRef::parse(reference, BareAs::Literal);
     anyhow::ensure!(
-        operand.is_some_and(|operand| !operand.trim().is_empty()),
+        !parsed.is_literal() && parsed.is_configured(),
         "credential must be an env:, file:, or keyring: reference"
     );
     Ok(())
@@ -514,6 +521,7 @@ mod tests {
         assert!(validate_language("bad/locale").is_err());
         assert!(validate_credential_reference("env:STT_TOKEN").is_ok());
         assert!(validate_credential_reference("file:/tmp/token").is_ok());
+        assert!(validate_credential_reference(" env:STT_TOKEN ").is_ok());
         assert!(validate_credential_reference("literal-token").is_err());
         assert!(validate_credential_reference("env:").is_err());
         assert!(validate_credential_reference("file:   ").is_err());
@@ -847,6 +855,20 @@ mod tests {
         );
         cfg.endpoint = "https://build-host-1/stt".into();
         assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
+        for invalid in ["env:", "file:   ", "keyring:"] {
+            cfg.credential = Some(invalid.into());
+            assert!(
+                readiness(&cfg, &facts(true, true, false))
+                    .unwrap()
+                    .contains("credential must be an env:, file:, or keyring: reference")
+            );
+        }
+        cfg.credential = Some("sk-literal-token".into());
+        let secret_msg = readiness(&cfg, &facts(true, true, false)).unwrap();
+        assert!(secret_msg.contains("credential must be an env:"));
+        assert!(!secret_msg.contains("sk-literal-token"), "{secret_msg}");
+        cfg.credential = Some(" env:STT_TOKEN ".into());
+        assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
         cfg.kind = VoiceKind::Command;
         cfg.command.clear();
         cfg.capture_command = vec!["rec".into()];
@@ -904,6 +926,38 @@ mod tests {
                 .contains("credential must be an env:, file:, or keyring: reference")
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn setup_accepts_an_inherited_padded_credential_reference() {
+        // HUNT2-sec-host-39: SecretRef::parse trims the whole reference and its
+        // operand, so an inherited padded reference must still be accepted.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.credential = Some(" env:STT_TOKEN ".into());
+
+        run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("custom-command-model".into()),
+                kind: "command".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        )
+        .unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved.voice.credential.as_deref(), Some(" env:STT_TOKEN "));
     }
 
     #[test]
