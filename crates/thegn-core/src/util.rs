@@ -810,10 +810,10 @@ impl std::hash::Hasher for IdentityStampHasher {
     }
 }
 
-/// Convert Git's bounded path output to a native path without using lossy
-/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
-/// captured by [`native_path_bytes_bounded`] after that conversion.
-pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+/// Convert raw native path bytes to a native path without using lossy UTF-8
+/// conversion. On Unix the bytes are the filesystem's own path bytes; on
+/// non-Unix targets they must be UTF-8 (Git and SQLite both emit UTF-8 there).
+pub(crate) fn path_from_native_bytes(bytes: &[u8]) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -823,6 +823,13 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
     {
         String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
     }
+}
+
+/// Convert Git's bounded path output to a native path without using lossy
+/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
+/// captured by [`native_path_bytes_bounded`] after that conversion.
+pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    path_from_native_bytes(bytes)
 }
 
 /// A short, STABLE alphanumeric digest of a string — deterministic across runs,

@@ -1301,11 +1301,7 @@ impl Db {
             peer.memory_uri = Some(uri.clone());
             Ok(peer)
         } else {
-            let path = self
-                .conn
-                .path()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
+            let path = connection_file(&self.conn)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
@@ -1316,7 +1312,9 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
-        if !path.is_file() {
+        // Only a missing file is absence. A directory, a dangling link or a
+        // path that cannot be inspected is an error, not an empty store.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(
@@ -1443,6 +1441,31 @@ impl Db {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// The main database file behind `conn`, or `None` for an in-memory or
+/// temporary database.
+///
+/// SQLite's narrow filename API returns the original native path bytes even
+/// when the path is not UTF-8 or the database uses a UTF-16 schema encoding;
+/// reading them directly also cannot be redirected by a shadowing table.
+fn connection_file(conn: &Connection) -> Option<PathBuf> {
+    // SAFETY: `conn` keeps the SQLite handle alive for this call, `c"main"` is
+    // a valid NUL-terminated database name, and `sqlite3_db_filename` returns
+    // either NULL or a connection-owned NUL-terminated filename that stays
+    // valid until the connection closes. Copy it into an owned buffer before
+    // releasing the connection borrow.
+    let bytes = unsafe {
+        let filename = rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr());
+        if filename.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(filename).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    util::path_from_native_bytes(&bytes)
 }
 
 fn checkout_folder_absent(worktree: &str) -> bool {
@@ -2032,10 +2055,7 @@ impl Db {
 
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
-        self.conn()
-            .path()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        connection_file(self.conn())
     }
 
     /// Open the canonical state DB for one explicitly cataloged operation,
@@ -2058,7 +2078,8 @@ impl Db {
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path);
         }
-        if !path.is_file() {
+        // `None` is reserved for a missing file: callers bootstrap on it.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
 
