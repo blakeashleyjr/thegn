@@ -351,9 +351,7 @@ pub fn resolved_revision_marker(source_revision: &str, observed_at: i64) -> Stri
 }
 
 fn resolved_revision_payload(revision: &str) -> Option<&str> {
-    let (_, payload) = revision
-        .strip_prefix(RESOLVED_REVISION_PREFIX)?
-        .split_once(':')?;
+    let (_, payload) = revision.strip_prefix(RESOLVED_REVISION_PREFIX)?.split_once(':')?;
     Some(payload)
 }
 
@@ -949,18 +947,14 @@ mod tests {
             ..existing(&first.upserts[0], AgentDispatchStatus::Done)
         };
 
-        let before_resolution =
-            reconcile_review_tasks(&stale, context(), std::slice::from_ref(&done)).unwrap();
+        let before_resolution = reconcile_review_tasks(&stale, context(), std::slice::from_ref(&done)).unwrap();
         assert!(before_resolution.upserts.is_empty());
 
         let mut reopened = stale;
         reopened.fetched_at = 31;
         let after_resolution = reconcile_review_tasks(&reopened, context(), &[done]).unwrap();
         assert_eq!(after_resolution.upserts.len(), 1);
-        assert_eq!(
-            after_resolution.upserts[0].status,
-            AgentDispatchStatus::Queued
-        );
+        assert_eq!(after_resolution.upserts[0].status, AgentDispatchStatus::Queued);
     }
 
     #[test]
@@ -1051,10 +1045,7 @@ mod tests {
         let mut enterprise_context = context();
         enterprise_context.pr_url = "https://example-host/acme/widget/pull/22";
         let enterprise = reconcile_review_tasks(&open, enterprise_context, &[]).unwrap();
-        assert_ne!(
-            github.upserts[0].source_key,
-            enterprise.upserts[0].source_key
-        );
+        assert_ne!(github.upserts[0].source_key, enterprise.upserts[0].source_key);
         assert_ne!(github.upserts[0].issue_id, enterprise.upserts[0].issue_id);
 
         let mut complete_without_threads = open;
@@ -1072,10 +1063,7 @@ mod tests {
         };
         let plan = reconcile_review_tasks(&complete_without_threads, context(), &[only_enterprise])
             .unwrap();
-        assert!(
-            plan.resolutions.is_empty(),
-            "another host's roster is untouched"
-        );
+        assert!(plan.resolutions.is_empty(), "another host's roster is untouched");
     }
 
     #[test]
@@ -1181,14 +1169,8 @@ mod tests {
         });
         assert!(requested_change_review(&requested).is_some());
         let plan = reconcile_review_tasks(&requested, context(), &[prior]).unwrap();
-        assert!(
-            plan.resolutions.is_empty(),
-            "unknown reviewer cannot withdraw work"
-        );
-        assert!(
-            plan.upserts.is_empty(),
-            "the still-current request is unchanged"
-        );
+        assert!(plan.resolutions.is_empty(), "unknown reviewer cannot withdraw work");
+        assert!(plan.upserts.is_empty(), "the still-current request is unchanged");
     }
 
     #[test]

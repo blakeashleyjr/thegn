@@ -574,10 +574,7 @@ mod tests {
             assert_eq!(row.chars().count(), 40, "span {span}");
             assert!(row.ends_with("now"), "span {span}: {row:?}");
             if span == 4_294_967_296.0 {
-                assert!(
-                    row.starts_with("4294967296s"),
-                    "oldest tick missing: {row:?}"
-                );
+                assert!(row.starts_with("4294967296s"), "oldest tick missing: {row:?}");
             }
         }
     }

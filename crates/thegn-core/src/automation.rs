@@ -687,13 +687,10 @@ fn evaluate_one(
     }
     // A last fire in the future means the wall clock stepped back; treat it
     // as not debounced rather than holding the rule until the clock catches up.
-    if rule.debounce_secs > 0
-        && current.last_fired_at.is_some_and(|last| {
-            last <= now_secs
-                && now_secs.saturating_sub(last)
-                    < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
-        })
-    {
+    if rule.debounce_secs > 0 && current.last_fired_at.is_some_and(|last| {
+        last <= now_secs
+            && now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+    }) {
         return skip(SkipReason::Debounced);
     }
 

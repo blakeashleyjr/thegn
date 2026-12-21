@@ -236,14 +236,7 @@ mod tests {
                 let branch = format!("b{i}");
                 assert!(git_ok(
                     &root,
-                    &[
-                        "worktree",
-                        "add",
-                        "-q",
-                        "-b",
-                        &branch,
-                        path.to_str().unwrap()
-                    ]
+                    &["worktree", "add", "-q", "-b", &branch, path.to_str().unwrap()]
                 ));
                 path
             })

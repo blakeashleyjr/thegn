@@ -261,7 +261,11 @@ impl AutomationStore for Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn lead_automation_runs(&self, limit: usize, now_secs: i64) -> Result<Vec<AutomationRunRow>> {
+    fn lead_automation_runs(
+        &self,
+        limit: usize,
+        now_secs: i64,
+    ) -> Result<Vec<AutomationRunRow>> {
         let limit =
             i64::try_from(limit.clamp(1, MAX_AUDIT_QUERY)).unwrap_or(MAX_AUDIT_QUERY as i64);
         let prefix = crate::automation_authoring::LEAD_RULE_PREFIX;
@@ -288,10 +292,7 @@ impl AutomationStore for Db {
         )?;
         let active_rows = active
             .query_map(
-                params![
-                    now_secs.saturating_sub(crate::lead_bar::HEADLESS_FLIGHT_SECS),
-                    now_secs
-                ],
+                params![now_secs.saturating_sub(crate::lead_bar::HEADLESS_FLIGHT_SECS), now_secs],
                 run_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;

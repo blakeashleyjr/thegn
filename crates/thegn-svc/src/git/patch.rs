@@ -142,12 +142,7 @@ fn parent_tree(loc: &GitLoc) -> Result<Option<String>> {
     }
     let (status, tree) = run_status(
         loc,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{}^{{tree}}", parent.trim()),
-        ],
+        &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", parent.trim())],
     )?;
     if status != 0 {
         bail!("git could not resolve the stopped commit's parent tree");
@@ -158,14 +153,9 @@ fn parent_tree(loc: &GitLoc) -> Result<Option<String>> {
 fn index_matches_tree(loc: &GitLoc, parent: Option<&str>) -> Result<bool> {
     let base = match parent {
         Some(parent) => parent.to_owned(),
-        None => run_stdin(
-            loc,
-            &[],
-            &["hash-object", "-t", "tree", "-w", "--stdin"],
-            b"",
-        )?
-        .trim()
-        .to_owned(),
+        None => run_stdin(loc, &[], &["hash-object", "-t", "tree", "-w", "--stdin"], b"")?
+            .trim()
+            .to_owned(),
     };
     let (status, output) = run_status(
         loc,
@@ -244,7 +234,9 @@ pub trait PatchOps: GitBackend {
                     let outcome = self.rebase_skip(loc)?;
                     // Skipping the only commit leaves Git on the original root;
                     // drop it so the branch is unborn, as the removal asked.
-                    if outcome == RebaseOutcome::Done && rev("HEAD")? == root {
+                    if outcome == RebaseOutcome::Done
+                        && rev("HEAD")? == root
+                    {
                         run_w(loc, &[], &["rm", "-r", "-q", "-f", "--", "."])?;
                         run_w(loc, &[], &["update-ref", "-d", "HEAD", &root])?;
                     }
@@ -324,9 +316,7 @@ pub trait PatchOps: GitBackend {
                     .context(
                         "the rebase stopped after the patch was removed from the commit, and the patch could not be saved for re-applying: it was NOT moved to the index; abort the rebase, or undo with `z` (reflog) to restore the commit",
                     )?;
-                bail!(
-                    "the rebase stopped before the patch was moved to the index; continue or skip in thegn to re-apply it automatically, or if you continue Git outside thegn, recover the patch with `z` (reflog)"
-                );
+                bail!("the rebase stopped before the patch was moved to the index; continue or skip in thegn to re-apply it automatically, or if you continue Git outside thegn, recover the patch with `z` (reflog)");
             }
             apply_to_index(loc, patch.as_bytes())
             .context(
@@ -612,17 +602,7 @@ mod tests {
                 &format!("160000,{gitlink},nested"),
             ],
         );
-        git_in(
-            &r.dir,
-            &[
-                "-c",
-                "diff.ignoreSubmodules=all",
-                "commit",
-                "-q",
-                "-m",
-                "mixed",
-            ],
-        );
+        git_in(&r.dir, &["-c", "diff.ignoreSubmodules=all", "commit", "-q", "-m", "mixed"]);
         git_in(&r.dir, &["config", "diff.ignoreSubmodules", "all"]);
         let mixed = r.sha_of("mixed");
         let patch = line_patch(&r, &mixed, "extra");
@@ -635,9 +615,7 @@ mod tests {
         );
         assert!(r.out(&["ls-tree", "HEAD", "nested"]).contains(&gitlink));
         assert_eq!(r.out(&["status", "--porcelain"]), "");
-        let text = CliGit
-            .commit_diff(&r.loc(), &r.sha_of("mixed"), None)
-            .unwrap();
+        let text = CliGit.commit_diff(&r.loc(), &r.sha_of("mixed"), None).unwrap();
         assert!(!text.contains("extra"), "{text}");
     }
 
@@ -655,12 +633,7 @@ mod tests {
         let error = CliGit.rebase_continue(&r.loc()).unwrap_err();
         assert!(error.to_string().contains("without following links"));
         assert_eq!(r.head(), head);
-        assert!(
-            rebase_dir
-                .join("thegn-pending-patch")
-                .symlink_metadata()
-                .is_ok()
-        );
+        assert!(rebase_dir.join("thegn-pending-patch").symlink_metadata().is_ok());
     }
 
     #[test]
@@ -678,10 +651,7 @@ mod tests {
         let error = CliGit.rebase_continue(&r.loc()).unwrap_err();
         assert!(format!("{error:#}").contains("read limit"), "{error:#}");
         assert_eq!(r.head(), head);
-        assert_eq!(
-            std::fs::metadata(pending).unwrap().len(),
-            16 * 1024 * 1024 + 1
-        );
+        assert_eq!(std::fs::metadata(pending).unwrap().len(), 16 * 1024 * 1024 + 1);
     }
 
     #[test]
@@ -709,11 +679,9 @@ mod tests {
             })
             .unwrap();
         });
-        assert!(
-            second_entered_rx
-                .recv_timeout(std::time::Duration::from_millis(50))
-                .is_err()
-        );
+        assert!(second_entered_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
         release_first_tx.send(()).unwrap();
         second_entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))

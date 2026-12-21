@@ -1798,11 +1798,7 @@ mod tests {
             2,
             "{warns:?}"
         );
-        assert!(
-            warns
-                .iter()
-                .all(|warning| !warning.contains("/run/docker.sock"))
-        );
+        assert!(warns.iter().all(|warning| !warning.contains("/run/docker.sock")));
         assert!(warns.iter().any(|warning| warning.contains("#1 source")));
         assert!(warns.iter().any(|warning| warning.contains("#2 target")));
     }
@@ -1821,26 +1817,19 @@ mod tests {
             container_env: &|_| None,
         };
         let warnings = apply_to_sandbox(&dc, &mut SandboxConfig::default(), &ctx);
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("source contains ':'"))
-        );
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| !warning.contains("/private:secret"))
-        );
+        assert!(warnings.iter().any(|warning| warning.contains("source contains ':'")));
+        assert!(warnings.iter().all(|warning| !warning.contains("/private:secret")));
     }
 
     #[test]
     fn tilde_source_uses_native_mount_home_expansion_for_protected_check() {
         let home = crate::util::home();
         let protected = [home.join("thegn-protected-test")];
-        assert!(
-            engine_socket_request_with_protected("~/thegn-protected-test/child", &protected)
-                .is_some()
-        );
+        assert!(engine_socket_request_with_protected(
+            "~/thegn-protected-test/child",
+            &protected
+        )
+        .is_some());
     }
 
     #[test]
@@ -2273,11 +2262,7 @@ mod tests {
         let warnings = apply_to_sandbox(&dc, &mut sb, &ctx());
 
         assert_eq!(warnings.len(), 2, "each invalid key must be explained");
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| warning.contains("build arg key"))
-        );
+        assert!(warnings.iter().all(|warning| warning.contains("build arg key")));
         let build = sb.build.expect("valid build args should keep the build");
         assert_eq!(build.args.len(), 1);
         assert_eq!(build.args.get("GOOD").map(String::as_str), Some("x"));

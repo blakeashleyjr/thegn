@@ -183,8 +183,7 @@ mod tests {
         for i in 0..(HARD_CAP - 1) {
             d.last.insert((format!("/wt/{i}"), "kind".into()), 1000);
         }
-        d.last
-            .insert(("/wt/expired".into(), "kind".into()), -20_000);
+        d.last.insert(("/wt/expired".into(), "kind".into()), -20_000);
         d.cleanup_at = HARD_CAP;
 
         assert!(d.allow("/wt/first", "kind", 1000));
@@ -193,7 +192,11 @@ mod tests {
             assert!(d.allow(&format!("/wt/turnover/{i}"), "kind", 1001 + i as i64));
         }
         assert_eq!(d.last.len(), HARD_CAP, "no repeated scan during turnover");
-        assert!(d.allow("/wt/next-cleanup", "kind", 1001 + (HARD_CAP / 2) as i64));
+        assert!(d.allow(
+            "/wt/next-cleanup",
+            "kind",
+            1001 + (HARD_CAP / 2) as i64
+        ));
         assert_eq!(d.last.len(), HARD_CAP / 2);
     }
 }

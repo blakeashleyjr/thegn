@@ -304,7 +304,9 @@ where
             let mut out: BTreeMap<String, RawPeer> = BTreeMap::new();
             while let Some(key) = map.next_key::<String>()? {
                 let retain = out.len() < MAX_PEERS
-                    || out.last_key_value().is_some_and(|(last, _)| key <= *last);
+                    || out
+                        .last_key_value()
+                        .is_some_and(|(last, _)| key <= *last);
                 let peer = map.next_value::<RawPeer>()?;
                 if retain {
                     out.insert(key, peer);

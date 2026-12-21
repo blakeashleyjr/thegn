@@ -224,7 +224,9 @@ fn resolve_state_dir(state_home: &Path, fallback_home: &Path) -> Result<PathBuf>
     if fallback_home.is_absolute() {
         return Ok(fallback_home.join(".local/state"));
     }
-    anyhow::bail!("XDG_STATE_HOME must be absolute and the home directory fallback is not absolute")
+    anyhow::bail!(
+        "XDG_STATE_HOME must be absolute and the home directory fallback is not absolute"
+    )
 }
 
 /// Resolve an explicit absolute override without consulting XDG state. All
@@ -849,12 +851,16 @@ mod tests {
         );
         assert!(resolve_state_dir(Path::new("state"), Path::new("home")).is_err());
         assert_eq!(
-            resolve_configured_root("snaps", Path::new("state"), Path::new("/home/test")).unwrap(),
+            resolve_configured_root("snaps", Path::new("state"), Path::new("/home/test"))
+                .unwrap(),
             Path::new("/home/test/.local/state/thegn/snaps")
         );
-        assert!(resolve_configured_root("snaps", Path::new("state"), Path::new("home")).is_err());
+        assert!(
+            resolve_configured_root("snaps", Path::new("state"), Path::new("home")).is_err()
+        );
         assert_eq!(
-            resolve_configured_root("/srv/snaps", Path::new("state"), Path::new("home")).unwrap(),
+            resolve_configured_root("/srv/snaps", Path::new("state"), Path::new("home"))
+                .unwrap(),
             Path::new("/srv/snaps")
         );
         let cfg = SnapshotStoreConfig {

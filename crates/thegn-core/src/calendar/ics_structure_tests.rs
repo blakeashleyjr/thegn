@@ -69,7 +69,11 @@ fn parse_report(input: &str) -> (Vec<CalEvent>, IcsReport) {
     (events, report)
 }
 
-fn parse_report_window(input: &str, from: NaiveDate, to: NaiveDate) -> (Vec<CalEvent>, IcsReport) {
+fn parse_report_window(
+    input: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> (Vec<CalEvent>, IcsReport) {
     let mut meter = AdmissionMeter::isolated(AdmissionBudget::default());
     let mut events = Vec::new();
     let mut report = IcsReport::default();
@@ -343,10 +347,7 @@ END:VCALENDAR";
     );
     assert_eq!(report.cancellations().len(), 1);
     assert_eq!(report.cancellations()[0].uid, "s");
-    assert_eq!(
-        report.cancellations()[0].recurrence_id,
-        override_event.recurrence_id
-    );
+    assert_eq!(report.cancellations()[0].recurrence_id, override_event.recurrence_id);
     assert_eq!(report.cancellations()[0].sequence, Some(1));
     assert!(
         !report
@@ -450,16 +451,9 @@ END:VCALENDAR";
         NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
         NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
     );
-    assert_eq!(
-        events.len(),
-        1,
-        "windowed event output keeps its old admission rule"
-    );
+    assert_eq!(events.len(), 1, "windowed event output keeps its old admission rule");
     assert_eq!(report.cancellations().len(), 1);
-    assert_eq!(
-        report.cancellations()[0].recurrence_id,
-        events[0].recurrence_id
-    );
+    assert_eq!(report.cancellations()[0].recurrence_id, events[0].recurrence_id);
     assert_eq!(report.cancellations()[0].sequence, Some(2));
 }
 

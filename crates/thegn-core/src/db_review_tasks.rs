@@ -367,13 +367,7 @@ impl Db {
                  next_forge_action_at_ms=?1, status=?2 \
              WHERE id=?3 AND task_kind=?4 AND source_key IS NOT NULL \
                AND status='running' AND source_revision=?5",
-            params![
-                next_action_at_ms,
-                status.as_str(),
-                id,
-                REVIEW_TASK_KIND,
-                source_revision
-            ],
+            params![next_action_at_ms, status.as_str(), id, REVIEW_TASK_KIND, source_revision],
         )?;
         Ok(changed > 0)
     }
@@ -808,10 +802,9 @@ mod tests {
         db.upsert_review_task(&stale_plan).unwrap();
         assert!(db.promote_review_task_pending(id).unwrap());
         assert!(db.claim_review_task(id, "r2").unwrap());
-        assert!(
-            db.record_review_forge_attempt(id, Some(1_234), AgentDispatchStatus::WaitingHuman)
-                .unwrap()
-        );
+        assert!(db
+            .record_review_forge_attempt(id, Some(1_234), AgentDispatchStatus::WaitingHuman)
+            .unwrap());
 
         let (replayed_id, changed) = db.upsert_review_task_with_change(&stale_plan).unwrap();
         assert_eq!(replayed_id, id);

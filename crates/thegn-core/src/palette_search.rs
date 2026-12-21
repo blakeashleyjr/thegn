@@ -247,7 +247,8 @@ pub fn rank_action_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, hit)| {
-            match_hit(q.text(), hit).map(|score| (index, score, comparable_frecency(hit.frecency)))
+            match_hit(q.text(), hit)
+                .map(|score| (index, score, comparable_frecency(hit.frecency)))
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
@@ -308,9 +309,12 @@ fn comparable_frecency(value: f64) -> f64 {
 }
 
 fn compare_hits(left: &Hit, right: &Hit) -> Ordering {
-    right.score.cmp(&left.score).then_with(|| {
-        comparable_frecency(right.frecency).total_cmp(&comparable_frecency(left.frecency))
-    })
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| {
+            comparable_frecency(right.frecency).total_cmp(&comparable_frecency(left.frecency))
+        })
 }
 
 fn match_hit(query: &str, hit: &Hit) -> Option<ScoreClass> {

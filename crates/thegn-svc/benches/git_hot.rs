@@ -92,23 +92,15 @@ fn bench_git_hot(c: &mut Criterion) {
     // The OS page cache is intentionally not flushed and may be warm.
     #[derive(Clone)]
     enum Dataset {
-        Thegn {
-            source: std::path::PathBuf,
-            edits: usize,
-        },
-        LargeSynthetic {
-            files: usize,
-        },
+        Thegn { source: std::path::PathBuf, edits: usize },
+        LargeSynthetic { files: usize },
     }
     let cwd = std::env::current_dir().expect("benchmark current directory");
     let source = thegn_core::util::git_cmd(&cwd)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .expect("locate thegn checkout");
-    assert!(
-        source.status.success(),
-        "benchmark must run in the thegn checkout"
-    );
+    assert!(source.status.success(), "benchmark must run in the thegn checkout");
     let source = std::path::PathBuf::from(
         String::from_utf8(source.stdout)
             .expect("UTF-8 checkout path")
@@ -181,19 +173,11 @@ fn bench_git_hot(c: &mut Criterion) {
         let cli_rows = CliGit.diff_files(loc, "HEAD").unwrap();
         unsafe { std::env::set_var("PATH", &empty_bin) };
         let cold_rows = gix.diff_files(loc, "HEAD").unwrap();
-        assert_eq!(
-            numstat(&cold_rows),
-            numstat(&cli_rows),
-            "numstat parity: {name}"
-        );
+        assert_eq!(numstat(&cold_rows), numstat(&cli_rows), "numstat parity: {name}");
         let hits_before = thegn_svc::git::native_diff_memo_hits();
         let warm_rows = gix.diff_files(loc, "HEAD").unwrap();
         let hits_after = thegn_svc::git::native_diff_memo_hits();
-        assert_eq!(
-            numstat(&warm_rows),
-            numstat(&cli_rows),
-            "warm numstat parity: {name}"
-        );
+        assert_eq!(numstat(&warm_rows), numstat(&cli_rows), "warm numstat parity: {name}");
         assert!(hits_after > hits_before, "native memo was not hit: {name}");
         unsafe {
             match &original_path {

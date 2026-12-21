@@ -13,12 +13,7 @@ fn exit_notification_terminates_process_with_stdin_open() {
         .expect("spawn fake_lsp");
     let mut stdin = child.stdin.take().unwrap();
     let shutdown = r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#;
-    write!(
-        stdin,
-        "Content-Length: {}\r\n\r\n{shutdown}",
-        shutdown.len()
-    )
-    .unwrap();
+    write!(stdin, "Content-Length: {}\r\n\r\n{shutdown}", shutdown.len()).unwrap();
     let body = r#"{"jsonrpc":"2.0","method":"exit"}"#;
     write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     stdin.flush().unwrap();

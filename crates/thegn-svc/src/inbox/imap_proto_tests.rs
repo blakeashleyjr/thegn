@@ -22,9 +22,7 @@ fn reader_splits_tagged_untagged_and_continuation_lines() {
 
 #[test]
 fn continuation_with_literal_shaped_text_is_complete_at_crlf() {
-    let (response, used) = parse_response(b"+ Ready for literal {10}\r\n")
-        .unwrap()
-        .unwrap();
+    let (response, used) = parse_response(b"+ Ready for literal {10}\r\n").unwrap().unwrap();
     assert_eq!(response.tag, Tag::Continuation);
     assert_eq!(response.body, b"Ready for literal {10}");
     assert_eq!(used, b"+ Ready for literal {10}\r\n".len());

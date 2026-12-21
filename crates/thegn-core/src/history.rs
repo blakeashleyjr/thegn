@@ -458,8 +458,7 @@ impl HistoryBuffer {
     /// Absolute position of the oldest retained line, or the next position
     /// when the buffer is empty.
     pub fn oldest_line_position(&self) -> u64 {
-        self.next_line_position
-            .saturating_sub(self.lines.len() as u64)
+        self.next_line_position.saturating_sub(self.lines.len() as u64)
     }
 
     /// Return the stable position of the `k`-th retained line from the end.

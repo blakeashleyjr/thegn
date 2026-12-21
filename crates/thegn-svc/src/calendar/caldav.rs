@@ -767,10 +767,7 @@ mod tests {
     fn legacy_deletion_uid_comes_from_uri_path_before_query_or_fragment() {
         assert_eq!(uid_from_href("/dav/work/a.ics?back=/b.ics"), "a");
         assert_eq!(uid_from_href("https://h?back=/dav/work/b.ics"), "");
-        assert_eq!(
-            uid_from_href("https://h/dav/work/c.ics#fragment/d.ics"),
-            "c"
-        );
+        assert_eq!(uid_from_href("https://h/dav/work/c.ics#fragment/d.ics"), "c");
     }
 
     #[test]

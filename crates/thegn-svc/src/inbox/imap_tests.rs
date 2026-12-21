@@ -107,11 +107,7 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
             .and_then(|head| head.rsplit_once('{'))
             .and_then(|(_, n)| n.parse::<usize>().ok())
         {
-            if write
-                .write_all(script.continuation.as_bytes())
-                .await
-                .is_err()
-            {
+            if write.write_all(script.continuation.as_bytes()).await.is_err() {
                 return log;
             }
             let mut literal = vec![0u8; n];
@@ -368,10 +364,7 @@ async fn login_accepts_literal_shaped_continuation_text() {
     let page = f.backend.fetch("", 50).await.expect("fetch");
     let log = f.server.await.expect("server");
     assert_read_only(&log);
-    assert_eq!(
-        log[1],
-        format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>")
-    );
+    assert_eq!(log[1], format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>"));
     assert_eq!(page.items.len(), 3);
 }
 

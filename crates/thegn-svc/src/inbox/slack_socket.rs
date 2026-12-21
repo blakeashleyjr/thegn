@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt, future::BoxFuture};
+use futures_util::{future::BoxFuture, SinkExt, StreamExt};
 use serde::Deserialize;
 use thegn_core::config::SlackSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -57,10 +57,8 @@ pub trait SlackSocket {
     /// Receive one text frame; `None` means the connection closed.
     fn receive<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<String>, SlackSocketError>>;
     /// Acknowledge an envelope by its Slack envelope id.
-    fn acknowledge<'a>(
-        &'a mut self,
-        envelope_id: &'a str,
-    ) -> BoxFuture<'a, Result<(), SlackSocketError>>;
+    fn acknowledge<'a>(&'a mut self, envelope_id: &'a str)
+        -> BoxFuture<'a, Result<(), SlackSocketError>>;
 }
 
 /// A transport or acknowledgement failure.
@@ -125,9 +123,7 @@ where
         thegn_core::secretref::BareAs::Literal,
     );
     if reference.is_literal() || !reference.is_configured() {
-        return Err(SlackSocketError(
-            "Slack app token must be a SecretRef".into(),
-        ));
+        return Err(SlackSocketError("Slack app token must be a SecretRef".into()));
     }
     let token = resolve_token(config.app_token.clone())
         .await
@@ -150,17 +146,13 @@ async fn open_socket(token: String) -> Result<SlackWebSocket, SlackSocketError> 
         .await
         .map_err(|_| SlackSocketError("Slack connection request failed".into()))?;
     if !response.status().is_success() {
-        return Err(SlackSocketError(
-            "Slack connection request was rejected".into(),
-        ));
+        return Err(SlackSocketError("Slack connection request was rejected".into()));
     }
     let body = read_open_body(response).await?;
     let opened: OpenResponse = serde_json::from_slice(&body)
         .map_err(|_| SlackSocketError("Slack returned an invalid connection response".into()))?;
     if !opened.ok {
-        return Err(SlackSocketError(
-            "Slack could not open a Socket Mode connection".into(),
-        ));
+        return Err(SlackSocketError("Slack could not open a Socket Mode connection".into()));
     }
     let ws_url = opened
         .url
@@ -186,9 +178,7 @@ async fn read_open_body(mut response: reqwest::Response) -> Result<Vec<u8>, Slac
         .content_length()
         .is_some_and(|length| length > MAX_OPEN_BODY as u64)
     {
-        return Err(SlackSocketError(
-            "Slack connection response is too large".into(),
-        ));
+        return Err(SlackSocketError("Slack connection response is too large".into()));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -197,9 +187,7 @@ async fn read_open_body(mut response: reqwest::Response) -> Result<Vec<u8>, Slac
         .map_err(|_| SlackSocketError("Slack connection response could not be read".into()))?
     {
         if body.len() + chunk.len() > MAX_OPEN_BODY {
-            return Err(SlackSocketError(
-                "Slack connection response is too large".into(),
-            ));
+            return Err(SlackSocketError("Slack connection response is too large".into()));
         }
         body.extend_from_slice(&chunk);
     }
@@ -288,9 +276,7 @@ impl SlackSocketAdapter {
             Ok(envelope) => envelope,
             Err(_) => return Ok(SlackReceiveOutcome::Skipped),
         };
-        let envelope_id = envelope
-            .get("envelope_id")
-            .and_then(serde_json::Value::as_str);
+        let envelope_id = envelope.get("envelope_id").and_then(serde_json::Value::as_str);
         if let Some(envelope_id) = envelope_id {
             socket.acknowledge(envelope_id).await?;
         }
@@ -324,9 +310,7 @@ impl SlackSocketAdapter {
         }
         self.seen.insert(delivery_id.clone());
         self.order.push_back(delivery_id);
-        if self.order.len() > MAX_DELIVERIES
-            && let Some(expired) = self.order.pop_front()
-        {
+        if self.order.len() > MAX_DELIVERIES && let Some(expired) = self.order.pop_front() {
             self.seen.remove(&expired);
         }
         true
@@ -372,11 +356,7 @@ struct SlackMessage {
 fn normalize(payload: Payload, config: &SlackSocketConfig) -> Option<SlackEvent> {
     let event = payload.event?;
     let workspace = payload.team_id?;
-    if !config
-        .allowed_workspaces
-        .iter()
-        .any(|allowed| allowed == &workspace)
-    {
+    if !config.allowed_workspaces.iter().any(|allowed| allowed == &workspace) {
         return None;
     }
     let channel = event.channel?;
@@ -397,10 +377,7 @@ fn normalize(payload: Payload, config: &SlackSocketConfig) -> Option<SlackEvent>
         return None;
     }
     if event.bot_id.is_some()
-        || event
-            .subtype
-            .as_deref()
-            .is_some_and(|subtype| subtype.starts_with("bot_"))
+        || event.subtype.as_deref().is_some_and(|subtype| subtype.starts_with("bot_"))
         || config.bot_user_id == user
     {
         return None;
@@ -489,7 +466,8 @@ mod tests {
     }"#;
 
     const HELLO: &str = r#"{"type":"hello"}"#;
-    const SKIPPED: &str = r#"{"envelope_id":"env-skip","type":"events_api","payload":{}}"#;
+    const SKIPPED: &str =
+        r#"{"envelope_id":"env-skip","type":"events_api","payload":{}}"#;
     const REFRESH: &str =
         r#"{"envelope_id":"env-refresh","type":"disconnect","reason":"refresh_requested"}"#;
 
@@ -508,7 +486,8 @@ mod tests {
     async fn normalizes_mentions_and_thread_replies_with_stable_identities() {
         let mut adapter = SlackSocketAdapter::new(config(true));
         let mut socket = FakeSocket::new(&[MENTION, REPLY]);
-        let SlackReceiveOutcome::Event(mention) = adapter.receive_event(&mut socket).await.unwrap()
+        let SlackReceiveOutcome::Event(mention) =
+            adapter.receive_event(&mut socket).await.unwrap()
         else {
             panic!("mention should be admitted");
         };

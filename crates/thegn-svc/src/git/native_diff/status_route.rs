@@ -92,7 +92,8 @@ impl StatusRoute {
                 .options
                 .large_file_threshold_bytes,
         ) {
-            return clean_hash_streaming(&self.workdir, path).map(|hash| hash != entry.id);
+            return clean_hash_streaming(&self.workdir, path)
+                .map(|hash| hash != entry.id);
         }
         let cleaned = match drivers.route_status_side(
             &self.repo,

@@ -517,10 +517,7 @@ fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
             ("SHORT".to_string(), "XYZ".to_string()),
         ]),
     );
-    let stderr = format!(
-        "visibleXYZ{}",
-        "x".repeat(proc::MAX_STDERR - "visibleXYZ".len())
-    );
+    let stderr = format!("visibleXYZ{}", "x".repeat(proc::MAX_STDERR - "visibleXYZ".len()));
     assert_eq!(stderr.len(), proc::MAX_STDERR);
 
     let scrubbed = scrub.scrub_capped_stderr(&stderr);
@@ -583,10 +580,7 @@ fn the_probe_and_runner_share_program_path_normalization() {
         .to_str()
         .map(str::to_owned)
         .unwrap_or_else(|| "~/".to_string());
-    assert_eq!(
-        availability(&expanded_account).is_ready(),
-        Path::new(&expected).exists()
-    );
+    assert_eq!(availability(&expanded_account).is_ready(), Path::new(&expected).exists());
     CAPTURED_ARGV.lock().unwrap().clear();
     let backend = CommandBackend::new(&expanded_account).with_runner(capturing_runner);
     block_on(backend.fetch("", 10)).unwrap();

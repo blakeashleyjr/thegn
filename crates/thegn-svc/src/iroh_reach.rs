@@ -655,7 +655,10 @@ mod tests {
             Arc::new(FnVerifier(|hello: &Hello| Some(hello.sandbox.clone())));
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
-        let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
+        let conn = dialer
+            .connect(home.addr(), ALPN)
+            .await
+            .expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open hello stream");
         send.write_all(
             &encode(&Wire::Hello(Hello {
@@ -730,13 +733,10 @@ mod tests {
     async fn dial_and_hello(dialer: &iroh::Endpoint, home: &IrohHome, sandbox: &str) -> Connection {
         let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
-        send.write_all(
-            &encode(&Wire::Hello(Hello {
-                token: "tok".into(),
-                sandbox: sandbox.into(),
-            }))
-            .expect("hello fits"),
-        )
+        send.write_all(&encode(&Wire::Hello(Hello {
+            token: "tok".into(),
+            sandbox: sandbox.into(),
+        })).expect("hello fits"))
         .await
         .expect("send hello");
         send.finish().expect("finish hello");
@@ -831,19 +831,11 @@ mod tests {
 
         let rejected = dial_and_hello(&dialer, &home, "wt-verifier-rejected").await;
         let closed = tokio::time::timeout(Duration::from_secs(5), rejected.closed()).await;
-        assert!(
-            closed.is_ok(),
-            "connection should be rejected when verifier slots are full"
-        );
-        assert_eq!(
-            entered.load(Ordering::SeqCst),
-            MAX_CONCURRENT_TOKEN_VERIFIERS
-        );
+        assert!(closed.is_ok(), "connection should be rejected when verifier slots are full");
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
         assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
 
-        release_tx
-            .send(())
-            .expect("stalled verifier receiver alive");
+        release_tx.send(()).expect("stalled verifier receiver alive");
         assert!(
             wait_until(
                 || active.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS - 1,
@@ -866,10 +858,7 @@ mod tests {
             .await
             {
                 let closed = tokio::time::timeout(Duration::from_secs(1), recovered.closed()).await;
-                assert!(
-                    closed.is_ok(),
-                    "peer without a verifier slot should be rejected"
-                );
+                assert!(closed.is_ok(), "peer without a verifier slot should be rejected");
             }
             recovery_attempt += 1;
         }
@@ -879,12 +868,8 @@ mod tests {
         );
         assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
 
-        release_tx
-            .send(())
-            .expect("stalled verifier receiver alive");
-        release_tx
-            .send(())
-            .expect("stalled verifier receiver alive");
+        release_tx.send(()).expect("stalled verifier receiver alive");
+        release_tx.send(()).expect("stalled verifier receiver alive");
     }
 
     /// Regression: dropping an `ExecSession` while the sandbox is silent must

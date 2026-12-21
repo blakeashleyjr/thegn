@@ -203,8 +203,8 @@ pub fn independent_effective_ceiling(
         u64::try_from(scaled).unwrap_or(u64::MAX)
     };
     Some(HostSpec {
-        cpu_milli: scale(u64::from(base.cpu_milli), overcommit_cpu_pct).min(u64::from(u32::MAX))
-            as u32,
+        cpu_milli: scale(u64::from(base.cpu_milli), overcommit_cpu_pct)
+            .min(u64::from(u32::MAX)) as u32,
         mem_mb: scale(base.mem_mb, overcommit_mem_pct),
     })
 }

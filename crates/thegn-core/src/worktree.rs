@@ -2677,14 +2677,7 @@ mod tests {
         let path = repo.join(".wt-dirty-no-discard");
         assert!(util::git_ok(
             &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "dirty-no-discard",
-                &path.to_string_lossy()
-            ]
+            &["worktree", "add", "-q", "-b", "dirty-no-discard", &path.to_string_lossy()]
         ));
         let edit = path.join("local-edit.txt");
         std::fs::write(&edit, "keep me").unwrap();
@@ -3052,13 +3045,7 @@ mod tests {
                 wait.set(Some(Duration::from_millis(100)));
             });
             sender
-                .send(remove_detailed(
-                    &worker_repo,
-                    &worker_path,
-                    "timeout",
-                    true,
-                    true,
-                ))
+                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true, true))
                 .unwrap();
         });
 

@@ -34,7 +34,11 @@ fn parse_span(s: &str) -> (u32, u32) {
 }
 
 /// Move all incident edges from an obsolete entity ID to its replacement.
-fn remap_semantic_edges(tx: &rusqlite::Transaction<'_>, old_id: &str, new_id: &str) -> Result<()> {
+fn remap_semantic_edges(
+    tx: &rusqlite::Transaction<'_>,
+    old_id: &str,
+    new_id: &str,
+) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT ?1, dst_id, kind FROM sem_edge WHERE src_id=?2",
@@ -139,10 +143,10 @@ impl SemanticStore for Db {
             let mut stmt = tx.prepare(
                 "SELECT id FROM sem_entity WHERE file=?1 AND name=?2 AND kind=?3 AND id != ?4",
             )?;
-            let rows = stmt
-                .query_map(params![e.file, e.name, e.kind.as_db_str(), e.id], |row| {
-                    row.get::<_, String>(0)
-                })?;
+            let rows = stmt.query_map(
+                params![e.file, e.name, e.kind.as_db_str(), e.id],
+                |row| row.get::<_, String>(0),
+            )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if let [old_id] = old_ids.as_slice() {
@@ -375,9 +379,7 @@ impl Db {
         // separators) must still match its files and its registered owner.
         let root_identity = path_identity(Path::new(trim_root(root)));
         let files = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT DISTINCT file FROM sem_entity")?;
+            let mut stmt = self.conn().prepare("SELECT DISTINCT file FROM sem_entity")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -669,8 +671,13 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let file = "/wt/src/use.rs";
         let legacy_id = entity_id("/wt", file, "caller", EntityKind::Function);
-        let current_id =
-            crate::semantic_graph::entity_id_at("/wt", file, "caller", EntityKind::Function, 1);
+        let current_id = crate::semantic_graph::entity_id_at(
+            "/wt",
+            file,
+            "caller",
+            EntityKind::Function,
+            1,
+        );
         let callee_id = entity_id("/wt", "/wt/src/lib.rs", "callee", EntityKind::Function);
         db.upsert_entity(&row(
             &legacy_id,
@@ -1431,10 +1438,9 @@ mod tests {
             )
             .unwrap();
 
-        assert!(
-            db.replace_file_without_entities("/wt/src/lib.rs", "new-hash")
-                .is_err()
-        );
+        assert!(db
+            .replace_file_without_entities("/wt/src/lib.rs", "new-hash")
+            .is_err());
         assert_eq!(
             db.file_source_hash("/wt/src/lib.rs").unwrap().as_deref(),
             Some("old-hash")

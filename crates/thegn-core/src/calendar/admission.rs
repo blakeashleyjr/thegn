@@ -646,7 +646,8 @@ impl AdmissionMeter {
     /// Any other in-progress event began after `cp` and is abandoned whole.
     pub fn rollback(&mut self, cp: AdmissionCheckpoint) {
         let checkpoint_event = cp.event.as_ref();
-        let event_state = checkpoint_event.map(|(_, state)| state.load(Ordering::Acquire));
+        let event_state = checkpoint_event
+            .map(|(_, state)| state.load(Ordering::Acquire));
         let checkpoint_event_is_open = checkpoint_event.is_some_and(|(_, checkpoint_state)| {
             event_state == Some(EVENT_OPEN)
                 && self

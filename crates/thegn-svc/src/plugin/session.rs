@@ -11,10 +11,10 @@ use tokio::time::Instant;
 
 pub(super) mod admission;
 mod owner;
-pub use admission::SessionWriter;
-use admission::Shared;
 #[cfg(test)]
 pub(crate) use owner::cleanup_for_test;
+pub use admission::SessionWriter;
+use admission::Shared;
 
 pub const MAX_RESIDENT_SESSIONS: usize = 32;
 pub const MAX_QUEUED_FRAMES: usize = 32;

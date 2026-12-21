@@ -563,11 +563,7 @@ fn rsync_rsh_quote(arg: &str) -> String {
 
 /// `host:remote_dir/` (trailing slash → sync directory *contents*).
 fn rsync_remote(s: &SshPlacement, remote_dir: &str) -> String {
-    format!(
-        "{}:{}/",
-        s.file_transfer_host(),
-        remote_dir.trim_end_matches('/')
-    )
+    format!("{}:{}/", s.file_transfer_host(), remote_dir.trim_end_matches('/'))
 }
 
 /// Local working-copy dir as `path/` (trailing slash, contents).
@@ -737,16 +733,10 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
         paths: &mut Vec<String>,
     ) -> Result<()> {
         for entry in std::fs::read_dir(dir).map_err(|error| {
-            anyhow::anyhow!(
-                "could not inspect sync working copy {}: {error}",
-                dir.display()
-            )
+            anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
         })? {
             let entry = entry.map_err(|error| {
-                anyhow::anyhow!(
-                    "could not inspect sync working copy {}: {error}",
-                    dir.display()
-                )
+                anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
             })?;
             let path = entry.path();
             let relative = path.strip_prefix(root).map_err(|error| {
@@ -913,10 +903,7 @@ mod tests {
     #[test]
     fn rsync_remote_brackets_ipv6_host() {
         let p = SshPlacement::plain("me@2001:db8::7".into(), 2222, false, TransportKind::Ssh);
-        assert_eq!(
-            rsync_remote(&p, "/srv/work/"),
-            "me@[2001:db8::7]:/srv/work/"
-        );
+        assert_eq!(rsync_remote(&p, "/srv/work/"), "me@[2001:db8::7]:/srv/work/");
     }
 
     #[test]
@@ -1029,10 +1016,7 @@ mod tests {
         let argv = rsync_ssh_opt(&placement);
         assert_eq!(argv[0], "-e");
         let expected = vec!["ssh", "-o", "BatchMode=yes", "-i", "'backup key"];
-        assert_eq!(
-            rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"),
-            expected
-        );
+        assert_eq!(rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"), expected);
         assert_eq!(
             openrsync_split_rsh(&argv[1]).expect("Apple openrsync accepts -e"),
             expected
@@ -1075,8 +1059,12 @@ mod tests {
 
     #[test]
     fn projection_sshfs_operand_brackets_ipv6_host() {
-        let placement =
-            SshPlacement::plain("me@[2001:db8::7]".into(), 2222, false, TransportKind::Ssh);
+        let placement = SshPlacement::plain(
+            "me@[2001:db8::7]".into(),
+            2222,
+            false,
+            TransportKind::Ssh,
+        );
         let argv = sshfs_mount_argv_for(&placement, "/srv/work", "/tmp/mount");
         assert_eq!(argv[1], "me@[2001:db8::7]:/srv/work");
     }
@@ -1368,10 +1356,13 @@ mod tests {
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
         let mut captured = Vec::new();
 
-        mount_sync_with(&projection, |argv| {
-            captured = argv.to_vec();
-            Ok(())
-        })
+        mount_sync_with(
+            &projection,
+            |argv| {
+                captured = argv.to_vec();
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(captured.iter().any(|arg| arg == "--delete"));
@@ -1399,11 +1390,14 @@ mod tests {
         let mut projection = spec(DataMode::Sync, ssh());
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
 
-        let result = mount_sync_with(&projection, |argv| {
-            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
-            Err(anyhow::anyhow!("simulated rsync failure"))
-        });
+        let result = mount_sync_with(
+            &projection,
+            |argv| {
+                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+                std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
+                Err(anyhow::anyhow!("simulated rsync failure"))
+            },
+        );
 
         assert!(result.is_err());
         let working_copy = std::path::Path::new(&projection.mountpoint);

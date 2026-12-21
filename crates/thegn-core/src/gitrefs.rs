@@ -549,11 +549,7 @@ pub fn find_culprit(stdout: &str) -> Option<String> {
 /// leading digits; a missing/non-numeric patch is 0; anything without
 /// numeric major.minor is `None`.
 pub fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
-    let version = out
-        .trim()
-        .strip_prefix("git version ")?
-        .split_whitespace()
-        .next()?;
+    let version = out.trim().strip_prefix("git version ")?.split_whitespace().next()?;
     let mut it = version.split('.');
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
@@ -1739,11 +1735,7 @@ mod tests {
                 row_with(0, "x"),
                 "malformed branch marker on row 1",
             ),
-            (
-                "empty name",
-                row_with(1, "refs/heads/"),
-                "empty branch name on row 1",
-            ),
+            ("empty name", row_with(1, "refs/heads/"), "empty branch name on row 1"),
             (
                 "bad track",
                 row_with(3, "[ahead x]"),
@@ -1804,10 +1796,7 @@ mod tests {
     #[test]
     fn branches_signed_date_is_rejected_and_extra_separator_fields_are_accepted() {
         let row = |date: &str| {
-            format!(
-                "*{US}refs/heads/main{US}{US}{US}{}{US}{date}{US}a{US}b\n",
-                oid(1)
-            )
+            format!("*{US}refs/heads/main{US}{US}{US}{}{US}{date}{US}a{US}b\n", oid(1))
         };
         let table = [
             ("plus-signed date", row("+5"), "malformed branch row 1"),

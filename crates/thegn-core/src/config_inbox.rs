@@ -527,26 +527,27 @@ mod tests {
 
     #[test]
     fn slack_socket_requires_secret_ref_and_workspace_allowlist_only_when_enabled() {
-        let disabled: InboxConfig =
-            toml::from_str("[slack_socket]\napp_token = \"literal-is-inert-while-disabled\"")
-                .unwrap();
+        let disabled: InboxConfig = toml::from_str(
+            "[slack_socket]\napp_token = \"literal-is-inert-while-disabled\"",
+        )
+        .unwrap();
         assert!(disabled.validate().is_empty());
 
-        let enabled: InboxConfig =
-            toml::from_str("[slack_socket]\nenabled = true\napp_token = \"plain-token\"").unwrap();
+        let enabled: InboxConfig = toml::from_str(
+            "[slack_socket]\nenabled = true\napp_token = \"plain-token\"",
+        )
+        .unwrap();
         let errors = enabled.validate();
         assert!(errors.iter().any(|error| error.contains("app_token")));
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("allowed_workspaces"))
-        );
+        assert!(errors.iter().any(|error| error.contains("allowed_workspaces")));
 
-        let configured: InboxConfig = toml::from_str(concat!(
-            "[slack_socket]\nenabled = true\n",
-            "app_token = \"keyring:slack-app\"\n",
-            "allowed_workspaces = [\"T123\"]",
-        ))
+        let configured: InboxConfig = toml::from_str(
+            concat!(
+                "[slack_socket]\nenabled = true\n",
+                "app_token = \"keyring:slack-app\"\n",
+                "allowed_workspaces = [\"T123\"]",
+            ),
+        )
         .unwrap();
         assert!(configured.validate().is_empty());
     }

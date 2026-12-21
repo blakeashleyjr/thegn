@@ -342,8 +342,9 @@ fn covers_a_uid_runtime_dir(host: &Path) -> bool {
 mod tests {
     use super::{
         ESCAPE_ENTRIES, EscapeKind, EscapeMask, canonical_or_normalized, exposure_warnings,
-        host_escape_paths, host_runtime_escape_masks, kind_from_metadata, mounts_expose,
-        oci_mask_args, plan_escape_masks, runtime_escape_masks,
+        host_escape_paths,
+        host_runtime_escape_masks, kind_from_metadata, mounts_expose, oci_mask_args,
+        plan_escape_masks, runtime_escape_masks,
     };
     use std::path::{Path, PathBuf};
 

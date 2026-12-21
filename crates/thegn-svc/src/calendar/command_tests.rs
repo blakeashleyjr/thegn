@@ -366,10 +366,7 @@ fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
             ("SHORT".to_string(), "XYZ".to_string()),
         ]),
     );
-    let stderr = format!(
-        "visibleXYZ{}",
-        "x".repeat(proc::MAX_STDERR - "visibleXYZ".len())
-    );
+    let stderr = format!("visibleXYZ{}", "x".repeat(proc::MAX_STDERR - "visibleXYZ".len()));
     assert_eq!(stderr.len(), proc::MAX_STDERR);
 
     let scrubbed = scrub.scrub_capped_stderr(&stderr);

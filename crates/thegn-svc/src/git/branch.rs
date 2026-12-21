@@ -41,7 +41,12 @@ pub trait BranchOps: GitBackend {
     }
 
     /// Create branch `name` at the local branch `base`.
-    fn create_branch_from_local_branch(&self, loc: &GitLoc, name: &str, base: &str) -> Result<()> {
+    fn create_branch_from_local_branch(
+        &self,
+        loc: &GitLoc,
+        name: &str,
+        base: &str,
+    ) -> Result<()> {
         let (name, base) = (op::branch_name(name)?, op::branch_name(base)?);
         let base = format!("refs/heads/{base}");
         run_w(loc, &[], &["branch", name, &base]).map(|_| after_ref_mutation(loc))
@@ -218,10 +223,9 @@ pub(super) fn ensure_no_remote_ref_alias(loc: &GitLoc, remote: &str, refname: &s
 }
 
 fn ensure_ref_is_unambiguous(refs: &str, refname: &str, scope: &str) -> Result<()> {
-    if let Some(candidate) = refs
-        .lines()
-        .find(|candidate| *candidate != refname && candidate.ends_with(refname))
-    {
+    if let Some(candidate) = refs.lines().find(|candidate| {
+        *candidate != refname && candidate.ends_with(refname)
+    }) {
         return Err(anyhow!(
             "{scope} ref {candidate} could match intended ref {refname}; refusing mutation"
         ));
@@ -688,10 +692,7 @@ mod tests {
         git_in(&repo.dir, &["checkout", "-q", "-b", "topic"]);
         repo.commit_file("topic.txt", "topic\n", "topic");
         let topic_tip = repo.head();
-        git_in(
-            &repo.dir,
-            &["update-ref", "refs/remotes/origin/topic", &topic_tip],
-        );
+        git_in(&repo.dir, &["update-ref", "refs/remotes/origin/topic", &topic_tip]);
         git_in(&repo.dir, &["checkout", "-q", "main"]);
         repo.commit_file("main.txt", "main\n", "main");
         let loc = repo.loc();
@@ -989,13 +990,11 @@ mod tests {
         git_in(&clone, &["branch", "v1", "main"]);
         git_in(&clone, &["tag", "refs/heads/v1", "main"]);
         assert!(CliGit.push_set_upstream(&loc, "origin", "v1").is_err());
-        assert!(
-            out_in(
-                &remote,
-                &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
-            )
-            .is_empty()
-        );
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
+        )
+        .is_empty());
 
         git_in(&clone, &["tag", "release", "main"]);
         git_in(&remote, &["tag", "refs/tags/release", "main"]);
@@ -1067,13 +1066,11 @@ mod tests {
             out_in(&remote, &["rev-parse", "refs/tags/published-topic"]),
             out_in(&clone, &["rev-parse", "refs/heads/topic"])
         );
-        assert!(
-            out_in(
-                &remote,
-                &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
-            )
-            .is_empty()
-        );
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
+        )
+        .is_empty());
     }
 
     #[test]
