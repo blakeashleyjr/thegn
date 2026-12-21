@@ -110,8 +110,15 @@ pub fn run(
                     .collect();
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
                     if let Some(error) = parse_err {
+                        // The parser quotes the offending line and value, so for a
+                        // secret-bearing key its text would undo the masking below.
+                        let detail = if path_is_secret(&key) {
+                            String::new()
+                        } else {
+                            format!(" ({error})")
+                        };
                         anyhow::bail!(
-                            "{key} = {:?} would make the config unparseable ({error}); not written",
+                            "{key} = {:?} would make the config unparseable{detail}; not written",
                             shown_value(&key, &value)
                         );
                     }
@@ -306,12 +313,18 @@ fn explain_text(
     if let Some(repo) = &repo {
         let (events, pending) = repo_clamp(cfg, repo, key);
         if !events.is_empty() || !pending.is_empty() {
-            output.push_str(&format!("  repo `.thegn.*` clamp ({repo}):\n"));
+            // The clamp trace quotes the repo overlay, which is untrusted input:
+            // keep each entry on its own line and its controls inert.
+            use thegn_core::terminal_text::display_text;
+            output.push_str(&format!(
+                "  repo `.thegn.*` clamp ({}):\n",
+                display_text(repo)
+            ));
             for line in events {
-                output.push_str(&format!("    {line}\n"));
+                output.push_str(&format!("    {}\n", display_text(&line)));
             }
             for p in pending {
-                output.push_str(&format!("    pending: {p}\n"));
+                output.push_str(&format!("    pending: {}\n", display_text(&p)));
             }
         } else if key.starts_with("sandbox.") {
             output.push_str("  repo `.thegn.*` clamp: no matching denial or pending request\n");
@@ -1637,5 +1650,56 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             redact_origin(&mut origin);
             assert_calendar_output_clean(key, &format!("{} {:?}", origin.value, origin.trace));
         }
+    }
+
+    #[test]
+    fn config_explain_neutralizes_terminal_controls_from_a_repo_overlay() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let _state = crate::testenv::IsolatedState::new();
+        // The repo overlay is untrusted: a mount string may carry a line break
+        // and an escape sequence aimed at the terminal showing the trace.
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "[sandbox]\nmounts = [\"/srv/data:/data\\n  set by: forged\\u001b[2J\"]\n",
+        )
+        .expect("write overlay");
+        let repo = dir.path().to_str().expect("utf-8 temp dir");
+        let shown = explain_text(
+            &Config::default(),
+            "sandbox.mounts",
+            Some(repo),
+            false,
+            path,
+        )
+        .expect("explain");
+        assert!(shown.contains("/srv/data:/data"), "{shown}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(
+            !shown.lines().any(|line| line.trim() == "set by: forged"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn config_set_refusal_never_echoes_a_secret_from_the_parse_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let error = run(
+            &Config::default(),
+            Action::Set {
+                key: "host.api_key".into(),
+                value: "SET-REFUSAL-CANARY-41c".into(),
+            },
+            path.clone(),
+            None,
+        )
+        .expect_err("`[host]` holds named host tables, not strings");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("not written"), "{shown}");
+        assert!(!shown.contains("SET-REFUSAL-CANARY-41c"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 }

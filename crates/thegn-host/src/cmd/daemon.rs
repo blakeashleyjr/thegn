@@ -321,15 +321,18 @@ fn stop(cfg: &Config) -> Result<()> {
         for (path, reason) in classified.unverified {
             let client = ControlClient::new(ControlAddr::Unix(path.clone()));
             let label = crate::daemon::client::socket_label(&client);
-            outln!("unverified {}: {}", label, reason);
+            outln!("{}", peer_line("unverified", &label, &reason));
             unknown.push(label);
         }
         for (path, scope) in classified.foreign {
             let client = ControlClient::new(ControlAddr::Unix(path));
             outln!(
-                "skipped {}: belongs to a different state directory (scope {})",
-                crate::daemon::client::socket_label(&client),
-                scope
+                "{}",
+                peer_line(
+                    "skipped",
+                    &crate::daemon::client::socket_label(&client),
+                    &format!("belongs to a different state directory (scope {scope})"),
+                )
             );
         }
         for path in classified.unknown {
@@ -367,7 +370,7 @@ fn stop(cfg: &Config) -> Result<()> {
             let label = crate::daemon::client::socket_label(&client);
             match result {
                 ShutdownResult::Refused(error) => {
-                    outln!("shutdown refused for {}: {}", label, error);
+                    outln!("{}", peer_line("shutdown refused for", &label, error));
                 }
                 ShutdownResult::StillRunning => {
                     outln!(
@@ -387,6 +390,17 @@ fn stop(cfg: &Config) -> Result<()> {
     })
 }
 
+/// One `<verb> <label>: <detail>` status line. The detail (an error reply or a reported scope) comes from whatever
+/// answers at the socket, which is not yet a verified thegn daemon, so terminal controls and line breaks in it are
+/// neutralized before it reaches stdout.
+fn peer_line(verb: &str, label: &str, detail: &str) -> String {
+    format!(
+        "{verb} {}: {}",
+        thegn_core::terminal_text::display_text(label),
+        thegn_core::terminal_text::display_text(detail)
+    )
+}
+
 fn still_live(health: &anyhow::Result<()>) -> bool {
     match health {
         Ok(()) => true,
@@ -404,14 +418,43 @@ async fn probe_before_deadline<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Classified, ShutdownResult, classify_targets, probe_before_deadline, shutdown_failures,
-        shutdown_ours, still_live, stop_targets, stop_verdict, wait_until_stopped,
+        Classified, ShutdownResult, classify_targets, peer_line, probe_before_deadline,
+        shutdown_failures, shutdown_ours, still_live, stop_targets, stop_verdict,
+        wait_until_stopped,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use thegn_core::config::{Config, DaemonConfig};
+
+    #[test]
+    fn stop_status_lines_neutralize_text_reported_by_the_listener() {
+        // A listener that is not a verified daemon chooses its error text and its reported scope.
+        let hostile = "x\nstopped /run/user/1000/thegn/daemon.sock\u{1b}[2J\u{202e}";
+        for line in [
+            peer_line("unverified", "/tmp/d.sock", hostile),
+            peer_line("shutdown refused for", "/tmp/d.sock", hostile),
+            peer_line(
+                "skipped",
+                "/tmp/d.sock",
+                &format!("belongs to a different state directory (scope {hostile})"),
+            ),
+            peer_line("unverified", hostile, "scope probe timed out"),
+        ] {
+            assert_eq!(line.lines().count(), 1, "{line:?}");
+            assert!(
+                !line
+                    .chars()
+                    .any(thegn_core::terminal_text::is_terminal_sensitive),
+                "{line:?}"
+            );
+        }
+        assert_eq!(
+            peer_line("unverified", "/tmp/d.sock", "scope probe timed out"),
+            "unverified /tmp/d.sock: scope probe timed out"
+        );
+    }
 
     #[test]
     fn stop_discovery_falls_back_to_read_only_when_schema_migration_is_blocked() {
