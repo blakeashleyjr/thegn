@@ -572,21 +572,23 @@ impl PlacementConfig {
     ///
     /// `max_monthly_spend` is read as "positive ⇒ capped", so a negative or
     /// NaN value silently means **uncapped** on a key whose whole job is to
-    /// stop paid lanes. A negative or non-finite `[placement.price]` rate
-    /// defeats the same cap from the other side: the ledger meters spend from
-    /// it, and a negative rate walks the total back down.
+    /// stop paid lanes. A negative or non-finite `[placement.price]` rate is
+    /// clamped to zero by the ledger (`db_compute::accrue_cost` only charges
+    /// a positive rate), so the host runs but its spend is **omitted** — also
+    /// silently uncapped. Refuse both at the boundary.
     pub fn spend_errors(&self) -> Vec<String> {
         let mut errs = Vec::new();
         if !self.max_monthly_spend.is_finite() || self.max_monthly_spend < 0.0 {
             errs.push(
-                "placement.max_monthly_spend must be a finite non-negative USD amount (0 = uncapped)"
+                "placement.max_monthly_spend: must be a finite non-negative USD amount (0 = uncapped)"
                     .to_string(),
             );
         }
         for (key, rate) in &self.price {
             if !rate.is_finite() || *rate < 0.0 {
                 errs.push(format!(
-                    "placement.price.{key:?} must be a finite non-negative USD/h rate"
+                    "{}: must be a finite non-negative USD/h rate",
+                    crate::config_validate::join_key("placement.price", key)
                 ));
             }
         }
@@ -730,7 +732,8 @@ mod tests {
             assert_eq!(errs.len(), 1, "{bad}: {errs:?}");
             assert!(errs[0].contains("placement.max_monthly_spend"), "{errs:?}");
         }
-        // A negative rate would meter spend downwards, under the cap forever.
+        // A negative rate is clamped to zero by the ledger, so the host runs
+        // unpriced and its spend never reaches the cap.
         let cfg = cfg_from(
             r#"
             [placement]
@@ -742,7 +745,57 @@ mod tests {
         );
         let errs = cfg.placement.spend_errors();
         assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(errs[0].contains("hetzner:cx32"), "{errs:?}");
+        assert!(
+            errs[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn config_validate_names_spend_cap_and_price_rate_by_key() {
+        let errors =
+            crate::config_validate::validate_str("[placement]\nmax_monthly_spend = -1.0\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.max_monthly_spend: "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        let errors = crate::config_validate::validate_str(
+            "[placement.price]\n\"hetzner:cx32\" = -0.5\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        // Finite positive and explicit zero values are valid.
+        assert!(
+            crate::config_validate::validate_str(
+                "[placement]\nmax_monthly_spend = 0.0\n\
+                 [placement.price]\n\"hetzner:cx32\" = 0.0\nhetzner = 12.5\n"
+            )
+            .is_empty()
+        );
+
+        for body in [
+            "[placement]\nmax_monthly_spend = nan\n",
+            "[placement]\nmax_monthly_spend = inf\n",
+            "[placement]\nmax_monthly_spend = -inf\n",
+            "[placement.price]\n\"hetzner:cx32\" = nan\n",
+            "[placement.price]\nhetzner = inf\n",
+        ] {
+            let errors = crate::config_validate::validate_str(body);
+            assert!(
+                errors.iter().any(|error| error.contains("placement.")),
+                "{body:?}: {errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -1092,9 +1145,7 @@ mod tests {
             .insert("claude-managed".into(), FleetBudget::default());
         let warnings = pl.fleet_budget_warnings();
         assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("claude-managed")),
+            warnings.iter().any(|warning| warning.contains("claude-managed")),
             "{warnings:?}"
         );
     }

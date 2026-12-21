@@ -1539,6 +1539,51 @@ fn rejection_detail_preserves_quoted_separator_keys_and_location() {
 }
 
 #[test]
+fn rejection_detail_names_spend_cap_and_price_rate_keys() {
+    let clean = TestEnv::default();
+    let detail = |body: &'static [u8]| {
+        rejection_detail(&LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, body),
+            profile: None,
+            env: &clean,
+            overrides: &[],
+            paths: &path_context(),
+        })
+    };
+    let cap = detail(b"[placement]\nmax_monthly_spend = -1.0\n").expect("cap detail");
+    assert!(cap.starts_with("config file:"), "{cap}");
+    assert!(
+        cap.contains("placement.max_monthly_spend: invalid value"),
+        "{cap}"
+    );
+    assert!(cap.contains("(line 2,"), "{cap}");
+
+    let rate = detail(b"[placement.price]\n\"hetzner:cx32\" = -0.5\n").expect("price detail");
+    assert!(
+        rate.contains(r#"placement.price.\"hetzner:cx32\": invalid value"#),
+        "{rate}"
+    );
+    assert!(rate.contains("(line 2,"), "{rate}");
+
+    // Finite non-negative values — including explicit zero — admit.
+    let paths = path_context();
+    admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[placement]\nmax_monthly_spend = 0.0\n[placement.price]\n\"hetzner:cx32\" = 0.0\nhetzner = 12.5\n",
+        ),
+        profile: None,
+        env: &clean,
+        overrides: &[],
+        paths: &paths,
+    })
+    .expect("finite non-negative spend cap and price rates admit");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];

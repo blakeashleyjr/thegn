@@ -191,6 +191,16 @@ pub enum EscalationReason {
         /// The name that resolves to nothing.
         name: String,
     },
+    /// A configured requirement gate names an entry this build does not know,
+    /// so the transition cannot be checked — and the requested fact was never
+    /// established.
+    UnknownRequirement {
+        /// Where the unreadable gate lives, e.g. `stage "review" requires` or
+        /// `pipeline.supervisor.land_requires`.
+        gate: String,
+        /// The offending entry and the known vocabulary.
+        detail: String,
+    },
 }
 
 impl EscalationReason {
@@ -204,6 +214,7 @@ impl EscalationReason {
             Self::ValidationNotPermitted { .. } => "validation-not-permitted",
             Self::ValidationTasksMissing { .. } => "validation-tasks-missing",
             Self::StageMissing { .. } => "stage-missing",
+            Self::UnknownRequirement { .. } => "unknown-requirement",
         }
     }
 
@@ -244,6 +255,9 @@ impl EscalationReason {
             ),
             Self::StageMissing { name } => {
                 format!("`next` names {name:?}, which is not a configured stage")
+            }
+            Self::UnknownRequirement { gate, detail } => {
+                format!("configuration error: {gate}: {detail} — refusing the transition")
             }
         }
     }
@@ -527,9 +541,21 @@ fn plan_one(
             if !sup.advance {
                 return hold(row, "advancing is switched off in [pipeline.supervisor]");
             }
+            let required = match next.parsed_requires() {
+                Ok(required) => required,
+                Err(detail) => {
+                    return SuperviseAction::Escalate {
+                        row,
+                        why: EscalationReason::UnknownRequirement {
+                            gate: format!("stage {next_name:?} requires"),
+                            detail,
+                        },
+                    };
+                }
+            };
             match check(
                 lane,
-                &next.parsed_requires(),
+                &required,
                 stage.validate_tasks().as_slice(),
                 sup,
                 now_ms,
@@ -553,9 +579,21 @@ fn plan_one(
             if !sup.land {
                 return hold(row, "landing is switched off in [pipeline.supervisor]");
             }
+            let required = match sup.parsed_land_requires() {
+                Ok(required) => required,
+                Err(detail) => {
+                    return SuperviseAction::Escalate {
+                        row,
+                        why: EscalationReason::UnknownRequirement {
+                            gate: "pipeline.supervisor.land_requires".to_string(),
+                            detail,
+                        },
+                    };
+                }
+            };
             match check(
                 lane,
-                &sup.parsed_land_requires(),
+                &required,
                 stage.validate_tasks().as_slice(),
                 sup,
                 now_ms,
@@ -1924,9 +1962,12 @@ mod tests {
                 SuperviseAction::Advance { next_stage, .. } => p
                     .stage(next_stage)
                     .expect("next stage is configured")
-                    .parsed_requires(),
+                    .parsed_requires()
+                    .expect("chart gates are well-formed"),
                 // Landing is gated by the chart-wide land gate.
-                SuperviseAction::Enqueue { .. } => s.parsed_land_requires(),
+                SuperviseAction::Enqueue { .. } => s
+                    .parsed_land_requires()
+                    .expect("land gate is well-formed"),
                 _ => continue,
             };
             let got = match &action {
@@ -2051,6 +2092,10 @@ mod tests {
                 stage: "code".into(),
             },
             EscalationReason::StageMissing { name: "n".into() },
+            EscalationReason::UnknownRequirement {
+                gate: "stage \"review\" requires".into(),
+                detail: "\"signed_release\" is not a known requirement".into(),
+            },
         ];
         let mut rt: Vec<&str> = reasons.iter().map(EscalationReason::token).collect();
         rt.sort_unstable();
@@ -2097,6 +2142,91 @@ mod tests {
                 }
                 other => panic!("expected configuration escalation, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn an_unknown_advance_gate_is_a_configuration_refusal_even_when_all_known_facts_hold() {
+        let mut p = chart();
+        p.stages[1].requires = Requirement::ALL
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .chain(std::iter::once("signed_release".to_string()))
+            .collect();
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", HEAD)];
+        l.approval = Some(approval(HEAD));
+        let action = plan(&[l], &p, &sup(), NOW).pop().unwrap();
+        assert!(
+            !action.is_mutating(),
+            "an unknown requirement gate authorized a transition: {action:?}"
+        );
+        match action {
+            SuperviseAction::Escalate { why, .. } => {
+                assert_eq!(why.token(), "unknown-requirement");
+                let message = why.explain();
+                assert!(message.contains("signed_release"), "{message}");
+                assert!(message.contains("configuration"), "{message}");
+            }
+            other => panic!("expected a configuration escalation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_land_gate_is_a_configuration_refusal_even_when_all_known_facts_hold() {
+        let mut p = chart();
+        p.stages[1].validate = vec!["nextest".into()];
+        let s = Supervisor {
+            land_requires: Requirement::ALL
+                .iter()
+                .map(|r| r.as_str().to_string())
+                .chain(std::iter::once("signed_release".to_string()))
+                .collect(),
+            ..sup()
+        };
+        let mut l = lane("review");
+        l.validations = vec![green("nextest", HEAD)];
+        l.approval = Some(approval_for_stage("review", HEAD));
+        let action = plan(&[l], &p, &s, NOW).pop().unwrap();
+        assert!(
+            !action.is_mutating(),
+            "an unknown land requirement gate authorized an enqueue: {action:?}"
+        );
+        match action {
+            SuperviseAction::Escalate { why, .. } => {
+                assert_eq!(why.token(), "unknown-requirement");
+                let message = why.explain();
+                assert!(message.contains("land_requires"), "{message}");
+                assert!(message.contains("signed_release"), "{message}");
+                assert!(message.contains("configuration"), "{message}");
+            }
+            other => panic!("expected a configuration escalation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicitly_empty_gate_still_advances_and_enqueues_ungated() {
+        let mut p = chart();
+        p.stages[1].requires.clear();
+        let mut code = lane("code");
+        code.validations = vec![green("nextest", HEAD)];
+        match plan(&[code], &p, &sup(), NOW).pop().unwrap() {
+            SuperviseAction::Advance { authorized_by, .. } => {
+                assert!(authorized_by.is_ungated());
+            }
+            other => panic!("expected an ungated Advance, got {other:?}"),
+        }
+
+        let s = Supervisor {
+            land_requires: Vec::new(),
+            ..sup()
+        };
+        let review = lane("review");
+        match plan(&[review], &chart(), &s, NOW).pop().unwrap() {
+            SuperviseAction::Enqueue { authorized_by, .. } => {
+                assert!(authorized_by.is_ungated());
+            }
+            other => panic!("expected an ungated Enqueue, got {other:?}"),
         }
     }
 

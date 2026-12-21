@@ -2414,7 +2414,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// contains a path separator (`.`, `[`, `]`, `:`), a quote or a backslash, or
 /// is empty, is rendered as a TOML basic string (`env."a.b".host`) so the path
 /// stays unambiguous and `diagnostic_path_parts` can split it back.
-fn join_key(path: &str, key: &str) -> String {
+pub(crate) fn join_key(path: &str, key: &str) -> String {
     let needs_quotes = key.is_empty() || key.contains(['.', '[', ']', ':', '"', '\\']);
     let key = if needs_quotes {
         let mut quoted = String::with_capacity(key.len() + 2);

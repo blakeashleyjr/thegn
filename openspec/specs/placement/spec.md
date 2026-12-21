@@ -722,9 +722,17 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The global `[placement] max_monthly_spend` MUST be a finite, non-negative USD
+amount; an explicit zero means uncapped. Every `[placement.price]` rate MUST be
+a finite, non-negative USD/h amount. Config validation and checked host config
+admission MUST reject a negative or non-finite global cap or price rate, naming
+`placement.max_monthly_spend` or the quoted `placement.price."<key>"` path in
+the diagnostic. Invalid input is refused, distinct from an explicit zero cap
+that deliberately clears the configured cap.
+
 The background placement sync and `placement budget` CLI MUST apply the same
-config reconciliation: positive global and zone caps are written, while
-non-positive global caps, configured zones without a positive cap, and capped
+config reconciliation: positive global and zone caps are written, while an
+explicitly zero global cap, configured zones without a positive cap, and capped
 zones removed from config are cleared. Config is authoritative for `global`
 and `zone:` scopes at each sync. A CLI `--set-limit` write can override those
 scopes until the next config sync, when the configured cap is restored.
@@ -732,7 +740,7 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 
 #### Scenario: Config sync clears removed compute caps
 
-- **WHEN** the global cap becomes non-positive, a configured zone loses its
+- **WHEN** the global cap is explicitly zero, a configured zone loses its
   cap, or a capped zone is removed from config
 - **THEN** the next background placement sync or budget CLI sync clears the
   corresponding ledger cap while preserving spend, reset time, and
@@ -777,6 +785,15 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 - **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
 - **THEN** config validation and checked host config admission reject it with
   `zone.<name>.budget.limit_compute_cost` in the diagnostic
+
+#### Scenario: Invalid global spend caps and price rates are refused during config admission
+
+- **WHEN** `[placement] max_monthly_spend` is negative, NaN, or infinite, or a
+  `[placement.price]` rate is negative, NaN, or infinite
+- **THEN** config validation and checked host config admission reject the value
+  naming `placement.max_monthly_spend` or the quoted
+  `placement.price."<key>"` path, while a finite positive or explicit zero
+  value is accepted
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 

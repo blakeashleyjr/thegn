@@ -59,49 +59,55 @@ fn de_merge_mode_opt<'de, D: serde::Deserializer<'de>>(
 /// boundary around an autonomous agent. Production admission rejects unknown
 /// values before Serde; a tolerant direct load warns and fails closed to the
 /// strictest class, `guest-kernel`.
+fn parse_agent_floor(s: &str) -> crate::config::IsolationFloor {
+    crate::config::IsolationFloor::from_str_validated(s).unwrap_or_else(|e| {
+        config_warn(&format!(
+            "{e}; [pr_queue] agent_isolation_floor fails closed to \"guest-kernel\""
+        ));
+        crate::config::IsolationFloor::GuestKernel
+    })
+}
+
 fn de_agent_floor<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<crate::config::IsolationFloor, D::Error> {
-    let s = String::deserialize(d)?;
-    Ok(
-        crate::config::IsolationFloor::from_str_validated(&s).unwrap_or_else(|e| {
-            config_warn(&format!(
-                "{e}; [pr_queue] agent_isolation_floor fails closed to \"guest-kernel\""
-            ));
-            crate::config::IsolationFloor::GuestKernel
-        }),
-    )
+    String::deserialize(d).map(|s| parse_agent_floor(&s))
 }
 
-/// The overlay's `Option` form of `de_agent_floor` (key present ⇒ `Some`).
+/// The overlay's `Option` form of `de_agent_floor`; only called when the key is
+/// present (`#[serde(default)]` covers absence ⇒ `None`, and an explicit `null`
+/// also inherits the base policy).
 fn de_agent_floor_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::config::IsolationFloor>, D::Error> {
-    de_agent_floor(d).map(Some)
+    Option::<String>::deserialize(d).map(|raw| raw.map(|s| parse_agent_floor(&s)))
 }
 
 /// Deserialize `[pr_queue] agent_on_floor_miss`. The enum's own fallback is
 /// `degrade` — run anyway — so a typo (`"fial"`) would turn a refusal into a
 /// launch below the floor. A tolerant direct load fails closed to `fail`.
+fn parse_agent_on_floor_miss(s: &str) -> crate::config::OnFloorMiss {
+    crate::config::OnFloorMiss::from_str_validated(s).unwrap_or_else(|e| {
+        config_warn(&format!(
+            "{e}; [pr_queue] agent_on_floor_miss fails closed to \"fail\""
+        ));
+        crate::config::OnFloorMiss::Fail
+    })
+}
+
 fn de_agent_on_floor_miss<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<crate::config::OnFloorMiss, D::Error> {
-    let s = String::deserialize(d)?;
-    Ok(
-        crate::config::OnFloorMiss::from_str_validated(&s).unwrap_or_else(|e| {
-            config_warn(&format!(
-                "{e}; [pr_queue] agent_on_floor_miss fails closed to \"fail\""
-            ));
-            crate::config::OnFloorMiss::Fail
-        }),
-    )
+    String::deserialize(d).map(|s| parse_agent_on_floor_miss(&s))
 }
 
-/// The overlay's `Option` form of `de_agent_on_floor_miss`.
+/// The overlay's `Option` form of `de_agent_on_floor_miss`; only called when
+/// the key is present (`#[serde(default)]` covers absence ⇒ `None`, and an
+/// explicit `null` also inherits the base policy).
 fn de_agent_on_floor_miss_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::config::OnFloorMiss>, D::Error> {
-    de_agent_on_floor_miss(d).map(Some)
+    Option::<String>::deserialize(d).map(|raw| raw.map(|s| parse_agent_on_floor_miss(&s)))
 }
 
 config_enum! {
@@ -741,6 +747,37 @@ mod tests {
         assert_eq!(c.agent_isolation_floor, IsolationFloor::Off);
         assert_eq!(c.agent_on_floor_miss, OnFloorMiss::Degrade);
         assert!(PrQueueOverlay::default().agent_isolation_floor.is_none());
+
+        // An overlay with explicit null or an omitted key inherits the base,
+        // rather than failing to deserialize or failing closed to guest/fail.
+        for body in [
+            r#"{"agent_isolation_floor":null,"agent_on_floor_miss":null}"#,
+            r#"{}"#,
+        ] {
+            let o: PrQueueOverlay = serde_json::from_str(body).unwrap();
+            assert!(o.agent_isolation_floor.is_none(), "{body}");
+            assert!(o.agent_on_floor_miss.is_none(), "{body}");
+            let mut base = PrQueueConfig {
+                agent_isolation_floor: IsolationFloor::Off,
+                agent_on_floor_miss: OnFloorMiss::Degrade,
+                ..PrQueueConfig::default()
+            };
+            o.apply(&mut base);
+            assert_eq!(base.agent_isolation_floor, IsolationFloor::Off, "{body}");
+            assert_eq!(base.agent_on_floor_miss, OnFloorMiss::Degrade, "{body}");
+        }
+
+        // A present unknown string still fails closed in the overlay.
+        for body in [
+            r#"{"agent_isolation_floor":"none"}"#,
+            r#"{"agent_on_floor_miss":"warn"}"#,
+        ] {
+            let o: PrQueueOverlay = serde_json::from_str(body).unwrap();
+            let mut base = PrQueueConfig::default();
+            o.apply(&mut base);
+            assert_eq!(base.agent_isolation_floor, IsolationFloor::GuestKernel, "{body}");
+            assert_eq!(base.agent_on_floor_miss, OnFloorMiss::Fail, "{body}");
+        }
     }
 
     #[test]
