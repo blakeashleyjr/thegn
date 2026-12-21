@@ -47,11 +47,11 @@ pub(crate) struct SpecBatch {
     /// `loading_remote` (the startup-shell watchdog's 8s/300s window) so the
     /// drain never opens SQLite on the compositor loop to find out.
     pub remote: bool,
-    /// The worktree's `worktrees.agent` row, read off-thread beside the specs
-    /// (`remembered_agent_row`). The provider native-exec/ssh restore
-    /// relaunches it; absent/unreadable ⇒ the plain shell it has always fallen
-    /// back to. Carried because the spawn used to open the DB once PER LEAF.
-    pub remembered_agent: Option<String>,
+    /// Each leaf's provider launch decision (ssh / native exec / neither),
+    /// resolved off-thread beside the specs (`crate::provider_route`). The
+    /// resolution reads the state DB and may wait on the keyring or
+    /// `ssh-keygen`; the drain only schedules what it is handed.
+    pub provider_routes: crate::provider_route::ProviderPaneRoutes,
 }
 
 /// Whether `worktree` is on a non-local placement, for a spec worker to carry
@@ -72,8 +72,8 @@ pub(crate) fn worktree_is_remote_in(db: &thegn_core::db::Db, worktree: &str) -> 
 }
 
 /// The worktree's remembered agent (`worktrees.agent`), for a spec worker to
-/// carry in `SpecBatch::remembered_agent`. Opens the state DB, so it belongs
-/// on the worker thread — never the compositor loop.
+/// resolve the routes it carries in `SpecBatch::provider_routes`. Opens the
+/// state DB, so it belongs on the worker thread — never the compositor loop.
 ///
 /// Only a provider-configured host can take the native-exec/ssh restore branch
 /// that reads this, so a config without one reads nothing: the same gate the
@@ -980,7 +980,7 @@ pub(crate) fn drain_specs(
             relaunch,
             attach: batch_attach,
             remote: tab_remote,
-            remembered_agent,
+            provider_routes,
         } = batch;
         if request_ids.is_empty() {
             crate::perf_timing::pane_request_phase(request_id, "spec_complete", None);
@@ -1379,7 +1379,7 @@ pub(crate) fn drain_specs(
             &specs,
             ctx.center,
             &attach,
-            remembered_agent.as_deref(),
+            provider_routes,
         );
         ctx.panes.active_request_id = previous_request_id;
         if let Err(e) = materialize_result {
@@ -1590,7 +1590,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
                 request_id: crate::perf_timing::PaneRequestId::next(),
                 request_ids: Vec::new(),
             })
@@ -2034,7 +2034,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2139,7 +2139,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: true,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2287,7 +2287,7 @@ mod tests {
                     program: "sh".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2429,7 +2429,7 @@ mod tests {
                     program: "sh".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2545,7 +2545,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2672,7 +2672,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2797,7 +2797,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2911,7 +2911,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3023,7 +3023,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3138,7 +3138,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3251,7 +3251,7 @@ mod tests {
                     relaunch: RelaunchOutcome::NotAttempted,
                     attach: Vec::new(),
                     remote: false,
-                    remembered_agent: None,
+                    provider_routes: Default::default(),
                     request_id: crate::perf_timing::PaneRequestId::next(),
                     request_ids: Vec::new(),
                 })
@@ -3340,7 +3340,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 

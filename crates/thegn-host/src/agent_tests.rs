@@ -1547,7 +1547,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
                 relaunch: crate::handlers::worktree_launch::RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -5402,6 +5402,131 @@ fn record_provider_worktree() -> (tempfile::TempDir, String) {
         .unwrap();
     drop(db);
     (dir, wt)
+}
+
+use crate::provider_route::{ProviderPaneRoute, ProviderPaneRoutes};
+
+const ROUTE_TOKEN_ENV: &str = "TG_TEST_PROVIDER_ROUTE_TOKEN";
+
+/// A Sprites provider env named `cloud`, its token read from [`ROUTE_TOKEN_ENV`].
+fn sprites_route_cfg() -> Config {
+    let mut env = thegn_core::config::EnvConfig {
+        placement: thegn_core::config::PlacementMode::Provider,
+        ..Default::default()
+    };
+    env.provider.provider = "sprites".into();
+    env.provider.api_key_env = ROUTE_TOKEN_ENV.into();
+    Config {
+        env: [("cloud".to_string(), env)].into_iter().collect(),
+        ..Config::default()
+    }
+}
+
+/// [`record_provider_worktree`] with the `cloud` env selected.
+fn record_cloud_worktree() -> (tempfile::TempDir, String) {
+    use thegn_core::store::WorkspaceStore;
+
+    let (dir, wt) = record_provider_worktree();
+    Db::open().unwrap().set_worktree_env(&wt, "cloud").unwrap();
+    (dir, wt)
+}
+
+fn native_sandbox(route: ProviderPaneRoute) -> String {
+    match route {
+        ProviderPaneRoute::Native { shell, program } => {
+            assert_eq!(program, "sh", "no remembered agent ⇒ the login shell");
+            shell.sandbox_id
+        }
+        ProviderPaneRoute::Bridge => panic!("expected a native route, got the bridge"),
+        ProviderPaneRoute::Ssh { .. } => panic!("expected a native route, got ssh"),
+        ProviderPaneRoute::PlainShell { reason } => {
+            panic!("expected a native route, got a plain shell: {reason}")
+        }
+    }
+}
+
+#[test]
+fn without_a_provider_env_nothing_resolves_and_no_database_opens() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_cloud_worktree();
+    let mut cfg = sprites_route_cfg();
+    cfg.env.get_mut("cloud").unwrap().placement = thegn_core::config::PlacementMode::Ssh;
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[1, 2], Some("claude"));
+    assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
+    assert_eq!(routes.len(), 0);
+    assert!(matches!(routes.take(1), ProviderPaneRoute::Bridge));
+}
+
+#[test]
+fn a_missing_provider_token_routes_every_leaf_to_the_bridge() {
+    // No token in the environment or any store: the worker decides the
+    // launch-spec route for each leaf, so the loop has nothing to wait on.
+    let cfg = sprites_route_cfg();
+    {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, wt) = record_cloud_worktree();
+        let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[4, 9], None);
+        assert_eq!(routes.len(), 2, "every leaf carries a decision");
+        for leaf in [4, 9] {
+            assert!(
+                matches!(routes.take(leaf), ProviderPaneRoute::Bridge),
+                "leaf {leaf} must open through its launch spec"
+            );
+        }
+    }
+
+    // Positive control: the same fixture with the token present resolves
+    // native exec, so the bridge above is the missing credential's doing.
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[4], None);
+    native_sandbox(routes.take(4));
+}
+
+#[test]
+fn a_changed_sandbox_binding_is_seen_by_the_next_resolution() {
+    // The first pane opens against the derived sandbox. The worktree is
+    // then bound to a warm-pool spare; the split that follows must target
+    // the spare. Each batch resolves its own decision, nothing is cached.
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let cfg = sprites_route_cfg();
+
+    let mut first = ProviderPaneRoutes::resolve(&cfg, &wt, &[1], None);
+    let derived = native_sandbox(first.take(1));
+
+    use thegn_core::store::PoolStore;
+
+    let db = Db::open().unwrap();
+    db.insert_pool_spare("repo-pool-1", &wt, "cloud").unwrap();
+    db.set_pool_spare_ready("repo-pool-1", None, "lock-a")
+        .unwrap();
+    let claimed = db.claim_pool_spare(&wt, "cloud", &wt).unwrap();
+    assert_eq!(
+        claimed.map(|(name, _)| name).as_deref(),
+        Some("repo-pool-1")
+    );
+    drop(db);
+
+    let mut split = ProviderPaneRoutes::resolve(&cfg, &wt, &[2], None);
+    let bound = native_sandbox(split.take(2));
+    assert_eq!(bound, "repo-pool-1");
+    assert_ne!(bound, derived, "the split must not reuse the old sandbox");
+}
+
+#[test]
+fn a_failed_spec_batch_resolves_no_routes() {
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let cfg = sprites_route_cfg();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let failed: Result<Vec<(u32, crate::agent::LaunchSpec)>, String> = Err("halt".into());
+    let routes = ProviderPaneRoutes::resolve_for_specs(&cfg, &wt, &failed, None);
+    assert_eq!(routes.len(), 0);
+    assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
 }
 
 #[test]

@@ -11959,11 +11959,13 @@ async fn event_loop<T: Terminal>(
                     // The spawn's per-worktree state reads ride back with the
                     // specs, so the compositor loop never opens SQLite to open
                     // a pane: its placement (the `loading_remote` watchdog
-                    // window) and the remembered agent the provider
-                    // native-exec/ssh restore relaunches.
+                    // window) and each leaf's provider launch decision
+                    // (ssh / native exec / neither).
                     let remote = crate::handlers::provision::worktree_is_remote(&wt);
-                    let remembered_agent =
-                        crate::handlers::provision::remembered_agent_row(&cfg, &wt);
+                    let provider_routes =
+                        crate::provider_route::ProviderPaneRoutes::resolve_for_specs(
+                            &cfg, &wt, &specs, None,
+                        );
                     crate::perf_timing::pane_request_phase(
                         request_id,
                         "spec_worker_complete",
@@ -11982,7 +11984,7 @@ async fn event_loop<T: Terminal>(
                             relaunch,
                             attach,
                             remote,
-                            remembered_agent,
+                            provider_routes,
                         })
                         .is_ok()
                     {

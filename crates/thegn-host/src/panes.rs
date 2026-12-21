@@ -1185,12 +1185,6 @@ pub(crate) struct Panes {
         std::collections::HashMap<crate::spawn_progress::PendingKey, SpawnProgress>,
 }
 
-enum NativeRestoreAction {
-    UseNative(Box<crate::agent::NativeShell>),
-    OpenPlainShell(String),
-    ProviderFallback,
-}
-
 /// The persisted session a native provider-exec pane may reattach: only one
 /// recorded by the same provider in the same sandbox. A `daemon` session (the
 /// leaf ran through the pane daemon last time) or one from a replaced sandbox
@@ -1205,16 +1199,6 @@ fn native_reattach_session(
             s.provider.trim().eq_ignore_ascii_case(provider_name.trim()) && s.id == sandbox_id
         })
         .map(|s| s.session.clone())
-}
-
-fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestoreAction {
-    match attempt {
-        crate::agent::PaneNativeExec::Ready(native) => NativeRestoreAction::UseNative(native),
-        crate::agent::PaneNativeExec::AccountReadRefused(reason) => {
-            NativeRestoreAction::OpenPlainShell(reason)
-        }
-        crate::agent::PaneNativeExec::Unavailable => NativeRestoreAction::ProviderFallback,
-    }
 }
 
 impl Panes {
@@ -1974,10 +1958,11 @@ impl Panes {
     /// resolution (sandbox ensure, DB lookups — potentially SLOW: a wedged
     /// podman pulls an image) happens off-thread via the loop's spec channel;
     /// this half is openpty+exec only, safe on the loop. `worktree` is the
-    /// owning group's dir (tabs spawn their shells there). `remembered_agent`
-    /// is that worktree's `worktrees.agent` row, read off-thread with the specs
-    /// (`crate::handlers::provision::remembered_agent_row`): a state-DB read,
-    /// so this loop must not make it — it used to open the DB once per leaf.
+    /// owning group's dir (tabs spawn their shells there). `routes`
+    /// is each leaf's provider launch decision (ssh / native exec / neither),
+    /// resolved off-thread with the specs (`crate::provider_route`): it reads
+    /// the state DB and may wait on the keyring or `ssh-keygen`, so this loop
+    /// must not make it.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize_with_specs(
@@ -1988,18 +1973,9 @@ impl Panes {
         specs: &[(u32, crate::agent::LaunchSpec)],
         center: Rect,
         attach: &[(u32, crate::handlers::worktree_attach::AttachTarget)],
-        remembered_agent: Option<&str>,
+        routes: crate::provider_route::ProviderPaneRoutes,
     ) -> Result<()> {
-        self.materialize_with_specs_keyed(
-            cfg,
-            tab,
-            None,
-            worktree,
-            specs,
-            center,
-            attach,
-            remembered_agent,
-        )
+        self.materialize_with_specs_keyed(cfg, tab, None, worktree, specs, center, attach, routes)
     }
 
     /// `materialize_with_specs` for a tab whose `(group, tab index)`
@@ -2016,7 +1992,7 @@ impl Panes {
         specs: &[(u32, crate::agent::LaunchSpec)],
         center: Rect,
         attach: &[(u32, crate::handlers::worktree_attach::AttachTarget)],
-        remembered_agent: Option<&str>,
+        mut routes: crate::provider_route::ProviderPaneRoutes,
     ) -> Result<()> {
         let worktree_missing = !worktree.is_empty() && !std::path::Path::new(worktree).is_dir();
         if worktree_missing {
@@ -2159,95 +2135,50 @@ impl Panes {
                     }
                 }
             }
-            // SSH-over-WSS (`connect = "ssh"`): attach the leaf as a LOCAL `ssh`
-            // client tunneled over the `sprite-proxy` ProxyCommand — ssh owns the
-            // PTY (no hand-rolled WSS relay). A normal local PTY pane. Checked
-            // before native exec so it takes precedence when configured.
-            //
-            // Both provider paths below are config-gated: without an `[env.*]`
-            // whose `placement = "provider"` neither can resolve. This runs on
-            // the loop, so neither may open a database — the remembered agent
-            // row rode in with the specs (`SpecBatch::remembered_agent`).
-            let provider_envs = crate::agent::provider_envs_configured(cfg);
-            if provider_envs
-                && !worktree.is_empty()
-                && let Some((key, user, workdir)) = crate::agent::sprite_ssh_connect(cfg, worktree)
-            {
-                let exe = thegn_core::util::self_exe_str();
-                let argv = crate::agent::sprite_ssh_argv(&exe, worktree, &key, &user, &workdir);
-                match self.spawn_for_leaf(*old, |panes| {
-                    panes.spawn_argv_env(&argv, cwd.as_deref(), &[], center)
-                }) {
-                    Ok(fresh) => {
-                        map.insert(*old, fresh);
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "thegn::startup", "ssh-over-wss spawn failed, falling back: {}", spawn_failure_line(&e));
-                        note_daemon_fallback(DaemonFallback::SshOverWss, worktree, &e);
-                    }
-                }
-            }
-            // Native provider exec (CLI-free): when this worktree's env wants it,
-            // attach the leaf over the provider's WSS exec. A persisted session id
-            // for this leaf reattaches the live remote session (replays
-            // scrollback); otherwise a fresh login shell is opened. The off-thread
-            // `launch_spec` still ran (so the sandbox is provisioned); its CLI argv
-            // is simply unused on this path. Falls through to the PTY path if the
-            // env isn't a native-exec provider or the provider can't be built.
-            //
-            // Run the worktree's chosen AGENT in the sprite (managed pi / claude /
-            // codex / …) over the same native exec — not just a shell — so picking
-            // an agent for a sprite actually launches it (the provider CLI prefix it
-            // would otherwise need isn't installed on the host). The remembered
-            // choice (set by `launch_spec` at create) drives it; absent / "shell" ⇒
-            // the login shell.
-            //
-            // The row itself is a state-DB read, so the off-thread spec resolve
-            // made it once for the whole worktree; this loop used to open the
-            // DB for EVERY leaf. Only the config gates run here, against the
-            // config live at spawn time (a tool drawer is not the worktree's
-            // agent — fall through to the shell rather than resuming it).
-            let remembered_agent = if !provider_envs || worktree.is_empty() {
-                None
-            } else {
-                remembered_agent.filter(|c| cfg.tool_command(c).is_none())
-            };
-            let native_attempt = match remembered_agent {
-                Some(choice) => {
-                    match crate::agent::native_agent_exec_for_pane(cfg, worktree, choice) {
-                        ready @ crate::agent::PaneNativeExec::Ready(_) => ready,
-                        refused @ crate::agent::PaneNativeExec::AccountReadRefused(_) => refused,
-                        crate::agent::PaneNativeExec::Unavailable => {
-                            crate::agent::native_shell_exec_for_pane(cfg, worktree)
+            // Provider route: SSH-over-WSS, native provider exec, or neither
+            // (the leaf opens through its launch spec below). Resolving it
+            // reads the state database, may wait on the keyring and can run
+            // `ssh-keygen`, so the spec worker made the decision and this loop
+            // only schedules it (`crate::provider_route`).
+            let route = routes.take(*old);
+            #[cfg(test)]
+            let (route, test_shell_argv) =
+                match self.test_account_refusal.as_mut().and_then(|f| f(*old)) {
+                    Some((reason, argv)) => (
+                        crate::provider_route::ProviderPaneRoute::PlainShell { reason },
+                        Some(argv),
+                    ),
+                    None => (route, None),
+                };
+            let native = match route {
+                // SSH-over-WSS (`connect = "ssh"`): a LOCAL `ssh` client
+                // tunneled over the `sprite-proxy` ProxyCommand — ssh owns the
+                // PTY (no hand-rolled WSS relay). A normal local PTY pane.
+                crate::provider_route::ProviderPaneRoute::Ssh { argv } => {
+                    match self.spawn_for_leaf(*old, |panes| {
+                        panes.spawn_argv_env(&argv, cwd.as_deref(), &[], center)
+                    }) {
+                        Ok(fresh) => {
+                            map.insert(*old, fresh);
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "thegn::startup", "ssh-over-wss spawn failed, falling back: {}", spawn_failure_line(&e));
+                            note_daemon_fallback(DaemonFallback::SshOverWss, worktree, &e);
+                            None
                         }
                     }
                 }
-                None if provider_envs && !worktree.is_empty() => {
-                    crate::agent::native_shell_exec_for_pane(cfg, worktree)
+                // Native provider exec (CLI-free): attach the leaf over the
+                // provider's WSS exec, running the worktree's remembered agent
+                // or a login shell. A persisted session id for this leaf
+                // reattaches the live remote session (replays scrollback).
+                // The off-thread `launch_spec` still ran (so the sandbox is
+                // provisioned); its CLI argv is simply unused on this path.
+                crate::provider_route::ProviderPaneRoute::Native { shell, program } => {
+                    Some((*shell, program))
                 }
-                None => crate::agent::PaneNativeExec::Unavailable,
-            };
-            #[cfg(test)]
-            let (native_attempt, test_shell_argv) =
-                match self.test_account_refusal.as_mut().and_then(|f| f(*old)) {
-                    Some((reason, argv)) => (
-                        crate::agent::PaneNativeExec::AccountReadRefused(reason),
-                        Some(argv),
-                    ),
-                    None => (native_attempt, None),
-                };
-            let native = match native_restore_action(native_attempt) {
-                NativeRestoreAction::UseNative(n) => {
-                    let program = remembered_agent
-                        .and_then(|choice| {
-                            cfg.agent_command(choice)
-                                .map(|cmd| crate::pane::agent_program_name(cmd, choice))
-                        })
-                        .unwrap_or_else(|| "sh".into());
-                    Some((*n, program))
-                }
-                NativeRestoreAction::OpenPlainShell(reason) => {
+                crate::provider_route::ProviderPaneRoute::PlainShell { reason } => {
                     let notice = format!(
                         "provider pane was not started because its active account could not be read: {reason}; opened a plain shell instead"
                     );
@@ -2277,7 +2208,7 @@ impl Panes {
                         }
                     }
                 }
-                NativeRestoreAction::ProviderFallback => None,
+                crate::provider_route::ProviderPaneRoute::Bridge => None,
             };
             if let Some((n, program)) = native {
                 let session = native_reattach_session(
@@ -3020,20 +2951,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn account_read_refusal_opens_plain_shell_instead_of_provider_fallback() {
-        match native_restore_action(crate::agent::PaneNativeExec::AccountReadRefused(
-            "database is locked".into(),
-        )) {
-            NativeRestoreAction::OpenPlainShell(reason) => {
-                assert!(reason.contains("database is locked"));
-            }
-            NativeRestoreAction::UseNative(_) | NativeRestoreAction::ProviderFallback => {
-                panic!("an account-read refusal must not reach the provider CLI fallback")
-            }
-        }
-    }
-
     fn one_tab_session() -> Session {
         Session {
             id: "s1".into(),
@@ -3358,7 +3275,7 @@ mod tests {
                 &[(departed, spec)],
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .unwrap();
 
@@ -3388,12 +3305,145 @@ mod tests {
         }
     }
 
+    /// A provider env named `cloud`: enough for the provider branch's config
+    /// gate, which is all the loop used to need before it opened the database.
+    fn provider_cfg() -> thegn_core::config::Config {
+        let env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Provider,
+            ..Default::default()
+        };
+        thegn_core::config::Config {
+            env: [("cloud".to_string(), env)].into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn materialize_with_a_provider_env_opens_no_database_on_the_loop() {
+        // THE-3105: with a provider env configured, the loop-side materialize
+        // used to resolve the ssh/native route itself, opening the state
+        // database for every leaf. Another connection holds the write lock
+        // here for the whole spawn; the batch must complete without a single
+        // open, on the route the worker handed it.
+        let _state = crate::testenv::IsolatedState::new();
+        let locker =
+            thegn_core::db::Db::open_at(&_state.state_home().join("thegn/thegn.db")).unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_string_lossy().into_owned();
+        let mut session = one_tab_session();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let first = tab.center.pane_ids()[0];
+        let second = first + 1000;
+        assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        let cfg = provider_cfg();
+        assert!(crate::agent::provider_envs_configured(&cfg));
+        let specs = [
+            (first, host_spec(&["/bin/sh"], Vec::new())),
+            (second, host_spec(&["/bin/sh"], Vec::new())),
+        ];
+        let routes = crate::provider_route::ProviderPaneRoutes::default()
+            .with(first, crate::provider_route::ProviderPaneRoute::Bridge)
+            .with(
+                second,
+                crate::provider_route::ProviderPaneRoute::Ssh {
+                    argv: vec!["/bin/sh".into()],
+                },
+            );
+        let chrome = layout::compute(160, 40, true, true);
+
+        locker
+            .conn_for_test()
+            .execute_batch("BEGIN EXCLUSIVE")
+            .unwrap();
+        let before = thegn_core::db_open_stats::total_opens();
+        panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], routes)
+            .expect("both leaves spawn while the database is locked");
+        assert_eq!(
+            thegn_core::db_open_stats::total_opens() - before,
+            0,
+            "the loop must not open the state database to open a provider pane"
+        );
+        assert!(panes.table.contains_key(&first) && panes.table.contains_key(&second));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_native_route_only_attaches_a_session_from_its_own_sandbox() {
+        // THE-3105: the worktree was rebound to another sandbox while the
+        // split's specs resolved. The carried decision names the NEW sandbox,
+        // so a leaf whose persisted session belongs to the old one opens fresh
+        // there; a leaf persisted in the new sandbox still reattaches.
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_string_lossy().into_owned();
+        let mut session = one_tab_session();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let stale = tab.center.pane_ids()[0];
+        let current = stale + 1000;
+        assert!(tab.center.split(stale, crate::center::Dir::Row, current));
+        let persisted = |sandbox: &str, session: &str| crate::session::ProviderSession {
+            provider: "sprites".into(),
+            id: sandbox.into(),
+            session: session.into(),
+        };
+        tab.pane_sessions
+            .insert(stale, persisted("sb-old", "sess-old"));
+        tab.pane_sessions
+            .insert(current, persisted("sb-new", "sess-new"));
+        let native = || crate::provider_route::ProviderPaneRoute::Native {
+            shell: Box::new(crate::agent::NativeShell {
+                provider: thegn_svc::provider::Provider::Sprites(
+                    thegn_svc::provider::SpritesProvider::new("", "t", "sb-new"),
+                ),
+                provider_name: "sprites".into(),
+                sandbox_id: "sb-new".into(),
+                inner: "exec sh -l".into(),
+                workdir: String::new(),
+                env: Vec::new(),
+            }),
+            program: "sh".into(),
+        };
+        let routes = crate::provider_route::ProviderPaneRoutes::default()
+            .with(stale, native())
+            .with(current, native());
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        let cfg = provider_cfg();
+        let specs = [
+            (stale, host_spec(&["/bin/sh"], Vec::new())),
+            (current, host_spec(&["/bin/sh"], Vec::new())),
+        ];
+        let chrome = layout::compute(160, 40, true, true);
+
+        let before = thegn_core::db_open_stats::total_opens();
+        panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], routes)
+            .expect("both leaves open as native stream panes");
+        assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
+
+        // An attach seeds the pane's session at spawn; a fresh open has none
+        // until the provider announces one.
+        assert_eq!(
+            panes.table[&current].provider_session(),
+            Some(persisted("sb-new", "sess-new")),
+            "a session persisted in the routed sandbox reattaches"
+        );
+        assert_eq!(
+            panes.table[&stale].provider_session(),
+            None,
+            "a session from the previous sandbox must not be attached"
+        );
+        assert!(panes.table[&stale].is_stream());
+    }
+
     #[test]
     fn materialize_mid_batch_spawn_failure_errs_and_leaves_tree_and_focus_untouched() {
         // Leaf 0 has a valid spec, leaf 1 names a program that cannot exec. The
         // failure must roll back the first live PTY and leave the tree and focus
-        // on their reserved ids. Materialize reads the remembered agent from
-        // the state DB, so keep that read off the real state root.
+        // on their reserved ids. Isolated so nothing touches the real state
+        // root.
         let _state = crate::testenv::IsolatedState::new();
         let mut session = one_tab_session();
         let path = session.worktrees[0].path.clone();
@@ -3420,7 +3470,15 @@ mod tests {
         let chrome = layout::compute(160, 40, true, true);
 
         let err = panes
-            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .materialize_with_specs(
+                &cfg,
+                tab,
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                crate::provider_route::ProviderPaneRoutes::default(),
+            )
             .expect_err("a spawn failure mid-batch must surface as Err");
 
         let line = spawn_failure_line(&err);
@@ -3541,7 +3599,15 @@ mod tests {
         let chrome = layout::compute(160, 40, true, true);
 
         panes
-            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .materialize_with_specs(
+                &cfg,
+                tab,
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                crate::provider_route::ProviderPaneRoutes::default(),
+            )
             .expect("materialize the missing leaf");
 
         assert!(panes.table.contains_key(&second));
@@ -3574,7 +3640,15 @@ mod tests {
         let chrome = layout::compute(160, 40, true, true);
 
         panes
-            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .materialize_with_specs(
+                &cfg,
+                tab,
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                crate::provider_route::ProviderPaneRoutes::default(),
+            )
             .expect("a missing worktree directory falls back to home, not Err");
 
         assert_eq!(panes.table.len(), 1);
@@ -3623,7 +3697,15 @@ mod tests {
         let chrome = layout::compute(160, 40, true, true);
 
         let err = panes
-            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .materialize_with_specs(
+                &cfg,
+                tab,
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                crate::provider_route::ProviderPaneRoutes::default(),
+            )
             .expect_err("a plain-shell spawn failure mid-batch must surface as Err");
 
         assert!(
@@ -3698,7 +3780,7 @@ mod tests {
                 &specs,
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .expect_err("no pane may open in a worktree being removed");
 
@@ -3733,7 +3815,7 @@ mod tests {
                 &specs,
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .expect_err("a stale tab must not attach while removal still holds its lock");
 
@@ -3772,7 +3854,7 @@ mod tests {
                 &specs,
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .expect("the warm reattach succeeds");
 
@@ -3835,7 +3917,7 @@ mod tests {
                 &specs,
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .unwrap();
 
@@ -3934,7 +4016,7 @@ mod tests {
                 &specs,
                 chrome.center,
                 &[],
-                None,
+                crate::provider_route::ProviderPaneRoutes::default(),
             )
             .unwrap();
 

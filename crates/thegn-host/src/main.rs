@@ -266,6 +266,7 @@ mod profile;
 mod provider_factory;
 mod provider_git;
 mod provider_identity_marker;
+mod provider_route;
 mod provider_workdir;
 mod provision_bg;
 mod provision_gate;
