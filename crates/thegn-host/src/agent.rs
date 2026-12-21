@@ -3773,7 +3773,15 @@ pub(crate) fn provision_worktree_mode_with_db(
     // Flag the in-flight provision so the warm-claim fast path won't bind a
     // spare (and clear the splash) under this run — see `provision_gate`.
     let _live = crate::provision_gate::worktree_live_guard(worktree);
-    provision_provider_env_inner(cfg, worktree, &environment.name, None, mode, &mut progress)
+    provision_provider_env_inner(
+        cfg,
+        worktree,
+        &environment.name,
+        None,
+        mode,
+        db,
+        &mut progress,
+    )
 }
 
 /// Finish an existing deferred provision without creating or recreating its
@@ -4194,6 +4202,7 @@ pub fn provision_provider_env_named(
         env_name,
         name_override,
         ProvisionMode::All,
+        None,
         progress,
     )
     .map(|o| (o.provisioned, o.checkpoint))
@@ -4205,6 +4214,7 @@ fn provision_provider_env_inner(
     env_name: &str,
     name_override: Option<&str>,
     mode: ProvisionMode,
+    db: Option<&Db>,
     progress: &mut impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
     let mut created_sandbox = None;
@@ -4214,6 +4224,7 @@ fn provision_provider_env_inner(
         env_name,
         name_override,
         mode,
+        db,
         progress,
         &mut created_sandbox,
     );
@@ -4260,12 +4271,42 @@ fn finish_provisioning_with_rollback(
     }
 }
 
+/// The repository root a provisioning run resolves for `worktree`: the
+/// recorded `repo_path` from the state DB, else the git main worktree, else the
+/// worktree itself. Uses `db` when the caller already holds a handle and only
+/// calls `open` (normally `Db::open`) when it does not, so a daemon/CLI caller
+/// that supplied a DB does not pay for a second open.
+fn provision_repo_root<E>(
+    db: Option<&Db>,
+    worktree: &str,
+    open: impl FnOnce() -> Result<Db, E>,
+) -> PathBuf {
+    let owned;
+    let db = match db {
+        Some(db) => Some(db),
+        None => {
+            owned = open().ok();
+            owned.as_ref()
+        }
+    };
+    db.and_then(|db| db.repo_root_for(worktree).ok().flatten())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| repo::main_worktree(Path::new(worktree)))
+        .unwrap_or_else(|| PathBuf::from(worktree))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private provisioning body; the optional caller DB handle (THE-3823) is the eighth input"
+)]
 fn provision_provider_env_inner_run(
     cfg: &Config,
     worktree: &str,
     env_name: &str,
     name_override: Option<&str>,
     mode: ProvisionMode,
+    db: Option<&Db>,
     progress: &mut impl FnMut(&[ProvisionStepView]),
     created_sandbox: &mut Option<ProvisionedSandbox>,
 ) -> anyhow::Result<ProvisionOutcome> {
@@ -4288,13 +4329,8 @@ fn provision_provider_env_inner_run(
     );
     // Host-local repository membership is needed both by provisioning and by
     // the post-checkpoint return-credential policy.
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
-        .unwrap_or_else(|| PathBuf::from(worktree));
+    // Reuse the caller's state-DB handle when it has one (THE-3823).
+    let repo_root = provision_repo_root(db, worktree, Db::open);
     // Credential-free kinds (Vercel): the repo goes in only as a host bundle and
     // no host credential is uploaded. Refuse BEFORE anything billable exists
     // when the bundle seed is impossible — never fall back to an origin clone.

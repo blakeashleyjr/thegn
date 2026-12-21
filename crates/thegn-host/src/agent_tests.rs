@@ -5939,3 +5939,39 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     assert!(notice.contains("ANTHROPIC_API_KEY"));
     assert!(notice.contains("agent logins"));
 }
+
+/// THE-3823: a provisioning run handed the caller's state-DB handle reads the
+/// repo root from it and never opens a second DB.
+#[test]
+fn provision_repo_root_uses_the_supplied_db_without_reopening() {
+    use thegn_core::store::WorkspaceStore;
+
+    let db = Db::open_memory().unwrap();
+    let worktree = "/x/app/.thegn/wt";
+    db.put_worktree("app/wt", "/x/app", worktree, "tg/wt", None, None)
+        .unwrap();
+    let opened = std::cell::Cell::new(false);
+    let root = provision_repo_root(Some(&db), worktree, || {
+        opened.set(true);
+        Db::open_memory()
+    });
+    assert_eq!(root, PathBuf::from("/x/app"));
+    assert!(!opened.get(), "a supplied DB must not be reopened");
+}
+
+/// Without a supplied handle the run still opens one to find the repo root.
+#[test]
+fn provision_repo_root_opens_a_db_only_when_none_is_supplied() {
+    use thegn_core::store::WorkspaceStore;
+
+    let worktree = "/x/app/.thegn/wt";
+    let opened = std::cell::Cell::new(false);
+    let root = provision_repo_root(None, worktree, || {
+        opened.set(true);
+        let db = Db::open_memory()?;
+        db.put_worktree("app/wt", "/x/app", worktree, "tg/wt", None, None)?;
+        Ok::<_, anyhow::Error>(db)
+    });
+    assert_eq!(root, PathBuf::from("/x/app"));
+    assert!(opened.get());
+}
