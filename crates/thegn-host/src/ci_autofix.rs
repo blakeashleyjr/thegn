@@ -89,8 +89,24 @@ fn authorize_with_forge(
             };
         }
     };
-    let location = db.location_for(&entry.worktree).ok().flatten();
-    let loc = thegn_core::remote::GitLoc::from_db(&entry.worktree, location.as_deref());
+    let loc = match thegn_core::remote::GitLoc::for_worktree_op_in(
+        db,
+        Path::new(&entry.worktree),
+        "CI autofix authorization",
+    ) {
+        Ok(loc) => loc,
+        Err(error) => {
+            let status = format!(
+                "Could not read the worktree's location; agent dispatch refused: {error}"
+            );
+            return match notify_candidate_location_held(db, candidate, &error) {
+                Ok(()) => Err(status),
+                Err(write_error) => Err(format!(
+                    "{status} and could not save its hold notification ({write_error})"
+                )),
+            };
+        }
+    };
     // Remote/provider readers deliberately have no current context: resolving it would run git
     // through a remote control path, so known-context cached logs fail closed until refreshed.
     let current = selected_forge
@@ -116,11 +132,33 @@ fn notify_candidate_unavailable(
         "CI autofix for run {} job {} held: {reason}; refresh CI and authorize the new candidate",
         candidate.run_id, candidate.job_id
     );
+    upsert_candidate_hold(db, candidate, &message)
+}
+
+/// Report that a human-authorized candidate's worktree location could not be
+/// resolved; nothing is claimed or spent.
+fn notify_candidate_location_held(
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+    error: &str,
+) -> Result<(), String> {
+    let message = format!(
+        "CI autofix for run {} job {} held: could not read the worktree's location ({error}); agent dispatch refused",
+        candidate.run_id, candidate.job_id
+    );
+    upsert_candidate_hold(db, candidate, &message)
+}
+
+fn upsert_candidate_hold(
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+    message: &str,
+) -> Result<(), String> {
     let source_ref = candidate_ref_id(candidate);
     match db.update_notification_message_by_source(
         "pr_queue_needs_human",
         &source_ref,
-        &message,
+        message,
         &candidate.worktree,
     ) {
         Ok(updated) if updated > 0 => Ok(()),
@@ -130,7 +168,7 @@ fn notify_candidate_unavailable(
                 .put_notification_once(
                     "pr_queue_needs_human",
                     &source_ref,
-                    &message,
+                    message,
                     &candidate.worktree,
                 )
                 .map(|_| ())
@@ -592,15 +630,19 @@ fn consider_candidate_with_forge_result(
         return;
     }
 
-    let location = match db.location_for(worktree) {
-        Ok(location) => location,
+    let loc = match thegn_core::remote::GitLoc::for_worktree_op_in(
+        db,
+        Path::new(worktree),
+        "CI autofix",
+    ) {
+        Ok(loc) => loc,
         Err(_) if pq.own_prs_only => {
             notify(crate::pr_authorship::HELD.into());
             return;
         }
-        // Fail closed: an unreadable location is not "local". Treating it as
-        // local would run the fixer in a same-named host directory for a
-        // worktree that lives on a remote.
+        // Fail closed: an unreadable or unrecognised location is not "local".
+        // Treating it as local would run the fixer in a same-named host
+        // directory for a worktree that lives on a remote or provider.
         Err(error) => {
             notify(format!(
                 "CI autofix for PR #{} held: could not read the worktree's location ({error}); agent dispatch refused",
@@ -609,7 +651,6 @@ fn consider_candidate_with_forge_result(
             return;
         }
     };
-    let loc = thegn_core::remote::GitLoc::from_db(worktree, location.as_deref());
     let forges;
     let provider = if let Some(forge) = selected_forge {
         forge
@@ -1389,6 +1430,117 @@ mod tests {
                     .message
                     .contains("could not read the worktree's location"))
         );
+    }
+
+    #[test]
+    fn malformed_worktree_location_holds_without_claim_spawn_or_spend() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        let path = fixture.dir.path().to_str().unwrap();
+        handoff
+            .db
+            .put_worktree("fixture", path, path, "fixture", Some("broken metadata"), None)
+            .unwrap();
+        assert_eq!(
+            handoff.db.location_for(path).unwrap().as_deref(),
+            Some("broken metadata")
+        );
+
+        consider(&handoff, false);
+
+        assert!(
+            !handoff.sentinel.exists(),
+            "a malformed location must not be dispatched as a local worktree"
+        );
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(
+            handoff
+                .db
+                .claim_ci_autofix(&handoff.entry.candidate())
+                .unwrap()
+        );
+        assert!(
+            handoff
+                .db
+                .get_unread_notifications()
+                .unwrap()
+                .iter()
+                .any(|notification| notification
+                    .message
+                    .contains("could not read the worktree's location")
+                    && notification.message.contains("unrecognised worktree location"))
+        );
+    }
+
+    #[test]
+    fn authorize_malformed_worktree_location_reports_hold_without_spawn_or_spend() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        let path = fixture.dir.path().to_str().unwrap();
+        handoff
+            .db
+            .put_worktree("fixture", path, path, "fixture", Some("broken metadata"), None)
+            .unwrap();
+        let candidate = handoff.entry.candidate();
+
+        let result = authorize_with_forge(
+            &handoff.config,
+            &handoff.db,
+            &candidate,
+            Some(&handoff.forge),
+        );
+        let status = authorization_status(result).unwrap();
+
+        assert!(status.contains("worktree's location"), "{status}");
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(
+            notifications[0]
+                .message
+                .contains("could not read the worktree's location")
+        );
+        assert!(notifications[0].message.contains("held"));
+    }
+
+    #[test]
+    fn authorize_unreadable_worktree_location_reports_hold_without_spawn_or_spend() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        handoff
+            .db
+            .conn_for_test()
+            .execute_batch("ALTER TABLE worktrees RENAME COLUMN location TO location_unreadable;")
+            .unwrap();
+        let candidate = handoff.entry.candidate();
+
+        let result = authorize_with_forge(
+            &handoff.config,
+            &handoff.db,
+            &candidate,
+            Some(&handoff.forge),
+        );
+        let status = authorization_status(result).unwrap();
+
+        assert!(status.contains("worktree's location"), "{status}");
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(
+            notifications[0]
+                .message
+                .contains("could not read the worktree's location")
+        );
+        assert!(notifications[0].message.contains("held"));
     }
 
     #[test]
