@@ -22,6 +22,7 @@ use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
 
 use super::auth;
+use super::auth::tests::NoScanStore;
 use super::http::{
     ControlState, dispatch_local, dispatch_owner, layout_model_matches_session,
     matching_layout_delta, router,
@@ -1526,12 +1527,14 @@ pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
 }
 
-fn rig_with(api: FakeApi, local_admin: bool) -> Rig {
-    let api = Arc::new(api);
-    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
-    let state = ControlState {
-        api: api.clone(),
-        store: db.clone(),
+fn state_with(
+    api: Arc<FakeApi>,
+    store: Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
+    local_admin: bool,
+) -> ControlState {
+    ControlState {
+        api,
+        store,
         shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin,
         daemon_euid: Some(1000),
@@ -1544,8 +1547,30 @@ fn rig_with(api: FakeApi, local_admin: bool) -> Rig {
         lead_token_ttl_secs: 0,
         device_token_idle_secs: 0,
         device_token_max_secs: 0,
-    };
+    }
+}
+
+fn rig_with(api: FakeApi, local_admin: bool) -> Rig {
+    let api = Arc::new(api);
+    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    let state = state_with(api.clone(), db.clone(), local_admin);
     Rig { api, state, db }
+}
+
+/// A rig whose control store counts `pairing_for_auth` reads. The store uses
+/// a peer connection to the rig's database so tests can still seed and inspect
+/// rows through `r.db`.
+fn counting_rig(local_admin: bool) -> (Rig, Arc<Mutex<NoScanStore>>) {
+    let api = Arc::new(FakeApi::default());
+    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    let peer = db.lock().unwrap().open_peer().unwrap();
+    let store = Arc::new(Mutex::new(NoScanStore::from_db(peer)));
+    let state = state_with(
+        api.clone(),
+        store.clone() as Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
+        local_admin,
+    );
+    (Rig { api, state, db }, store)
 }
 
 #[tokio::test]
@@ -6021,7 +6046,7 @@ async fn me_reflects_the_presented_token_scope_switch() {
 async fn device_me_reports_expiry_fields() {
     use thegn_core::store::ControlStore;
 
-    let mut r = rig(false);
+    let (mut r, store) = counting_rig(false);
     r.state.device_token_idle_secs = 30 * 86_400;
     r.state.device_token_max_secs = 90 * 86_400;
     let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
@@ -6038,7 +6063,7 @@ async fn device_me_reports_expiry_fields() {
     minted.row.device_kind = Some("phone".into());
     minted.row.device_policy = Some(policy.to_json().unwrap());
     minted.row.bound_peer = Some(DEVICE_PEER.into());
-    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    store.lock().unwrap().put_pairing(&minted.row).unwrap();
 
     let (status, body) = get_json_as(
         &r,
@@ -6048,17 +6073,22 @@ async fn device_me_reports_expiry_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let stored_expiry =
-        r.db.lock()
-            .unwrap()
-            .pairing_by_id(&minted.row.pairing_id)
-            .unwrap()
-            .unwrap()
-            .expires_at
-            .unwrap();
+    let stored_expiry = store
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at
+        .unwrap();
     assert!(stored_expiry > expires_at);
     assert_eq!(body["expires_at"], stored_expiry);
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+    assert_eq!(
+        store.lock().unwrap().auth_reads(),
+        1,
+        "a device HTTP request reads its pairing row once"
+    );
 }
 
 /// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
@@ -6068,7 +6098,7 @@ async fn device_me_reports_expiry_fields() {
 async fn peer_mismatched_device_request_does_not_slide_expiry() {
     use thegn_core::store::ControlStore;
 
-    let mut r = rig(false);
+    let (mut r, store) = counting_rig(false);
     r.state.device_token_idle_secs = 30 * 86_400;
     r.state.device_token_max_secs = 90 * 86_400;
     // Well under half the idle window remains, so a matching request slides.
@@ -6086,9 +6116,10 @@ async fn peer_mismatched_device_request_does_not_slide_expiry() {
     minted.row.device_kind = Some("phone".into());
     minted.row.device_policy = Some(policy.to_json().unwrap());
     minted.row.bound_peer = Some(DEVICE_PEER.into());
-    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
-    let stored = |r: &Rig| {
-        r.db.lock()
+    store.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let stored = || {
+        store
+            .lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()
@@ -6103,12 +6134,19 @@ async fn peer_mismatched_device_request_does_not_slide_expiry() {
         )),
         Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
     ] {
+        let before = store.lock().unwrap().auth_reads();
         let (status, _) = get_json_as(&r, "/v1/me", &minted.token, peer.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer:?}");
-        assert_eq!(stored(&r), Some(expires_at), "{peer:?} moved expires_at");
+        assert_eq!(
+            store.lock().unwrap().auth_reads() - before,
+            1,
+            "{peer:?} read count"
+        );
+        assert_eq!(stored(), Some(expires_at), "{peer:?} moved expires_at");
     }
 
     // The bound peer still slides it (the test above is not vacuous).
+    let before = store.lock().unwrap().auth_reads();
     let (status, _) = get_json_as(
         &r,
         "/v1/me",
@@ -6117,7 +6155,49 @@ async fn peer_mismatched_device_request_does_not_slide_expiry() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(stored(&r).unwrap() > expires_at);
+    assert_eq!(
+        store.lock().unwrap().auth_reads() - before,
+        1,
+        "a bound-peer device request reads its pairing row once"
+    );
+    assert!(stored().unwrap() > expires_at);
+}
+
+/// The Lead's per-request slide reuses the verified row over HTTP too.
+#[tokio::test]
+async fn http_lead_request_reads_the_pairing_row_once() {
+    use thegn_core::store::ControlStore;
+
+    let (mut r, store) = counting_rig(false);
+    r.state.lead_token_ttl_secs = 3_600;
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    store.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::OK);
+    let expires_at = store
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at;
+    assert!(
+        expires_at.unwrap() > now + 20_000,
+        "lead HTTP request slides expiry"
+    );
+    assert_eq!(
+        store.lock().unwrap().auth_reads(),
+        1,
+        "a Lead HTTP request reads its pairing row once"
+    );
 }
 
 /// A legacy device row (NULL `expires_at`) still resolves through
@@ -11699,10 +11779,9 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
 
 #[cfg(feature = "control-grpc")]
 fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
-    use thegn_core::store::ControlStore;
     super::grpc::GrpcControl {
         api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        store: r.state.store.clone(),
         shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
@@ -11804,7 +11883,7 @@ async fn grpc_lead_token_use_slides_expiry() {
     use thegn_core::control::{ScopeSet, TokenKind};
     use thegn_core::store::ControlStore;
 
-    let r = rig(false);
+    let (r, store) = counting_rig(false);
     let now = super::http::now_ms();
     let minted = auth::mint(
         TokenKind::Control,
@@ -11815,7 +11894,7 @@ async fn grpc_lead_token_use_slides_expiry() {
         now,
     );
     let pairing_id = minted.row.pairing_id.clone();
-    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    store.lock().unwrap().put_pairing(&minted.row).unwrap();
     let mut grpc = grpc_rig(&r);
     grpc.lead_token_ttl_secs = 3_600;
     let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
@@ -11825,12 +11904,17 @@ async fn grpc_lead_token_use_slides_expiry() {
     );
     grpc.list_sessions(request).await.unwrap();
 
-    let row =
-        r.db.lock()
-            .unwrap()
-            .pairing_for_auth(&pairing_id, super::http::now_ms())
-            .unwrap()
-            .unwrap();
+    assert_eq!(
+        store.lock().unwrap().auth_reads(),
+        1,
+        "a Lead gRPC request reads its pairing row once"
+    );
+    let row = store
+        .lock()
+        .unwrap()
+        .pairing_for_auth(&pairing_id, super::http::now_ms())
+        .unwrap()
+        .unwrap();
     assert!(row.expires_at.unwrap() > now + 20_000);
 }
 
