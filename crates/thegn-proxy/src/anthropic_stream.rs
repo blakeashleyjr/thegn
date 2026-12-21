@@ -47,6 +47,11 @@ pub struct AnthropicSink {
 }
 
 impl AnthropicSink {
+    /// Most distinct tool-call blocks one stream may open. Upstream chooses the
+    /// `tool_calls[].index` values, so without a cap it could grow the block
+    /// map and the client's content-block list for the whole stream deadline.
+    const MAX_TOOL_BLOCKS: usize = 128;
+
     pub fn new(
         msg_id: impl Into<String>,
         model: impl Into<String>,
@@ -145,6 +150,10 @@ impl AnthropicSink {
         // stream its arguments as input_json_delta fragments.
         for tc in chunk.tool_calls {
             let new_block = !self.tool_block.contains_key(&tc.index);
+            if new_block && self.tool_block.len() >= Self::MAX_TOOL_BLOCKS {
+                // Past the cap: open no block and drop this index's fragments.
+                continue;
+            }
             if new_block {
                 self.close_open_block(out);
                 let idx = self.next_index;
@@ -375,6 +384,42 @@ mod tests {
         assert!(events[6].contains("\"index\":1"));
         assert!(events[2].contains("{\\\"a\\\":"));
         assert!(events[5].contains("{\\\"b\\\":"));
+    }
+
+    #[test]
+    fn tool_blocks_are_capped_per_stream() {
+        let mut sink = AnthropicSink::new("msg_1", "claude-x", 10);
+        let mut out = Vec::new();
+        let total = AnthropicSink::MAX_TOOL_BLOCKS as u64 + 50;
+        for index in 0..total {
+            let line = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"t{index}\",\"function\":{{\"name\":\"f\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n"
+            );
+            out.extend_from_slice(&sink.process(line.as_bytes()));
+        }
+        assert_eq!(sink.tool_block.len(), AnthropicSink::MAX_TOOL_BLOCKS);
+        // An index admitted before the cap is still known, so a late fragment
+        // for it is not mistaken for a new block.
+        out.extend_from_slice(&sink.process(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"x\"}}]}}]}\n",
+        ));
+        out.extend_from_slice(
+            &sink.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n"),
+        );
+        out.extend_from_slice(&sink.finish());
+        let sse = String::from_utf8(out).unwrap();
+
+        let count = |name: &str| {
+            sse.lines()
+                .filter(|l| l.strip_prefix("event: ") == Some(name))
+                .count()
+        };
+        assert_eq!(count("content_block_start"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert_eq!(count("content_block_stop"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert_eq!(count("content_block_delta"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert!(!sse.contains(&format!("\"id\":\"t{}\"", total - 1)));
+        assert!(sse.contains("\"stop_reason\":\"tool_use\""));
+        assert_eq!(count("message_stop"), 1);
     }
 
     #[test]

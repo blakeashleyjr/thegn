@@ -448,7 +448,8 @@ streaming requests the proxy SHALL wait a bounded first-byte window before
 falling through to the next lane, cap each buffered SSE line at 1 MiB, and
 enforce the total stream deadline while sending to the client. Anthropic
 translation SHALL emit tool argument deltas only while the matching content
-block is open. It MUST kill and account a committed stream that goes silent past
+block is open, and SHALL open at most 128 tool-call content blocks per stream,
+ignoring deltas for further upstream tool-call indices. It MUST kill and account a committed stream that goes silent past
 the idle timeout. When every lane of a route is exhausted and a `last_resort`
 tier is configured, the proxy SHALL borrow other routes' lanes as a final tier;
 otherwise it MUST return a classified error to the client rather than hanging.
@@ -484,6 +485,13 @@ otherwise it MUST return a classified error to the client rather than hanging.
   reading until the relay channel fills
 - **THEN** the oversized line is discarded or the stream terminates, and the
   total deadline still ends the relay without retaining unbounded line data
+
+#### Scenario: Ever-new tool-call indices stay bounded
+
+- **WHEN** an upstream streams tool-call deltas with more than 128 distinct
+  indices through Anthropic translation
+- **THEN** only the first 128 open content blocks, later indices are dropped
+  without retaining per-index state, and the stream still ends well formed
 
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
