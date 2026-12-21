@@ -104,7 +104,11 @@ immediately before starting Git. If HEAD moved in between, it refuses with
 and retry; nothing was changed`; Git is not started.
 While a rebase or `git am` is already in progress, a new plan, retag, move,
 edit stop or older-commit reword is refused with `a rebase or sequencer is
-already in progress`; the paused operation is left exactly as it was.
+already in progress` before the new rebase starts; the existing operation is
+not amended, continued or aborted and keeps its HEAD and todo. An older-commit
+reword with staged changes parks them in the `thegn reword` stash before this
+check, so the index is left clean and the staged changes stay in that stash
+until the active operation is finished or aborted and the stash is popped.
 A rebase result is reported only when its sequencer state can be read. If an
 apply-backend rebase or `git am` state is present, thegn reports an error and
 leaves recovery to you; inspect the repository, then use the appropriate

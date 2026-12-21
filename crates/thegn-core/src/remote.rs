@@ -1090,6 +1090,30 @@ impl GitLoc {
         self.read_git_path_checked_limited(rel, GIT_PATH_READ_LIMIT)
     }
 
+    /// Probe whether a gitdir path exists without opening it. Absence is
+    /// `false`; any probe failure is returned. Unlike `read_git_path_checked`,
+    /// a FIFO, device or directory at the path cannot block the probe.
+    pub fn git_path_present_checked(&self, rel: &str) -> std::io::Result<bool> {
+        let p = self.resolve_git_path(rel)?;
+        match self {
+            GitLoc::Local(_) => match std::fs::symlink_metadata(&p) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+            GitLoc::Remote { ssh, .. } => {
+                let script = tagged_git_path_presence_ssh_command(&p.to_string_lossy());
+                read_tagged_bounded(self.ssh_command(ssh, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+            GitLoc::Provider { control_prefix, .. } => {
+                let script = tagged_git_path_presence_script(&p.to_string_lossy());
+                read_tagged_bounded(self.provider_command(control_prefix, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+        }
+    }
+
     fn read_git_path_checked_limited(
         &self,
         rel: &str,
@@ -1745,6 +1769,16 @@ fn tagged_git_path_read_script(path: &str) -> String {
 
 fn tagged_git_path_read_ssh_command(path: &str) -> String {
     let script = tagged_git_path_read_script(path);
+    format!("sh -c {}", util::sh_quote(&script))
+}
+
+fn tagged_git_path_presence_script(path: &str) -> String {
+    let quoted = util::sh_quote(path);
+    format!("if [ -e {quoted} ] || [ -L {quoted} ]; then printf P; else printf A; fi")
+}
+
+fn tagged_git_path_presence_ssh_command(path: &str) -> String {
+    let script = tagged_git_path_presence_script(path);
     format!("sh -c {}", util::sh_quote(&script))
 }
 

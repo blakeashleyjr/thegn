@@ -1,10 +1,11 @@
 //! Interactive rebase, driven without an editor: we generate the TODO
 //! ourselves, write it to a scratch file inside the repo's private gitdir,
-//! and hand git `GIT_SEQUENCE_EDITOR='cp <scratch>'` — git invokes the
-//! editor as `$GIT_SEQUENCE_EDITOR <todo-path>`, so the cp overwrites the
-//! todo with our prepared content. Content never crosses a shell-quoting
-//! boundary (it travels via `write_git_path`), and the same mechanism works
-//! locally, in tests, and over ssh.
+//! and hand git `GIT_SEQUENCE_EDITOR='mv -f <scratch>'` — git invokes the
+//! editor as `$GIT_SEQUENCE_EDITOR <todo-path>`, so the move overwrites the
+//! todo with our prepared content and removes the scratch to prove this
+//! invocation's sequence-editor handoff ran. Content never crosses a
+//! shell-quoting boundary (it travels via `write_git_path`), and the same
+//! mechanism works locally, in tests, and over ssh.
 //!
 //! Once-off actions (squash/fixup/drop/reword/edit/move on a single commit,
 //! amend-old-commit) compile into a generated todo over `<target>^..HEAD`.
@@ -247,8 +248,8 @@ fn rebase_with_todo_inner(
     rebase_with_todo_pinned(loc, base, todo, opts, &mut || {})
 }
 
-/// `before_launch` runs after the todo scratch is written and before git is started. Production passes a no-op; a test uses
-/// it to move HEAD in exactly that window.
+/// `before_launch` runs after the todo scratch is written and before git is started. Production passes a no-op; tests use
+/// it to move HEAD or start another rebase in exactly that window.
 fn rebase_with_todo_pinned(
     loc: &GitLoc,
     base: &str,
@@ -374,7 +375,15 @@ fn rebase_with_todo_pinned(
                 head_now.get(..12).unwrap_or(&head_now)
             );
         }
-        let editor = format!("cp {}", sh_quote(&scratch));
+        if has_rebase_state(loc).context("check for a rebase already in progress")? {
+            bail!(
+                "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+            );
+        }
+        // The move removes the unique scratch file. If git refuses the rebase
+        // without invoking our sequence editor (another rebase started in the
+        // window above), the scratch remains and no foreign state is accepted.
+        let editor = format!("mv -f {}", sh_quote(&scratch));
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend([
             "rebase",
@@ -387,7 +396,29 @@ fn rebase_with_todo_pinned(
             ("GIT_SEQUENCE_EDITOR", editor.as_str()),
             ("GIT_EDITOR", ":"),
         ];
-        classify(loc, run_w(loc, &envs, &args))
+        let run = run_w(loc, &envs, &args);
+        let handoff_ran = match std::fs::symlink_metadata(&scratch) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error).context("probe rebase todo handoff"),
+        };
+        if !handoff_ran {
+            if has_rebase_state(loc)
+                .context("check for a rebase already in progress before classifying")?
+            {
+                bail!(
+                    "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+                );
+            }
+            let outcome = classify(loc, run)?;
+            if outcome != RebaseOutcome::Done {
+                bail!(
+                    "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+                );
+            }
+            return Ok(outcome);
+        }
+        classify(loc, run)
     })();
     match cleanup_path {
         Some(path) if matches!(loc, GitLoc::Local(_)) => match std::fs::remove_file(&path) {
@@ -1148,7 +1179,9 @@ fn parse_author_metadata(
             }
             // The leading `@` marks git's raw `<seconds> <zone>` form. A bare
             // number is only read as a Unix timestamp when it has nine or more
-            // digits, so earlier dates would silently become "now".
+            // digits, so earlier dates would silently become "now". Fractional
+            // RFC3339 seconds normalize to the whole second; the offset is
+            // preserved.
             Some(parsed.format("@%s %z").to_string())
         }
         None => None,
@@ -1286,6 +1319,11 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
     })
 }
 
+fn rebase_marker_present(loc: &GitLoc, rel: &str) -> Result<bool> {
+    loc.git_path_present_checked(rel)
+        .with_context(|| format!("probe sequencer marker {rel}"))
+}
+
 fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
     for marker in [
         "rebase-merge/onto",
@@ -1294,12 +1332,12 @@ fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
         "rebase-merge/done",
         "rebase-merge/stopped-sha",
     ] {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if rebase_marker_present(loc, marker)? {
             return Ok(true);
         }
     }
     for marker in APPLY_BACKEND_MARKERS {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if rebase_marker_present(loc, marker)? {
             return Ok(true);
         }
     }
@@ -1673,6 +1711,79 @@ mod tests {
         assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
     }
 
+    /// Regression: another process can start a rebase after the initial
+    /// preflight. Even when it stops at the current HEAD so HEAD's object id is
+    /// unchanged, the launch must refuse and leave that rebase's state intact.
+    #[test]
+    fn launch_refuses_a_rebase_started_after_preflight_with_unchanged_head() {
+        let r = linear("rebase-started-before-launch");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let stop_base = base_for(&r.loc(), &head).unwrap();
+        let committer = r.out(&["show", "-s", "--format=%cd", "--date=raw", &head]);
+        let editor = r.dir.join(".git/seq-editor-stop.sh");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\nprintf 'edit {head} c4\\n' > \"$1\"\n"),
+        )
+        .unwrap();
+
+        let mut foreign_todo = Vec::new();
+        let mut started = false;
+        let error = rebase_with_todo_pinned(&r.loc(), &base, &todo, &opts(), &mut || {
+            let out = thegn_core::util::git_cmd(&r.dir)
+                .args(["rebase", "-i", stop_base.as_str()])
+                .env("GIT_SEQUENCE_EDITOR", "sh .git/seq-editor-stop.sh")
+                .env("GIT_EDITOR", ":")
+                .env("GIT_COMMITTER_DATE", &committer)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "start paused rebase: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(r.head(), head, "the paused rebase rewrote HEAD");
+            foreign_todo = std::fs::read(&todo_path).unwrap();
+            started = true;
+        })
+        .unwrap_err();
+
+        assert!(started);
+        assert!(
+            format!("{error:#}").contains("already in progress"),
+            "{error:#}"
+        );
+        assert_eq!(r.head(), head, "the other rebase's HEAD was changed");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert!(
+            r.dir.join(".git/rebase-merge/onto").exists(),
+            "the other rebase's state was removed"
+        );
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            foreign_todo,
+            "the other rebase's todo was replaced"
+        );
+        assert!(std::fs::read_dir(r.dir.join(".git")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("thegn-todo-")
+        }));
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
     #[test]
     fn rebase_todo_since_plans_commits_after_the_mark() {
         let r = repo("marked-base-todo");
@@ -1964,6 +2075,50 @@ mod tests {
             CliGit.rebase_status(&r.loc()).unwrap(),
             RebaseState::Unknown(reason) if reason.contains("read sequencer marker")
         ));
+    }
+
+    /// Regression: the active-sequencer preflight only needs presence, so a
+    /// nonregular marker such as a FIFO must refuse promptly rather than block
+    /// opening it while holding the mutation lock.
+    #[cfg(unix)]
+    #[test]
+    fn nonregular_rebase_marker_is_refused_promptly_without_mutation() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let r = linear("fifo-rebase-marker");
+        let rebase_dir = r.dir.join(r.out(&["rev-parse", "--git-path", "rebase-merge"]));
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        let fifo = rebase_dir.join("head-name");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid nul-terminated path and the mode is a valid
+        // permission mask for the FIFO fixture.
+        let result = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "create FIFO fixture: {}",
+            std::io::Error::last_os_error()
+        );
+        let head = r.head();
+        let c2 = r.sha_of("c2");
+        let loc = r.loc();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = CliGit
+                .reword(&loc, &c2, "c2 reworded", &opts())
+                .map_err(|error| format!("{error:#}"));
+            tx.send(outcome).unwrap();
+        });
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebase preflight blocked on a nonregular marker");
+        let error = outcome.expect_err("a nonregular marker must refuse");
+        assert!(error.contains("already in progress"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert!(!rebase_dir.join("onto").exists());
+        assert!(CliGit.stash_list(&r.loc()).unwrap().is_empty());
     }
 
     #[test]
@@ -2590,6 +2745,45 @@ mod tests {
         CliGit.rebase_abort(&r.loc()).unwrap();
     }
 
+    /// Regression: an older-commit reword parks staged changes before the
+    /// active-sequencer refusal. The existing rebase keeps its HEAD and todo,
+    /// while the index is left clean and the changes stay in the reword stash.
+    #[test]
+    fn reword_during_paused_rebase_parks_staged_changes_with_recovery() {
+        let r = linear("reword-existing-rebase-staged");
+        paused_at_head(&r);
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "c2 reworded", &opts())
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("already in progress"), "{message}");
+        assert!(message.contains("thegn reword"), "{message}");
+        assert_eq!(r.head(), head, "the stopped commit was rewritten");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            live_todo,
+            "the other rebase must stay paused, not be continued"
+        );
+        assert!(r.out(&["diff", "--cached"]).is_empty());
+        let stashes = r.out(&["stash", "list"]);
+        assert!(stashes.contains("thegn reword"), "{stashes}");
+        assert!(
+            r.out(&["stash", "show", "--name-only", "stash@{0}"])
+                .contains("staged.txt")
+        );
+        CliGit.rebase_abort(&r.loc()).unwrap();
+        git_in(&r.dir, &["stash", "pop", "--index", "-q"]);
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+    }
+
     /// Regression: every todo-driven rewrite reported the other rebase's
     /// pause as its own outcome instead of refusing.
     #[test]
@@ -2623,6 +2817,7 @@ mod tests {
         let r = linear("author-date-early");
         for (date, expected) in [
             ("1971-01-01T00:00:00Z", "31536000 +0000"),
+            ("1971-01-01T00:00:00.5Z", "31536000 +0000"),
             ("1970-01-01T00:00:00Z", "0 +0000"),
             ("1973-03-03T15:16:39+05:30", "99999999 +0530"),
         ] {

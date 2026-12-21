@@ -491,10 +491,13 @@ is still active, with recovery instructions.
 ### Requirement: A todo-driven rewrite refuses while a sequencer is active
 
 A todo-driven history rewrite (interactive rebase plan, retag, move, edit stop,
-old-commit reword or author update) SHALL refuse before starting Git when
-interactive rebase, apply-backend rebase, or `git am` state is present. It SHALL
-NOT classify the existing sequencer's pause or conflict as its own outcome, and
-SHALL NOT amend, continue, or abort that sequencer.
+old-commit reword or author update) SHALL refuse before starting the new rebase
+when interactive rebase, apply-backend rebase, or `git am` state is present. It
+SHALL NOT classify the existing sequencer's pause or conflict as its own
+outcome, and SHALL NOT amend, continue, or abort that sequencer. An older-commit
+reword may park staged changes in its `thegn reword` stash before that refusal,
+leaving the index clean and the stash parked with the recovery guidance
+required above.
 
 #### Scenario: Reword of an older commit during a paused rebase
 
@@ -503,16 +506,31 @@ SHALL NOT amend, continue, or abort that sequencer.
 - **THEN** the reword fails, the commit that rebase stopped at keeps its
   message, and that rebase stays paused with its todo unchanged
 
+#### Scenario: Reword with staged changes during a paused rebase
+
+- **WHEN** an older commit with staged changes is reworded while another rebase
+  is paused at an edit stop
+- **THEN** the reword fails, the other rebase keeps its HEAD and todo, the
+  staged changes remain parked in the `thegn reword` stash, and the index is
+  left clean with recovery guidance
+
 ### Requirement: Author timestamps reach Git as raw epoch values
 
 An author-date update SHALL pass its normalized timestamp to Git in the
-unambiguous raw `@<seconds> <zone>` form, so every accepted RFC3339 time from
-the Unix epoch onward is recorded exactly.
+unambiguous raw `@<seconds> <zone>` form, preserving the normalized whole-second
+timestamp and UTC offset. Fractional seconds in RFC3339 input SHALL remain
+accepted and are truncated to the whole second; the input's offset is
+preserved.
 
 #### Scenario: Timestamp with fewer than nine digits
 
 - **WHEN** the author date is set to `1971-01-01T00:00:00Z`
 - **THEN** the commit's author time is `31536000 +0000`, not the current time
+
+#### Scenario: Fractional seconds are normalized to the whole second
+
+- **WHEN** the author date is set to `1971-01-01T00:00:00.5Z`
+- **THEN** the commit's author time is `31536000 +0000`
 
 ### Requirement: Git probes distinguish marker absence from probe failure
 
