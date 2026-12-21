@@ -143,10 +143,12 @@ fn sprites_usage_cost_or_listed(
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
-    let env = super::env::resolve_for(cfg, worktree.clone())?;
+    // Resolve the worktree once: with no `--worktree` each resolution spawns
+    // `git rev-parse`, and `--watch` builds a report every interval.
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
+    let env = super::env::resolve_for_resolved(cfg, &wt)?;
     if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
         let location =
             thegn_core::remote::GitLoc::for_worktree_op(std::path::Path::new(&wt), "env status")
