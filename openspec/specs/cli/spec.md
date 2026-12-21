@@ -388,9 +388,15 @@ configured agent by name into a worktree (prompt, headless/interactive, and
 worktree-binding flags mirroring the control-plane launch), `wt new
 --from-issue <id>` creates and links a worktree from a tracker issue,
 `dispatch list` and `dispatch set-status` read and advance the durable roster,
-and `issue list` accepts status and limit filters. List-shaped reads MUST emit
-`--json` through the one-emitter convention under the documented exit-code
-contract, so a supervisor can drive the whole loop with no MCP transport.
+and `issue list` accepts status and limit filters. Tracker-mode `issue list`
+SHALL apply the `[issues]` overlay of the repository containing the current
+directory (falling back to the global configuration outside a repository), and
+an explicit `--worktree <path>` SHALL select that repository's overlay. An
+explicit target that does not resolve to a git repository SHALL fail with an
+error instead of listing every globally configured account. List-shaped reads
+MUST emit `--json` through the one-emitter convention under the documented
+exit-code contract, so a supervisor can drive the whole loop with no MCP
+transport.
 
 When more than one configured tracker account can serve an issue id,
 `wt new --from-issue <id> --account <name>` SHALL fetch through the named
@@ -481,6 +487,19 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn issue list --status todo --limit 3 --json` runs
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
+
+#### Scenario: Tracker listing honours an explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree <repo> --json` runs
+- **THEN** it selects that repository's `[issues]` account overlay instead of
+  every globally configured account
+
+#### Scenario: Tracker listing refuses an unresolved explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree /missing/checkout --json`
+  runs and the path is not inside a git repository
+- **THEN** the command exits non-zero with an error naming the unresolved path
+  instead of widening the listing to the global accounts
 
 #### Scenario: An invalid explicit issue status is refused
 
@@ -1062,11 +1081,14 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
 
 ### Requirement: Select an installed instance
 
-The CLI SHALL accept `thegn --instance stable|dev <command>` with the
-selector first and route to the corresponding managed installation before
-configuration, migration or daemon resolution. It SHALL clear inherited
-instance-routing variables and credential-like environment variables, set
-the account home, and preserve command arguments without shell parsing.
+The CLI SHALL accept `thegn [global options] --instance stable|dev <command>`
+(or `--instance=<value>`) and route to the corresponding managed installation
+before configuration, migration or daemon resolution. The selector MAY follow
+global options, including value-taking options such as `--config`, `--log-level`,
+`--profile`, `--set` and `--connect`, but MUST precede the command and any `--`
+separator. It SHALL clear inherited instance-routing variables and
+credential-like environment variables, set the account home, and preserve
+command arguments without shell parsing.
 `thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
 environment and redact credential-like values. `thegn instance exec
 stable|dev -- <command...>` SHALL run the command with that clean environment
@@ -1078,6 +1100,14 @@ and preserve its exit status.
   dev overrides in its environment
 - **THEN** the stable binary sees stable config and state paths, and none of
   the inherited `THEGN_*` instance overrides
+
+#### Scenario: Global options may precede the selector
+
+- **WHEN** a caller runs `thegn --connect <origin> --config <path> --instance dev
+  api call issues.list`
+- **THEN** the selector is accepted after the global options, no option value
+  is treated as the command, and the global options and command are forwarded
+  unchanged
 
 #### Scenario: Hook executes a command without a shell
 
