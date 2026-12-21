@@ -17,5 +17,5 @@
 - [ ] Start an interactive sign-in or credential replacement from Connections.
 - [ ] Add native/macOS runtime evidence and live provider-specific denied
       fixtures.
-- [ ] Re-record the `bindings_picker` pixel golden so the account picker's key
-      hint can name Tab.
+- [x] Show the Tab route to Account access in the account picker's in-view hint.
+- [ ] Re-record the `bindings_picker` pixel golden for the updated hint.

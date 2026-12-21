@@ -40,10 +40,8 @@ impl PickerMode {
     /// The key hints under the picker.
     pub fn hint(self) -> &'static str {
         match self {
-            // The account picker's line is pinned by a pixel golden
-            // (`bindings_picker`); Tab is documented in the help page.
             Self::Account | Self::Bundle | Self::Identity => {
-                "Type to filter · ↑/↓ move · Enter apply · Esc close"
+                "Type to filter · ↑/↓ move · Enter apply · Tab account access · Esc close"
             }
             Self::Connections => {
                 "Type to filter · ↑/↓ move · Enter choose, then confirm · Tab accounts · Esc back"
@@ -182,7 +180,9 @@ impl BindingsState {
             .put(&self.top)
             .put(&self.error)
             .put(&self.busy)
-            .put(&self.confirm.as_ref().map(ConnectionActionReq::summary));
+            .put(&self.confirm.as_ref().map(ConnectionActionReq::summary))
+            .put(&self.confirm.as_ref().map(|req| &req.owner))
+            .put(&self.confirm.as_ref().map(|req| format!("{:?}", req.owner_kind)));
         if let Some(data) = &self.data {
             h.put(&data.worktree);
             if let Some(check) = &data.verification {
@@ -202,6 +202,7 @@ impl BindingsState {
                 h.put(&row.provider)
                     .put(&row.account)
                     .put(&row.client)
+                    .put(&format!("{:?}", row.owner_kind))
                     .put(&row.owner)
                     .put(&row.scope)
                     .put(&row.capabilities);

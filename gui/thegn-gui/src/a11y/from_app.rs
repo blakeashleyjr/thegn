@@ -538,6 +538,9 @@ impl Tree {
                 }
             }
             Overlay::Bindings(state) => {
+                if let Some(confirmation) = state.confirmation_detail() {
+                    lines.push(format!("Confirmation: {confirmation}"));
+                }
                 if let Some(error) = &state.error {
                     lines.push(format!("Error: {error}"));
                 }

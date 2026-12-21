@@ -1270,6 +1270,30 @@ pub fn account_dir_checked(
         })
 }
 
+/// Remove a provider login marker from the exact, safely resolved account
+/// home. The open directory handle pins the verified home across unlink.
+pub fn remove_login_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let provider = provider(provider_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown coding-agent provider"))?;
+    let dir = account_dir_checked(cfg, db, provider_id, name)?
+        .ok_or_else(|| anyhow::anyhow!("coding-agent account is not registered"))?;
+    let accounts = list_checked(cfg, db, provider_id)?;
+    let account = accounts
+        .iter()
+        .find(|account| account.name == name)
+        .ok_or_else(|| anyhow::anyhow!("coding-agent account is not safely listed"))?;
+    if !account.managed {
+        anyhow::bail!("coding-agent account home is not managed");
+    }
+    let home = crate::fsperm::open_private_dir(&dir)?;
+    home.remove_file(provider.auth_marker).map_err(Into::into)
+}
+
 fn legacy_aliases(
     entries: &[(String, PathBuf, bool)],
     provider_id: &str,

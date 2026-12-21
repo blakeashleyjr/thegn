@@ -37,7 +37,12 @@ permission scope and all five actions, each supported or carrying the reason it
 is not. Building the list MUST NOT contact a provider and MUST NOT include a
 credential value, URL or credential path. `connections.act` SHALL require the
 admin scope, SHALL accept no credential field, and SHALL rebuild the inventory
-and recheck the named identity, owner and scope before its owner runs.
+and recheck the named identity, owner and scope before its owner runs. Provider
+credential homes SHALL be resolved and ownership checked by the account owner,
+and removal SHALL be relative to the verified directory handle. Agent grants
+SHALL recheck authentication and launch policy under the policy mutation lock.
+Issue reconnect SHALL be available only for providers that implement credential
+verification.
 
 #### Scenario: Disconnect targets one managed account
 
@@ -59,13 +64,24 @@ and recheck the named identity, owner and scope before its owner runs.
 - **WHEN** a revoke confirmed for one account arrives after another account was bound
 - **THEN** it is refused and the current binding is unchanged
 
+#### Scenario: A managed home changes before disconnect
+
+- **WHEN** the exact account home is relocated, unsafe, or no longer owned when disconnect runs
+- **THEN** the action is refused and any marker in the foreign home remains untouched
+
+#### Scenario: A global choice remains after a local revoke
+
+- **WHEN** workspace and global pointers both select the same account
+- **THEN** the workspace revoke is unavailable with the inherited global effect explained
+
 ### Requirement: The native client confirms identity and scope first
 
 The native Connections view SHALL list unsupported actions with their reasons
 rather than hiding them. Choosing an action SHALL first show the provider,
 account, client, owner and permission scope and send nothing; only a second
-confirmation of the same target SHALL send it, and any other key SHALL withdraw
-it. A refusal SHALL be shown in place.
+nonrepeat activation of the same target SHALL send it, and any other key or
+selection change SHALL withdraw it. The confirmation SHALL be exposed to
+assistive technology. A refusal SHALL be shown in place.
 
 #### Scenario: The first Enter sends nothing
 

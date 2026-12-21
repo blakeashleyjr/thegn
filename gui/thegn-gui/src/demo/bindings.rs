@@ -105,7 +105,7 @@ pub fn apply(mut state: BindingsReply, req: &ConnectionActionReq) -> BindingsRep
     state
 }
 
-fn connections(accounts: &[AccountBindings]) -> Vec<ConnectionRow> {
+pub fn connections(accounts: &[AccountBindings]) -> Vec<ConnectionRow> {
     accounts
         .iter()
         .flat_map(|provider| {

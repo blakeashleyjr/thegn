@@ -165,7 +165,7 @@ fn agent_entries(
     for provider in thegn_core::account::providers() {
         let active =
             thegn_core::account::active_source_checked(cfg, db, worktree, slug, provider.id)?;
-        for account in thegn_core::account::list(cfg, db, provider.id) {
+        for account in thegn_core::account::list_checked(cfg, db, provider.id)? {
             // A name the contract cannot carry exactly is not offered at all.
             let (Ok(credential), Ok(access)) = (
                 ConnectionIdentity::new(provider.id, &account.name, provider.id),
@@ -174,6 +174,14 @@ fn agent_entries(
                 continue;
             };
             let (managed, authed) = (account.managed, account.authed);
+            let safe_home = if managed {
+                matches!(
+                    thegn_core::account::account_dir_checked(cfg, db, provider.id, &account.name),
+                    Ok(Some(ref path)) if path == &account.dir
+                )
+            } else {
+                true
+            };
             let cli = provider.id;
             entries.push(Entry::new(
                 credential,
@@ -185,6 +193,9 @@ fn agent_entries(
                     ActionKind::Disconnect if !managed => Err(format!(
                         "thegn does not manage this credential home; sign out with the {cli} CLI"
                     )),
+                    ActionKind::Disconnect if !safe_home => Err(
+                        "thegn cannot verify ownership of this credential home".into(),
+                    ),
                     ActionKind::Disconnect => Ok(()),
                     ActionKind::Reconnect => Err(format!(
                         "Signing in to {cli} is interactive; add or re-add the account from a terminal"
@@ -212,6 +223,14 @@ fn agent_entries(
                 (Some(ActiveSource::Workspace), Bind::Workspace)
                     | (Some(ActiveSource::Global), Bind::Global)
             );
+            let inherited_same = if selected
+                .is_some_and(|(_, source)| *source == ActiveSource::Workspace)
+            {
+                thegn_core::account::active_source_checked(cfg, db, worktree, None, provider.id)?
+                    .is_some_and(|(name, _)| name == account.name)
+            } else {
+                false
+            };
             entries.push(Entry::new(
                 access,
                 ActionOwner::Policy(BINDING_POLICY_OWNER.into()),
@@ -234,6 +253,9 @@ fn agent_entries(
                         Some(what) => format!("The account is chosen by {what}; change it there"),
                         None => "The account is the default for every workspace; choose another account here instead".into(),
                     }),
+                    ActionKind::Revoke if inherited_same => Err(
+                        "Clearing this workspace choice would still inherit this account globally".into(),
+                    ),
                     ActionKind::Revoke => Ok(()),
                     ActionKind::Reconnect
                     | ActionKind::ReplaceCredential
@@ -263,7 +285,10 @@ fn issue_entries(cfg: &thegn_core::config::Config, repo_root: &Path) -> Vec<Entr
                 ActionOwner::Provider(ISSUE_ACCOUNT_OWNER.into()),
                 scope,
                 |action| match action {
-                    ActionKind::Reconnect => Ok(()),
+                    ActionKind::Reconnect if issue_verification_supported(provider) => Ok(()),
+                    ActionKind::Reconnect => Err(format!(
+                        "{provider} does not support credential verification"
+                    )),
                     ActionKind::ReplaceCredential => Err(
                         "Connections never carries a credential value; store the new token with `thegn secret set`"
                             .into(),
@@ -279,6 +304,10 @@ fn issue_entries(cfg: &thegn_core::config::Config, repo_root: &Path) -> Vec<Entr
             ))
         })
         .collect()
+}
+
+fn issue_verification_supported(provider: &str) -> bool {
+    provider == "linear"
 }
 
 /// Every Connections target for one worktree.
@@ -385,23 +414,14 @@ impl ActionOwnerAdapter for AgentAccountOwner<'_> {
         let unavailable = || ActionError::OwnerUnavailable(AGENT_ACCOUNT_OWNER.into());
         let provider = thegn_core::account::provider(&confirmation.identity.provider)
             .ok_or(ActionError::TargetNotFound)?;
-        // Resolve the home again from the registry: the request never names a path.
-        let account = {
-            let db = self.db.lock().map_err(|_| unavailable())?;
-            thegn_core::account::list(self.cfg, &db, provider.id)
-                .into_iter()
-                .find(|account| account.name == confirmation.identity.account)
-                .ok_or(ActionError::TargetNotFound)?
-        };
-        if !account.managed {
-            return Err(ActionError::Denied);
-        }
-        sign_out(&account.dir.join(provider.auth_marker)).map_err(|error| {
+        let db = self.db.lock().map_err(|_| unavailable())?;
+        thegn_core::account::remove_login_checked(
+            self.cfg, &db, provider.id, &confirmation.identity.account,
+        ).map(|_| ()).map_err(|_| {
             tracing::warn!(
                 target: "thegn::connections",
                 provider = provider.id,
-                account = %account.name,
-                kind = ?error.kind(),
+                account = %confirmation.identity.account,
                 "agent account sign-out failed"
             );
             unavailable()
@@ -409,17 +429,9 @@ impl ActionOwnerAdapter for AgentAccountOwner<'_> {
     }
 }
 
-/// Remove one login file. A login that is already gone is signed out.
-fn sign_out(login: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(login) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// The policy owner of which account a workspace's agents launch with.
 struct BindingPolicyOwner<'a> {
+    cfg: &'a thegn_core::config::Config,
     db: &'a crate::daemon::service::SharedDb,
     worktree: &'a str,
 }
@@ -443,16 +455,55 @@ impl ActionOwnerAdapter for BindingPolicyOwner<'_> {
             return Err(ActionError::TargetChanged);
         }
         match confirmation.action {
-            ActionKind::Grant => thegn_core::account::set_active(
-                &db,
-                bind,
-                self.worktree,
-                slug.as_deref(),
-                provider,
-                account,
-            )
-            .map_err(|_| unavailable()),
+            ActionKind::Grant => {
+                let provider_info = thegn_core::account::provider(provider)
+                    .ok_or(ActionError::TargetNotFound)?;
+                let accounts =
+                    thegn_core::account::list_checked(self.cfg, &db, provider_info.id)
+                        .map_err(|_| unavailable())?;
+                let target = accounts
+                    .iter()
+                    .find(|item| item.name == account)
+                    .ok_or(ActionError::TargetNotFound)?;
+                if !target.authed {
+                    return Err(ActionError::Denied);
+                }
+                if let Some(slug) = slug.as_deref()
+                    && self.cfg.workspace_overlay_for_key(slug).is_refused()
+                {
+                    return Err(ActionError::Denied);
+                }
+                let active = thegn_core::account::active_source_checked(
+                    self.cfg, &db, self.worktree, slug.as_deref(), provider,
+                ).map_err(|_| unavailable())?;
+                if active.as_ref().is_some_and(|(name, _)| name == account) {
+                    return Err(ActionError::TargetChanged);
+                }
+                if active.as_ref().is_some_and(|(_, source)| {
+                    matches!(source, ActiveSource::Worktree | ActiveSource::Overlay)
+                }) {
+                    return Err(ActionError::Denied);
+                }
+                thegn_core::account::set_active(
+                    &db,
+                    bind,
+                    self.worktree,
+                    slug.as_deref(),
+                    provider,
+                    account,
+                ).map_err(|_| unavailable())
+            },
             ActionKind::Revoke => {
+                let current = thegn_core::account::active_source_checked(
+                    self.cfg, &db, self.worktree, slug.as_deref(), provider,
+                ).map_err(|_| unavailable())?;
+                if matches!(current, Some((ref name, ActiveSource::Workspace)))
+                    && thegn_core::account::active_source_checked(
+                        self.cfg, &db, self.worktree, None, provider,
+                    ).map_err(|_| unavailable())?.is_some_and(|(name, _)| name == account)
+                {
+                    return Err(ActionError::Denied);
+                }
                 let cleared = thegn_core::account::clear_active(
                     &db,
                     bind,
@@ -551,6 +602,7 @@ impl DaemonService {
         let applied = confirmation.clone();
         tokio::task::spawn_blocking(move || {
             let policy = BindingPolicyOwner {
+                cfg: &cfg,
                 db: &db,
                 worktree: &worktree,
             };

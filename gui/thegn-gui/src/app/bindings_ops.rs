@@ -24,7 +24,8 @@ impl App {
         };
         self.surface_geom()
             .map(|g| {
-                let (_, list) = crate::surfaces::geom::bindings_list(g.body, self.scale, error);
+                let confirm = matches!(&self.surfaces.overlay, Some(Overlay::Bindings(s)) if s.confirm.is_some());
+                let (_, list) = crate::surfaces::geom::bindings_list(g.body, self.scale, error, confirm);
                 crate::surfaces::geom::capacity(
                     list,
                     (crate::surfaces::geom::TWO_LINE_ROW_H * self.scale).round(),
@@ -38,15 +39,17 @@ impl App {
         let mut close = false;
         let mut clipboard = None;
         let visible = self.bindings_capacity();
-        if let Some(Overlay::Bindings(state)) = &mut self.surfaces.overlay
-            && let Some(key) = key
-        {
+        if let Some(Overlay::Bindings(state)) = &mut self.surfaces.overlay {
             // A pending confirmation survives only the Enter that confirms it:
             // any other key withdraws it, and Esc does nothing else.
             let pending = state.confirm.is_some();
-            if pending && !matches!(key, OKey::Enter) {
+            if pending && !matches!(key, Some(OKey::Enter)) {
                 state.confirm = None;
             }
+            let Some(key) = key else {
+                self.input_chrome();
+                return;
+            };
             match key {
                 OKey::Close if pending => {}
                 // Esc in the access controls goes back to the accounts.
@@ -155,6 +158,7 @@ impl App {
         };
         match result {
             Ok(data) => {
+                state.busy = self.unresolved.blocks(Affects::Bindings);
                 state.data = Some(data);
                 state.error = None;
                 state.selected = state.initial_selection();
@@ -204,6 +208,7 @@ impl App {
         &mut self,
         req: u64,
         result: Result<crate::net::BindingsReply, String>,
+        fx: &mut Vec<Effect>,
     ) {
         if !self.surfaces.reqs.accepts(ReqKind::Bindings, req) {
             return;
@@ -224,7 +229,13 @@ impl App {
                 true
             }
             Err(error) => {
-                state.error = Some(format!("Account access not changed: {error}"));
+                state.error = Some(format!("Account access outcome unknown; refreshing before retry: {error}"));
+                state.busy = true;
+                let list_req = self.surfaces.reqs.issue(ReqKind::Bindings);
+                fx.push(Effect::Net(NetCmd::BindingsList {
+                    worktree: state.worktree.clone(),
+                    req: list_req,
+                }));
                 false
             }
         };
