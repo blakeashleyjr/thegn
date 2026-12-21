@@ -176,6 +176,63 @@ fn invalidate_cancelled_file(
     true
 }
 
+/// The caller rows one changed file contributes, with repeats folded away.
+///
+/// A caller that references a callee N times (or several changed callees of
+/// the file) comes back from the server as N locations. Each entity upsert is
+/// its own SQLite transaction, so writing one per location made a hot symbol's
+/// build cost one commit per reference instead of one per caller.
+#[derive(Default)]
+struct CallerRows {
+    upserts: Vec<SemEntityRow>,
+    edges: Vec<SemEdgeRow>,
+    seen_callers: std::collections::HashSet<String>,
+    seen_edges: std::collections::HashSet<(String, String)>,
+}
+
+impl CallerRows {
+    /// Record one `caller → callee` reference found in `caller_file`.
+    fn record(
+        &mut self,
+        root: &str,
+        caller_file: &str,
+        caller: &Entity,
+        caller_hash: &str,
+        callee_id: &str,
+    ) {
+        let caller_id = entity_id_at(
+            root,
+            caller_file,
+            &caller.name,
+            caller.kind,
+            caller.start_line,
+        );
+        if !self
+            .seen_edges
+            .insert((caller_id.clone(), callee_id.to_string()))
+        {
+            return;
+        }
+        if self.seen_callers.insert(caller_id.clone()) {
+            self.upserts.push(SemEntityRow {
+                id: caller_id.clone(),
+                file: caller_file.to_string(),
+                name: caller.name.clone(),
+                kind: caller.kind,
+                start_line: caller.start_line,
+                end_line: caller.end_line,
+                source_hash: caller_hash.to_string(),
+            });
+        }
+        let is_test = is_test_entity(caller_file, &caller.name);
+        self.edges.push(SemEdgeRow {
+            src_id: caller_id,
+            dst_id: callee_id.to_string(),
+            kind: if is_test { "test" } else { "ref" }.to_string(),
+        });
+    }
+}
+
 /// A parsed source file: its content hash + tree-sitter entities (full 1-based
 /// inclusive line spans, used to resolve a caller line to its enclosing entity).
 struct FileParse {
@@ -325,8 +382,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         };
 
         let mut callee_ids: Vec<String> = Vec::new();
-        let mut edges: Vec<SemEdgeRow> = Vec::new();
-        let mut caller_upserts: Vec<SemEntityRow> = Vec::new();
+        let mut callers = CallerRows::default();
         let mut file_overloaded = false;
 
         for ch in &changed {
@@ -380,28 +436,7 @@ fn build_graph_with_loc_and_file_persist_hook(
                 let Some(caller) = parse.entities.iter().rev().find(|e| e.contains(cline)) else {
                     continue;
                 };
-                let caller_id = entity_id_at(
-                    &root_s,
-                    &cfile,
-                    &caller.name,
-                    caller.kind,
-                    caller.start_line,
-                );
-                let is_test = is_test_entity(&cfile, &caller.name);
-                caller_upserts.push(SemEntityRow {
-                    id: caller_id.clone(),
-                    file: cfile.clone(),
-                    name: caller.name.clone(),
-                    kind: caller.kind,
-                    start_line: caller.start_line,
-                    end_line: caller.end_line,
-                    source_hash: parse.hash.clone(),
-                });
-                edges.push(SemEdgeRow {
-                    src_id: caller_id,
-                    dst_id: callee_id.clone(),
-                    kind: if is_test { "test" } else { "ref" }.to_string(),
-                });
+                callers.record(&root_s, &cfile, caller, &parse.hash, &callee_id);
             }
         }
 
@@ -409,10 +444,10 @@ fn build_graph_with_loc_and_file_persist_hook(
             tracing::debug!(target: "thegn::lsp", file = %f.new_path, "blast radius skipped overloaded references in an LSP file");
         }
 
-        for c in &caller_upserts {
+        for c in &callers.upserts {
             let _ = db.upsert_entity(c); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         }
-        let _ = db.replace_edges_for_dsts(&callee_ids, &edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        let _ = db.replace_edges_for_dsts(&callee_ids, &callers.edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
         // A zero-entity file still records its hash so it is skipped while unchanged.
         let persisted = if rows.is_empty() {
@@ -793,6 +828,53 @@ mod tests {
 
         let live = CancelToken::new();
         assert!(build_graph(repo.path(), &lsp, &db, &live).is_some());
+    }
+
+    /// Perf regression: every reference location used to become its own entity
+    /// upsert (one SQLite transaction each) and its own edge row.
+    #[test]
+    fn repeated_references_from_one_caller_write_one_upsert_and_one_edge() {
+        let root = "/wt/repo";
+        let file = "/wt/repo/src/a.rs";
+        let src = "fn caller() {\n    g();\n    g();\n}\nfn other() {\n    g();\n}\n";
+        let entities = semantic::parse_entities(src, Lang::from_path(file).unwrap());
+        let caller = entities.iter().find(|e| e.name == "caller").unwrap();
+        let other = entities.iter().find(|e| e.name == "other").unwrap();
+        let g = entity_id(root, "/wt/repo/src/b.rs", "g", caller.kind);
+        let h = entity_id(root, "/wt/repo/src/b.rs", "h", caller.kind);
+
+        let mut rows = CallerRows::default();
+        // 200 reference locations inside the same caller body.
+        for _ in 0..200 {
+            rows.record(root, file, caller, "hash", &g);
+        }
+        assert_eq!(rows.upserts.len(), 1, "one upsert per caller entity");
+        assert_eq!(rows.edges.len(), 1, "one edge per (caller, callee)");
+
+        // A second callee of the same caller adds an edge, not an upsert; a
+        // second caller adds both.
+        rows.record(root, file, caller, "hash", &h);
+        rows.record(root, file, other, "hash", &g);
+        rows.record(root, file, other, "hash", &g);
+        assert_eq!(rows.upserts.len(), 2);
+        let edges: Vec<(&str, &str)> = rows
+            .edges
+            .iter()
+            .map(|e| (e.src_id.as_str(), e.dst_id.as_str()))
+            .collect();
+        let caller_id = rows.upserts[0].id.as_str();
+        let other_id = rows.upserts[1].id.as_str();
+        assert_eq!(
+            edges,
+            vec![
+                (caller_id, g.as_str()),
+                (caller_id, h.as_str()),
+                (other_id, g.as_str())
+            ]
+        );
+        assert_eq!(rows.upserts[0].name, "caller");
+        assert_eq!(rows.upserts[0].source_hash, "hash");
+        assert!(rows.edges.iter().all(|e| e.kind == "ref"));
     }
 
     #[test]
