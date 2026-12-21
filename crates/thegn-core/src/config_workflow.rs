@@ -306,7 +306,7 @@ pub(crate) fn preserve_internal_pipeline(
     {
         next.workflows.insert(
             "pipeline".to_string(),
-            desugar_legacy_pipeline(&next.pipeline),
+            desugar_legacy_pipeline(next),
         );
     }
 }
@@ -1685,6 +1685,28 @@ goto = "review"
         assert_eq!(defaulted.timeout_secs, 3600);
         assert_eq!(defaulted.exec_env.as_deref(), Some("pipeline-env"));
         assert_eq!(defaulted.launch.as_ref().unwrap().harness, "claude");
+    }
+
+    #[test]
+    fn preserving_internal_pipeline_rebuilds_from_the_updated_config() {
+        let mut current: crate::config::Config = toml::from_str(
+            r#"
+            [[pipeline.stages]]
+            name = "code"
+            prompt = "Original prompt."
+            "#,
+        )
+        .unwrap();
+        install_pipeline_workflow(&mut current);
+
+        let mut next = current.clone();
+        next.pipeline.stages[0].prompt = "Updated prompt.".to_string();
+        preserve_internal_pipeline(&current, &mut next, "pipeline.stages.0.prompt");
+
+        assert_eq!(
+            next.workflows["pipeline"].steps[0].prompt.as_deref(),
+            Some("Updated prompt.")
+        );
     }
 
     #[test]
