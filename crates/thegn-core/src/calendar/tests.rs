@@ -2841,6 +2841,19 @@ fn retained_bytes_are_reserved_before_the_payload_is_cloned() {
 }
 
 #[test]
+fn a_cancelled_detached_instance_is_charged_for_its_index() {
+    let mut cancelled = timed_override(utc(2026, 8, 3, 9, 0), "Cancelled");
+    cancelled.status = EventStatus::Cancelled;
+    let mut budget = ExpansionBudget::limited(31, 1, 0, 0, 0, 0);
+    assert_eq!(
+        expand_with(&[cancelled], d(2026, 8, 1), d(2026, 8, 31), &mut budget),
+        Err(ExpansionError::Budget(ExpansionLimit::RetainedBytes))
+    );
+    assert_eq!(budget.used_retained_bytes(), 0);
+    assert_eq!(budget.used_source_visits(), 1);
+}
+
+#[test]
 fn each_budget_admits_exactly_its_limit_and_refuses_one_more() {
     let two_days = all_day(d(2026, 8, 20), d(2026, 8, 22));
     let rows = vec![two_days.clone(), two_days.clone()];

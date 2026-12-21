@@ -311,6 +311,14 @@ the account.
 - **THEN** only the events that can occur in the horizon are counted and
   cached, and the feed is admitted
 
+#### Scenario: A long-history feed still bounds its parser scratch
+
+- **WHEN** a whole-document feed carries enough out-of-window events that the
+  revision history and indexes built to resolve them exceed the process-wide
+  byte budget
+- **THEN** parsing fails with a typed admission error, releases its temporary
+  reservations, and does not count those events as admitted records
+
 #### Scenario: An incremental delta over the budget
 
 - **WHEN** a CalDAV or plugin delta holds more changes than `max_events`
@@ -465,6 +473,13 @@ occurrence list so a multi-day event cannot duplicate notifications.
 - **THEN** the month keeps its last valid snapshot marked stale, or shows
   "unavailable" on first load (never "no events"), and reminders raise nothing
   and keep their evaluation cursor for retry
+
+#### Scenario: A cancelled detached instance has no byte budget
+
+- **WHEN** a cancelled override row carries a `RECURRENCE-ID` and the call has
+  no retained-byte budget
+- **THEN** expansion refuses with the retained-byte limit before allocating
+  the detached-instance index
 
 #### Scenario: A reminder evaluation is acknowledged
 
