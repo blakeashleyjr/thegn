@@ -41,32 +41,32 @@ fn status_thread_limit(priority: ReadPriority, available: usize) -> Option<usize
     })
 }
 
-/// Cores a foreground status walk may spread over, probed once per process.
+/// Cores a foreground status walk may spread over, probed for every walk.
 ///
 /// `available_parallelism` is not cached by std: on Linux every call re-reads
-/// the affinity mask and the cgroup CPU quota files. Status walks run several
-/// times per worktree per refresh, and the answer is clamped to four threads
-/// anyway, so one probe serves the whole process.
+/// the affinity mask and the cgroup CPU quota files. Foreground walks must
+/// follow a changed quota or affinity, so they probe each time. Background
+/// walks never probe because they are single-threaded regardless.
 fn foreground_parallelism() -> usize {
-    static AVAILABLE: OnceLock<usize> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        #[cfg(test)]
-        PARALLELISM_PROBE_COUNT.fetch_add(1, Ordering::SeqCst);
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-    })
+    #[cfg(test)]
+    PARALLELISM_PROBE_COUNT.fetch_add(1, Ordering::SeqCst);
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+}
+
+fn status_parallelism(priority: ReadPriority, probe: impl FnOnce() -> usize) -> usize {
+    match priority {
+        ReadPriority::Foreground => probe(),
+        ReadPriority::Background => 1,
+    }
 }
 
 pub(super) fn budgeted_status<'repo>(
     repo: &'repo gix::Repository,
 ) -> anyhow::Result<gix::status::Platform<'repo, gix::progress::Discard>> {
     let priority = current_read_priority();
-    // A background walk is single-threaded whatever the machine has.
-    let available = match priority {
-        ReadPriority::Foreground => foreground_parallelism(),
-        ReadPriority::Background => 1,
-    };
+    let available = status_parallelism(priority, foreground_parallelism);
     let status = repo
         .status(gix::progress::Discard)?
         .index_worktree_options_mut(|options| {
@@ -80,16 +80,20 @@ struct WatchdogState {
     /// When the worker next looks at the registrations without being told to.
     /// `None` while it waits with no timeout (or has not started yet).
     wake_at: Option<Instant>,
+    /// Set only by the worker immediately before it enters a timed wait, so
+    /// tests can tell an armed worker from a recorded registration deadline.
+    #[cfg(test)]
+    waiting_until: Option<Instant>,
 }
 
 struct Watchdog {
     state: Mutex<WatchdogState>,
     changed: Condvar,
     next_id: AtomicU64,
-    /// Passes through the worker loop, so tests can prove fast reads leave the
-    /// worker asleep.
+    /// Counts notification decisions in `register`, so tests can prove fast
+    /// reads never ask the worker to wake.
     #[cfg(test)]
-    wakes: AtomicU64,
+    notifications: AtomicU64,
 }
 
 impl Watchdog {
@@ -98,11 +102,13 @@ impl Watchdog {
             state: Mutex::new(WatchdogState {
                 registrations: BTreeMap::new(),
                 wake_at: None,
+                #[cfg(test)]
+                waiting_until: None,
             }),
             changed: Condvar::new(),
             next_id: AtomicU64::new(0),
             #[cfg(test)]
-            wakes: AtomicU64::new(0),
+            notifications: AtomicU64::new(0),
         }
     }
 
@@ -127,6 +133,8 @@ impl Watchdog {
             sleeps_past
         };
         if notify {
+            #[cfg(test)]
+            self.notifications.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_one();
         }
         Registration {
@@ -187,7 +195,9 @@ fn run_watchdog(watchdog: Arc<Watchdog>) {
         .unwrap_or_else(|error| error.into_inner());
     loop {
         #[cfg(test)]
-        watchdog.wakes.fetch_add(1, Ordering::SeqCst);
+        {
+            state.waiting_until = None;
+        }
         let Some((&(deadline, _), _)) = state.registrations.first_key_value() else {
             state.wake_at = None;
             state = watchdog
@@ -211,6 +221,10 @@ fn run_watchdog(watchdog: Arc<Watchdog>) {
             continue;
         }
         state.wake_at = Some(deadline);
+        #[cfg(test)]
+        {
+            state.waiting_until = Some(deadline);
+        }
         let wait = deadline.saturating_duration_since(now);
         let (next, _) = watchdog
             .changed
@@ -261,7 +275,7 @@ mod tests {
     use super::{
         PARALLELISM_PROBE_COUNT, ReadPriority, WATCHDOG_SPAWN_COUNT, Watchdog,
         current_read_priority, foreground_parallelism, registration_count, run_watchdog,
-        status_thread_limit, with_read_deadline, with_read_priority,
+        status_parallelism, status_thread_limit, with_read_deadline, with_read_priority,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
@@ -282,13 +296,30 @@ mod tests {
     }
 
     #[test]
-    fn foreground_parallelism_is_probed_once_per_process() {
+    fn foreground_reads_use_current_capacity_and_background_skips_probe() {
+        let background = status_parallelism(ReadPriority::Background, || {
+            panic!("background status walks must not probe available parallelism")
+        });
+        assert_eq!(background, 1);
+        assert_eq!(
+            status_thread_limit(
+                ReadPriority::Foreground,
+                status_parallelism(ReadPriority::Foreground, || 8)
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            status_thread_limit(
+                ReadPriority::Foreground,
+                status_parallelism(ReadPriority::Foreground, || 1)
+            ),
+            Some(1)
+        );
+        let before = PARALLELISM_PROBE_COUNT.load(Ordering::SeqCst);
         let first = foreground_parallelism();
-        assert!(first >= 1);
-        for _ in 0..100 {
-            assert_eq!(foreground_parallelism(), first);
-        }
-        assert_eq!(PARALLELISM_PROBE_COUNT.load(Ordering::SeqCst), 1);
+        let second = foreground_parallelism();
+        assert!(first >= 1 && second >= 1);
+        assert_eq!(PARALLELISM_PROBE_COUNT.load(Ordering::SeqCst) - before, 2);
     }
 
     /// A watchdog of the test's own, so wake counts are not disturbed by other
@@ -305,12 +336,13 @@ mod tests {
     fn wait_until_armed(watchdog: &Watchdog) {
         let start = Instant::now();
         loop {
-            // `try_lock` fails while the worker is running; it only sets
-            // `wake_at` immediately before the timed wait releases the lock.
-            let armed = watchdog
-                .state
-                .try_lock()
-                .is_ok_and(|state| state.wake_at.is_some() && !state.registrations.is_empty());
+            // `try_lock` fails while the worker is running; `waiting_until`
+            // is set only by the worker immediately before the timed wait.
+            let armed = watchdog.state.try_lock().is_ok_and(|state| {
+                state.waiting_until.is_some()
+                    && state.wake_at == state.waiting_until
+                    && !state.registrations.is_empty()
+            });
             if armed {
                 return;
             }
@@ -323,28 +355,30 @@ mod tests {
     }
 
     #[test]
-    fn reads_that_finish_in_time_do_not_wake_the_watchdog() {
+    fn fast_reads_do_not_notify_the_watchdog() {
         let watchdog = private_watchdog();
         let budget = Duration::from_secs(30);
-        // The first read arms the worker; hold it until the worker is asleep.
+        // The first read arms the worker; then it finishes so the next reads
+        // arrive with no registrations while the worker is still timed for
+        // that first deadline.
         let first = watchdog.register(Instant::now() + budget, Arc::new(AtomicBool::new(false)));
         wait_until_armed(&watchdog);
-        // Let the worker reach the condvar after releasing the lock.
-        std::thread::sleep(Duration::from_millis(20));
         drop(first);
-        let before = watchdog.wakes.load(Ordering::SeqCst);
+        let before = watchdog.notifications.load(Ordering::SeqCst);
         for _ in 0..200 {
             let flag = Arc::new(AtomicBool::new(false));
             let registration = watchdog.register(Instant::now() + budget, Arc::clone(&flag));
-            std::thread::yield_now();
             drop(registration);
             assert!(!flag.load(Ordering::SeqCst));
         }
-        std::thread::sleep(Duration::from_millis(50));
-        let woke = watchdog.wakes.load(Ordering::SeqCst) - before;
-        // Each read used to wake the worker twice (register, then drop). Two
-        // spare wakes allow for a spurious condvar return.
-        assert!(woke <= 2, "200 fast reads woke the watchdog {woke} times");
+        let notified = watchdog.notifications.load(Ordering::SeqCst) - before;
+        // Each read used to notify once on registration and again on drop.
+        // Two spare notifications tolerate a spurious worker wake clearing
+        // `wake_at`, without hiding the old per-read churn.
+        assert!(
+            notified <= 2,
+            "200 fast reads asked the watchdog to wake {notified} times"
+        );
     }
 
     #[test]
