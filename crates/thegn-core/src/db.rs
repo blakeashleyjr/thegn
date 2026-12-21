@@ -1428,38 +1428,26 @@ impl Db {
 /// The main database file behind `conn`, or `None` for an in-memory or
 /// temporary database.
 ///
-/// `Connection::path` yields nothing for a path that is not valid UTF-8, so
-/// that case is read back from SQLite as bytes instead of being reported as
-/// "no backing file".
+/// SQLite's narrow filename API returns the original native path bytes even
+/// when the path is not UTF-8 or the database uses a UTF-16 schema encoding;
+/// reading them directly also cannot be redirected by a shadowing table.
 fn connection_file(conn: &Connection) -> Option<PathBuf> {
-    if let Some(path) = conn.path() {
-        return (!path.is_empty()).then(|| PathBuf::from(path));
+    // SAFETY: `conn` keeps the SQLite handle alive for this call, `c"main"` is
+    // a valid NUL-terminated database name, and `sqlite3_db_filename` returns
+    // either NULL or a connection-owned NUL-terminated filename that stays
+    // valid until the connection closes. Copy it into an owned buffer before
+    // releasing the connection borrow.
+    let bytes = unsafe {
+        let filename = rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr());
+        if filename.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(filename).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None;
     }
-    conn.query_row(
-        "SELECT file FROM pragma_database_list WHERE name = 'main'",
-        [],
-        |row| {
-            Ok(match row.get_ref(0)? {
-                rusqlite::types::ValueRef::Text(bytes) if !bytes.is_empty() => {
-                    path_from_sqlite_bytes(bytes)
-                }
-                _ => None,
-            })
-        },
-    )
-    .ok()
-    .flatten()
-}
-
-#[cfg(unix)]
-fn path_from_sqlite_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-}
-
-#[cfg(not(unix))]
-fn path_from_sqlite_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    util::path_from_native_bytes(&bytes)
 }
 
 fn checkout_folder_absent(worktree: &str) -> bool {
