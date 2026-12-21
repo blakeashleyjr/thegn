@@ -94,8 +94,18 @@ pub(crate) fn track_integration(
         db.latest_plain_dispatch_for_worktree_agent(&canonical_worktree, agent_name)?;
     let active = db.latest_active_dispatch_for_worktree(&canonical_worktree)?;
     let active = active.as_ref();
-    if active.is_some_and(|row| row.agent_name != agent_name || row.stage.is_some()) {
-        return Ok(());
+    if let Some(row) = active {
+        let blank_stage = row
+            .stage
+            .as_deref()
+            .is_none_or(|stage| stage.trim().is_empty());
+        let kind = db.dispatch_kind(row.id)?;
+        if row.agent_name != agent_name
+            || !blank_stage
+            || !matches!(kind.as_deref(), None | Some("plain"))
+        {
+            return Ok(());
+        }
     }
 
     let target = match outcome {
@@ -962,6 +972,31 @@ mod tests {
         assert!(failed.contains("session-1"), "{failed}");
         assert!(failed.contains("untracked"), "{failed}");
         assert!(!failed.contains("private kill diagnostic"), "{failed}");
+    }
+
+    #[test]
+    fn track_integration_advances_an_active_blank_stage_plain_row() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let (_, canonical) =
+            crate::cmd::dispatch::dispatch_identity("local:tracked", path).expect("identity");
+        let mut new = thegn_core::issue::NewDispatch::new("linear:BLANK-1", &canonical, "land");
+        new.stage = Some("   ");
+        let row_id = db
+            .put_dispatch_with_parent_check(new)
+            .expect("blank-stage plain row");
+        assert_eq!(
+            db.dispatch_kind(row_id).expect("row kind").as_deref(),
+            Some("plain")
+        );
+        track_integration(&db, path, "tracked", "land", IntegrationOutcome::Landed)
+            .expect("advance active blank-stage plain row");
+        let rows = db.list_dispatches().expect("roster list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, row_id);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
     }
 
     #[test]

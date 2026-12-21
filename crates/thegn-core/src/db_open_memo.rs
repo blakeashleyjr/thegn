@@ -267,6 +267,36 @@ mod tests {
     }
 
     #[test]
+    fn in_place_schema_change_is_rejected_after_memoized_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in-place-schema.sqlite");
+        ready_db(&path);
+        ready_db(&path); // Establish the schema verification memo.
+        let before = verification_count();
+        ready_db(&path);
+        assert_eq!(
+            verification_count(),
+            before,
+            "a warm reopen must reuse the schema verification memo"
+        );
+
+        let conn = Db::open_connection(&path, BUSY).unwrap();
+        conn.execute_batch("DROP TABLE model_proxy_scope_memberships")
+            .unwrap();
+        drop(conn);
+        let error = match Db::open_connection(&path, BUSY)
+            .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path), BUSY))
+        {
+            Ok(_) => panic!("an in-place schema change must invalidate the verification memo"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("model_proxy_scope_memberships"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
     fn verification_key_is_not_created_without_reliable_file_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();

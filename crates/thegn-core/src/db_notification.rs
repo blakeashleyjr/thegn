@@ -1283,7 +1283,9 @@ impl Db {
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
-    /// through a scoped query instead of a whole-roster scan.
+    /// through a scoped query instead of a whole-roster scan. Blank stages are
+    /// matched with Rust's Unicode-aware trim; typed pipeline rows never fall
+    /// back to plain even when their stored stage text is blank.
     pub fn latest_plain_dispatch_for_worktree_agent(
         &self,
         worktree: &str,
@@ -1292,13 +1294,23 @@ impl Db {
         let conn = self.conn();
         let sql = format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path = ?1 AND (stage IS NULL OR TRIM(stage) = '') \
-             AND agent_name = ?2 \
-             ORDER BY id DESC LIMIT 1"
+             WHERE worktree_path = ?1 AND agent_name = ?2 \
+             AND (dispatch_kind IS NULL OR dispatch_kind = 'plain') \
+             ORDER BY id DESC"
         );
-        Ok(conn
-            .query_row(&sql, params![worktree, agent], map_dispatch)
-            .optional()?)
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![worktree, agent], map_dispatch)?;
+        for row in rows {
+            let dispatch = row?;
+            if dispatch
+                .stage
+                .as_deref()
+                .is_none_or(|stage| stage.trim().is_empty())
+            {
+                return Ok(Some(dispatch));
+            }
+        }
+        Ok(None)
     }
 
     /// The newest active dispatch (Queued, Spawning, Running, WaitingHuman or
@@ -1449,16 +1461,22 @@ impl Db {
     pub fn dispatch_child_stages(&self) -> Result<std::collections::BTreeMap<i64, Vec<String>>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT parent_id, stage FROM agent_dispatches \
-             WHERE parent_id IS NOT NULL AND stage IS NOT NULL AND TRIM(stage) <> '' \
-             ORDER BY id",
+            "SELECT parent_id, stage, dispatch_kind FROM agent_dispatches \
+             WHERE parent_id IS NOT NULL AND stage IS NOT NULL ORDER BY id",
         )?;
         let mut children = std::collections::BTreeMap::<i64, Vec<String>>::new();
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         for child in rows {
-            let (parent, stage) = child?;
+            let (parent, stage, kind) = child?;
+            if stage.trim().is_empty() || kind.as_deref() == Some("plain") {
+                continue;
+            }
             children.entry(parent).or_default().push(stage);
         }
         Ok(children)
@@ -2697,13 +2715,62 @@ mod tests {
                 chunk_path: None,
             })
             .unwrap();
+        let unicode_blank = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/unicode-blank",
+                agent_name: "codex",
+                stage: Some("\u{00a0}"),
+                parent_id: Some(parent),
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        let typed = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/typed",
+                agent_name: "codex",
+                stage: Some("\u{00a0}"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET dispatch_kind='stage' WHERE id=?1",
+                params![typed],
+            )
+            .unwrap();
         db.update_dispatch_status(blank, S::Running).unwrap();
+        db.update_dispatch_status(unicode_blank, S::Running)
+            .unwrap();
+        db.update_dispatch_status(typed, S::Running).unwrap();
         assert_eq!(db.dispatch_kind(blank).unwrap().as_deref(), Some("plain"));
+        assert_eq!(
+            db.dispatch_kind(unicode_blank).unwrap().as_deref(),
+            Some("plain")
+        );
         assert_eq!(
             db.latest_plain_dispatch_for_worktree_agent("/wt/blank", "codex")
                 .unwrap()
                 .map(|row| row.id),
             Some(blank)
+        );
+        assert_eq!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/unicode-blank", "codex")
+                .unwrap()
+                .map(|row| row.id),
+            Some(unicode_blank)
+        );
+        assert!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/typed", "codex")
+                .unwrap()
+                .is_none(),
+            "a typed pipeline row must not fall back to plain"
         );
         assert!(
             !db.dispatch_child_stages()

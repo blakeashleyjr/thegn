@@ -1620,22 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_v143_schema_in_place_is_rejected_after_memoized_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in-place.sqlite");
-        drop(Db::open_at(&path).unwrap());
-        drop(Db::open_at(&path).unwrap()); // Establish the schema verification memo.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE model_proxy_scope_memberships")
-            .unwrap();
-        drop(conn);
-        assert!(
-            Db::open_at(&path).is_err(),
-            "an in-place schema change must invalidate the verification memo"
-        );
-    }
-
-    #[test]
     fn failed_receipt_commit_releases_transaction_for_retry() {
         let db = Db::open_memory().unwrap();
         let ModelProxySubmission::Inserted(request_id) = db
@@ -1923,6 +1907,82 @@ mod tests {
             .unwrap();
         assert_eq!(tenant.known_actual_micro_usd, expected);
         assert_eq!(tenant.known_local_billed_micro_usd, expected);
+    }
+
+    #[test]
+    fn scope_rebuild_rejects_malformed_persisted_adjustments_without_rewriting_projection() {
+        let db = Db::open_memory().unwrap();
+        let ModelProxySubmission::Inserted(request_id) = db
+            .submit_model_proxy_request(&ledger_request("malformed-adj", "sha256:body"))
+            .unwrap()
+        else {
+            panic!("first submission must insert");
+        };
+        let mut receipt = ledger_receipt(request_id);
+        receipt.provider_actual_micro_usd = Some("10".into());
+        receipt.local_billed_micro_usd = Some("10".into());
+        db.settle_model_proxy_attempt(&receipt).unwrap();
+        let previous = db.rebuild_model_proxy_scope_balances().unwrap();
+        assert!(previous.iter().any(|row| row.scope_kind == "tenant"));
+
+        let receipt_id: i64 = db
+            .conn()
+            .query_row(
+                "SELECT r.id FROM model_proxy_receipts r \
+                 JOIN model_proxy_attempts a ON a.id = r.attempt_id \
+                 WHERE a.request_id = ?1 AND a.attempt_no = 0",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO model_proxy_receipt_adjustments \
+                 (receipt_id, adjustment_key, signed_actual_micro_usd, \
+                  signed_local_billed_micro_usd, reason, created_at_ms) \
+                 VALUES (?1, 'malformed', 'not-a-number', NULL, 'corrupt', 1)",
+                params![receipt_id],
+            )
+            .unwrap();
+
+        let error = db.rebuild_model_proxy_scope_balances().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid signed adjusted actual"),
+            "unexpected error: {error:#}"
+        );
+        let persisted = {
+            let mut stmt = db
+                .conn()
+                .prepare(
+                    "SELECT tenant_scope, scope_kind, scope_key, known_local_billed_micro_usd, \
+                            known_actual_micro_usd, unknown_actual_receipts, \
+                            unknown_local_billed_receipts, legacy_cost_usd \
+                     FROM model_proxy_scope_balances_v139 \
+                     ORDER BY tenant_scope, scope_kind, scope_key",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(ModelProxyScopeBalance {
+                        tenant_scope: row.get(0)?,
+                        scope_kind: row.get(1)?,
+                        scope_key: row.get(2)?,
+                        known_local_billed_micro_usd: row.get(3)?,
+                        known_actual_micro_usd: row.get(4)?,
+                        unknown_actual_receipts: row.get(5)?,
+                        unknown_local_billed_receipts: row.get(6)?,
+                        legacy_cost_usd: row.get(7)?,
+                    })
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(
+            persisted, previous,
+            "a failed rebuild must leave the previous projection intact"
+        );
     }
 
     #[test]
