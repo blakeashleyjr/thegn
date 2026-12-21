@@ -239,6 +239,17 @@ created owner-only.
 - **THEN** the state DB SHALL omit each sentinel secret while retaining
   surrounding safe text
 
+#### Scenario: Doctor reports a secret-bearing MCP argument or cache URL
+
+- **WHEN** an MCP server's launch arguments (from thegn config or a pipeline
+  stage's Codex settings) carry a secret-named flag value, inline assignment or
+  URL userinfo, or a provider env's `binary_cache_url` carries URL userinfo
+- **THEN** `thegn doctor` and `thegn doctor --json` SHALL show the placeholder
+  in place of each secret while keeping the program name, the other arguments
+  and the URL host
+- **AND** the text report SHALL escape terminal control characters in MCP
+  server names and arguments and in quarantined worktree rows
+
 ### Requirement: Log tailing keeps a working directory watch
 
 The log tailer SHALL keep its log-directory watch when registering the optional

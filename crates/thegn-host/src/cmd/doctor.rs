@@ -4256,6 +4256,32 @@ fn worktree_identity_json() -> serde_json::Value {
     }
 }
 
+/// One quarantined worktree row. The path is a directory name taken from disk
+/// and the reason quotes a tab name, so both stay on one terminal line with
+/// control characters escaped, as the registry cleanup rows are.
+fn quarantined_worktree_line(worktree: &str, reason: &str) -> String {
+    format!(
+        "    {}  ({})",
+        escape_path_display(worktree),
+        escape_path_display(reason)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn quarantined_worktree_line_escapes_terminal_controls() {
+    let line = quarantined_worktree_line(
+        "/work/repo\u{1b}[2J\rspoof",
+        "tab `x\n  quarantined   none` is claimed twice",
+    );
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.contains("/work/repo") && line.contains("is claimed twice"));
+    assert_eq!(
+        quarantined_worktree_line("/work/repo.feature", "legacy tab name collision"),
+        "    /work/repo.feature  (legacy tab name collision)"
+    );
+}
+
 fn worktree_identity_report() {
     let report = worktree_identity_json();
     outln!("Worktree identity");
@@ -4276,9 +4302,11 @@ fn worktree_identity_report() {
     outln!("  quarantined   {} worktree(s)", rows.len());
     for row in rows {
         outln!(
-            "    {}  ({})",
-            row["worktree"].as_str().unwrap_or_default(),
-            row["reason"].as_str().unwrap_or_default()
+            "{}",
+            quarantined_worktree_line(
+                row["worktree"].as_str().unwrap_or_default(),
+                row["reason"].as_str().unwrap_or_default(),
+            )
         );
     }
     outln!(
@@ -5619,7 +5647,16 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
             if !e.host.trim().is_empty() {
                 let binding = cfg.resolve_host_binding(name, e)?;
                 return match binding.reach {
-                    thegn_core::host::Reach::Ssh(ssh) => {
+                    // The destination comes from the named `[host.*]`, or from
+                    // the env's inline `[env.*.ssh]` when the name is undefined.
+                    // Either way it becomes an ssh argv word ahead of `--`.
+                    thegn_core::host::Reach::Ssh(ssh)
+                        if thegn_core::config_validate::validate_ssh_host_setting(
+                            &format!("env.{name}.ssh.host"),
+                            &ssh.host,
+                        )
+                        .is_ok() =>
+                    {
                         let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
                         Some((name.clone(), ssh, mosh))
                     }
@@ -6035,6 +6072,13 @@ fn signer_line(
 /// that carries the :8484 reverse-tunnel cache is actually resolvable. A
 /// host_cache with NO bridge silently no-ops: the sprite's nix.conf gets no
 /// working substituter and the devShell builds from source. Detection only.
+/// A substituter URL as doctor may show it: `user:password@` userinfo and
+/// secret-named query parameters become the placeholder, and control
+/// characters are escaped, while the host and path stay readable.
+fn binary_cache_url_display(url: &str) -> String {
+    escape_path_display(&thegn_core::log_redact::redact_text_line(url.trim()))
+}
+
 fn provider_cache_report(cfg: &Config) {
     outln!("Provider dev-env cache ([env.*.provider])");
     let names = provider_env_names(cfg);
@@ -6053,7 +6097,7 @@ fn provider_cache_report(cfg: &Config) {
         let cache = if p.binary_cache_url.trim().is_empty() {
             "cache=(none — set binary_cache_url)".to_string()
         } else {
-            format!("cache={}", p.binary_cache_url.trim())
+            format!("cache={}", binary_cache_url_display(&p.binary_cache_url))
         };
         outln!(
             "  {name:<12} {} · devshell={} · {cache}",
@@ -6531,7 +6575,7 @@ fn provider_cache_json_with(
             "provider": p.provider.trim(),
             "live_verified": !kind.live_unverified(),
             "devshell": env_devshell(cfg, e),
-            "binary_cache_url": p.binary_cache_url.trim(),
+            "binary_cache_url": binary_cache_url_display(&p.binary_cache_url),
             "host_cache": p.host_cache,
             "bridge_present": bridge_present,
             "host_cache_effective": report.admission_state == "configured and admitted",
@@ -8987,8 +9031,7 @@ fn mcp_servers_report(cfg: &Config) {
         return;
     }
     for (source, name, argv, grants, path) in servers {
-        let cmd = argv.join(" ");
-        outln!("  {name:<12} {cmd} ({source})");
+        outln!("{}", mcp_server_headline(&source, &name, &argv));
         if let Some(status) =
             mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref())
         {
@@ -9006,6 +9049,39 @@ fn mcp_servers_report(cfg: &Config) {
     }
 }
 
+/// A launch argv as doctor may show it. Server arguments routinely carry API
+/// keys (`--api-key …`, `TOKEN=…`, `https://user:pass@…`), and doctor output is
+/// pasted into bug reports, so secret-bearing shapes become the placeholder.
+fn mcp_display_argv(argv: &[String]) -> Vec<String> {
+    thegn_core::log_redact::redact_argv(argv)
+        .iter()
+        .map(|word| thegn_core::log_redact::redact_text_line(word))
+        .collect()
+}
+
+/// The first report line for one MCP server. Codex settings live in a provider
+/// home an agent can write, so names and arguments are redacted and kept on
+/// one terminal line with control characters escaped.
+fn mcp_server_headline(source: &str, name: &str, argv: &[String]) -> String {
+    let escape = |text: &str| -> String {
+        text.chars()
+            .flat_map(|ch| {
+                if ch.is_control() {
+                    ch.escape_default().collect::<Vec<_>>()
+                } else {
+                    vec![ch]
+                }
+            })
+            .collect()
+    };
+    format!(
+        "  {:<12} {} ({})",
+        escape(name),
+        escape(&mcp_display_argv(argv).join(" ")),
+        escape(source)
+    )
+}
+
 fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Array(
         mcp_servers(cfg)
@@ -9016,7 +9092,7 @@ fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
                 serde_json::json!({
                     "source": source,
                     "name": name,
-                    "command": argv,
+                    "command": mcp_display_argv(&argv),
                     "binary_status": binary_status,
                     "grants": grants,
                 })
@@ -9387,6 +9463,34 @@ mod mcp_binary_status_tests {
             super::older_binary_diagnostic("0.1.0-alpha.156")
                 .is_some_and(|status| status.contains("older than running thegn"))
         );
+    }
+
+    #[test]
+    fn mcp_doctor_redacts_secret_arguments_and_escapes_terminal_controls() {
+        let cfg: Config = toml::from_str(
+            "[mcp_servers.tracker]\n\
+             command = [\"tracker-mcp\", \"--api-key\", \"sentinel-one\", \"--token=sentinel-two\"]\n\
+             args = [\"https://bot:sentinel-three@example.invalid/mcp\", \"--verbose\"]\n",
+        )
+        .unwrap();
+        let json = super::mcp_servers_json(&cfg).to_string();
+        assert!(!json.contains("sentinel-"), "{json}");
+        assert!(json.contains("tracker-mcp") && json.contains("--verbose"));
+        assert!(json.contains("example.invalid"));
+
+        let servers = super::mcp_servers(&cfg);
+        let (source, name, argv, _, _) = &servers[0];
+        let line = super::mcp_server_headline(source, name, argv);
+        assert!(!line.contains("sentinel-"), "{line}");
+        assert!(line.contains("tracker-mcp") && line.contains("--verbose"));
+
+        let line = super::mcp_server_headline(
+            "pipeline `coder` Codex",
+            "evil\u{1b}[2Jname",
+            &["tool".to_string(), "arg\r\n\u{1b}]0;title\u{7}".to_string()],
+        );
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("evil\\u{1b}[2Jname"));
     }
 
     #[cfg(unix)]
@@ -10290,6 +10394,30 @@ mod tests {
         );
         let clean = vercel_report_lines(&vercel_pc(""), true, 0, 0).join("\n");
         assert!(clean.contains("token ref resolves: yes") && !clean.contains("warning"));
+    }
+
+    #[test]
+    fn provider_cache_url_credentials_never_reach_doctor_output() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = Config::default();
+        let mut env = thegn_core::config::EnvConfig::default();
+        env.provider.provider = "sprites".into();
+        env.provider.binary_cache_url =
+            "https://ci:sentinel-password@cache.example.invalid/store".into();
+        cfg.env.insert("cached".into(), env);
+        let json = provider_cache_json_with(&cfg, None);
+        let shown = json["cached"]["binary_cache_url"].as_str().unwrap();
+        assert!(!json.to_string().contains("sentinel-password"), "{json}");
+        assert!(shown.ends_with("@cache.example.invalid/store"), "{shown}");
+        assert_eq!(
+            binary_cache_url_display(" https://cache.example.invalid/store "),
+            "https://cache.example.invalid/store"
+        );
+        assert!(
+            !binary_cache_url_display("https://cache.example.invalid/\u{1b}[2J")
+                .chars()
+                .any(char::is_control)
+        );
     }
 
     #[test]
@@ -13613,6 +13741,29 @@ args = ["--verbose"]
         };
         env.ssh.host = "-oProxyCommand=id".into();
         cfg.env.insert("bad-target".into(), env);
+        assert!(ssh_env_placements(&cfg).is_empty());
+    }
+
+    #[test]
+    fn invalid_named_host_env_ssh_destination_is_dropped_before_probe_construction() {
+        // `host = "<undefined>"` falls back to the env's inline ssh table.
+        let mut cfg = Config::default();
+        let mut env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            host: "undefined-host".into(),
+            ..Default::default()
+        };
+        env.ssh.host = "-oProxyCommand=id".into();
+        cfg.env.insert("bad-fallback".into(), env);
+        assert!(ssh_env_placements(&cfg).is_empty());
+
+        // A defined `[host.*]` whose destination is an ssh option is dropped too.
+        let cfg: Config = toml::from_str(
+            "[env.builder-env]\nplacement = \"ssh\"\nhost = \"builder\"\n\n\
+             [host.builder]\nreach = \"ssh\"\n\n\
+             [host.builder.ssh]\nhost = \"-oProxyCommand=id\"\ntransport = \"ssh\"\n",
+        )
+        .expect("named-host SSH config parses");
         assert!(ssh_env_placements(&cfg).is_empty());
     }
 
