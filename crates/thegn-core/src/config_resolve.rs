@@ -2160,8 +2160,9 @@ fn resolve_environment_with_primary_probe(
     load_overlay: &dyn Fn(&Path) -> Option<crate::config::RepoConfigFile>,
 ) -> (Environment, ResolvedRepoSandbox) {
     // One overlay read serves both the clamped `[sandbox]` table and the `env =`
-    // hint: reading it per consumer doubled the discovery, read and parse on
-    // every resolve, and let the two halves come from different file states.
+    // hint: reading it per consumer doubled the discovery, read and parse when
+    // there was no nonblank explicit env selection, and let the two halves come
+    // from different file states.
     let (repo_env, repo_overlay) = match load_overlay(repo_root) {
         Some(overlay) => (overlay.env, Some(overlay.sandbox)),
         None => (String::new(), None),
