@@ -2183,16 +2183,16 @@ fn collect_sidebar_status(
     let now_unix = now_secs() as f64;
     let mut since_active = std::collections::HashMap::new();
     status.activity = activity_entries
-        .into_iter()
+        .iter()
         .map(|(path, entry)| {
             let since = entry
                 .last_active_at
                 .and_then(|last_active_at| since_active_age(now_unix, last_active_at));
             if let Some(age) = since {
-                since_active.insert(path, age);
+                since_active.insert(path.clone(), age);
             }
             (
-                entry.tab,
+                entry.tab.clone(),
                 crate::sidebar::ActivityState::from_str(&entry.state),
             )
         })
@@ -2201,7 +2201,7 @@ fn collect_sidebar_status(
     // Reconcile the warm set now (after fresh activity): drop resident bridges for
     // idle, over-budget remote sandboxes so they suspend — BEFORE the glyph scan
     // below, so the just-suspended ones serve cache instead of being woken.
-    crate::lifecycle::reconcile(session, app_cfg, lifecycle, &locations);
+    crate::lifecycle::reconcile(session, app_cfg, lifecycle, &locations, &activity_entries);
     let gate_remote_scans = lifecycle.enabled && lifecycle.serve_cached_glyphs;
 
     // Badge counts (item 28): unread + alert notifications grouped by worktree.
@@ -2660,6 +2660,7 @@ fn collect_sidebar_status(
         session,
         db,
         &mut status,
+        &activity_entries,
         &crate::attention_status::CiReader {
             cfg: &app_cfg.ci,
             locations: &locations,
