@@ -3,7 +3,7 @@
 //! are exercised by the ladder tests in `db.rs`.
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 const V69_WORKTREE_INSTANCES_TABLE_DDL: &str = "CREATE TABLE worktree_instances (
            instance_id       BLOB NOT NULL PRIMARY KEY CHECK(length(instance_id)=32),
@@ -1430,10 +1430,13 @@ pub(crate) fn verify_v78_schema(conn: &Connection) -> Result<()> {
 /// index active admission plus issue/worktree history lookups.
 pub(crate) fn migrate_v79(conn: &Connection) -> Result<()> {
     // Rust's status parser trims Unicode whitespace, while SQLite's trim()
-    // only removes ASCII spaces. Keep the migration aligned with that parser.
+    // only removes ASCII spaces. Keep the migration aligned with that parser,
+    // and run the rewrite atomically so a failed stamp restore cannot leave a
+    // normalized status with the new timestamp the v73 trigger stamped.
+    let tx = conn.unchecked_transaction()?;
     let rows = {
         let mut stmt =
-            conn.prepare("SELECT id, status, status_changed_at_ms FROM agent_dispatches")?;
+            tx.prepare("SELECT id, status, status_changed_at_ms FROM agent_dispatches")?;
         stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -1443,7 +1446,7 @@ pub(crate) fn migrate_v79(conn: &Connection) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    conn.execute_batch(
+    tx.execute_batch(
         "DROP TABLE IF EXISTS temp.v79_dispatch_status_stamps;
          CREATE TEMP TABLE v79_dispatch_status_stamps (
              id INTEGER PRIMARY KEY,
@@ -1453,18 +1456,18 @@ pub(crate) fn migrate_v79(conn: &Connection) -> Result<()> {
     for (id, status, status_changed_at_ms) in rows {
         let parsed = crate::issue::AgentDispatchStatus::parse(&status);
         if parsed != crate::issue::AgentDispatchStatus::Unknown && status != parsed.as_str() {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO temp.v79_dispatch_status_stamps (id, status_changed_at_ms)
                  VALUES (?1, ?2)",
                 params![id, status_changed_at_ms],
             )?;
-            conn.execute(
+            tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2",
                 params![parsed.as_str(), id],
             )?;
         }
     }
-    conn.execute(
+    tx.execute(
         "UPDATE agent_dispatches
             SET status_changed_at_ms=(
                 SELECT status_changed_at_ms FROM temp.v79_dispatch_status_stamps
@@ -1473,13 +1476,14 @@ pub(crate) fn migrate_v79(conn: &Connection) -> Result<()> {
           WHERE id IN (SELECT id FROM temp.v79_dispatch_status_stamps)",
         [],
     )?;
-    conn.execute_batch("DROP TABLE temp.v79_dispatch_status_stamps;")?;
-    conn.execute_batch(
+    tx.execute_batch("DROP TABLE temp.v79_dispatch_status_stamps;")?;
+    tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_agent_dispatches_status
              ON agent_dispatches(status);
          CREATE INDEX IF NOT EXISTS idx_agent_dispatches_issue_worktree
              ON agent_dispatches(issue_id, worktree_path);",
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1517,14 +1521,19 @@ pub(crate) fn verify_v79_schema(conn: &Connection) -> Result<()> {
 /// cannot be safely attributed and are held for an explicit re-add.
 pub(crate) fn migrate_v80(conn: &Connection) -> Result<()> {
     if !has_column(conn, "pr_queue", "pr_url") {
-        conn.execute("ALTER TABLE pr_queue ADD COLUMN pr_url TEXT", [])?;
-        conn.execute(
+        // The column and the one-time hold must commit together: if the UPDATE
+        // failed after an autocommitted ALTER, later opens would see the column
+        // and skip the hold forever.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("ALTER TABLE pr_queue ADD COLUMN pr_url TEXT", [])?;
+        tx.execute(
             "UPDATE pr_queue
                 SET status='needs_human',
                     detail='repository identity not recorded (queued before v80); re-add with `thegn pr queue add --pr ' || number || '` to verify it'
               WHERE status NOT IN ('merged','closed','needs_human')",
             [],
         )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -2667,6 +2676,41 @@ pub(crate) fn verify_v109_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+enum LegacyDispatchField<'a> {
+    Absent,
+    Text(&'a str),
+    Unreadable,
+}
+
+fn legacy_dispatch_field(value: ValueRef<'_>) -> LegacyDispatchField<'_> {
+    match value {
+        ValueRef::Null => LegacyDispatchField::Absent,
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => LegacyDispatchField::Text(text),
+            Err(_) => LegacyDispatchField::Unreadable,
+        },
+        ValueRef::Blob(_) | ValueRef::Integer(_) | ValueRef::Real(_) => {
+            LegacyDispatchField::Unreadable
+        }
+    }
+}
+
+fn classify_legacy_dispatch(stage: ValueRef<'_>, artifact: ValueRef<'_>) -> &'static str {
+    let stage = match legacy_dispatch_field(stage) {
+        LegacyDispatchField::Absent => return "plain",
+        LegacyDispatchField::Text(text) if text.trim().is_empty() => return "plain",
+        LegacyDispatchField::Text(text) => text,
+        LegacyDispatchField::Unreadable => return "legacy_held",
+    };
+    let artifact = match legacy_dispatch_field(artifact) {
+        LegacyDispatchField::Absent => return "legacy_held",
+        LegacyDispatchField::Text(text) if text.trim().is_empty() => return "legacy_held",
+        LegacyDispatchField::Text(text) => text,
+        LegacyDispatchField::Unreadable => return "legacy_held",
+    };
+    crate::pipeline_run::classify_dispatch_kind(Some(stage), Some(artifact))
+}
+
 /// v110: agent_dispatches.dispatch_kind, the typed trust class of a roster row (THE-241).
 pub(crate) fn migrate_v110(conn: &Connection) -> Result<()> {
     if !has_column(conn, "agent_dispatches", "dispatch_kind") {
@@ -2675,15 +2719,32 @@ pub(crate) fn migrate_v110(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    // Conservative, idempotent backfill: only rows never classified.
-    conn.execute(
-        "UPDATE agent_dispatches SET dispatch_kind = CASE
-           WHEN stage IS NULL OR TRIM(stage) = '' THEN 'plain'
-           WHEN artifact_path IS NULL OR TRIM(artifact_path) = '' THEN 'legacy_held'
-           ELSE 'stage' END
-         WHERE dispatch_kind IS NULL",
-        [],
-    )?;
+    // Conservative, idempotent backfill: only rows never classified. Use the
+    // same Rust trim as classify_dispatch_kind; SQLite's trim() removes only
+    // ASCII spaces, so a legacy tab/newline/non-breaking-space would otherwise
+    // be classified differently from every later write. Decode raw values
+    // instead of requiring UTF-8 text so malformed legacy fields stay held
+    // rather than aborting the whole migration.
+    let tx = conn.unchecked_transaction()?;
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT id, stage, artifact_path FROM agent_dispatches WHERE dispatch_kind IS NULL",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                classify_legacy_dispatch(row.get_ref(1)?, row.get_ref(2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, kind) in rows {
+        tx.execute(
+            "UPDATE agent_dispatches SET dispatch_kind=?1 WHERE id=?2",
+            params![kind, id],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -3401,12 +3462,30 @@ pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
            ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;",
     )?;
     tx.execute_batch(
-        "INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
+        "DELETE FROM cloud_worker_approvals
+          WHERE request_id = ''
+            AND EXISTS (
+              SELECT 1 FROM cloud_worker_events e
+               WHERE e.worker_id = cloud_worker_approvals.worker_id
+                 AND e.kind = 'approval_requested'
+                 AND e.approval_id IS NULL
+                 AND e.detail IS NOT NULL
+                 AND e.detail <> ''
+                 AND instr(e.detail, char(10)) = 0
+                 AND COALESCE(e.approval_summary, e.detail) = cloud_worker_approvals.summary
+            );
+         INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
            SELECT worker_id, provider_event_id FROM cloud_worker_events;
          INSERT OR IGNORE INTO cloud_worker_approvals(worker_id, request_id, summary, resolved)
            SELECT worker_id,
-                  COALESCE(approval_id, substr(detail, 1, instr(detail, char(10)) - 1)),
-                  COALESCE(approval_summary, substr(detail, instr(detail, char(10)) + 1)), 0
+                  COALESCE(approval_id,
+                    CASE WHEN instr(detail, char(10)) > 0
+                         THEN substr(detail, 1, instr(detail, char(10)) - 1)
+                         ELSE COALESCE(detail, '') END),
+                  COALESCE(approval_summary,
+                    CASE WHEN instr(detail, char(10)) > 0
+                         THEN substr(detail, instr(detail, char(10)) + 1)
+                         ELSE '' END), 0
              FROM cloud_worker_events WHERE kind='approval_requested';
          UPDATE cloud_worker_approvals SET resolved=1 WHERE EXISTS (
            SELECT 1 FROM cloud_worker_events e WHERE e.worker_id=cloud_worker_approvals.worker_id
@@ -4756,6 +4835,37 @@ mod tests {
         assert_eq!(rows[2].1, "needs_human");
         assert!(rows.iter().all(|row| row.3.is_none()));
         assert!(rows[0].2.as_deref().unwrap().contains("--pr 7"));
+    }
+
+    #[test]
+    fn v80_failed_hold_rolls_back_and_remains_retryable() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pr_queue (key TEXT PRIMARY KEY, number INTEGER NOT NULL,
+                 status TEXT NOT NULL, detail TEXT);
+             INSERT INTO pr_queue VALUES ('/repo#7', 7, 'watching', NULL);
+             CREATE TRIGGER block_v80_update BEFORE UPDATE ON pr_queue
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(super::migrate_v80(&conn).is_err());
+        conn.execute_batch("DROP TRIGGER block_v80_update;")
+            .unwrap();
+        assert!(
+            !super::has_column(&conn, "pr_queue", "pr_url"),
+            "a failed hold must roll back the column that gates the retry"
+        );
+        super::migrate_v80(&conn).unwrap();
+        super::verify_v80_schema(&conn).unwrap();
+        let (status, detail): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, detail FROM pr_queue WHERE key='/repo#7'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "needs_human");
+        assert!(detail.as_deref().unwrap().contains("--pr 7"));
     }
 
     #[test]
@@ -6450,6 +6560,107 @@ mod tests {
     }
 
     #[test]
+    fn v110_backfill_matches_the_rust_classifier_for_unicode_whitespace() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (
+                 id INTEGER PRIMARY KEY, stage TEXT, artifact_path TEXT, dispatch_kind TEXT);
+             INSERT INTO agent_dispatches (id, stage, artifact_path) VALUES
+                 (1, char(9), 'a.md'),
+                 (2, 'code', char(10)),
+                 (3, char(160), NULL),
+                 (4, 'code', 'a.md'),
+                 (5, NULL, NULL);",
+        )
+        .unwrap();
+        super::migrate_v110(&conn).unwrap();
+        let rows = {
+            let mut stmt = conn
+                .prepare("SELECT id, dispatch_kind FROM agent_dispatches ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (1, "plain".to_string()),
+                (2, "legacy_held".to_string()),
+                (3, "plain".to_string()),
+                (4, "stage".to_string()),
+                (5, "plain".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn v110_backfill_tolerates_malformed_legacy_pipeline_fields() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (
+                 id INTEGER PRIMARY KEY, stage TEXT, artifact_path TEXT, dispatch_kind TEXT);
+             INSERT INTO agent_dispatches (id, stage, artifact_path) VALUES
+                 (1, NULL, CAST(X'FF' AS TEXT)),
+                 (2, 'code', X'FF'),
+                 (3, CAST(X'FF' AS TEXT), 'a.md'),
+                 (4, X'FF', 'a.md'),
+                 (5, 'code', 'a.md'),
+                 (6, 'code', NULL);",
+        )
+        .unwrap();
+        let raw_rows = |conn: &Connection| -> Vec<(i64, String, String, String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, typeof(stage), COALESCE(hex(stage), ''),
+                            typeof(artifact_path), COALESCE(hex(artifact_path), '')
+                     FROM agent_dispatches ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let before = raw_rows(&conn);
+        super::migrate_v110(&conn).unwrap();
+        assert_eq!(
+            raw_rows(&conn),
+            before,
+            "malformed legacy fields must be preserved verbatim"
+        );
+        let kinds = {
+            let mut stmt = conn
+                .prepare("SELECT id, dispatch_kind FROM agent_dispatches ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            kinds,
+            vec![
+                (1, "plain".to_string()),
+                (2, "legacy_held".to_string()),
+                (3, "legacy_held".to_string()),
+                (4, "legacy_held".to_string()),
+                (5, "stage".to_string()),
+                (6, "legacy_held".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn v111_creates_automation_rules_idempotently_and_verifies() {
         let fresh = Db::open_memory().unwrap();
         super::verify_v111_schema(fresh.conn()).unwrap();
@@ -7268,6 +7479,43 @@ mod tests {
             .unwrap();
         assert_eq!(unicode_status, "running");
         assert_eq!(unicode_stamp, Some(5678));
+    }
+
+    #[test]
+    fn v79_failed_stamp_restore_rolls_back_the_status_normalization() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (
+                 id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL,
+                 worktree_path TEXT NOT NULL, status TEXT NOT NULL,
+                 status_changed_at_ms INTEGER);
+             INSERT INTO agent_dispatches VALUES
+                 (1, 'linear:THE-259', '/wt/a', ' running ', 1234);",
+        )
+        .unwrap();
+        super::migrate_v73(&conn).unwrap();
+        conn.execute("UPDATE agent_dispatches SET status_changed_at_ms=1234 WHERE id=1", [])
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_v79_stamp_restore BEFORE UPDATE ON agent_dispatches
+             WHEN NEW.status = OLD.status AND NEW.status_changed_at_ms = 1234
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(super::migrate_v79(&conn).is_err());
+        conn.execute_batch("DROP TRIGGER block_v79_stamp_restore;")
+            .unwrap();
+        super::migrate_v79(&conn).unwrap();
+        super::verify_v79_schema(&conn).unwrap();
+        let (status, stamp): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT status, status_changed_at_ms FROM agent_dispatches WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(stamp, Some(1234));
     }
 
     #[test]
@@ -8914,6 +9162,71 @@ mod tests {
             .is_err(),
             "state is a closed set"
         );
+    }
+
+    #[test]
+    fn v126_backfills_legacy_approval_events_with_and_without_a_summary_line() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v126(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+               VALUES ('w1', 'build-host-1', 'fake-worker', 'running', 1, 1);
+             INSERT INTO cloud_worker_events (worker_id, provider_event_id, at_ms, kind, detail)
+               VALUES ('w1', 'evt-1', 1, 'approval_requested', 'req-1'),
+                      ('w1', 'evt-2', 2, 'approval_requested',
+                       'req-2' || char(10) || 'run it'),
+                      ('w1', 'evt-3', 3, 'approval_resolved', 'req-1');
+             INSERT INTO cloud_worker_approvals (worker_id, request_id, summary, resolved)
+               VALUES ('w1', '', 'req-1', 0),
+                      ('w1', 'req-2', 'run it', 0),
+                      ('w1', 'genuine', 'operator hold', 0);",
+        )
+        .unwrap();
+        let ledger = |conn: &Connection| -> Vec<(String, String, i64)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT request_id, summary, resolved FROM cloud_worker_approvals
+                     WHERE worker_id='w1' ORDER BY request_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let open = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT request_id FROM cloud_worker_approvals
+                     WHERE worker_id='w1' AND resolved=0 ORDER BY request_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let expected = vec![
+            ("genuine".to_string(), "operator hold".to_string(), 0),
+            ("req-1".to_string(), String::new(), 1),
+            ("req-2".to_string(), "run it".to_string(), 0),
+        ];
+        let expected_open = vec!["genuine".to_string(), "req-2".to_string()];
+        for _ in 0..2 {
+            super::migrate_v126(&conn).unwrap();
+            assert_eq!(ledger(&conn), expected);
+            assert_eq!(
+                open(&conn),
+                expected_open,
+                "the old empty-ID projection must not remain outstanding"
+            );
+        }
     }
 
     #[test]
