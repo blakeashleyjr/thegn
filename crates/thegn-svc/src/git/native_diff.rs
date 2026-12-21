@@ -2650,6 +2650,22 @@ mod tests {
         }
     }
 
+    /// Unrouted candidates beyond the whole-file buffer are kept as gix
+    /// reported them, except above `u32::MAX` where gix's full-width size
+    /// shortcut can report a modification from a wrapped index size alone.
+    #[test]
+    fn unrouted_streaming_verification_covers_wrapped_sizes() {
+        use super::status_route::needs_streaming_verification;
+        const FOUR_GIB: u64 = 1 << 32;
+        assert!(!needs_streaming_verification(false, 10));
+        assert!(needs_streaming_verification(true, 10));
+        assert!(!needs_streaming_verification(false, u64::from(u32::MAX)));
+        assert!(needs_streaming_verification(false, FOUR_GIB));
+        assert!(!super::status_route::size_differs(4, false, FOUR_GIB + 4));
+        assert!(needs_streaming_verification(false, FOUR_GIB + 4));
+        assert!(needs_streaming_verification(true, FOUR_GIB + 4));
+    }
+
     /// Large candidates always take the streaming route beyond the bounded
     /// whole-file buffer, even when Git's configured threshold is raised.
     #[test]
