@@ -888,15 +888,21 @@ struct ClaudeProfileUpload {
 
 /// Plan the configured Claude profile uploads: each `[[agents]]`/`[[tools]]`
 /// entry is resolved exactly once, and entries mapping to the same sprite
-/// profile dir (a name repeated across `[[agents]]` and `[[tools]]`, or names
-/// that sanitize alike) collapse into a single upload.
+/// profile dir from the same host profile dir (a name repeated across
+/// `[[agents]]` and `[[tools]]`, or names that sanitize alike) collapse into a
+/// single upload. Entries that map one sprite dir to different host profile
+/// dirs are reported as conflicts and left out of the plan rather than
+/// silently uploading one source for both panes.
 fn configured_claude_profile_uploads(
     cfg: &thegn_core::config::Config,
     agents: &[String],
     sprite_home: &str,
-) -> Vec<ClaudeProfileUpload> {
-    let mut seen_remote = std::collections::BTreeSet::new();
+) -> (Vec<ClaudeProfileUpload>, Vec<String>) {
+    let mut local_for_remote: std::collections::BTreeMap<String, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut conflicted = std::collections::BTreeSet::new();
     let mut uploads = Vec::new();
+    let mut failures = Vec::new();
     for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
         let Ok(effective) =
             thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
@@ -910,11 +916,25 @@ fn configured_claude_profile_uploads(
             continue;
         };
         let remote = claude_profile_remote_home(sprite_home, &entry.name);
-        if seen_remote.insert(remote.clone()) {
-            uploads.push(ClaudeProfileUpload { local, remote });
+        match local_for_remote.entry(remote.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(local.clone());
+                uploads.push(ClaudeProfileUpload { local, remote });
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                let existing = slot.get();
+                if existing != &local && conflicted.insert(remote.clone()) {
+                    failures.push(format!(
+                        "{remote}: conflicting Claude profile directories {} and {}",
+                        existing.display(),
+                        local.display()
+                    ));
+                }
+            }
         }
     }
-    uploads
+    uploads.retain(|upload| !conflicted.contains(&upload.remote));
+    (uploads, failures)
 }
 
 pub(crate) fn claude_profile_remote_home(sprite_home: &str, agent: &str) -> String {
@@ -941,14 +961,12 @@ fn upload_configured_claude_profiles(
     cfg: &thegn_core::config::Config,
     agents: &[String],
 ) -> Vec<String> {
-    let mut failures = Vec::new();
+    let (uploads, mut failures) = configured_claude_profile_uploads(cfg, agents, sprite_home);
     // Entries sharing one host profile read and validate its credentials once;
     // a bad file is reported once rather than per entry.
     let mut credentials: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> =
         std::collections::BTreeMap::new();
-    for ClaudeProfileUpload { local, remote } in
-        configured_claude_profile_uploads(cfg, agents, sprite_home)
-    {
+    for ClaudeProfileUpload { local, remote } in uploads {
         let bytes = credentials.entry(local.clone()).or_insert_with(|| {
             let credential_path = local.join(".credentials.json");
             match std::fs::read(&credential_path) {
@@ -3073,58 +3091,70 @@ mod tests {
         );
     }
 
+    fn host_profile_dir(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:/profiles/{name}")
+        } else {
+            format!("/profiles/{name}")
+        }
+    }
+
     /// THE-3830: an entry repeated across `[[agents]]` and `[[tools]]` (or two
     /// names that sanitize to one sprite dir) used to run a mkdir exec and a
     /// credential write per entry for the identical profile.
     #[test]
     fn configured_claude_profile_uploads_dedupe_shared_sprite_profiles() {
-        let cfg = toml::from_str::<thegn_core::config::Config>(
+        let sonnet = host_profile_dir("sonnet");
+        let opus = host_profile_dir("opus");
+        let codex = host_profile_dir("codex");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
             r#"
 [[agents]]
 name = "pipeline-sonnet"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/sonnet" }
+env = {{ CLAUDE_CONFIG_DIR = "{sonnet}" }}
 
 [[agents]]
 name = "pipeline opus"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/opus" }
+env = {{ CLAUDE_CONFIG_DIR = "{opus}" }}
 
 [[agents]]
 name = "pipeline_opus"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/opus" }
+env = {{ CLAUDE_CONFIG_DIR = "{opus}" }}
 
 [[agents]]
 name = "pipeline-codex"
 command = "codex"
-env = { CLAUDE_CONFIG_DIR = "/profiles/codex" }
+env = {{ CLAUDE_CONFIG_DIR = "{codex}" }}
 
 [[agents]]
 name = "pipeline-relative"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "relative/dir" }
+env = {{ CLAUDE_CONFIG_DIR = "relative/dir" }}
 
 [[tools]]
 name = "pipeline-sonnet"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/sonnet" }
-"#,
-        )
+env = {{ CLAUDE_CONFIG_DIR = "{sonnet}" }}
+"#
+        ))
         .unwrap();
         let selected = vec!["claude".to_string(), "codex".to_string()];
 
-        let uploads = configured_claude_profile_uploads(&cfg, &selected, "/home/nix");
+        let (uploads, failures) = configured_claude_profile_uploads(&cfg, &selected, "/home/nix");
 
+        assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(
             uploads,
             vec![
                 ClaudeProfileUpload {
-                    local: "/profiles/sonnet".into(),
+                    local: sonnet.into(),
                     remote: "/home/nix/.claude-profiles/pipeline-sonnet".into(),
                 },
                 ClaudeProfileUpload {
-                    local: "/profiles/opus".into(),
+                    local: opus.into(),
                     remote: "/home/nix/.claude-profiles/pipeline_opus".into(),
                 },
             ]
@@ -3135,22 +3165,25 @@ env = { CLAUDE_CONFIG_DIR = "/profiles/sonnet" }
     /// each pane's `CLAUDE_CONFIG_DIR` is derived from its own agent name.
     #[test]
     fn configured_claude_profile_uploads_keep_each_named_sprite_dir() {
-        let cfg = toml::from_str::<thegn_core::config::Config>(
+        let shared = host_profile_dir("shared");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
             r#"
 [[agents]]
 name = "pipeline-a"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/shared" }
+env = {{ CLAUDE_CONFIG_DIR = "{shared}" }}
 
 [[agents]]
 name = "pipeline-b"
 command = "claude"
-env = { CLAUDE_CONFIG_DIR = "/profiles/shared" }
-"#,
-        )
+env = {{ CLAUDE_CONFIG_DIR = "{shared}" }}
+"#
+        ))
         .unwrap();
 
-        let uploads = configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
+        assert!(failures.is_empty(), "{failures:?}");
         let remotes: Vec<_> = uploads.iter().map(|u| u.remote.as_str()).collect();
         assert_eq!(
             remotes,
@@ -3162,11 +3195,47 @@ env = { CLAUDE_CONFIG_DIR = "/profiles/shared" }
         assert!(
             uploads
                 .iter()
-                .all(|u| u.local == std::path::Path::new("/profiles/shared"))
+                .all(|u| u.local == std::path::Path::new(&shared))
         );
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["codex".to_string()], "/home/nix");
+        assert!(uploads.is_empty());
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// THE-3830: names that sanitize to one sprite dir but name different host
+    /// profiles cannot share one remote directory; the conflict must be
+    /// reported instead of silently dropping the second source.
+    #[test]
+    fn configured_claude_profile_uploads_report_conflicting_sources() {
+        let work = host_profile_dir("work");
+        let personal = host_profile_dir("personal");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
+            r#"
+[[agents]]
+name = "pipeline opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{work}" }}
+
+[[agents]]
+name = "pipeline_opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
+"#
+        ))
+        .unwrap();
+
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
         assert!(
-            configured_claude_profile_uploads(&cfg, &["codex".to_string()], "/home/nix").is_empty()
+            uploads.is_empty(),
+            "conflicting upload must not pick a source: {uploads:?}"
         );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let failure = &failures[0];
+        assert!(failure.contains("/home/nix/.claude-profiles/pipeline_opus"));
+        assert!(failure.contains(work.as_str()));
+        assert!(failure.contains(personal.as_str()));
     }
 
     #[test]
