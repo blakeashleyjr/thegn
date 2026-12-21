@@ -14163,7 +14163,7 @@ async fn device_tokens_cannot_invoke_actions_directly_or_through_idempotency() {
         .uri("/v1/actions/invoke")
         .header("authorization", format!("Bearer {phone}"))
         .header("content-type", "application/json")
-        .header("idempotency-key", "device-action-1")
+        .header("idempotency-key", "device-action-key-0001")
         .body(Body::from(body))
         .unwrap();
     req.extensions_mut()
