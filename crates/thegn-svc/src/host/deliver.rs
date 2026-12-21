@@ -754,7 +754,14 @@ impl TransferStderr {
                             reader_permanent_255.store(true, Ordering::Relaxed);
                         }
                         if evidence.len() > 128 {
-                            evidence.drain(..evidence.len() - 64);
+                            // Cut on a character boundary: the lossy decode can
+                            // hold multi-byte text (localized or non-ASCII
+                            // stderr), and `String::drain` panics inside one.
+                            let mut cut = evidence.len() - 64;
+                            while !evidence.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            evidence.drain(..cut);
                         }
                         let Ok(mut tail) = kept.lock() else { break };
                         tail.extend_from_slice(&buf[..n]);
@@ -852,7 +859,7 @@ fn rsync_append(
     total: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let Placement::Ssh(p) = runner.placement() else {
         return Err("rsync delivery needs an ssh reach".into());
     };
@@ -864,19 +871,32 @@ fn rsync_append(
     // The remote path is under $HOME — rsync expands it remotely when
     // unquoted relative; strip the $HOME/ prefix into a relative path.
     let remote_rel = remote_partial.replace("$HOME/", "");
-    let mut command = Command::new("rsync");
+    let mut command = rsync_command(&ssh_cmd, tar, &rsync_remote(p, &remote_rel));
     command
-        .arg("--partial")
-        .arg("--inplace")
-        .arg("--info=progress2")
-        .arg("-e")
-        .arg(&ssh_cmd)
-        .arg(tar)
-        .arg(rsync_remote(p, &remote_rel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     supervise_rsync_command(&mut command, total, progress, STALL_LIMIT)
+}
+
+/// The rsync invocation, pinned to the C locale. rsync groups the
+/// `--info=progress2` byte counter with the locale's separator (`1.234.567`
+/// where the decimal point is a comma); the progress reader only understands
+/// comma groups, so a localized counter would never appear to advance and the
+/// stall watchdog would kill a healthy transfer. The C locale also keeps the
+/// ssh and rsync diagnostics the error classifier matches in English.
+fn rsync_command(ssh_cmd: &str, tar: &Path, remote: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("rsync");
+    command
+        .env("LC_ALL", "C")
+        .arg("--partial")
+        .arg("--inplace")
+        .arg("--info=progress2")
+        .arg("-e")
+        .arg(ssh_cmd)
+        .arg(tar)
+        .arg(remote);
+    command
 }
 
 fn parse_rsync_progress(line: &[u8]) -> Option<u64> {
@@ -1180,6 +1200,35 @@ mod tests {
             thegn_core::transport_error::ErrorClass::Permanent
         );
         assert!(error.msg.contains("latest diagnostic"), "{}", error.msg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_tail_survives_multibyte_text_across_the_evidence_window() {
+        // 202 bytes whose trim point (len - 64) lands inside a two-byte
+        // character; the unfixed trim panicked the stderr reader there, which
+        // stopped the drain and lost every later diagnostic.
+        let noise = format!("a{}b", "\u{e9}".repeat(100));
+        let mut command = fake_command(&format!(
+            "printf '%s' '{noise}' >&2; sleep 0.1; \\
+             printf 'latest diagnostic\\n' >&2; exit 1"
+        ));
+        let error =
+            supervise_rsync_command(&mut command, 0, &mut |_, _| {}, Duration::from_secs(30))
+                .expect_err("fake rsync exits unsuccessfully");
+        assert!(error.msg.contains("latest diagnostic"), "{}", error.msg);
+    }
+
+    #[test]
+    fn rsync_command_pins_the_c_locale_for_its_progress_counter() {
+        let command = rsync_command("ssh", Path::new("/tmp/image.tar"), "build-host-1:x.partial");
+        let locale = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("LC_ALL"))
+            .and_then(|(_, value)| value);
+        assert_eq!(locale, Some(std::ffi::OsStr::new("C")));
+        // A localized counter is exactly what the reader cannot follow.
+        assert_eq!(parse_rsync_progress(b"1,234,567"), Some(1_234_567));
     }
 
     #[cfg(unix)]

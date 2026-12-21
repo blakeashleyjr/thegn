@@ -200,8 +200,46 @@ pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
         GitLoc::Local(path) => std::fs::read_to_string(path.join(".gitmodules"))?,
         _ => run_text_strict(loc, &["show", "HEAD:.gitmodules"])?,
     };
-    let pointer_diffs = diffs(loc, "HEAD")?;
+    let pointer_diffs = match diffs(loc, "HEAD") {
+        Ok(pointer_diffs) => pointer_diffs,
+        // `git diff --cached HEAD` cannot name an unborn HEAD (a fresh
+        // repository after `git submodule add`, before the first commit).
+        // Nothing is committed there, so every recorded gitlink is an addition.
+        Err(error) => {
+            if !head_is_unborn(loc)? {
+                return Err(error);
+            }
+            unborn_head_diffs(&recorded)
+        }
+    };
     metadata_states(loc, &gitmodules, &recorded, &pointer_diffs)
+}
+
+/// Whether `HEAD` names no commit yet. Any exit other than the quiet "does not
+/// resolve" answer is an error, so a broken repository never reads as unborn.
+fn head_is_unborn(loc: &GitLoc) -> Result<bool> {
+    let (exit, _) = super::run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    match exit {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => anyhow::bail!("git rev-parse HEAD exited with status {other}"),
+    }
+}
+
+/// The index-versus-HEAD gitlink transitions of a repository with no commit:
+/// each recorded gitlink was added. Sorted by path for a stable order.
+fn unborn_head_diffs(recorded: &HashMap<String, String>) -> Vec<SubmoduleDiff> {
+    let mut diffs: Vec<SubmoduleDiff> = recorded
+        .iter()
+        .map(|(path, sha)| SubmoduleDiff {
+            path: path.clone(),
+            old_sha: "0".repeat(sha.len()),
+            new_sha: sha.clone(),
+            kind: SubmoduleDiffKind::Added,
+        })
+        .collect();
+    diffs.sort_by(|a, b| a.path.cmp(&b.path));
+    diffs
 }
 
 /// Build conservative states from superproject metadata without launching Git
@@ -291,6 +329,17 @@ fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
     }
 }
 
+/// Whether `oid` names an object in the local object database. `cat-file -e`
+/// exits 1 for a well-formed id that is absent; any other failure is an error.
+fn object_present(loc: &GitLoc, oid: &str) -> Result<bool> {
+    let (exit, _) = super::run_status(loc, &["cat-file", "-e", oid])?;
+    match exit {
+        0 => Ok(true),
+        1 => Ok(false),
+        other => anyhow::bail!("git cat-file object probe exited with status {other}"),
+    }
+}
+
 pub(crate) fn summary(
     loc: &GitLoc,
     old: &str,
@@ -304,6 +353,20 @@ pub(crate) fn summary(
             limit,
             false,
         ));
+    }
+    // A pointer whose commit is not in the local object database (the usual
+    // offline case, and the all-zero side of an added or deleted gitlink)
+    // degrades to an unavailable summary. It is never fetched and never an
+    // error: `merge-base` would exit 128 for it.
+    for pointer in [old, new] {
+        if !object_present(loc, pointer)? {
+            return Ok(SubmoduleSummary::bounded(
+                SubmoduleDirection::Unknown,
+                Vec::new(),
+                limit,
+                true,
+            ));
+        }
     }
     let facts = AncestorFacts {
         old_is_ancestor: ancestor(loc, old, new)?,
@@ -549,6 +612,74 @@ mod tests {
         let repo = TestRepo::new("submodule-states-missing-worktree");
         let missing = GitLoc::Local(repo.dir.join("missing-checkout"));
         assert!(states(&missing).is_err());
+    }
+
+    #[test]
+    fn states_before_the_first_commit_report_recorded_gitlinks_as_moved() {
+        // `git submodule add` in a fresh repository: `.gitmodules` and the
+        // gitlink are staged while HEAD is still unborn.
+        let repo = TestRepo::new("submodule-states-unborn-head");
+        std::fs::write(
+            repo.dir.join(".gitmodules"),
+            "[submodule \"vendor/lib\"]\n\tpath = vendor/lib\n\turl = https://example.invalid/lib.git\n",
+        )
+        .unwrap();
+        let sha = "a".repeat(40);
+        git_in(
+            &repo.dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},vendor/lib"),
+            ],
+        );
+        let got = states(&repo.loc()).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].path, "vendor/lib");
+        assert_eq!(got[0].recorded_sha, sha);
+        assert_eq!(
+            got[0].pointer,
+            thegn_core::submodule::SubmodulePointer::Moved
+        );
+    }
+
+    #[test]
+    fn summary_of_a_locally_missing_pointer_is_unavailable_not_an_error() {
+        let repo = TestRepo::new("submodule-summary-missing-object");
+        git_in(&repo.dir, &["config", "user.name", "t"]);
+        git_in(&repo.dir, &["config", "user.email", "t@e"]);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "false"]);
+        repo.commit_file("base.txt", "base\n", "base");
+        let present = repo.head();
+        let missing = "b".repeat(40);
+        for (old, new) in [
+            (present.as_str(), missing.as_str()),
+            (missing.as_str(), present.as_str()),
+            // The all-zero side of an added gitlink.
+            ("0000000000000000000000000000000000000000", present.as_str()),
+        ] {
+            let got = summary(&repo.loc(), old, new, 10).unwrap();
+            assert!(got.unavailable, "{old}..{new}: {got:?}");
+            assert_eq!(got.direction, SubmoduleDirection::Unknown);
+            assert!(got.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn summary_lists_the_commits_of_a_forward_move() {
+        let repo = TestRepo::new("submodule-summary-forward");
+        git_in(&repo.dir, &["config", "user.name", "t"]);
+        git_in(&repo.dir, &["config", "user.email", "t@e"]);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "false"]);
+        repo.commit_file("f.txt", "one\n", "one");
+        let old = repo.head();
+        repo.commit_file("f.txt", "two\n", "two");
+        let new = repo.head();
+        let got = summary(&repo.loc(), &old, &new, 10).unwrap();
+        assert_eq!(got.direction, SubmoduleDirection::Forward);
+        assert_eq!(got.commits.len(), 1);
+        assert!(!got.unavailable);
     }
 
     #[test]
