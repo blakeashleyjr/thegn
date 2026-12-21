@@ -5939,3 +5939,75 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     assert!(notice.contains("ANTHROPIC_API_KEY"));
     assert!(notice.contains("agent logins"));
 }
+
+/// THE-3821: a launch resolves the agent entry's `[[agents]].env` once — the
+/// `file:` secret read and any "did not resolve" warning happen in
+/// `launch_spec_full_with_db_impl`, and the composition reuses that result
+/// instead of reading the secret file from disk a second time.
+#[test]
+fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("secret dir");
+    let secret = dir.path().join("token");
+    let write_secret = |value: &str| {
+        std::fs::write(&secret, value).expect("write secret");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))
+            .expect("owner-only secret");
+    };
+    write_secret("first-read");
+
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", secret.to_string_lossy()),
+    );
+    let agent_env = resolved_agent_env(&cfg, "codex", LaunchExtras::default())
+        .expect("configured agent resolves");
+    assert!(agent_env.contains(&("API_TOKEN".into(), "first-read".into())));
+
+    // A second read of the secret file would now observe a different value.
+    write_secret("second-read");
+    let host = outcome_for(None, false, None);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let spec = compose_spec_resolved(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+        Some(&agent_env),
+    )
+    .expect("host pane composes");
+    assert!(
+        spec.env
+            .contains(&("API_TOKEN".into(), "first-read".into())),
+        "composition re-read the secret file: {:?}",
+        spec.env
+    );
+    assert!(
+        !spec
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+
+    // The public entry point still resolves the env itself for callers that
+    // have not (the wizard, tests).
+    let standalone = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+    )
+    .expect("host pane composes");
+    assert!(
+        standalone
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+}

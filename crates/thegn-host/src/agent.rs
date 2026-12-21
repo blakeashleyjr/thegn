@@ -7908,6 +7908,54 @@ pub fn compose_spec(
     sb: &SandboxOutcome,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    let agent_env = resolved_agent_env(cfg, choice, extras);
+    compose_spec_resolved(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        loc,
+        sb,
+        extras,
+        agent_env.as_deref(),
+    )
+}
+
+/// The `[[agents]].env` overlay (+ the stage's) for this launch, secrets
+/// expanded (`env:`/`file:`) and provider-home tildes resolved. `None` when the
+/// choice does not resolve to an agent entry. Each call reads `file:` secrets
+/// from disk and emits any "did not resolve" warning, so a launch resolves it
+/// ONCE and hands the result to [`compose_spec_resolved`] (THE-3821).
+fn resolved_agent_env(
+    cfg: &Config,
+    choice: &str,
+    extras: LaunchExtras<'_>,
+) -> Option<Vec<(String, String)>> {
+    thegn_core::agent_task::effective_agent_with(
+        cfg,
+        choice,
+        extras.stage,
+        extras.permissions,
+        extras.widen_permissions,
+    )
+    .ok()
+    .map(|eff| expand_agent_provider_home_env(eff.expanded_env()))
+}
+
+/// [`compose_spec`] with the agent entry's env already resolved by the caller
+/// (`agent_env`, as [`resolved_agent_env`] builds it), so a launch that needed
+/// it earlier does not re-read its `file:` secrets or repeat its warnings.
+#[allow(clippy::too_many_arguments)]
+fn compose_spec_resolved(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    loc: &GitLoc,
+    sb: &SandboxOutcome,
+    extras: LaunchExtras<'_>,
+    agent_env: Option<&[(String, String)]>,
+) -> anyhow::Result<LaunchSpec> {
     // If the resolved env's sandbox config has an explicit shell override, use
     // it for shell panes. Empty string = resolve from host $SHELL (the default).
     let sb_shell = sb.shell.trim().to_string();
@@ -8067,18 +8115,9 @@ pub fn compose_spec(
     // as its literal ref. Keep it out of a provider CLI's host environment:
     // that process parses raw repo JSON and must not gain a new localEnv read.
     if provider_session.is_none()
-        && let Ok(eff) = thegn_core::agent_task::effective_agent_with(
-            cfg,
-            choice,
-            extras.stage,
-            extras.permissions,
-            extras.widen_permissions,
-        )
+        && let Some(agent_env) = agent_env
     {
-        env.extend(provider_home_env_for_placement(
-            !sb.is_remote,
-            &expand_agent_provider_home_env(eff.expanded_env()),
-        ));
+        env.extend(provider_home_env_for_placement(!sb.is_remote, agent_env));
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
@@ -8970,7 +9009,18 @@ fn launch_spec_full_with_db_impl(
         }
     }
 
-    let mut spec = compose_spec(cfg, worktree, branch, choice, &loc, &outcome, extras)?;
+    // Hand the env resolved above to the composition: resolving it again there
+    // would re-read every `file:` secret and repeat every warning (THE-3821).
+    let mut spec = compose_spec_resolved(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        &loc,
+        &outcome,
+        extras,
+        eff_agent.as_ref().map(|_| agent_env.as_slice()),
+    )?;
     if let Some(stage) = extras.stage
         && let Some(sandbox_spec) = outcome.spec.as_ref()
     {
