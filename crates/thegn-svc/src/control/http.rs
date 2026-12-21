@@ -2036,54 +2036,67 @@ pub(super) async fn mint_ws_ticket(
 
 // ── identity & listing ──────────────────────────────────────────────────────
 
+/// `GET /v1/me` (`me`): the caller's pairing id, label and scopes. A device
+/// token also gets its expiry timestamps and `device` policy summary
+/// `{kind, capabilities, worktrees, max_input_bytes, input_agent_panes_only}`.
+/// Read scope.
 pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     match authed(&state, &headers, Verb::Me).await {
-        Ok(ctx) if ctx.device.is_some() => {
-            let store = Arc::clone(&state.store);
-            let pairing_id = ctx.pairing_id.clone();
-            let row = tokio::task::spawn_blocking(move || {
-                let store = store.lock().map_err(|_| ())?;
-                store.pairing_by_id(&pairing_id).map_err(|_| ())
-            })
-            .await;
-            let row = match row {
-                Ok(Ok(Some(row))) => row,
-                Ok(Ok(None)) | Ok(Err(())) => {
-                    return correlated_internal_response(
-                        anyhow::anyhow!("device pairing row unavailable after authentication"),
-                        "control store is unavailable",
-                    );
-                }
-                Err(join) => {
-                    return correlated_internal_response(
-                        anyhow::Error::new(join).context("device pairing lookup task failed"),
-                        "control store is unavailable",
-                    );
-                }
-            };
-            let hard_expires_at = if state.device_token_max_secs == 0 {
-                None
-            } else {
-                i64::try_from(state.device_token_max_secs)
-                    .ok()
-                    .and_then(|secs| secs.checked_mul(1000))
-                    .map(|max_ms| row.created_at.saturating_add(max_ms))
-            };
-            axum::Json(json!({
+        Ok(ctx) => match ctx.device.as_ref() {
+            Some(device) => {
+                let store = Arc::clone(&state.store);
+                let pairing_id = ctx.pairing_id.clone();
+                let row = tokio::task::spawn_blocking(move || {
+                    let store = store.lock().map_err(|_| ())?;
+                    store.pairing_by_id(&pairing_id).map_err(|_| ())
+                })
+                .await;
+                let row = match row {
+                    Ok(Ok(Some(row))) => row,
+                    Ok(Ok(None)) | Ok(Err(())) => {
+                        return correlated_internal_response(
+                            anyhow::anyhow!("device pairing row unavailable after authentication"),
+                            "control store is unavailable",
+                        );
+                    }
+                    Err(join) => {
+                        return correlated_internal_response(
+                            anyhow::Error::new(join).context("device pairing lookup task failed"),
+                            "control store is unavailable",
+                        );
+                    }
+                };
+                let hard_expires_at = if state.device_token_max_secs == 0 {
+                    None
+                } else {
+                    i64::try_from(state.device_token_max_secs)
+                        .ok()
+                        .and_then(|secs| secs.checked_mul(1000))
+                        .map(|max_ms| row.created_at.saturating_add(max_ms))
+                };
+                axum::Json(json!({
+                    "pairing_id": ctx.pairing_id,
+                    "label": ctx.label,
+                    "scopes": ctx.scopes.to_csv(),
+                    "expires_at": row.expires_at,
+                    "hard_expires_at": hard_expires_at,
+                    "device": {
+                        "kind": row.device_kind,
+                        "capabilities": &device.policy.capabilities,
+                        "worktrees": &device.policy.worktrees,
+                        "max_input_bytes": device.policy.max_input_bytes,
+                        "input_agent_panes_only": device.policy.input_agent_panes_only,
+                    },
+                }))
+                .into_response()
+            }
+            None => axum::Json(json!({
                 "pairing_id": ctx.pairing_id,
                 "label": ctx.label,
                 "scopes": ctx.scopes.to_csv(),
-                "expires_at": row.expires_at,
-                "hard_expires_at": hard_expires_at,
             }))
-            .into_response()
-        }
-        Ok(ctx) => axum::Json(json!({
-            "pairing_id": ctx.pairing_id,
-            "label": ctx.label,
-            "scopes": ctx.scopes.to_csv(),
-        }))
-        .into_response(),
+            .into_response(),
+        },
         Err(r) => r,
     }
 }

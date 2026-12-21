@@ -6061,6 +6061,71 @@ async fn device_me_reports_expiry_fields() {
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
 }
 
+#[tokio::test]
+async fn device_me_includes_policy_summary() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/w/a/", "/w/b"]);
+    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+
+    let (status, body) = get_json_as(
+        &r,
+        "/v1/me",
+        &token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["device"]["kind"], "phone");
+    assert_eq!(
+        body["device"]["capabilities"],
+        serde_json::json!(&policy.capabilities)
+    );
+    assert_eq!(
+        body["device"]["worktrees"],
+        serde_json::json!(["/w/a/", "/w/b"])
+    );
+    assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
+    assert_eq!(
+        body["device"]["input_agent_panes_only"],
+        policy.input_agent_panes_only
+    );
+    let mut keys = body["device"]
+        .as_object()
+        .expect("device summary is an object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "capabilities",
+            "input_agent_panes_only",
+            "kind",
+            "max_input_bytes",
+            "worktrees",
+        ]
+    );
+    assert!(body.get("expires_at").is_some());
+    assert!(body.get("hard_expires_at").is_some());
+}
+
+#[tokio::test]
+async fn ordinary_me_has_no_device_key() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/me", &bearer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("device").is_none());
+
+    let admin = rig(true);
+    let response = call_response(&admin, "GET", "/v1/me", None, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("device").is_none());
+}
+
 /// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
 /// and that refusal must come before the idle-expiry slide. Otherwise every
 /// request from the wrong peer would keep the phone's token alive.
