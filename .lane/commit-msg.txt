@@ -1,1 +1,8 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): harden fsperm path handling and log rotation
+
+Handle bare relative log paths during startup rotation, reject trailing
+separator or dot spellings that resolve through leaf symlinks in path-based
+directory helpers, only skip directory chmod for owned directories, and drop
+a broken RootedDir doc link.
+
+Refs: HUNT2-bug-core-51
