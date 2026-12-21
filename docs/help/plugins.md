@@ -126,7 +126,7 @@ notification center; a `PaletteAction` contribution appears as a row in the
 log surface them.
 
 A view over 256 rows, 4096 spans or 128 KiB of text is rejected, and the
-previous view stays in place. JSON frames nested more than 32 levels are
+previous view stays in place. JSON frames nested more than 64 levels are
 rejected before parsing.
 
 Plugin declarations are bounded too: a manifest may have up to 64 contributions
