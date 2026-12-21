@@ -250,6 +250,68 @@ mod tests {
     }
 
     #[test]
+    fn an_upgraded_database_indexes_the_global_age_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v146.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "DROP INDEX idx_remote_events_at_ms;
+                     INSERT INTO remote_events(sandbox_key, at_ms, kind, detail)
+                       VALUES('e/gone', 1, 'restart', '{}');
+                     PRAGMA user_version=146;",
+                )
+                .unwrap();
+        }
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let index_exists: bool = upgraded
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                                AND name='idx_remote_events_at_ms'
+                                AND tbl_name='remote_events')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index_exists, "v147 adds the age index to a v146 database");
+        let plan = {
+            let mut stmt = upgraded
+                .conn()
+                .prepare("EXPLAIN QUERY PLAN DELETE FROM remote_events WHERE at_ms < ?1")
+                .unwrap();
+            stmt.query_map([100_i64], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        assert!(
+            plan.contains("USING INDEX idx_remote_events_at_ms"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN remote_events"), "{plan}");
+        upgraded
+            .add_remote_event("e/live", EVENT_MAX_AGE_MS + 2, "restart", "{}")
+            .unwrap();
+        let remaining: i64 = upgraded
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM remote_events WHERE sandbox_key='e/gone'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn a_quiet_sandboxs_stale_events_are_not_read_back() {
         let db = Db::open_memory().unwrap();
         let then = 10 * EVENT_MAX_AGE_MS;

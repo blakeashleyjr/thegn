@@ -4087,6 +4087,39 @@ pub(crate) fn verify_v144_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v147: index the remote event journal by timestamp so the global 30-day
+/// age trim in `Db::add_remote_event` deletes an indexed range rather than
+/// scanning the whole journal inside the write transaction.
+pub(crate) fn migrate_v147(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_remote_events_at_ms ON remote_events(at_ms);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v147_schema(conn: &Connection) -> Result<()> {
+    let index_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                        AND name='idx_remote_events_at_ms' AND tbl_name='remote_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !index_exists {
+        bail!("schema v147 missing idx_remote_events_at_ms on remote_events");
+    }
+    let columns = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM pragma_index_info('idx_remote_events_at_ms') ORDER BY seqno",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if columns.first().map(String::as_str) != Some("at_ms") {
+        bail!("schema v147 idx_remote_events_at_ms does not lead with at_ms");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -9500,6 +9533,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn v147_adds_the_remote_event_age_index_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE remote_events (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               sandbox_key TEXT NOT NULL,
+               at_ms INTEGER NOT NULL,
+               kind TEXT NOT NULL,
+               detail TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX idx_remote_events_key ON remote_events(sandbox_key, id);",
+        )
+        .unwrap();
+        assert!(super::verify_v147_schema(&conn).is_err());
+        super::migrate_v147(&conn).unwrap();
+        super::migrate_v147(&conn).unwrap();
+        super::verify_v147_schema(&conn).unwrap();
     }
 
     #[test]
