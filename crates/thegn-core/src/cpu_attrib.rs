@@ -220,10 +220,22 @@ struct Group<'a, T> {
     name: &'a str,
     usage: Usage,
     children: Vec<T>,
-    /// Worktree groups: the slug named scopes are matched against.
-    slug: Option<String>,
     /// Worktree groups: their named scopes, one per kind.
     jobs: Vec<(ScopeKind, Usage)>,
+}
+
+/// The sampled processes of each pane, keyed by pane id: one pass over the
+/// sample instead of one per pane.
+type PaneProcs<'a> = BTreeMap<u32, Vec<&'a TopProc>>;
+
+fn pane_procs(procs: &[TopProc]) -> PaneProcs<'_> {
+    let mut by_pane = PaneProcs::new();
+    for p in procs {
+        if let Owner::Pane(id) = p.owner {
+            by_pane.entry(id).or_default().push(p);
+        }
+    }
+    by_pane
 }
 
 /// Per-field larger of two readings; an unknown side contributes nothing.
@@ -311,22 +323,21 @@ pub fn build_compact(
 }
 
 /// Whether a worktree has anything live to show.
-fn has_readings(wt: &Group<'_, PaneNode<'_>>, procs: &[TopProc]) -> bool {
+fn has_readings(wt: &Group<'_, PaneNode<'_>>, procs: &PaneProcs<'_>) -> bool {
     wt.usage.cpu_pct.is_some()
         || wt.usage.rss.is_some()
         || !wt.jobs.is_empty()
-        || wt.children.iter().any(|pane| {
-            procs
-                .iter()
-                .any(|p| p.owner == Owner::Pane(pane.owner.pane_id))
-        })
+        || wt
+            .children
+            .iter()
+            .any(|pane| procs.contains_key(&pane.owner.pane_id))
 }
 
 /// Drop worktrees without readings, keep the `max` heaviest of the rest, and
 /// drop workspaces left empty. Returns `(trimmed, idle)` counts.
 fn fold_worktrees<'a>(
     workspaces: &mut Vec<Group<'a, Group<'a, PaneNode<'a>>>>,
-    procs: &[TopProc],
+    procs: &PaneProcs<'_>,
     sort: SortKey,
     max: usize,
 ) -> (usize, usize) {
@@ -382,44 +393,59 @@ fn build_inner(
         .collect();
 
     // Group owners: workspace → worktree → pane, in first-seen order, then
-    // sorted by weight below. A duplicate pane id keeps its first owner.
+    // sorted by weight below. A duplicate pane id keeps its first owner. The
+    // name → position maps keep this linear-ish in the pane count: thegn can
+    // hold hundreds of worktrees and this runs at every sample.
     let mut seen = std::collections::BTreeSet::new();
     let mut workspaces: Vec<Group<'_, Group<'_, PaneNode<'_>>>> = Vec::new();
+    let mut ws_at: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut wt_at: BTreeMap<(usize, &str), usize> = BTreeMap::new();
+    // Slug → (workspace, worktree) positions, for matching named scopes. Only
+    // built when there is a named scope to match.
+    let wants_slugs = inputs
+        .scopes
+        .iter()
+        .any(|s| s.kind.is_some() && s.worktree.is_some());
+    let mut slug_home: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for owner in inputs.owners {
         if !seen.insert(owner.pane_id) {
             continue;
         }
         let usage = pane_usage.get(&owner.pane_id).copied().unwrap_or_default();
-        let ws_index = match workspaces.iter().position(|w| w.name == owner.workspace) {
-            Some(i) => i,
-            None => {
-                workspaces.push(Group {
-                    name: &owner.workspace,
-                    usage: Usage::default(),
-                    children: Vec::new(),
-                    slug: None,
-                    jobs: Vec::new(),
-                });
-                workspaces.len() - 1
-            }
-        };
+        let ws_index = *ws_at.entry(owner.workspace.as_str()).or_insert_with(|| {
+            workspaces.push(Group {
+                name: &owner.workspace,
+                usage: Usage::default(),
+                children: Vec::new(),
+                jobs: Vec::new(),
+            });
+            workspaces.len() - 1
+        });
         let ws = &mut workspaces[ws_index];
         ws.usage = ws.usage.plus(usage);
-        let wt_index = match ws.children.iter().position(|w| w.name == owner.worktree) {
-            Some(i) => i,
-            None => {
+        let wt_index = *wt_at
+            .entry((ws_index, owner.worktree.as_str()))
+            .or_insert_with(|| {
                 ws.children.push(Group {
                     name: &owner.worktree,
                     usage: Usage::default(),
                     children: Vec::new(),
-                    slug: Some(scope_slug(
-                        owner.worktree_path.as_deref().unwrap_or(&owner.worktree),
-                    )),
                     jobs: Vec::new(),
                 });
-                ws.children.len() - 1
-            }
-        };
+                let wt_index = ws.children.len() - 1;
+                if wants_slugs {
+                    // A slug shared by several worktrees belongs to the first
+                    // in (workspace, worktree) order.
+                    let slug =
+                        scope_slug(owner.worktree_path.as_deref().unwrap_or(&owner.worktree));
+                    let home = (ws_index, wt_index);
+                    slug_home
+                        .entry(slug)
+                        .and_modify(|at| *at = (*at).min(home))
+                        .or_insert(home);
+                }
+                wt_index
+            });
         let wt = &mut ws.children[wt_index];
         wt.usage = wt.usage.plus(usage);
         wt.children.push(PaneNode { owner, usage });
@@ -437,16 +463,11 @@ fn build_inner(
             unnamed = Some(unnamed.unwrap_or_default().plus(usage));
             continue;
         };
-        let home = workspaces.iter_mut().find_map(|ws| {
-            let wt = ws
-                .children
-                .iter_mut()
-                .find(|wt| wt.slug.as_deref() == Some(slug))?;
-            Some((&mut ws.usage, wt))
-        });
-        match home {
-            Some((ws_usage, wt)) => {
-                *ws_usage = ws_usage.plus(usage);
+        match slug_home.get(slug) {
+            Some(&(ws_index, wt_index)) => {
+                let ws = &mut workspaces[ws_index];
+                ws.usage = ws.usage.plus(usage);
+                let wt = &mut ws.children[wt_index];
                 wt.usage = wt.usage.plus(usage);
                 merge_job(&mut wt.jobs, kind, usage);
             }
@@ -459,8 +480,9 @@ fn build_inner(
     }
 
     workspaces.sort_by(|a, b| by_weight(a.usage, a.name, b.usage, b.name, sort));
+    let mut pane_procs = pane_procs(inputs.procs);
     let folded = max_worktrees
-        .map(|max| fold_worktrees(&mut workspaces, inputs.procs, sort, max))
+        .map(|max| fold_worktrees(&mut workspaces, &pane_procs, sort, max))
         .filter(|(trimmed, idle)| trimmed + idle > 0);
 
     let mut tree_rows: Vec<AttribRow> = Vec::new();
@@ -500,11 +522,8 @@ fn build_inner(
                     pane.usage,
                     Some(pane.owner.pane_id),
                 ));
-                let mut procs: Vec<&TopProc> = inputs
-                    .procs
-                    .iter()
-                    .filter(|p| p.owner == Owner::Pane(pane.owner.pane_id))
-                    .collect();
+                // Pane ids are unique here, so each list is taken once.
+                let mut procs = pane_procs.remove(&pane.owner.pane_id).unwrap_or_default();
                 procs.sort_by(|a, b| {
                     let (ua, ub) = (proc_usage(a), proc_usage(b));
                     by_weight(ua, &a.name, ub, &b.name, sort).then_with(|| a.pid.cmp(&b.pid))
@@ -1279,5 +1298,109 @@ mod tests {
         let trimmed = build_compact(&input, SortKey::Mem, 3, 1);
         find(&trimmed.rows, "w/b");
         assert_eq!(find(&trimmed.rows, "+1 more worktree").kind, RowKind::More);
+    }
+
+    /// Best of three wall times for one compact build over `n` worktrees of one
+    /// workspace, one pane each.
+    fn grouping_time(n: u32) -> std::time::Duration {
+        let owners: Vec<PaneOwner> = (0..n)
+            .map(|i| owner(i, "repo", &format!("repo/wt-{i:06}"), "1", None))
+            .collect();
+        let input = inputs(&owners, Some(&[]), &[]);
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+                let took = start.elapsed();
+                assert_eq!(find(&tree.rows, &format!("{n} idle worktrees")).depth, 0);
+                took
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    #[test]
+    fn grouping_cost_does_not_grow_quadratically_with_worktrees() {
+        // The popup rebuilds the tree on the event loop at every sample, so
+        // grouping must index its groups: a linear scan per pane made 16x the
+        // worktrees cost ~256x. Linear-ish growth is ~16x; 80x leaves room for
+        // a loaded machine while a quadratic regression still fails.
+        let (small, large) = (grouping_time(2_000), grouping_time(32_000));
+        assert!(
+            large < small.max(std::time::Duration::from_micros(200)) * 80,
+            "2k worktrees: {small:?}, 32k worktrees: {large:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_names_and_slugs_keep_first_seen_grouping() {
+        // Same worktree name under two workspaces stays two groups; a repeated
+        // (workspace, worktree) pair, however far apart, stays one.
+        let mut owners = vec![
+            owner(1, "b", "main", "1", None),
+            owner(2, "a", "main", "1", None),
+            owner(3, "b", "main", "2", None),
+            owner(4, "a", "other", "1", None),
+        ];
+        // `a/other` and both `main`s share the path basename, so one slug.
+        for o in &mut owners {
+            o.worktree_path = Some("/repos/shared".into());
+        }
+        let panes = [
+            pane(1, 1.0, 1),
+            pane(2, 2.0, 2),
+            pane(3, 4.0, 4),
+            pane(4, 8.0, 8),
+        ];
+        let scopes = [scope(Some(ScopeKind::Gate), Some("shared"), 100.0, 100)];
+        let mut input = inputs(&owners, Some(&panes), &[]);
+        input.scopes = &scopes;
+        let tree = build(&input, SortKey::Cpu, TOP_PER_PANE);
+        let shape: Vec<(u8, &str, Option<f32>)> = tree
+            .rows
+            .iter()
+            .take_while(|r| r.kind != RowKind::Thegn)
+            .map(|r| (r.depth, r.label.as_str(), r.cpu_pct))
+            .collect();
+        // The scope joins the first-seen workspace's first matching worktree
+        // (`b`/`main`), not `a`'s, and rolls up into `b`.
+        assert_eq!(
+            shape,
+            vec![
+                (0, "b", Some(105.0)),
+                (1, "main", Some(105.0)),
+                (2, "gate", Some(100.0)),
+                (2, "2", Some(4.0)),
+                (2, "1", Some(1.0)),
+                (0, "a", Some(10.0)),
+                (1, "other", Some(8.0)),
+                (2, "1", Some(8.0)),
+                (1, "main", Some(2.0)),
+                (2, "1", Some(2.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_later_worktree_of_an_earlier_workspace_wins_a_shared_slug() {
+        // Creation order is b/x, a/y, b/z; `y` and `z` share a slug. The scope
+        // belongs to workspace `b` (first seen), though `a/y` was created
+        // before `b/z`.
+        let mut owners = vec![
+            owner(1, "b", "x", "1", None),
+            owner(2, "a", "y", "1", None),
+            owner(3, "b", "z", "1", None),
+        ];
+        owners[1].worktree_path = Some("/one/dup".into());
+        owners[2].worktree_path = Some("/two/dup".into());
+        let scopes = [scope(Some(ScopeKind::Agent), Some("dup"), 9.0, 9)];
+        let mut input = inputs(&owners, Some(&[]), &[]);
+        input.scopes = &scopes;
+        let tree = build(&input, SortKey::Cpu, TOP_PER_PANE);
+        let z = tree.rows.iter().position(|r| r.label == "z").expect("z");
+        assert!(close(tree.rows[z].cpu_pct, 9.0));
+        assert_eq!(tree.rows[z + 1].label, "agent");
+        assert_eq!(find(&tree.rows, "y").cpu_pct, None);
+        assert!(close(find(&tree.rows, "b").cpu_pct, 9.0));
     }
 }
