@@ -133,13 +133,19 @@ impl DbSource {
                  WHERE expires_at IS NULL OR expires_at > strftime('%s', 'now') * 1000 \
                  ORDER BY session_id"
             }
-            // The `host <verb> <name>` slots take the `[host.<name>]` alias and
-            // rebuild the id as `host:<name>` themselves, so the alias is the
-            // value — never the stored id (`host:gpu`, `anon-ssh:…`, `local`,
-            // `cloud:…`), which no host verb accepts back. Rows that are not
-            // named hosts have no alias and are not offered.
+            // The `host <verb> <name>` slots resolve their argument as a
+            // `[host.<name>]` alias (`HostId::named(name)` /
+            // `Config::host_binding(name)`), while the stored ids
+            // (`host:gpu`, `anon-ssh:…`, `local`, `cloud:…`) do not encode an
+            // alias: an accepted `host:gpu` became `host:host:gpu`. Only
+            // `host:` rows are offered, with the prefix stripped in Rust so
+            // SQLite's NUL-terminated `substr` cannot turn `host:gpu\0other`
+            // into the different alias `gpu`. Configured cloud hosts resolve
+            // to `HostId::cloud` (and `host drain <alias>` can persist the
+            // alias only as `hosts.name`), so their alias remains a gap that
+            // needs config context; follow-up.
             SourceKind::Host => {
-                "SELECT substr(host_id, 6), COALESCE(reach_kind, '') FROM hosts \
+                "SELECT host_id, COALESCE(reach_kind, '') FROM hosts \
                  WHERE substr(host_id, 1, 5) = 'host:' AND length(host_id) > 5 \
                  ORDER BY last_used DESC"
             }
@@ -237,6 +243,19 @@ fn collect_db_candidates(
                     candidates.push(Candidate::described(path, &row.value));
                 }
                 candidates
+            }
+            SourceKind::Host => {
+                let Some(alias) = row.value.strip_prefix("host:") else {
+                    continue;
+                };
+                if alias.is_empty() {
+                    continue;
+                }
+                let alias = alias.to_owned();
+                vec![Candidate::described(
+                    alias,
+                    row.description.unwrap_or_default(),
+                )]
             }
             _ => vec![row],
         };
@@ -857,20 +876,43 @@ mod tests {
         // `host <verb> <name>` slot resolves its argument as a `[host.<name>]`
         // alias (`HostId::named(name)` / `Config::host_binding(name)`), so an
         // accepted `host:build-host-1` became `host:host:build-host-1` and the
-        // verb failed; `local`, `anon-ssh:…` and `cloud:…` rows have no alias
-        // at all and could never be addressed.
+        // verb failed. The stored id does not encode an alias: `local`,
+        // `anon-ssh:…` and `cloud:…` rows have none, and a configured cloud
+        // host resolves to `HostId::cloud`, so its alias is a remaining gap
+        // needing config context.
         let (_d, path) = seeded();
         let hosts = values(SourceKind::Host, &path, "");
         assert_eq!(hosts, ["build-host-1"]);
         for alias in &hosts {
-            assert!(
-                crate::host::HostId::parse(crate::host::HostId::named(alias).as_str()).is_some(),
-                "{alias} must round-trip as a named host id"
+            let reconstructed = crate::host::HostId::named(alias);
+            assert_eq!(
+                reconstructed.as_str(),
+                "host:build-host-1",
+                "{alias} must reconstruct the seeded host id"
             );
+            let parsed = crate::host::HostId::parse(reconstructed.as_str());
+            assert_eq!(parsed, Some(reconstructed));
         }
         // The stored id spelling completes nothing.
         assert!(values(SourceKind::Host, &path, "host:").is_empty());
         assert!(values(SourceKind::Host, &path, "anon-").is_empty());
+    }
+
+    #[test]
+    fn host_ids_with_embedded_nul_do_not_alias_another_host() {
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            let poisoned = "host:gpu\0other";
+            conn.execute(
+                "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 100)",
+                [poisoned],
+            )
+            .unwrap();
+        }
+        assert!(values(SourceKind::Host, &path, "gpu").is_empty());
+        assert_eq!(values(SourceKind::Host, &path, ""), ["build-host-1"]);
     }
 
     #[test]
