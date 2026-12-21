@@ -23,7 +23,8 @@ the pane daemon) exposed over three transports:
 - **gRPC** (`thegn.control.v1.Control`, same TCP port): a mechanical
   mirror for external tooling. See
   `crates/thegn-svc/proto/thegn/control/v1/control.proto`.
-  Device tokens are HTTP-only; gRPC refuses them with `PERMISSION_DENIED`.
+  Device tokens are HTTP-only; gRPC refuses them with `UNAUTHENTICATED`
+  (`invalid or revoked token`, indistinguishable from an unknown bearer).
 
 Transport security (v1): Thegn's native TCP backend is plaintext and defaults
 to loopback-only on both client and daemon. Remote access should use a
