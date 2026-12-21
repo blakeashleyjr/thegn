@@ -466,7 +466,7 @@ these values through the typed status model. `landed` MAY follow `running`,
 `done`, `pr_open`, or legacy `merged`; `superseded` and `keep` MAY close an
 active, `done`, `failed`, or `merged` row. These statuses SHALL not be treated
 as active or eligible for redispatch. A `keep` row SHALL hold its worktree from
-pruning and cleanup.
+pruning and cleanup, and dispatch retention SHALL NOT delete a `keep` row.
 
 #### Scenario: A landed lane remains identifiable after restart
 
