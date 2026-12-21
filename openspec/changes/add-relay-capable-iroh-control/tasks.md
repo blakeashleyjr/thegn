@@ -20,5 +20,9 @@ roadmap J 125.
 - [ ] M-REL-10 (THE-3139): process-level relay qualification
       (`crates/thegn-host/tests/serve_iroh_relay_process.rs`: relay-only,
       wrong-IP fallback, revoke, cross-daemon). Blocked on M-REL-5/M-REL-7
-      (`pair direct new --relay-url`, relay-aware `redeem`/`me --json`).
+      (`pair direct new --relay-url`, relay-aware `redeem`/`me --json`), which
+      are absent from this worktree's HEAD. The `tg/fint-15` ref contains these
+      APIs, but integrating them here also requires unrelated shared changes;
+      keep this task open until those prerequisites land on the integration
+      branch and all four Linux process cases have remote gate evidence.
 - [ ] Run `just ci` (central CI verification; this lane cannot build or test).
