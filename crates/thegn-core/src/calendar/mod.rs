@@ -1128,6 +1128,12 @@ const BUCKET_KEY_BYTES: usize = std::mem::size_of::<NaiveDate>()
     + std::mem::size_of::<Vec<Arc<CalEvent>>>()
     + MAP_ENTRY_OVERHEAD;
 
+/// Conservative retained bytes of one detached-instance index entry: the outer
+/// map key, the inner set slot, and its normalized recurrence key.
+const DETACHED_INDEX_BYTES: usize = 2 * std::mem::size_of::<&str>()
+    + 2 * std::mem::size_of::<String>()
+    + 2 * MAP_ENTRY_OVERHEAD;
+
 /// DTEND − DTSTART in the event's own frame: calendar days for Date, wall
 /// time for Zoned, and elapsed UTC time for Instant. `None` for a mixed-shape,
 /// inverted, or unrepresentable span.
@@ -1303,9 +1309,17 @@ pub fn expand_calendar_with_budget(
     let mut out: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
     let mut unique = Vec::new();
     let mut skipped = 0usize;
+    let remaining_visits = budget
+        .max_source_visits
+        .saturating_sub(budget.used_source_visits());
+    if events.len() > remaining_visits {
+        return Err(ExpansionError::Budget(ExpansionLimit::SourceVisits));
+    }
     let mut overrides: HashMap<(&str, &str), HashSet<String>> = HashMap::new();
     for event in events {
+        budget.source_visit()?;
         if let Some(recurrence_id) = &event.recurrence_id {
+            budget.bytes(DETACHED_INDEX_BYTES)?;
             overrides
                 .entry((event.source.as_str(), event.uid.as_str()))
                 .or_default()
@@ -1313,7 +1327,6 @@ pub fn expand_calendar_with_budget(
         }
     }
     for e in events {
-        budget.source_visit()?;
         if e.recurrence_id.is_some() && e.status == EventStatus::Cancelled {
             continue;
         }
