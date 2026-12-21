@@ -33,7 +33,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 pub use crate::sandbox_cpucap::ScopeKind;
+#[cfg(not(test))]
 use crate::sandbox_cpucap::scope_slug;
+#[cfg(test)]
+use tests::scope_slug;
 
 /// Most rows a tree renders, the "+N more" row included. Workspaces, worktrees
 /// and the thegn/outside tail are always kept; processes are trimmed first,
@@ -683,6 +686,9 @@ fn cap_rows(rows: Vec<AttribRow>, budget: usize) -> Vec<AttribRow> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
     use super::{
         AttribInputs, AttribRow, MAX_LOOSE_JOBS, MAX_ROWS, Owner, PaneOwner, PaneUsage, RowKind,
         ScopeKind, ScopeUsage, SelfUsage, SortKey, TOP_PER_PANE, TOP_WORKTREES, TopProc,
@@ -690,6 +696,25 @@ mod tests {
     };
 
     const EPS: f32 = 1e-4;
+
+    thread_local! {
+        static SLUG_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts `scope_slug` calls in this thread; the production code imports
+    /// this shim under `cfg(test)`.
+    pub(super) fn scope_slug(worktree: &str) -> String {
+        SLUG_BUILDS.with(|n| n.set(n.get() + 1));
+        crate::sandbox_cpucap::scope_slug(worktree)
+    }
+
+    fn slug_builds() -> usize {
+        SLUG_BUILDS.with(|n| n.get())
+    }
+
+    fn reset_slug_builds() {
+        SLUG_BUILDS.with(|n| n.set(0));
+    }
 
     fn owner(id: u32, ws: &str, wt: &str, tab: &str, program: Option<&str>) -> PaneOwner {
         PaneOwner {
@@ -1300,23 +1325,38 @@ mod tests {
         assert_eq!(find(&trimmed.rows, "+1 more worktree").kind, RowKind::More);
     }
 
+    /// Best of three wall times for a run, mirroring the popup's repeated
+    /// rebuilds on the event loop. The fixtures scale by 16x between the two
+    /// measurements, so linear-ish work grows ~16-25x and quadratic work ~256x.
+    fn best_of_three(mut run: impl FnMut()) -> Duration {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                run();
+                start.elapsed()
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    fn assert_subquadratic(small: Duration, large: Duration, what: &str) {
+        assert!(
+            large < small.max(Duration::from_micros(200)) * 80,
+            "{what}: small {small:?}, large {large:?}"
+        );
+    }
+
     /// Best of three wall times for one compact build over `n` worktrees of one
     /// workspace, one pane each.
-    fn grouping_time(n: u32) -> std::time::Duration {
+    fn grouping_time(n: u32) -> Duration {
         let owners: Vec<PaneOwner> = (0..n)
             .map(|i| owner(i, "repo", &format!("repo/wt-{i:06}"), "1", None))
             .collect();
         let input = inputs(&owners, Some(&[]), &[]);
-        (0..3)
-            .map(|_| {
-                let start = std::time::Instant::now();
-                let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
-                let took = start.elapsed();
-                assert_eq!(find(&tree.rows, &format!("{n} idle worktrees")).depth, 0);
-                took
-            })
-            .min()
-            .expect("three runs")
+        best_of_three(|| {
+            let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+            assert_eq!(find(&tree.rows, &format!("{n} idle worktrees")).depth, 0);
+        })
     }
 
     #[test]
@@ -1326,10 +1366,144 @@ mod tests {
         // worktrees cost ~256x. Linear-ish growth is ~16x; 80x leaves room for
         // a loaded machine while a quadratic regression still fails.
         let (small, large) = (grouping_time(2_000), grouping_time(32_000));
-        assert!(
-            large < small.max(std::time::Duration::from_micros(200)) * 80,
-            "2k worktrees: {small:?}, 32k worktrees: {large:?}"
-        );
+        assert_subquadratic(small, large, "worktrees in one workspace");
+    }
+
+    #[test]
+    fn grouping_cost_does_not_grow_quadratically_with_distinct_workspaces() {
+        // One worktree per workspace: a workspace-name scan per pane is
+        // quadratic here even though the worktree scan stays constant.
+        let time = |n: u32| {
+            let owners: Vec<PaneOwner> = (0..n)
+                .map(|i| {
+                    owner(
+                        i,
+                        &format!("ws-{i:06}"),
+                        &format!("wt-{i:06}"),
+                        "1",
+                        None,
+                    )
+                })
+                .collect();
+            let input = inputs(&owners, Some(&[]), &[]);
+            best_of_three(|| {
+                let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+                assert_eq!(find(&tree.rows, &format!("{n} idle worktrees")).depth, 0);
+            })
+        };
+        let (small, large) = (time(1_000), time(16_000));
+        assert_subquadratic(small, large, "distinct workspaces");
+    }
+
+    #[test]
+    fn named_scope_lookup_does_not_grow_quadratically_with_worktrees() {
+        // Every scope targets the last worktree in search order, so a linear
+        // workspace/worktree slug scan costs scopes x worktrees.
+        let time = |n: u32| {
+            let owners: Vec<PaneOwner> = (0..n)
+                .map(|i| owner(i, "repo", &format!("wt-{i:06}"), "1", None))
+                .collect();
+            let last = format!("wt-{:06}", n - 1);
+            let scopes: Vec<ScopeUsage> = (0..n)
+                .map(|_| scope(Some(ScopeKind::Gate), Some(last.as_str()), 1.0, 1))
+                .collect();
+            let mut input = inputs(&owners, Some(&[]), &[]);
+            input.scopes = &scopes;
+            best_of_three(|| {
+                let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+                find(&tree.rows, &last);
+                assert_eq!(
+                    find(&tree.rows, &format!("{} idle worktrees", n - 1)).depth,
+                    0
+                );
+            })
+        };
+        let (small, large) = (time(500), time(8_000));
+        assert_subquadratic(small, large, "named scopes on late worktrees");
+    }
+
+    #[test]
+    fn worktree_slugs_are_built_only_when_named_scopes_exist() {
+        let owners: Vec<PaneOwner> = (0..200)
+            .map(|i| owner(i, "repo", &format!("wt-{i:03}"), "1", None))
+            .collect();
+        let mut input = inputs(&owners, Some(&[]), &[]);
+
+        reset_slug_builds();
+        let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+        assert_eq!(slug_builds(), 0);
+        find(&tree.rows, "200 idle worktrees");
+
+        // Anonymous scopes are not named scope matches either.
+        let anonymous = [scope(None, None, 1.0, 1)];
+        input.scopes = &anonymous;
+        reset_slug_builds();
+        let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+        assert_eq!(slug_builds(), 0);
+        find(&tree.rows, "200 idle worktrees");
+
+        let named = [scope(Some(ScopeKind::Gate), Some("wt-199"), 1.0, 1)];
+        input.scopes = &named;
+        reset_slug_builds();
+        let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+        assert_eq!(slug_builds(), owners.len());
+        let wt = tree
+            .rows
+            .iter()
+            .position(|r| r.label == "wt-199")
+            .expect("last worktree");
+        assert!(close(tree.rows[wt].cpu_pct, 1.0));
+    }
+
+    #[test]
+    fn compact_liveness_check_does_not_scan_processes_per_pane() {
+        // Every idle worktree has its own pane, and the sampled processes all
+        // belong to the last pane: each idle liveness check must not walk the
+        // whole sample.
+        let time = |n: u32| {
+            let owners: Vec<PaneOwner> = (1..=n)
+                .map(|i| owner(i, "repo", &format!("wt-{i:06}"), "1", None))
+                .collect();
+            let procs: Vec<TopProc> = (0..n)
+                .map(|i| proc_row(10_000 + i, "p", 1.0, 1, Owner::Pane(n)))
+                .collect();
+            let last = format!("wt-{n:06}");
+            let input = inputs(&owners, None, &procs);
+            best_of_three(|| {
+                let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
+                find(&tree.rows, &last);
+                assert_eq!(
+                    find(&tree.rows, &format!("{} idle worktrees", n - 1)).depth,
+                    0
+                );
+            })
+        };
+        let (small, large) = (time(600), time(9_600));
+        assert_subquadratic(small, large, "compact liveness with sampled processes");
+    }
+
+    #[test]
+    fn pane_rows_do_not_scan_processes_per_pane() {
+        // One live pane per row and one sampled process per pane: constructing
+        // the pane rows must not rescan the whole sample for every pane.
+        let time = |n: u32| {
+            let owners: Vec<PaneOwner> = (1..=n)
+                .map(|i| owner(i, "repo", "repo/main", "1", None))
+                .collect();
+            let panes: Vec<PaneUsage> = (1..=n).map(|i| pane(i, 2.0, 10)).collect();
+            let procs: Vec<TopProc> = (1..=n)
+                .map(|i| proc_row(10_000 + i, "p", 1.0, 1, Owner::Pane(i)))
+                .collect();
+            let input = inputs(&owners, Some(&panes), &procs);
+            best_of_three(|| {
+                let tree = build(&input, SortKey::Cpu, TOP_PER_PANE);
+                find(&tree.rows, "repo/main");
+                assert_eq!(tree.rows.len(), MAX_ROWS);
+                assert!(tree.rows.iter().any(|r| r.kind == RowKind::Pane));
+            })
+        };
+        let (small, large) = (time(600), time(9_600));
+        assert_subquadratic(small, large, "pane rows with sampled processes");
     }
 
     #[test]
