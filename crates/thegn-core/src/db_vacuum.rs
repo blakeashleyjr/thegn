@@ -1376,6 +1376,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn removed_root_sweeps_skip_registry_reads_without_candidates() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let registry_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&registry_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = context.action
+                    && (table_name == "worktrees" || table_name == "workspaces")
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        assert_eq!(
+            db.prune_removed_worktree_rows(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            (0, 0)
+        );
+        assert_eq!(registry_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.prune_removed_merge_events(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            0
+        );
+        assert_eq!(registry_reads.load(Ordering::SeqCst), 0);
+    }
+
     fn dispatch(
         db: &Db,
         worktree: &str,
