@@ -117,7 +117,7 @@ pub(super) async fn middleware(
     };
     // Session input and anything else main's in-memory store owns is left to
     // its handler; see `routes::durable_idempotency` for the boundary.
-    if !route.idempotent_by_key || !super::routes::durable_idempotency(route.capability) {
+    if !route.durable_idempotency {
         return next.run(request).await;
     }
     let key = {

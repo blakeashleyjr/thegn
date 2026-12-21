@@ -530,27 +530,43 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
 ];
 
 /// Published per-capability route metadata used by the idempotency adapter.
-/// The flag is read from the reviewed TSV so route classification cannot drift
-/// from the mutation contract.
+/// The flags are read from the reviewed TSV so route classification cannot
+/// drift from the mutation contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RouteRow {
     pub capability: &'static str,
     pub method: &'static str,
     pub path: &'static str,
     pub idempotent_by_key: bool,
+    /// [`durable_idempotency`] for `capability`: the key is claimed in the
+    /// durable table by the HTTP adapter.
+    pub durable_idempotency: bool,
+}
+
+/// One [`RouteRow`] per [`API_CALLS`] row, in the same order, built once. The
+/// idempotency adapter resolves EVERY request through this table, so the
+/// catalog lookups behind the two flags must not be repeated per request.
+fn route_rows() -> &'static [RouteRow] {
+    static ROWS: std::sync::OnceLock<Vec<RouteRow>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        API_CALLS
+            .iter()
+            .map(|&(capability, method, path)| RouteRow {
+                capability,
+                method,
+                path,
+                idempotent_by_key: idempotent_by_key(capability),
+                durable_idempotency: durable_idempotency(capability),
+            })
+            .collect()
+    })
 }
 
 pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
-    API_CALLS
+    route_rows()
         .iter()
-        .find_map(|&(capability, route_method, template)| {
-            (route_method == method && path_matches(template, path)).then(|| RouteRow {
-                capability,
-                method: route_method,
-                path: template,
-                idempotent_by_key: idempotent_by_key(capability),
-            })
-        })
+        .find(|row| row.method == method && path_matches(row.path, path))
+        .copied()
 }
 
 fn path_matches(template: &str, path: &str) -> bool {
@@ -602,9 +618,13 @@ pub(super) fn durable_idempotency(capability: &str) -> bool {
 pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
     use std::collections::HashSet;
     use std::sync::OnceLock;
-    static BY_KEY: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    use thegn_core::control::Verb;
+    // Keyed by `Verb`, not by its `Debug` name: this runs per gRPC call and
+    // behind every HTTP capability check, and must not format a `String` to
+    // answer. The TSV names are resolved against `Verb::ALL` once.
+    static BY_KEY: OnceLock<HashSet<Verb>> = OnceLock::new();
     let by_key = BY_KEY.get_or_init(|| {
-        include_str!("../../../../test/mutating-verbs.tsv")
+        let names: HashSet<&'static str> = include_str!("../../../../test/mutating-verbs.tsv")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
             .filter_map(|line| {
@@ -612,9 +632,14 @@ pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
                 let verb = columns.next()?;
                 (columns.nth(3)? == "by-key").then_some(verb)
             })
+            .collect();
+        Verb::ALL
+            .iter()
+            .copied()
+            .filter(|verb| names.contains(format!("{verb:?}").as_str()))
             .collect()
     });
-    by_key.contains(format!("{verb:?}").as_str())
+    by_key.contains(&verb)
 }
 
 /// The `(method, path)` for a capability, if it is generically callable.
@@ -1192,6 +1217,75 @@ mod tests {
         }
         assert!(path_matches("/v1/sessions/{s}", "/v1/sessions/s-1"));
         assert!(!path_matches("/v1/sessions/{s}", "/v1/sessions/s-1/input"));
+    }
+
+    #[test]
+    fn route_resolution_and_idempotency_flags_do_not_allocate_per_request() {
+        use crate::bridge::test_alloc::measure;
+        // The idempotency adapter resolves every HTTP request here, and gRPC
+        // asks the verb question per call. Warm the one-time tables, then the
+        // steady state must be allocation-free: no `Debug`-formatted verb name
+        // per lookup.
+        let warm = route_row_for_request("POST", "/v1/sessions/s-1/input");
+        assert!(verb_idempotent_by_key(thegn_core::control::Verb::SendInput));
+        let (rows, counts) = measure(|| {
+            [
+                route_row_for_request("POST", "/v1/sessions/s-1/input"),
+                route_row_for_request("GET", "/v1/git/status"),
+                route_row_for_request("POST", "/v1/worktrees"),
+                route_row_for_request("GET", "/v1/nope"),
+            ]
+        });
+        assert_eq!(counts.requested_bytes, 0, "route resolution allocated");
+        assert_eq!(rows[0], warm);
+        assert_eq!(rows[3], None);
+        let (flags, counts) = measure(|| {
+            (
+                verb_idempotent_by_key(thegn_core::control::Verb::SendInput),
+                idempotent_by_key("worktrees.create"),
+                durable_idempotency("sessions.input"),
+                durable_idempotency("git.status"),
+            )
+        });
+        assert_eq!(counts.requested_bytes, 0, "idempotency flags allocated");
+        assert_eq!(flags, (true, true, false, false));
+    }
+
+    #[test]
+    fn cached_route_rows_match_the_per_capability_idempotency_policy() {
+        // The cached table must answer exactly what the uncached policy
+        // functions answer, row for row and in `API_CALLS` order.
+        assert_eq!(route_rows().len(), API_CALLS.len());
+        for (row, (capability, method, path)) in route_rows().iter().zip(API_CALLS) {
+            assert_eq!(
+                (row.capability, row.method, row.path),
+                (*capability, *method, *path)
+            );
+            assert_eq!(row.idempotent_by_key, idempotent_by_key(capability));
+            assert_eq!(row.durable_idempotency, durable_idempotency(capability));
+            assert!(
+                !row.durable_idempotency || row.idempotent_by_key,
+                "{capability}: durable implies by-key"
+            );
+        }
+        // The verb set is the TSV's `by-key` rows, resolved by name.
+        let by_key: std::collections::HashSet<&str> =
+            include_str!("../../../../test/mutating-verbs.tsv")
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+                .filter_map(|line| {
+                    let mut columns = line.split('\t');
+                    let verb = columns.next()?;
+                    (columns.nth(3)? == "by-key").then_some(verb)
+                })
+                .collect();
+        let mut resolved = 0;
+        for verb in thegn_core::control::Verb::ALL {
+            let expected = by_key.contains(format!("{verb:?}").as_str());
+            assert_eq!(verb_idempotent_by_key(*verb), expected, "{verb:?}");
+            resolved += usize::from(expected);
+        }
+        assert_eq!(resolved, by_key.len(), "a by-key TSV row names no Verb");
     }
 
     #[test]
