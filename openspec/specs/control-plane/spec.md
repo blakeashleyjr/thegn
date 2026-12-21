@@ -226,7 +226,7 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 A client SHALL be able to warm-reattach to a daemon-owned session and MUST receive the current emulator screen as an initial snapshot followed by a live delta stream, and an inbound pane delta MUST mark only the affected pane dirty so the render plan is `Panes` (a bounded pane diff) rather than a chrome recompose.
 
-When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes.
+When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
 #### Scenario: Reattach restores live screen
 
@@ -247,6 +247,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
 - **THEN** the pane opens a fresh shell in the persisted cwd, repaints the persisted scrollback tail, and arms the relaunch overlay for the recorded foreground command
+
+#### Scenario: Relaunch overlay redacts credential arguments
+
+- **WHEN** the recorded foreground command carries a credential-shaped argument such as `--token=…`, a quoted secret value, an authorization header, or URL userinfo
+- **THEN** the overlay hides the secret value while still showing the relaunch prompt, and pressing Enter replays the original unredacted command
 
 #### Scenario: Daemon pane state is captured for resurrection
 

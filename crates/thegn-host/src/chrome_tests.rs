@@ -624,6 +624,28 @@ fn draw_text_bold_neutralizes_bidi_controls_before_clipping() {
     assert!(!has_bidi_control(&rendered));
 }
 
+/// Regression: clipping by raw display width counted a leading combining mark
+/// as zero, so the trailing `a` landed in the neighboring cell.
+#[test]
+fn draw_text_clips_a_leading_combining_mark_by_painted_cells() {
+    let mut s = Surface::new(4, 1);
+    draw_text(&mut s, 1, 0, "Z", col(S::Text), col(S::Bg1), 1);
+    draw_text(&mut s, 0, 0, "\u{0301}a", col(S::Text), col(S::Bg1), 1);
+    let cells = s.screen_cells();
+    assert_eq!(cells[0][1].str(), "Z", "clipped text overwrote sentinel");
+}
+
+/// Regression: the bold primitive shared the same raw-width clip as
+/// `draw_text`, letting a leading combining mark push text past its budget.
+#[test]
+fn draw_text_bold_clips_a_leading_combining_mark_by_painted_cells() {
+    let mut s = Surface::new(4, 1);
+    draw_text_bold(&mut s, 1, 0, "Z", col(S::Text), col(S::Bg1), 1);
+    draw_text_bold(&mut s, 0, 0, "\u{0301}a", col(S::Text), col(S::Bg1), 1);
+    let cells = s.screen_cells();
+    assert_eq!(cells[0][1].str(), "Z", "clipped bold text overwrote sentinel");
+}
+
 #[test]
 fn seg_labels_replace_bidi_controls_before_measuring_the_next_label() {
     let mut s = Surface::new(20, 1);
@@ -3012,6 +3034,89 @@ fn worktree_label_reserves_its_sanitized_width() {
     assert!(
         text.contains("fe\u{FFFD}at \u{25c8}412"),
         "label and badge must both be whole: {text:?}"
+    );
+}
+
+/// Regression: a worktree leaf beginning with a standalone combining mark
+/// reserves one painted cell for it, so the issue badge must not overwrite the
+/// label and the first tab chip must start after the reserved gap.
+#[test]
+fn worktree_label_with_leading_combining_mark_keeps_badge_and_tab_gap() {
+    let model = FrameModel {
+        worktree: "app/\u{0301}feat".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "412".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut s = Surface::new(80, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    assert!(
+        text.contains("\u{0301}feat \u{25c8}412"),
+        "label and badge must both be whole: {text:?}"
+    );
+    let row: Vec<char> = text.chars().collect();
+    let badge: Vec<char> = " \u{25c8}412".chars().collect();
+    let badge_start = row
+        .windows(badge.len())
+        .position(|cells| cells == badge.as_slice())
+        .expect("full sanitized issue badge should be painted");
+    let first_tab = strip_chip_spans(&model, strip)
+        .first()
+        .expect("first tab should have a hit span")
+        .0;
+    assert!(
+        first_tab >= badge_start + badge.len() + 2,
+        "first tab hit at {first_tab} overlaps badge ending at {}: {text:?}",
+        badge_start + badge.len()
+    );
+}
+
+/// Regression: the relaunch overlay drew raw foreground argv, exposing a
+/// credential argument that the program itself never printed. The displayed
+/// command must be redacted while the relaunch prompt stays visible.
+#[test]
+fn relaunch_overlay_redacts_credentials_and_keeps_prompt() {
+    let mut s = Surface::new(260, 1);
+    let content = Rect {
+        x: 0,
+        y: 0,
+        cols: 260,
+        rows: 1,
+    };
+    draw_relaunch_overlay(
+        &mut s,
+        content,
+        "mytool --token=HUNT_SECRET --api-key 'HUNT PASS' --header 'Authorization: Bearer HUNT_BEARER' https://user:HUNT_URL@build-host-1.example/path",
+    );
+    let text = s.screen_chars_to_string();
+    assert!(!text.contains("HUNT"), "credential leaked: {text:?}");
+    assert!(
+        text.contains("***redacted***"),
+        "redaction marker missing: {text:?}"
+    );
+    assert!(text.contains("mytool"), "program hidden: {text:?}");
+    assert!(
+        text.contains("Enter to relaunch"),
+        "relaunch prompt missing: {text:?}"
+    );
+    assert!(
+        text.contains("Esc to dismiss"),
+        "dismiss hint missing: {text:?}"
     );
 }
 

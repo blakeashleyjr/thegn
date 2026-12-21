@@ -217,7 +217,7 @@ pub fn draw_text_bold(
         termwiz::cell::Intensity::Bold,
     )));
     let safe_text = crate::chrome_text::chrome_safe_text(text);
-    let clipped: String = crate::seg::take_cols(&safe_text, max_cols).to_string();
+    let clipped: String = crate::chrome_text::take_painted_cols(&safe_text, max_cols).to_string();
     surface.add_change(Change::Text(clipped));
     surface.add_change(Change::Attribute(AttributeChange::Intensity(
         termwiz::cell::Intensity::Normal,
@@ -242,7 +242,7 @@ pub fn draw_text(
     surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
     surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
     let safe_text = crate::chrome_text::chrome_safe_text(text);
-    let clipped: String = crate::seg::take_cols(&safe_text, max_cols).to_string();
+    let clipped: String = crate::chrome_text::take_painted_cols(&safe_text, max_cols).to_string();
     surface.add_change(Change::Text(clipped));
 }
 
@@ -1480,11 +1480,11 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
         && let Some((ws, leaf)) = worktree_parts(model)
     {
         if !ws.is_empty() {
-            x += UnicodeWidthStr::width(ws.as_str()) + 3; // "WS ▸ "
+            x += crate::chrome_text::painted_cells(ws.as_str()) + 3; // "WS ▸ "
         }
-        x += UnicodeWidthStr::width(leaf.as_str()); // "leaf"
+        x += crate::chrome_text::painted_cells(leaf.as_str()); // "leaf"
         if let Some(badge) = issue_badge(model) {
-            x += UnicodeWidthStr::width(badge.as_str());
+            x += crate::chrome_text::painted_cells(badge.as_str());
         }
         x += 2; // gap
     }
@@ -1507,11 +1507,11 @@ fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usi
     let mut label_width = if ws.is_empty() {
         0
     } else {
-        UnicodeWidthStr::width(ws.as_str()) + 3
+        crate::chrome_text::painted_cells(ws.as_str()) + 3
     };
-    label_width += UnicodeWidthStr::width(leaf.as_str()) + 2;
+    label_width += crate::chrome_text::painted_cells(leaf.as_str()) + 2;
     if let Some(badge) = issue_badge(model) {
-        label_width += UnicodeWidthStr::width(badge.as_str());
+        label_width += crate::chrome_text::painted_cells(badge.as_str());
     }
     let available = end.saturating_sub(strip.x + 1);
     label_width.saturating_add(3) <= available
@@ -1528,11 +1528,11 @@ fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRo
             && let Some((ws, leaf)) = worktree_parts(model)
         {
             if !ws.is_empty() {
-                x += UnicodeWidthStr::width(ws.as_str()) + 3;
+                x += crate::chrome_text::painted_cells(ws.as_str()) + 3;
             }
-            x += UnicodeWidthStr::width(leaf.as_str());
+            x += crate::chrome_text::painted_cells(leaf.as_str());
             if let Some(badge) = issue_badge(model) {
-                x += UnicodeWidthStr::width(badge.as_str());
+                x += crate::chrome_text::painted_cells(badge.as_str());
             }
             x += 2;
         }
@@ -2153,7 +2153,7 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
                 bg,
                 chips_end.saturating_sub(x),
             );
-            x += UnicodeWidthStr::width(ws.as_str());
+            x += crate::chrome_text::painted_cells(ws.as_str());
             draw_text(
                 surface,
                 x,
@@ -2174,12 +2174,12 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
             bg,
             chips_end.saturating_sub(x),
         );
-        x += UnicodeWidthStr::width(leaf.as_str());
+        x += crate::chrome_text::painted_cells(leaf.as_str());
         // Issue badge: the first linked issue's number next to the active
         // worktree name. `strip_chip_layout` reserves these cells.
         if let Some(badge) = issue_badge(model) {
             let avail = chips_end.saturating_sub(x);
-            if avail >= UnicodeWidthStr::width(badge.as_str()) {
+            if avail >= crate::chrome_text::painted_cells(badge.as_str()) {
                 draw_text(surface, x, strip.y, &badge, col(S::Accent), bg, avail);
             }
         }
@@ -3862,6 +3862,77 @@ pub fn draw_drawer(
     // paints the content. The drawer divider is drawn by draw_columns_frame.
 }
 
+/// Split a shell-quoted command line as emitted by `PaneCmd::display` into
+/// logical words, honoring single quotes, double quotes and backslash escapes
+/// so a credential value wrapped in quotes stays one argument for redaction.
+fn relaunch_shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                word.push(escaped);
+                            }
+                        }
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(escaped) = chars.next() {
+                    word.push(escaped);
+                }
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// Redact credential-shaped arguments for the relaunch overlay only; the pane
+/// keeps the original shell-ready line so Enter still replays it unchanged.
+fn redacted_relaunch_command(cmd: &str) -> String {
+    let words = relaunch_shell_words(cmd);
+    if words.is_empty() {
+        return thegn_core::log_redact::redact_text_line(cmd);
+    }
+    let redacted: Vec<String> = thegn_core::log_redact::redact_argv(&words)
+        .into_iter()
+        .map(|word| thegn_core::log_redact::redact_text_line(&word))
+        .collect();
+    thegn_core::util::sh_join(&redacted)
+}
+
 /// Compose a multi-pane tab: lay the `center` tree out within `chrome.center`
 /// with every pane's 1-cell frame ring reserved, paint each visible pane's
 /// content (resolved via `lookup`), draw the frames (focused ring in the
@@ -3869,12 +3940,14 @@ pub fn draw_drawer(
 #[allow(clippy::too_many_arguments)]
 /// Draw the relaunch prompt for a pane along the bottom row of its content rect:
 /// `↻ <cmd> — Enter to relaunch · Esc to dismiss`. Painted over live content
-/// (a resurrected shell) or a crash husk; cleared once the user acts.
+/// (a resurrected shell) or a crash husk; cleared once the user acts. The
+/// displayed command is redacted; the stored relaunch command is not.
 fn draw_relaunch_overlay(surface: &mut Surface, content: Rect, cmd: &str) {
     if content.rows == 0 || content.cols < 4 {
         return;
     }
     let y = content.y + content.rows - 1;
+    let cmd = redacted_relaunch_command(cmd);
     let bar = format!(" \u{21bb} {cmd} \u{2014} Enter to relaunch \u{00b7} Esc to dismiss ");
     let row = Rect {
         x: content.x,
