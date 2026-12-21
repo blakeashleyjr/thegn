@@ -13,8 +13,11 @@ path again to choose that lock. A temporary redirection of the worktree's
 owner contending on the originally captured common directory.
 
 Verification SHALL reject missing or released capabilities, sibling paths,
-stale/replaced generations, and an unavailable lock before Git mutation is
-dispatched. Release and bridge disconnect SHALL drop the lock.
+stale/replaced generations, and a missing, replaced, symlink-substituted, or
+otherwise unverifiable held lock before Git mutation is dispatched. Verification
+SHALL compare the identity captured from the acquired lock handle against the
+current lock path without following symlinks. Release and bridge disconnect SHALL
+drop the lock.
 
 The serialized capability SHALL be a 64-character hexadecimal token.
 Deserialization SHALL apply the same validation as token construction and
@@ -31,6 +34,14 @@ normalize accepted tokens to lowercase before they are used as owner keys.
 - **WHEN** the record is missing, replaced, stale, contended, or names a
   sibling worktree
 - **THEN** admission refuses before invoking a Git mutation
+
+#### Scenario: Lock file removed or replaced while owned
+
+- **WHEN** the common-directory `thegn-git.lock` disappears, is recreated at the
+  same path, or is substituted with a symlink after the owner acquired it,
+  including a symlink resolving to the held inode
+- **THEN** verification refuses admission even though the worktree registration
+  and generation are unchanged
 
 #### Scenario: Crash release
 

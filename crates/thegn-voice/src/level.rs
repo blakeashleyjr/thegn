@@ -6,8 +6,15 @@ const FLOOR_DBFS: f32 = -120.0;
 const FIXED_THRESHOLD_DBFS: f32 = -50.0;
 const PADDING_SAMPLES: usize = 200 * 16;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LEVEL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Yield DC-removed RMS levels for successive 30 ms windows, in dBFS.
 pub fn window_levels_dbfs(samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    #[cfg(test)]
+    LEVEL_PASSES.with(|count| count.set(count.get() + 1));
     samples.chunks(WINDOW_SAMPLES).map(|window| {
         if window.is_empty() {
             return FLOOR_DBFS;

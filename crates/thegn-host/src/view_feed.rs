@@ -114,7 +114,10 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     if !cfg.metrics.targets.is_empty() {
         wanted.push(TopicId::Metrics);
     }
-    if cfg.usage.enabled {
+    // The usage topic also carries the model-proxy budget alerts, which
+    // the daemon builds only while the topic has a subscriber: keep it wanted
+    // with usage tracking off when `[model_proxy.budget]` is on.
+    if cfg.usage.enabled || crate::daemon::view_usage::budget_alerts_on(cfg) {
         wanted.push(TopicId::Usage);
     }
     wanted
