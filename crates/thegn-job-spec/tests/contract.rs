@@ -253,6 +253,13 @@ fn portable_example_requires_one_offering_to_support_every_feature() {
         ["cache-volume", "junit"]
     );
     assert_eq!(spec.missing_features(&offerings[1]), ["shm", "services"]);
+    // A broker can build the required set once and reuse it per offering.
+    for offered in &offerings {
+        assert_eq!(
+            JobSpec::unmet_features(&required, offered),
+            spec.missing_features(offered)
+        );
+    }
     let complete = required
         .into_iter()
         .map(|f| f.wire_name().to_owned())
