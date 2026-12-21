@@ -1059,7 +1059,16 @@ impl VercelProvider {
         &self,
         name: &str,
     ) -> Result<DeleteWithSnapshotsReport> {
+        let (report, _record) = self.delete_with_snapshots_record(name).await?;
+        Ok(report)
+    }
+
+    async fn delete_with_snapshots_record(
+        &self,
+        name: &str,
+    ) -> Result<(DeleteWithSnapshotsReport, Option<registry::VpsRecord>)> {
         checked_name(name)?;
+        let record = self.checked_ledger_record(name).await?;
         match self.api().get(name, false).await? {
             Some(view) => {
                 let controller = self.controller().await?;
@@ -1073,31 +1082,15 @@ impl VercelProvider {
             }
             None => {
                 // Already gone: only clear snapshots of a name our ledger holds.
-                let dir = self.ledger_dir();
-                let owned = name.to_string();
-                let record = tokio::task::spawn_blocking(move || registry::read_at(&dir, &owned))
-                    .await
-                    .context("vercel: ledger worker failed")?
-                    .filter(|r| r.provider == LEDGER_PROVIDER);
-                if let Some(record) = record.as_ref() {
-                    // A record another Vercel account wrote (a changed team,
-                    // project or credential ref) names a sandbox this account
-                    // cannot see: its absence here proves nothing, and the
-                    // same name's snapshots in this project are not ours.
-                    // Refuse, so `destroy` keeps the record for its owner.
-                    let account = self.account()?;
-                    if !record.account.is_empty() && record.account != account {
-                        bail!(
-                            "vercel: refusing to clean up {name}: its ledger record belongs to another vercel account (team, project or credential ref changed); the record is kept"
-                        );
-                    }
-                }
                 if record.is_none() {
                     self.forget_session(name);
-                    return Ok(DeleteWithSnapshotsReport {
-                        confirmed_absent: true,
-                        snapshot_cleanup: Ok(()),
-                    });
+                    return Ok((
+                        DeleteWithSnapshotsReport {
+                            confirmed_absent: true,
+                            snapshot_cleanup: Ok(()),
+                        },
+                        None,
+                    ));
                 }
             }
         }
@@ -1136,10 +1129,40 @@ impl VercelProvider {
             Ok(())
         }
         .await;
-        Ok(DeleteWithSnapshotsReport {
-            confirmed_absent: true,
-            snapshot_cleanup,
-        })
+        Ok((
+            DeleteWithSnapshotsReport {
+                confirmed_absent: true,
+                snapshot_cleanup,
+            },
+            record,
+        ))
+    }
+
+    /// Read and validate the ledger record before any teardown branch. A
+    /// malformed or unreadable record is an error, never absence; another
+    /// provider's record or another Vercel account's record is refused so it
+    /// survives for its owner. Legacy empty-account records stay eligible.
+    async fn checked_ledger_record(&self, name: &str) -> Result<Option<registry::VpsRecord>> {
+        let dir = self.ledger_dir();
+        let owned = name.to_string();
+        let record = tokio::task::spawn_blocking(move || registry::read_checked_at(&dir, &owned))
+            .await
+            .context("vercel: ledger worker failed")??;
+        if let Some(record) = record.as_ref() {
+            if record.provider != LEDGER_PROVIDER {
+                bail!(
+                    "vercel: refusing to clean up {name}: its ledger record belongs to provider {}; the record is kept",
+                    record.provider
+                );
+            }
+            let account = self.account()?;
+            if !record.account.is_empty() && record.account != account {
+                bail!(
+                    "vercel: refusing to clean up {name}: its ledger record belongs to another vercel account (team, project or credential ref changed); the record is kept"
+                );
+            }
+        }
+        Ok(record)
     }
 
     async fn confirm_gone(&self, name: &str) -> Result<()> {
@@ -1187,16 +1210,26 @@ impl VercelProvider {
         .context("vercel: ledger worker failed")
     }
 
-    async fn remove_record(&self, name: &str) {
+    /// Retire only the exact record captured before remote cleanup, so a
+    /// replacement published meanwhile (even under another provider or
+    /// account) survives. No record means nothing to remove.
+    async fn retire_record(&self, expected: Option<&registry::VpsRecord>) {
+        let Some(expected) = expected.cloned() else {
+            return;
+        };
         let dir = self.ledger_dir();
-        let name = name.to_string();
-        if tokio::task::spawn_blocking(move || registry::remove_at(&dir, &name))
-            .await
-            .is_err()
+        match tokio::task::spawn_blocking(move || {
+            registry::remove_record_if_matches_at(&dir, &expected)
+        })
+        .await
         {
-            tracing::debug!(
-                "vercel: ledger remove worker failed; the reaper reconciles the stale record"
-            );
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::debug!(
+                "vercel: ledger removal failed; the reaper reconciles the stale record: {error:#}"
+            ),
+            Err(error) => tracing::debug!(
+                "vercel: ledger remove worker failed; the reaper reconciles the stale record: {error:#}"
+            ),
         }
     }
 
@@ -1264,8 +1297,9 @@ impl RemoteProvider for VercelProvider {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             checked_name(id)?;
-            self.delete_with_snapshots(id).await?;
-            self.remove_record(id).await;
+            let (report, record) = self.delete_with_snapshots_record(id).await?;
+            report.snapshot_cleanup?;
+            self.retire_record(record.as_ref()).await;
             Ok(())
         })
     }
@@ -1382,6 +1416,7 @@ impl VercelProvider {
             account: account.clone(),
             worktree: self.worktree.clone().unwrap_or_default(),
         };
+        let reserved_intent = intent.clone();
         let reserve_dir = dir.clone();
         let reserve_result = tokio::task::spawn_blocking(move || {
             registry::reserve_at(
@@ -1430,7 +1465,7 @@ impl VercelProvider {
                 return Err(error.context("vercel: a sandbox with this name already exists"));
             }
             Err(error) if definite_create_rejection(&error) => {
-                self.remove_record(&name).await;
+                self.retire_record(Some(&reserved_intent)).await;
                 let context = vcpu_limit_hint(&error, self.spec.vcpus)
                     .unwrap_or_else(|| "vercel: create refused".to_owned());
                 return Err(error.context(context));
@@ -1485,13 +1520,22 @@ impl VercelProvider {
     /// clearing the intent only when the delete landed. A failed delete keeps
     /// the record so the reaper and `destroy` can reconcile the leak.
     async fn cleanup_after_failed_create(&self, name: &str) {
-        match self.delete_with_snapshots(name).await {
-            Ok(()) => self.remove_record(name).await,
-            Err(error) => tracing::warn!(
+        let result = match self.delete_with_snapshots_record(name).await {
+            Ok((report, record)) => match report.snapshot_cleanup {
+                Ok(()) => {
+                    self.retire_record(record.as_ref()).await;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(
                 sandbox = %name,
                 "vercel: create failed and cleanup DELETE failed; intent record kept for \
                  reconciliation: {error:#}"
-            ),
+            );
         }
     }
 }
