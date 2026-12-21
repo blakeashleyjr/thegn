@@ -442,10 +442,16 @@ fn is_login_dir(dir: &str) -> bool {
         .is_some_and(|shaped| shaped == dir)
 }
 
-/// A stopped or missing sandbox: its tmpfs is already gone.
-fn already_gone(err: &anyhow::Error) -> bool {
+/// A stopped or missing sandbox: its tmpfs is already gone. Only the exact
+/// shapes `run_exec` under `Wake::Never` reports for those count: a stopped
+/// session, the missing-sandbox refusal for `name`, or an HTTP 404 status. A
+/// bare `404` or `not found` elsewhere in the text (a sandbox name, a
+/// provider body snippet) says nothing about the login dir.
+fn already_gone(err: &anyhow::Error, name: &str) -> bool {
     let text = format!("{err:#}");
-    text.contains(STOPPED_TEXT) || text.contains("not found") || text.contains("404")
+    text.contains(STOPPED_TEXT)
+        || text.contains(&format!("vercel: sandbox {name} not found"))
+        || text.contains("returned HTTP 404")
 }
 
 async fn remove_login_with(ops: &dyn LoginOps, name: &str, handle: &LoginHandle) -> Result<()> {
@@ -459,7 +465,7 @@ async fn remove_login_with(ops: &dyn LoginOps, name: &str, handle: &LoginHandle)
     match ops.exec(name, argv).await {
         Ok((0, _)) => Ok(()),
         Ok((code, _)) => bail!("vercel: removing the login dir exited {code}"),
-        Err(e) if already_gone(&e) => Ok(()),
+        Err(e) if already_gone(&e, name) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -939,6 +945,37 @@ mod tests {
         remove_login_with(&stopped, "tg-a", &handle)
             .await
             .expect("stopped is ok");
+    }
+
+    #[tokio::test]
+    async fn remove_login_reports_a_failure_that_only_mentions_404_or_not_found() {
+        let handle = LoginHandle {
+            dir: DIR.into(),
+            env: Vec::new(),
+        };
+        // The sandbox may still be running with the login in its tmpfs: these
+        // are failures, not proof the dir is gone.
+        for text in [
+            "vercel: sandbox tg-a404 did not reach running within 120s",
+            "vercel: run command returned HTTP 500: upstream object not found",
+        ] {
+            let ops = FakeOps::with_execs(vec![Err(text.to_string())]);
+            let error = remove_login_with(&ops, "tg-a404", &handle)
+                .await
+                .expect_err(text);
+            assert!(format!("{error:#}").contains(text), "{error:#}");
+        }
+        // The real gone shapes are still success.
+        for text in [
+            STOPPED_TEXT.to_string(),
+            "vercel: sandbox tg-a404 not found".to_string(),
+            "vercel: run command returned HTTP 404".to_string(),
+        ] {
+            let ops = FakeOps::with_execs(vec![Err(text.clone())]);
+            remove_login_with(&ops, "tg-a404", &handle)
+                .await
+                .unwrap_or_else(|e| panic!("{text}: {e:#}"));
+        }
     }
 
     #[test]
