@@ -848,13 +848,16 @@ impl Verb {
         Verb::PrQueueRefresh,
     ];
 
-    /// Whether this verb produces a *stream* (pane output on attach, the event
-    /// feed) rather than a single request/response. Streaming verbs are not
-    /// dispatchable through the generic request spine that the MCP and plugin
-    /// `host.call` surfaces use — the plugin feed subscription bridges the event
-    /// stream separately.
+    /// Whether this verb produces a *stream* (pane output on attach, the
+    /// semantic layout stream, the event feed, or view topics) rather than a
+    /// single request/response. Streaming verbs are not dispatchable through
+    /// the generic request spine that the MCP and plugin `host.call` surfaces
+    /// use — the plugin feed subscription bridges the event stream separately.
     pub fn is_streaming(self) -> bool {
-        matches!(self, Verb::Attach | Verb::Events | Verb::ViewsSubscribe)
+        matches!(
+            self,
+            Verb::Attach | Verb::Events | Verb::SubscribeLayout | Verb::ViewsSubscribe
+        )
     }
 }
 
@@ -1934,6 +1937,29 @@ mod tests {
             format!("thegn://pair?host=good&port=1&t={code}&secure=1&secure=1"),
         ] {
             assert!(PairingUrl::parse(&bad).is_none(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn stream_routes_are_marked_streaming() {
+        for verb in [
+            Verb::Attach,
+            Verb::Events,
+            Verb::SubscribeLayout,
+            Verb::ViewsSubscribe,
+        ] {
+            assert!(
+                verb.is_streaming(),
+                "{verb:?} produces a stream and must be refused in-process"
+            );
+        }
+        for verb in [
+            Verb::Snapshot,
+            Verb::SessionModel,
+            Verb::Wait,
+            Verb::ListSessions,
+        ] {
+            assert!(!verb.is_streaming(), "{verb:?} is request/response");
         }
     }
 
