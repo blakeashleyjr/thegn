@@ -537,6 +537,9 @@ pub(crate) struct DaemonService {
     pub endpoint: std::sync::RwLock<String>,
     /// Agent-only cloud worker runtimes and Lead ownership (THE-2878).
     pub workers: super::workers::WorkerRegistry,
+    /// Shares and forwards the service supervises, so they outlive every
+    /// client (THE-3715).
+    pub shares: super::share_service::ShareService,
 }
 
 impl DaemonService {
@@ -948,6 +951,7 @@ impl DaemonService {
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
         self.seatbelt_log.shutdown().await;
+        self.shares.shutdown(&self.db).await;
         // Registration holds this lock across session publication and task
         // insertion, so the shutdown snapshot cannot miss an in-flight actor.
         let mut registered_tasks = self.actor_tasks.lock().await;
@@ -7469,6 +7473,34 @@ impl ControlApi for DaemonService {
         Box::pin(self.native_pool_target_adjust(req))
     }
 
+    fn shares_start(
+        &self,
+        req: thegn_svc::control::ShareStartReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ShareStartReply>> {
+        Box::pin(self.native_shares_start(req))
+    }
+
+    fn shares_stop(
+        &self,
+        req: thegn_svc::control::ShareStopReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ShareStopReply>> {
+        Box::pin(self.native_shares_stop(req))
+    }
+
+    fn forwards_add(
+        &self,
+        req: thegn_svc::control::ForwardAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ForwardAddReply>> {
+        Box::pin(self.native_forwards_add(req))
+    }
+
+    fn forwards_remove(
+        &self,
+        req: thegn_svc::control::ForwardRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ForwardRemoveReply>> {
+        Box::pin(self.native_forwards_remove(req))
+    }
+
     fn notify_mark_read(
         &self,
         req: thegn_svc::control::NotifyMarkReadReq,
@@ -12085,6 +12117,7 @@ esac
             )),
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
+            shares: Default::default(),
         };
         (svc, rx)
     }

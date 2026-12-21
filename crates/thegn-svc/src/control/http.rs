@@ -4280,6 +4280,67 @@ pub(super) async fn pr_queue_refresh(
     }
 }
 
+/// `shares.start` (admin scope): start an ingress share the service supervises.
+/// The audit record names the worktree.
+pub(super) async fn shares_start(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ShareStartReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SharesStart, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.shares_start(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `shares.stop` (write scope): stop service-supervised shares on a worktree.
+pub(super) async fn shares_stop(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ShareStopReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SharesStop, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.shares_stop(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `forwards.add` (admin scope): forward a sandbox port from the service.
+pub(super) async fn forwards_add(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ForwardAddReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ForwardsAdd, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.forwards_add(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `forwards.remove` (write scope): remove a service-supervised forward.
+pub(super) async fn forwards_remove(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ForwardRemoveReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ForwardsRemove, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.forwards_remove(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `info.get` (read scope): the Info report for a registered workspace or
 /// worktree. The full report goes to the local admin and to a pairing holding
 /// `admin`; every other caller gets the redacted subset, and the reply names

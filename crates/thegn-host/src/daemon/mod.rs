@@ -42,6 +42,7 @@ pub(crate) mod seatbelt_log;
 pub(crate) mod search_rows;
 pub(crate) mod service;
 pub(crate) mod session;
+pub(crate) mod share_service;
 pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
@@ -54,6 +55,7 @@ pub(crate) mod view_db_watch;
 pub(crate) mod view_metrics;
 pub(crate) mod view_notifications;
 pub(crate) mod view_pipeline;
+pub(crate) mod view_plugins;
 pub(crate) mod view_review;
 pub(crate) mod view_shares;
 pub(crate) mod view_usage;
@@ -2014,6 +2016,7 @@ async fn run(
         profile_root: thegn_core::profile::active().root,
         endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
+        shares: Default::default(),
     });
     // The view publisher builds topics through the service it lives in.
     svc.views
@@ -2981,7 +2984,7 @@ async fn idle_exit_loop(
         let busy = opened_since_sample
             || daemon_busy(
                 svc.sessions.lock().await.len(),
-                schedule_or_producer_armed(),
+                schedule_or_producer_armed() || svc.shares.holds_daemon(),
             );
         if busy {
             idle_since = None;
@@ -3011,7 +3014,8 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     let sessions = svc.sessions.lock().await;
     let still_idle = sessions.is_empty()
         && svc.session_opens.load(std::sync::atomic::Ordering::Acquire) == seen_opens
-        && !schedule_or_producer_armed();
+        && !schedule_or_producer_armed()
+        && !svc.shares.holds_daemon();
     if still_idle {
         svc.accepting
             .store(false, std::sync::atomic::Ordering::Release);
@@ -3019,8 +3023,9 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     still_idle
 }
 
-/// The idle-exit predicate: live sessions, an armed automation schedule, or
-/// an armed headless producer.
+/// The idle-exit predicate: live sessions, an armed automation schedule, an
+/// armed headless producer, or a share or forward the service supervises
+/// (exiting would take a published URL down).
 fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
     sessions > 0 || schedule_or_producer_armed
 }
