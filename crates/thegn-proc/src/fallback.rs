@@ -518,7 +518,8 @@ fn reader<R: Read + Send + 'static>(
     tx: SyncSender<Message>,
     sink: Arc<AtomicBool>,
 ) {
-    let mut buf = [0_u8; 8192];
+    const CHUNK: usize = 8192;
+    let mut buf = vec![0_u8; CHUNK];
     let mut discarding = false;
     loop {
         match pipe.read(&mut buf) {
@@ -529,17 +530,19 @@ fn reader<R: Read + Send + 'static>(
                 break;
             }
             Ok(count) => {
-                if !discarding {
-                    if tx
-                        .send(Message::Bytes(which, buf[..count].to_vec()))
-                        .is_err()
-                    {
-                        if sink.load(Ordering::Acquire) {
-                            discarding = true;
-                        } else {
-                            break;
-                        }
+                if discarding {
+                    continue;
+                }
+                buf.truncate(count);
+                if tx.send(Message::Bytes(which, buf)).is_err() {
+                    buf = vec![0_u8; CHUNK];
+                    if sink.load(Ordering::Acquire) {
+                        discarding = true;
+                    } else {
+                        break;
                     }
+                } else {
+                    buf = vec![0_u8; CHUNK];
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -1585,6 +1588,68 @@ mod tests {
     fn detached_reader_keeps_draining_after_the_run_is_over() {
         assert_eq!(run_reader(true), 10_000, "sink must read to EOF");
         assert!(run_reader(false) < 10_000, "other runs close the pipe");
+    }
+
+    #[test]
+    fn reader_delivers_the_buffer_it_read_into_without_copying() {
+        struct RecordingReader {
+            chunks: Vec<Vec<u8>>,
+            next: usize,
+            addresses: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Read for RecordingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(chunk) = self.chunks.get(self.next) else {
+                    return Ok(0);
+                };
+                self.next += 1;
+                assert!(chunk.len() <= buf.len());
+                self.addresses
+                    .lock()
+                    .unwrap()
+                    .push(buf.as_mut_ptr() as usize);
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+
+        let expected: Vec<Vec<u8>> = vec![
+            b"first".to_vec(),
+            b"second chunk".to_vec(),
+            b"third".to_vec(),
+        ];
+        let addresses = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::sync_channel(8);
+        reader(
+            RecordingReader {
+                chunks: expected.clone(),
+                next: 0,
+                addresses: Arc::clone(&addresses),
+            },
+            Which::Stdout,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut delivered = Vec::new();
+        loop {
+            match rx.try_recv().unwrap() {
+                Message::Bytes(Which::Stdout, bytes) => delivered.push(bytes),
+                Message::Eof(Which::Stdout) => break,
+                _ => panic!("unexpected reader message"),
+            }
+        }
+        let addresses = addresses.lock().unwrap();
+        assert_eq!(delivered.len(), expected.len());
+        assert_eq!(addresses.len(), expected.len());
+        for ((bytes, expected), &address) in delivered.iter().zip(&expected).zip(addresses.iter()) {
+            assert_eq!(bytes.as_slice(), expected.as_slice());
+            assert_eq!(
+                bytes.as_ptr() as usize, address,
+                "delivered chunk must reuse the buffer the reader filled"
+            );
+        }
     }
 
     #[cfg(windows)]
