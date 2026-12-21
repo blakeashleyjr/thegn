@@ -341,13 +341,9 @@ pub fn validate_diagnostics_with_policy(
     // diagnostic path, so neither should turn a located parser error into a
     // source-free category.
     if let Err(error) = toml::from_str::<toml::Value>(body) {
-        let location = error.span().map(|span| source_location(body, span.start));
         return vec![ValidationDiagnostic {
             severity: ValidationSeverity::Error,
-            message: match location {
-                Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
-                None => "TOML syntax error: invalid TOML syntax".to_string(),
-            },
+            message: syntax_diagnostic(body, &error),
         }];
     }
     let normalized = match crate::config_compat::normalize(body) {
@@ -574,6 +570,18 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
         }
     }
     invalid
+}
+
+/// Render a TOML decoder error as a located, value-free syntax diagnostic.
+/// The decoder's own `Display` echoes the offending source line, so an
+/// unterminated string would disclose the value that follows the quote; keep
+/// only the error span and a fixed description instead. Admission
+/// normalization and `config validate` share this message.
+pub(crate) fn syntax_diagnostic(body: &str, error: &toml::de::Error) -> String {
+    match error.span().map(|span| source_location(body, span.start)) {
+        Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
+        None => "TOML syntax error: invalid TOML syntax".to_string(),
+    }
 }
 
 fn source_location(body: &str, offset: usize) -> String {
