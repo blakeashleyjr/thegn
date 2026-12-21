@@ -354,6 +354,13 @@ impl ModelProxyConfig {
             ));
         }
         for p in &self.providers {
+            if p.name.contains('#') {
+                errs.push(format!(
+                    "[[model_proxy.providers]] name = {:?}: provider names must not contain '#' \
+                     (it delimits keyed-lane identities and would break cost attribution)",
+                    p.name
+                ));
+            }
             if p.kind == ModelProviderKind::AzureOpenai {
                 if p.api_version.trim().is_empty() {
                     errs.push(format!(
@@ -691,6 +698,26 @@ mod tests {
         assert_eq!(c.budget.on_breach, BudgetBreach::Refuse);
         assert_eq!(c.budget.window_len_ms(), 86_400_000);
         assert_eq!(c.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn provider_names_must_not_contain_hash() {
+        let validate = |name: &str| {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(provider(name, "env:K"));
+            c.validate()
+        };
+        assert!(validate("gw").is_empty());
+        for name in ["gw#1", "gw#abc"] {
+            let errs = validate(name);
+            assert!(
+                errs.iter().any(|e| e.contains(name) && e.contains("'#'")),
+                "{name}: {errs:?}"
+            );
+        }
     }
 
     #[test]
