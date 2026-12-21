@@ -624,6 +624,18 @@ Epoch timestamps MUST NOT be interpreted as durations.
 - **THEN** the runtime retains the parsed security settings and diagnoses the duration
 - **AND** safe consumer conversion or destructive-policy quarantine handles that value without whole-file default fallback
 
+### Requirement: Zero SSH ControlPersist does not disable expiry
+
+A `remote.control_persist_secs` value of `0` SHALL resolve to an SSH
+`ControlPersist` lifetime of one second rather than indefinite persistence.
+Nonzero values SHALL pass through unchanged. The user-facing field description
+and `config/config.toml.example` SHALL document the clamp.
+
+#### Scenario: Zero idle ControlMaster lifetime is clamped
+
+- **WHEN** `remote.control_persist_secs` is `0`
+- **THEN** the resolved SSH tuning uses a one-second `ControlPersist` lifetime
+
 ### Requirement: Shared refresh cadence conversion cannot corrupt unrelated schedules
 
 Every enabled periodic cadence SHALL resolve through a checked, nonzero slot

@@ -146,7 +146,7 @@ impl PushConfig {
         for sink in &sinks {
             let name = sink.name.trim();
             if name.is_empty() {
-                errors.push("[notifications.push.sinks] sink name must not be empty".to_string());
+                // Reported once, with the sink's index, by the loop below.
             } else if name != sink.name {
                 errors.push(format!(
                     "[notifications.push.sinks] sink name {name:?} must not have leading or trailing whitespace"
@@ -564,6 +564,31 @@ mod tests {
         c.sinks[0].name = "on\u{1b}[31mcall".into();
         let errors = c.validate_errors();
         assert!(errors.iter().any(|e| e.contains("control characters")));
+    }
+
+    #[test]
+    fn unnamed_sink_is_reported_once_with_its_index() {
+        // An unnamed sink used to produce two errors for the one problem.
+        let c = PushConfig {
+            sinks: vec![
+                PushSinkConfig {
+                    name: "phone".into(),
+                    topic: "alerts".into(),
+                    ..Default::default()
+                },
+                PushSinkConfig {
+                    name: "  ".into(),
+                    topic: "alerts".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let errors = c.validate_errors();
+        assert_eq!(
+            errors,
+            vec!["[notifications.push.sinks[1]] name is required".to_string()]
+        );
     }
 
     #[test]
