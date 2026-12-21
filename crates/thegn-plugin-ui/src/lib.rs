@@ -383,6 +383,11 @@ impl UiEngine {
                         .get(&f.id)
                         .is_none_or(|e| state.baseline.get(&f.id).is_some_and(|b| b == e.text()));
                     if clean {
+                        // A local validation error describes the text it was
+                        // raised against; a refreshed value invalidates it.
+                        if state.fields.get(&f.id).is_none_or(|e| e.text() != f.value) {
+                            state.errors.remove(&f.id);
+                        }
                         state
                             .fields
                             .insert(f.id.clone(), Editor::new(f.value.clone()));
@@ -394,6 +399,13 @@ impl UiEngine {
                     fields.iter().any(|f| &f.id == id)
                         || state.baseline.get(id).is_none_or(|v| v != e.text())
                 });
+                // Errors for dropped fields must not reappear if the id returns.
+                let FormState {
+                    fields: kept,
+                    errors,
+                    ..
+                } = state;
+                errors.retain(|id, _| kept.contains_key(id));
                 state.field = state.field.min(fields.len().saturating_sub(1));
             }
             let key = self.selection_key(w.id());
