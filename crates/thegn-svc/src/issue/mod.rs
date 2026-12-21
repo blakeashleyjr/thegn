@@ -1438,6 +1438,7 @@ impl IssueRouter {
         label: &str,
     ) -> Result<(), IssueError> {
         validate_issue_ref(issue_ref)?;
+        validate_label_name(label)?;
         self.backend_for_ref(issue_ref)?
             .inner
             .attach_label(&issue_ref.id, label)
@@ -1450,6 +1451,7 @@ impl IssueRouter {
         label: &str,
     ) -> Result<(), IssueError> {
         validate_issue_ref(issue_ref)?;
+        validate_label_name(label)?;
         self.backend_for_ref(issue_ref)?
             .inner
             .detach_label(&issue_ref.id, label)
@@ -1561,6 +1563,7 @@ impl IssueRouter {
     /// Attach a label (by name) to the issue identified by its id.
     pub async fn attach_label(&self, id: &str, label: &str) -> Result<(), IssueError> {
         validate_control_issue_id(id)?;
+        validate_label_name(label)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.attach_label(id, label).await,
             Ok(None) => Err(self.id_miss(id)),
@@ -1571,6 +1574,7 @@ impl IssueRouter {
     /// Remove a label (by name) from the issue identified by its id.
     pub async fn detach_label(&self, id: &str, label: &str) -> Result<(), IssueError> {
         validate_control_issue_id(id)?;
+        validate_label_name(label)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.detach_label(id, label).await,
             Ok(None) => Err(self.id_miss(id)),
@@ -1680,9 +1684,7 @@ impl IssueRouter {
         label: &str,
         remove: bool,
     ) -> Result<(), IssueError> {
-        if label.trim().is_empty() {
-            return Err(IssueError::Parse("label is empty".into()));
-        }
+        validate_label_name(label)?;
         self.verify_kaneo_task(account, project_id, task_id).await?;
         let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
             .map_err(|error| IssueError::Parse(error.to_string()))?;
@@ -1818,6 +1820,13 @@ fn validate_issue_ref(issue_ref: &IssueRef) -> Result<(), IssueError> {
     validate_control_issue_id(&issue_ref.id)
 }
 
+fn validate_label_name(label: &str) -> Result<(), IssueError> {
+    if label.trim().is_empty() {
+        return Err(IssueError::Parse("label is empty".into()));
+    }
+    Ok(())
+}
+
 fn stamp_issue(mut issue: Issue, account: &str) -> Issue {
     issue.account = Some(account.to_string());
     issue
@@ -1923,31 +1932,7 @@ fn validate_account_page_issues(
     account: &str,
     provider: &str,
 ) -> (Vec<Issue>, bool) {
-    let mut dropped = false;
-    let valid = issues
-        .into_iter()
-        .filter(|issue| {
-            if issue.provider != provider {
-                dropped = true;
-                tracing::warn!(
-                    account,
-                    provider,
-                    returned_provider = %issue.provider,
-                    "issue provider identity rejected"
-                );
-                return false;
-            }
-            match validate_issue_identity(issue) {
-                Ok(()) => true,
-                Err(error) => {
-                    dropped = true;
-                    tracing::warn!(account, provider, error = %error, "issue identity rejected");
-                    false
-                }
-            }
-        })
-        .collect();
-    (valid, dropped)
+    validate_issues(issues, account, provider)
 }
 
 fn validate_patch_capabilities(caps: IssueCaps, patch: &IssuePatch) -> Result<(), IssueError> {
@@ -5202,6 +5187,70 @@ mod tests {
             matches!(&result, Err(IssueError::Parse(message)) if message == "label is empty"),
             "{result:?}"
         );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an empty label must be rejected before any provider request"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kaneo_label_routes_reject_empty_name_before_http() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::{HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |_request: Request| {
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut response = (StatusCode::OK, Body::from("[]")).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let router = IssueRouter::from_config(&IssuesConfig {
+            issue_accounts: vec![IssueAccount {
+                name: "work".into(),
+                provider: IssueProviderKind::Kaneo,
+                token: "fixture-token".into(),
+                base_url: base,
+                workspace_id: "ws-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let issue_ref = IssueRef::new("kaneo", "work", "kaneo:task-1").unwrap();
+        for result in [
+            router.attach_label("kaneo:task-1", " ").await,
+            router.detach_label("kaneo:task-1", " ").await,
+            router.attach_label_ref(&issue_ref, " ").await,
+            router.detach_label_ref(&issue_ref, " ").await,
+            router
+                .kaneo_label_for_account("work", "project-1", "task-1", " ", true)
+                .await,
+        ] {
+            assert!(
+                matches!(&result, Err(IssueError::Parse(message)) if message == "label is empty"),
+                "{result:?}"
+            );
+        }
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
