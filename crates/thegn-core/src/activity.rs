@@ -281,7 +281,8 @@ pub fn poll_and_save_at_inputs(
     poll(&mut snap, managed, inputs, now);
     if DotView::of(&snap) == before {
         // THE-3807: most polls only move `polled_at`, the CPU baselines and
-        // `last_active_at`. Skip the backup copy and directory syncs for those.
+        // `last_active_at`. Skip the backup copy and directory syncs when the
+        // backup already matches; `save_refresh` repairs a stale/missing one.
         save_refresh(path, &snap);
     } else {
         save(path, &snap);
@@ -290,10 +291,10 @@ pub fn poll_and_save_at_inputs(
 
 /// The parts of a snapshot that decide what dot each tab shows, per worktree:
 /// `(tab, state, quiet_since, busy_since)`. A poll that leaves this unchanged
-/// is a refresh, not a state transition, and is saved without the backup copy
-/// (see `save_refresh`). `last_active_at` is left out on purpose: it moves on
-/// every busy poll and only orders the `Live` sort, so losing its last few
-/// seconds to a crash costs nothing that matters.
+/// is a refresh, not a state transition. `last_active_at` is left out on
+/// purpose: it moves on every busy poll, but recovery still needs it fresh for
+/// the startup stale-state guard, so `save_refresh` checks the backup's
+/// running timestamp separately (see `backup_is_current`).
 #[derive(PartialEq)]
 struct DotView(BTreeMap<String, (String, String, Option<f64>, Option<f64>)>);
 
@@ -1060,27 +1061,82 @@ fn save(path: &Path, snap: &Snapshot) {
 
 /// Save a poll that changed no dot (see `DotView`): tmp + fsync + rename, so
 /// readers never see a torn file and a crash leaves either this snapshot or
-/// the previous whole one. The `.bak` copy and both directory syncs are
-/// skipped: the backup already holds a snapshot with the same dots, and
-/// rereading and reparsing the live file on every ~1-2 s tick was most of the
-/// cost of a poll (THE-3807).
+/// the previous whole one. The backup is only rewritten when it is missing,
+/// unreadable or no longer matches the live dots (plus the running
+/// `last_active_at` the restore guard reads); a current backup lets the tick
+/// skip the backup copy and both directory syncs (THE-3807).
 fn save_refresh(path: &Path, snap: &Snapshot) {
-    let published = write_synced_tmp(path, snap).and_then(|(tmp, _)| {
-        crate::fsperm::rename_replace(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
-        })
-    });
+    let published = serde_json::to_vec(snap)
+        .map_err(std::io::Error::other)
+        .and_then(|json| {
+            let (tmp, tag) = write_synced_tmp_bytes(path, &json)?;
+            if !backup_is_current(path, snap) {
+                if let Err(error) = publish_backup_bytes(path, &tag, &json) {
+                    let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
+                    return Err(error);
+                }
+            }
+            crate::fsperm::rename_replace(&tmp, path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
+            })
+        });
     if let Err(error) = published {
         tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to refresh activity snapshot");
     }
 }
 
-/// Serialize `snap` into a fresh, fsynced tmp file beside `path`. Returns the
-/// tmp path and its unique tag. The tmp file is removed on failure.
-fn write_synced_tmp(path: &Path, snap: &Snapshot) -> std::io::Result<(PathBuf, String)> {
+/// Whether `.bak` parses as a valid snapshot carrying the same dots as `snap`
+/// and, for every running/active entry, the same freshness timestamp that the
+/// startup stale-state guard uses to decide whether that dot may survive
+/// resurrection (`last_active_at`, falling back to the poll time when the
+/// entry never recorded one). A missing or corrupt backup is not current.
+fn backup_is_current(path: &Path, snap: &Snapshot) -> bool {
+    let Ok(Some((backup, _))) = read_snapshot_contents(&backup_path(path)) else {
+        return false;
+    };
+    if DotView::of(&backup) != DotView::of(snap) {
+        return false;
+    }
+    snap.worktrees.iter().all(|(wt, e)| {
+        if !matches!(e.state.as_str(), "active" | "running") {
+            return true;
+        }
+        let fresh_at = e.last_active_at.unwrap_or(snap.polled_at);
+        backup.worktrees.get(wt).is_some_and(|b| {
+            b.last_active_at.unwrap_or(backup.polled_at) == fresh_at
+        })
+    })
+}
+
+/// Publish `bytes` as a synced backup beside `path`, syncing the containing
+/// directory so the backup survives a crash before the live replacement.
+fn publish_backup_bytes(path: &Path, tag: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let json = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    let bak = backup_path(path);
+    let bak_tmp = append_suffix(path, &format!(".{tag}.bak-tmp"));
+    let backup_write = std::fs::File::create(&bak_tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = backup_write {
+        let _ = std::fs::remove_file(&bak_tmp);
+        return Err(error);
+    }
+    if let Err(error) = crate::fsperm::rename_replace(&bak_tmp, &bak)
+        .and_then(|()| crate::fsperm::sync_parent_dir(parent_dir(path)))
+    {
+        let _ = std::fs::remove_file(&bak_tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Write `bytes` into a fresh, fsynced tmp file beside `path`. Returns the tmp
+/// path and its unique tag. The tmp file is removed on failure.
+fn write_synced_tmp_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(PathBuf, String)> {
+    use std::io::Write as _;
+
     std::fs::create_dir_all(parent_dir(path))?;
     // Unique per write: pid + a monotonic counter, so two threads in the same
     // process (ack + poll) never truncate+write the *same* tmp file and publish
@@ -1089,7 +1145,7 @@ fn write_synced_tmp(path: &Path, snap: &Snapshot) -> std::io::Result<(PathBuf, S
     let tag = format!("{}.{seq}", std::process::id());
     let tmp = append_suffix(path, &format!(".{tag}.tmp"));
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(&json)?;
+        f.write_all(bytes)?;
         f.sync_all()
     });
     if let Err(error) = written {
@@ -1097,6 +1153,12 @@ fn write_synced_tmp(path: &Path, snap: &Snapshot) -> std::io::Result<(PathBuf, S
         return Err(error);
     }
     Ok((tmp, tag))
+}
+
+/// Serialize `snap` into a fresh, fsynced tmp file beside `path`.
+fn write_synced_tmp(path: &Path, snap: &Snapshot) -> std::io::Result<(PathBuf, String)> {
+    let json = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    write_synced_tmp_bytes(path, &json)
 }
 
 fn save_with_sync(
@@ -2859,16 +2921,19 @@ mod tests {
         (snap, managed)
     }
 
-    /// THE-3807: a poll that changes no dot only refreshes `polled_at`. It must
-    /// not reread the live file into `.bak` (the old path paid four fsyncs and a
-    /// second parse every tick). Fails before the fix: the backup is replaced.
+    /// THE-3807: a poll that changes no dot only refreshes `polled_at`. When the
+    /// backup already carries the same dots it must not be rewritten (the old
+    /// path paid four fsyncs and a second parse every tick). Fails before the
+    /// fix: the backup is replaced.
     #[test]
     fn refresh_poll_leaves_backup_untouched() {
         let path = tmp("refresh-no-backup");
         let (live, managed) = idle_fixture("none", None);
         std::fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
-        let sentinel = br#"{"polled_at":1.0,"worktrees":{}}"#;
-        std::fs::write(backup_path(&path), sentinel).unwrap();
+        let mut matching = live.clone();
+        matching.polled_at = 1.0;
+        let sentinel = serde_json::to_vec(&matching).unwrap();
+        std::fs::write(backup_path(&path), &sentinel).unwrap();
 
         poll_and_save_at(&path, &managed, 1002.0);
 
@@ -2878,7 +2943,29 @@ mod tests {
         assert_eq!(
             std::fs::read(backup_path(&path)).unwrap(),
             sentinel,
-            "a refresh-only poll must not rewrite the backup"
+            "a refresh-only poll must not rewrite a matching backup"
+        );
+    }
+
+    /// THE-3807: a snapshot created from scratch has no `.bak`; the next stable
+    /// poll must establish one rather than leaving recovery absent forever.
+    #[test]
+    fn stable_poll_creates_missing_backup() {
+        let path = tmp("missing-backup");
+        let (_, managed) = idle_fixture("none", None);
+        // First poll creates the snapshot; there is no previous live file to
+        // back up, so no `.bak` exists yet.
+        poll_and_save_at(&path, &managed, 1000.0);
+        assert!(!backup_path(&path).exists());
+
+        poll_and_save_at(&path, &managed, 1002.0);
+        let backup = read_snapshot(&backup_path(&path)).unwrap().unwrap();
+        assert_eq!(backup.worktrees["/nonexistent/the-3807/wt"].state, "none");
+
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("none")
         );
     }
 
@@ -2899,6 +2986,103 @@ mod tests {
             "fixture must produce a transition"
         );
         assert_eq!(std::fs::read(backup_path(&path)).unwrap(), live_bytes);
+    }
+
+    /// THE-3807: the first stable poll after a dot transition replaces the
+    /// still-previous-dot backup with one matching the new live dot, so losing
+    /// the live file later recovers the new dot rather than the old one.
+    #[test]
+    fn stable_poll_after_transition_publishes_matching_backup() {
+        let path = tmp("stable-backup");
+        let (mut live, managed) = idle_fixture("active", None);
+        let wt = "/nonexistent/the-3807/wt";
+        live.worktrees.get_mut(wt).unwrap().quiet_since = Some(990.0);
+        std::fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        std::fs::write(backup_path(&path), br#"{"polled_at":1.0,"worktrees":{}}"#).unwrap();
+
+        // active with a confirmed-quiet streak past the grace → waiting.
+        poll_and_save_at(&path, &managed, 1002.0);
+        assert_eq!(load(&path).worktrees[wt].state, "waiting");
+        assert_eq!(
+            read_snapshot(&backup_path(&path))
+                .unwrap()
+                .unwrap()
+                .worktrees[wt]
+                .state,
+            "active",
+            "the transition still backs up the previous snapshot"
+        );
+
+        // First stable poll establishes a backup carrying the new dot.
+        poll_and_save_at(&path, &managed, 1004.0);
+        let stable_backup = std::fs::read(backup_path(&path)).unwrap();
+        assert_eq!(
+            read_snapshot(&backup_path(&path))
+                .unwrap()
+                .unwrap()
+                .worktrees[wt]
+                .state,
+            "waiting"
+        );
+
+        // Once current, later stable polls leave the backup untouched.
+        poll_and_save_at(&path, &managed, 1006.0);
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), stable_backup);
+
+        // Losing the live snapshot recovers the new dot.
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("waiting")
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("waiting")
+        );
+    }
+
+    /// THE-3807: every busy poll moves only `last_active_at`, so a refresh must
+    /// keep the backup's running timestamp fresh too. Otherwise a live loss
+    /// after more than the restore grace resurrects the stale backup, and the
+    /// startup stale-state guard immediately coerces the active dot to `none`.
+    #[test]
+    fn busy_refresh_keeps_backup_fresh_across_restore_grace() {
+        let path = tmp("busy-backup-fresh");
+        let wt = "/nonexistent/the-3807/busy";
+        let mut entry = test_entry("app/busy", "active");
+        entry.busy_since = Some(900.0);
+        entry.last_active_at = Some(1000.0);
+        let live = Snapshot {
+            version: 1,
+            polled_at: 1000.0,
+            worktrees: BTreeMap::from([(wt.to_string(), entry)]),
+        };
+        let live_bytes = serde_json::to_vec(&live).unwrap();
+        std::fs::write(&path, &live_bytes).unwrap();
+        std::fs::write(backup_path(&path), &live_bytes).unwrap();
+        let managed = vec![ManagedWorktree {
+            worktree: wt.into(),
+            tab: "app/busy".into(),
+        }];
+
+        // Sustained busy hints keep the dot fields identical while
+        // `last_active_at` advances past the 600s restore grace.
+        for now in [1200.0, 1400.0, 1600.0, 1700.0] {
+            poll_hints(&path, &managed, &hint(wt, now - 0.5), now);
+        }
+        let snap = load(&path);
+        assert_eq!(snap.worktrees[wt].state, "active");
+        assert_eq!(snap.worktrees[wt].last_active_at, Some(1700.0));
+
+        // Live loss recovers the backup; the startup guard must keep the
+        // recently active dot rather than coercing it to `none`.
+        std::fs::remove_file(&path).unwrap();
+        coerce_stale_states_at(&path, 600_000, 1700.0);
+        assert_eq!(
+            read_states_at(&path).get("app/busy").map(String::as_str),
+            Some("active")
+        );
     }
 
     /// `DotView` ignores the per-poll counters and `last_active_at`, and sees
