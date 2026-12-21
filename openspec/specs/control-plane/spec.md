@@ -1772,6 +1772,13 @@ defaults, repository overlays, or an unrelated bind-address change.
   without selecting a supported secure topology or unsafe opt-in
 - **THEN** validation/startup refuses the listener with actionable guidance
 
+#### Scenario: Root-dot localhost stays safe loopback
+
+- **WHEN** a direct loopback listener advertises a root-dot localhost name such
+  as `localhost.` or `thegn.localhost.`
+- **THEN** validation classifies the advertised host as loopback and accepts
+  the plaintext loopback listener
+
 ### Requirement: Every TCP control surface shares confidentiality policy
 
 HTTP requests, WebSocket/SSE event and PTY streams, gRPC, pairing, and advertised
