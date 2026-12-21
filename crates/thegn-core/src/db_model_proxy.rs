@@ -272,6 +272,40 @@ pub(crate) fn migrate_v143(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether every table [`migrate_v142`] and [`migrate_v143`] create is present.
+///
+/// The ladder cannot trust `user_version` for these two: a native-client dev
+/// build numbered its own allow-topics / idempotency migrations 142 and 143,
+/// so a database it stamped v143 has none of the model-proxy ledger. Both
+/// migrations are idempotent (`IF NOT EXISTS`, `INSERT OR IGNORE`, guarded
+/// `ALTER`s), so the open runs them whenever any of these is missing.
+pub(crate) fn ledger_tables_present(conn: &Connection) -> Result<bool> {
+    const TABLES: &[&str] = &[
+        "model_proxy_ledger_requests",
+        "model_proxy_attempts",
+        "model_proxy_receipts",
+        "model_proxy_holds",
+        "model_proxy_scope_allocations",
+        "model_proxy_scope_balances",
+        "model_proxy_scope_memberships",
+        "model_proxy_scope_balances_v139",
+        "model_proxy_attempt_holds_v139",
+        "model_proxy_receipt_adjustments",
+        "model_proxy_compat_links",
+    ];
+    for table in TABLES {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn verify_v142_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT idempotency_key, body_sha256, tenant_scope FROM model_proxy_ledger_requests LIMIT 0",
