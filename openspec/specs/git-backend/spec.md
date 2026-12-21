@@ -209,6 +209,26 @@ an error.
 - **WHEN** the staged-state probe exits with a status other than 0 or 1
 - **THEN** amend and reword return an error instead of treating the index as clean
 
+### Requirement: Repository-derived bases and single-file paths stay literal
+
+Git reads SHALL validate repository-derived revision bases, including the
+default branch resolved from `origin/HEAD`, as revision operands before
+invoking Git; an option-shaped or otherwise invalid base SHALL be treated as
+unresolvable rather than passed to Git. Single-file stage, unstage, and diff
+operations SHALL pass the path literally with `GIT_LITERAL_PATHSPECS=1` so a
+repository filename is never interpreted as a pathspec program, including on
+remote and provider locations.
+
+#### Scenario: Default-branch target begins with an option marker
+
+- **WHEN** `refs/remotes/origin/HEAD` resolves to a branch name beginning with `-`
+- **THEN** the default-branch base is treated as unresolvable and no Git command receives that option-shaped value
+
+#### Scenario: A file name contains pathspec syntax
+
+- **WHEN** a repository file name contains `*` and the user stages, unstages, or diffs that single path
+- **THEN** Git matches only that literal file, including when the path crosses a remote or provider transport
+
 ### Requirement: Unstaged stash reports whether its push saved changes
 
 The unstaged-only stash operation SHALL determine whether its own `git stash
