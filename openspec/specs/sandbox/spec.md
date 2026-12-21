@@ -2962,7 +2962,9 @@ restore <image>` is later invoked
 thegn SHALL route a machine0 env's interactive pane AND its chrome git/fs
 control reads to the VM through a `machine0-ssh` self-bridge (the role `vps-ssh`
 plays for VPS), so `control_command_template` yields a non-empty prefix and the
-persisted `GitLoc::Provider` resolves into the VM rather than the host. The
+persisted `GitLoc::Provider` resolves into the VM rather than the host. Provider
+kind matching SHALL be case-insensitive, so a spelling such as `MACHINE0`
+selects the same `machine0-ssh` prefix. The
 bridge SHALL resolve the VM address + ssh user via the provider (`vm_get`),
 waking a suspended VM only for an interactive attach (resume-on-open) and never
 for a control read (which serves cached state when the VM is parked).
@@ -2976,6 +2978,11 @@ provider resolve SHALL take precedence over an older in-flight failure.
 - **WHEN** a worktree bound to a `provider = "machine0"` env opens its pane
 - **THEN** `thegn machine0-ssh <id>` resolves the VM's IP + ssh user and execs an
   interactive shell ON THE VM (waking it first if it was parked), not on the host
+
+#### Scenario: An uppercase provider spelling selects the machine0 bridge
+
+- **WHEN** an env sets `provider = "MACHINE0"` with no custom exec command
+- **THEN** `control_command_template` returns the `machine0-ssh` bridge prefix
 
 #### Scenario: An idle machine0 VM is explicitly parked
 
