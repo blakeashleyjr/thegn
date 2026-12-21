@@ -34,7 +34,7 @@ use thegn_core::remote::GitLoc;
 mod git_owner;
 pub use git_owner::{GitOwnerCapability, Registration};
 #[cfg(test)]
-mod test_alloc;
+pub(crate) mod test_alloc;
 
 /// Maximum concurrent stateless bridge RPCs across all connections.
 const MAX_BRIDGE_WORK: usize = 8;

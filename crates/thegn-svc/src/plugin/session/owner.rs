@@ -577,13 +577,13 @@ impl Drop for Custody {
 
 pub(super) async fn run(mut custody: Custody, callback: impl Fn(SessionEvent) + Send + Sync) {
     let shared = custody.shared.clone();
-    let routed = |event| {
-        if let SessionEvent::Response(response) = &event
-            && shared.route_response(response)
-        {
-            return;
+    let routed = |event| match event {
+        SessionEvent::Response(response) => {
+            if let Err(response) = shared.route_response(response) {
+                callback(SessionEvent::Response(response));
+            }
         }
-        callback(event);
+        event => callback(event),
     };
     let mut lines = Lines::new();
     let process = custody.process.as_mut().expect("owned process");

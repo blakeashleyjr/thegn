@@ -3285,7 +3285,11 @@ mod tests {
         );
         let bridge =
             thegn_svc::plugin::ProviderBridge::new(writer, std::time::Duration::from_millis(50));
-        assert!(!bridge.resolve(RpcResponse::ok(424242, serde_json::Value::Null)));
+        assert!(
+            bridge
+                .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
+                .is_err()
+        );
         state.plugins.get_mut("cnt-d").unwrap().bridge = Some(bridge);
 
         flush_alerts_with(&mut state, |_| {});

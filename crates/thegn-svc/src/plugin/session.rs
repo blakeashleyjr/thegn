@@ -224,10 +224,14 @@ impl ResidentSupervisor {
                 "old resident cleanup remains outstanding".into(),
             ));
         }
-        let Some(outcome) = shared.outcome.borrow().clone() else {
-            return Ok(Some(deadline.into_std()));
+        let settled = {
+            let outcome = shared.outcome.borrow();
+            let Some(outcome) = outcome.as_ref() else {
+                return Ok(Some(deadline.into_std()));
+            };
+            outcome.settled()
         };
-        if !outcome.settled() {
+        if !settled {
             return Err(PluginError::Spawn(
                 "old resident retains unsettled resources".into(),
             ));

@@ -455,7 +455,7 @@ mod tests {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .as_ref()
                 {
-                    bridge.resolve(response);
+                    let _routed = bridge.resolve(response);
                 }
             })
             .unwrap();
