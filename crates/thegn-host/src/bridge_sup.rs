@@ -218,14 +218,26 @@ impl BridgeSupervisor {
         }
         if let Ok(rx) = client.watch(workdir) {
             let on_event = self.inner.on_event.clone();
+            // Weak on both sides: the pump must neither keep the agent alive
+            // after a disconnect nor keep the supervisor's maps alive.
+            let inner = Arc::downgrade(&self.inner);
+            let watched = Arc::downgrade(&client);
             thegn_core::thread_name::try_spawn_named("thegn-brfswatch",
                 move || {
                     // Housekeeping: an fs-watch event pump that lives as long as
                     // the client; nobody blocks on the notification it relays.
                     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-                    // Ends when the client drops (Sender gone → recv errs).
+                    // Ends when the client drops or its stream closes (Sender
+                    // gone → recv errs).
                     while rx.recv().is_ok() {
                         (on_event)();
+                    }
+                    // Still held by the registry ⇒ nobody disconnected it: the
+                    // agent or its transport died. Unregister the dead client
+                    // so git falls back to the per-op path and the next
+                    // connect respawns the agent.
+                    if let (Some(inner), Some(dead)) = (inner.upgrade(), watched.upgrade()) {
+                        inner.drop_dead(&key, &dead);
                     }
                 })
                 .inspect_err(|e| {
@@ -260,6 +272,38 @@ impl BridgeSupervisor {
         bridge::drop_key(key);
         self.inner.conns.lock().unwrap().remove(key);
         self.inner.paths.lock().unwrap().retain(|_, k| k != key);
+    }
+}
+
+impl Inner {
+    /// Unregister `dead` (a client whose stream closed on its own) unless the
+    /// key was already disconnected or re-registered with another client. Runs
+    /// under the `connecting` lock like `BridgeSupervisor::register_client`, so
+    /// a concurrent reconnect cannot have its fresh registration removed.
+    fn drop_dead(&self, key: &str, dead: &Arc<BridgeClient>) {
+        let _registering = self
+            .connecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut conns = self
+                .conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !conns
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, dead))
+            {
+                return;
+            }
+            conns.remove(key);
+        }
+        bridge::drop_key(key);
+        self.paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, k| k != key);
+        tracing::warn!(target: "thegn::bridge", "resident bridge connection closed; falling back to per-op git until it reconnects");
     }
 }
 
@@ -1477,6 +1521,56 @@ mod tests {
         assert!(bridge::for_loc(&loc).is_none());
         assert!(!sup.is_connected(&loc));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    /// Regression: a bridge whose agent/transport died stayed in `conns` and
+    /// the registry forever, so every git op for the worktree failed with
+    /// "bridge connection closed" and `is_connected` blocked any reconnect.
+    #[test]
+    fn a_bridge_whose_stream_dies_is_unregistered_so_it_can_reconnect() {
+        let sup = BridgeSupervisor::new(Arc::new(|| {}));
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_string_lossy().into_owned();
+        let loc = GitLoc::provider(vec!["sup-dead-bridge".into(), d.clone()], d.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                bridge::serve(sock.try_clone().unwrap(), sock);
+            }
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let transport = sock.try_clone().unwrap();
+        let client = Arc::new(BridgeClient::new(sock.try_clone().unwrap(), sock).unwrap());
+        sup.connect_client(&loc, &d, &d, client);
+        assert!(sup.is_connected(&loc));
+        assert!(bridge::for_loc(&loc).is_some());
+
+        // The transport drops underneath the live client (agent died).
+        transport.shutdown(std::net::Shutdown::Both).unwrap();
+        let start = Instant::now();
+        while sup.is_connected(&loc) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!sup.is_connected(&loc), "the dead bridge stayed registered");
+        assert!(bridge::for_loc(&loc).is_none(), "git still routes to it");
+        assert!(!sup.inner.paths.lock().unwrap().contains_key(&d));
+
+        // A reconnect registers normally, and a late cleanup for the OLD
+        // client must not remove the replacement.
+        let replacement = loopback_client();
+        sup.connect_client(&loc, &d, &d, replacement.clone());
+        assert!(sup.is_connected(&loc));
+        sup.inner
+            .drop_dead(&bridge::bridge_key(&loc).unwrap(), &loopback_client());
+        assert!(
+            sup.is_connected(&loc),
+            "a stale cleanup dropped the live bridge"
+        );
+        assert!(bridge::for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&current, &replacement)));
+        sup.disconnect_path(&d);
+        assert!(!sup.is_connected(&loc));
     }
 
     #[test]

@@ -85,6 +85,12 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
 /// Embed `title` in the top border row of `rect` (see [`fitted_title`]).
 fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &CardStyle) {
     let safe_title = thegn_core::neutralize_bidi_controls(title);
+    // A control character (newline, tab, CR) moves the surface cursor instead
+    // of filling a cell, which would paint the rest of the title elsewhere.
+    let safe_title: String = safe_title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let Some(shown) = fitted_title(&safe_title, rect.cols) else {
         return;
     };
@@ -364,6 +370,32 @@ mod tests {
         let top = row_text(&mut s, 0);
         assert!(top.contains("provider evil branch · שלום"), "{top:?}");
         assert!(!top.contains('\u{202e}') && !top.contains('\u{2066}'), "{top:?}");
+    }
+
+    /// Regression: a control character in a title (a worktree directory named
+    /// with a newline or tab) moved the cursor, so the rest of the title was
+    /// painted over the pane's first content row.
+    #[test]
+    fn card_title_control_characters_stay_on_the_border_row() {
+        let mut s = Surface::new(20, 4);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 4,
+        };
+        draw_card(
+            &mut s,
+            r,
+            "zsh\nfe\tat\r!",
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        assert_eq!(row_text(&mut s, 0), "╭─ zsh fe at ! ────╮");
+        assert_eq!(row_text(&mut s, 1), "│                  │");
     }
 
     #[test]
