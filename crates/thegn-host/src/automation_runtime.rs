@@ -1069,6 +1069,27 @@ const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
 /// delivered within the broadcast's capacity (1024) or lost to a new lag.
 const RECONCILED_EXIT_HORIZON: u64 = 4096;
 
+/// How long an exited session is remembered regardless of frame count. A lag
+/// reconcile replays every exit the daemon graveyard still retains, so an
+/// exit this subscriber already handled must be remembered at least as long
+/// as its tombstone is, or a later lag exits it a second time.
+const RECONCILED_EXIT_TTL: Duration =
+    Duration::from_millis(crate::daemon::tombstone::TOMBSTONE_TTL_MS.unsigned_abs());
+
+/// Sessions this subscriber already exited: the frame position and the time
+/// at which it did so.
+type ReconciledExits = BTreeMap<String, (u64, tokio::time::Instant)>;
+
+/// Forget an exited session only once both its late `SessionExit` frame can
+/// no longer arrive (`RECONCILED_EXIT_HORIZON`) and its tombstone can no
+/// longer be replayed by a lag reconcile (`RECONCILED_EXIT_TTL`).
+fn retain_reconciled(reconciled: &mut ReconciledExits, position: u64, now: tokio::time::Instant) {
+    reconciled.retain(|_, (at, when)| {
+        position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON
+            || now.saturating_duration_since(*when) <= RECONCILED_EXIT_TTL
+    });
+}
+
 /// Recent exits and sessions whose lifecycle needs another read after the
 /// orphan grace period.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1200,9 +1221,9 @@ pub fn subscribe_daemon_events(
             ),
         >::new();
         // Frames seen or skipped so far, and the sessions a lag reconcile
-        // exited (with the position it did so at).
+        // exited (with the position and time it did so at).
         let mut position: u64 = 0;
-        let mut reconciled = BTreeMap::<String, u64>::new();
+        let mut reconciled = ReconciledExits::new();
         let mut orphan_check: Option<(tokio::time::Instant, std::collections::BTreeSet<String>)> =
             None;
         loop {
@@ -1240,7 +1261,7 @@ pub fn subscribe_daemon_events(
                                     facts.code,
                                     facts.worktree,
                                 );
-                                reconciled.insert(session, position);
+                                reconciled.insert(session, (position, tokio::time::Instant::now()));
                             }
                             if !lag.recheck_sessions.is_empty() {
                                 let deadline = tokio::time::Instant::now() + ORPHAN_ORIGIN_GRACE;
@@ -1252,7 +1273,7 @@ pub fn subscribe_daemon_events(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
                     position = position.saturating_add(1);
-                    reconciled.retain(|_, at| position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON);
+                    retain_reconciled(&mut reconciled, position, tokio::time::Instant::now());
                     match frame.as_ref() {
                         EventFrame::Activity { json } => {
                             let Ok(activity) = serde_json::from_str::<SessionActivityEvent>(json) else { continue };
@@ -1296,7 +1317,7 @@ pub fn subscribe_daemon_events(
                                 pending.remove(session);
                             }
                             on_session_exit(&boot, &mut sessions, session, *code, None);
-                            reconciled.insert(session.clone(), position);
+                            reconciled.insert(session.clone(), (position, tokio::time::Instant::now()));
                         }
                         _ => {}
                     }
@@ -1317,7 +1338,7 @@ pub fn subscribe_daemon_events(
                                     facts.code,
                                     facts.worktree.clone(),
                                 );
-                                reconciled.insert(session, position);
+                                reconciled.insert(session, (position, now));
                             } else if lifecycle.live.contains(&session)
                                 || sessions.contains_key(&session)
                                 || session_origin(&session).is_some()
@@ -2182,6 +2203,37 @@ mod tests {
             lag.recheck_sessions,
             ids(&["live", "unseen-gone", "unseen-live"])
         );
+    }
+
+    /// HUNT2-bug-host-9: an exit handled from its frame is still in the
+    /// daemon graveyard for `TOMBSTONE_TTL_MS`. Forgetting it after only
+    /// `RECONCILED_EXIT_HORIZON` frames let a later lag reconcile replay it,
+    /// filing a second `session_exited` (without its automation origin) and a
+    /// second pull-back. It is forgotten once both bounds have passed.
+    #[tokio::test(start_paused = true)]
+    async fn reconciled_exit_outlives_the_frame_horizon_while_its_tombstone_lives() {
+        let exited_at = tokio::time::Instant::now();
+        let mut reconciled = ReconciledExits::new();
+        reconciled.insert("busy-exit".into(), (10, exited_at));
+        let far_frame = 10 + RECONCILED_EXIT_HORIZON + 1;
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        retain_reconciled(&mut reconciled, far_frame, tokio::time::Instant::now());
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "a tombstone a lag reconcile can still replay keeps the exit remembered"
+        );
+
+        let near_frame = 10 + RECONCILED_EXIT_HORIZON;
+        let past_ttl = exited_at + RECONCILED_EXIT_TTL + Duration::from_millis(1);
+        retain_reconciled(&mut reconciled, near_frame, past_ttl);
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "a late frame inside the horizon is still recognised"
+        );
+
+        retain_reconciled(&mut reconciled, far_frame, past_ttl);
+        assert!(reconciled.is_empty(), "both bounds passed: forgotten");
     }
 
     /// THE-3415: a burst that overruns the daemon event broadcast must not

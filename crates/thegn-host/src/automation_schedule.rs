@@ -2,8 +2,8 @@
 //!
 //! A sibling of the `worktree_idle` timer in `subscribe_daemon_events`: one
 //! daemon task, spawned only when at least one enabled rule has a schedule,
-//! sleeping until the single earliest due time (`automation_schedule::next_due`)
-//! and submitting `automation_schedule::schedule_event` through
+//! sleeping until the single earliest due time (`automation_schedule::next_due`),
+//! re-reading the wall clock at least once a minute, and submitting `automation_schedule::schedule_event` through
 //! `automation_runtime::submit`. It exits when no scheduled rule remains.
 //! `rearm` (called by `automations.put`/`rm`/`enable`) respawns or nudges it;
 //! `armed` keeps `idle_exit_loop` from reaping a daemon that has cron work.
@@ -120,6 +120,24 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The longest single sleep before the wall clock is read again. The timer
+/// runs on the monotonic clock, which stops while the host is suspended, so
+/// one long sleep would fire a slot as late as the suspension lasted (a 9:00
+/// cron slot slept through an overnight suspend fires in the afternoon).
+/// Waking at least once a minute bounds that lateness to one cron slot.
+const MAX_WAIT_MS: u64 = 60_000;
+
+/// How long to sleep before `earliest_secs` is due: just past it (so the
+/// wake reads it as due), but never more than `MAX_WAIT_MS`.
+fn wait_ms(earliest_secs: i64, now_ms: i64) -> u64 {
+    let until_due = earliest_secs
+        .saturating_mul(1000)
+        .saturating_sub(now_ms)
+        .max(0)
+        .unsigned_abs();
+    until_due.saturating_add(25).min(MAX_WAIT_MS)
+}
+
 fn compute_next(rules: &[(String, Schedule)], now: i64, anchor: i64) -> BTreeMap<String, i64> {
     rules
         .iter()
@@ -143,7 +161,7 @@ async fn run() {
             return;
         };
         ARMED.store(true, Ordering::SeqCst);
-        let wait_ms = (earliest.saturating_mul(1000) - now_ms()).max(0) as u64 + 25;
+        let wait_ms = wait_ms(earliest, now_ms());
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
                 fire(&next, now_ms() / 1000).await;
@@ -227,6 +245,22 @@ mod tests {
             vec!["a".to_string(), "c".to_string()]
         );
         assert!(due_rules(&next, 98).is_empty());
+    }
+
+    /// HUNT2-bug-host-9: a far due time is slept in bounded steps so the
+    /// wall clock is re-read after a host suspend instead of firing the slot
+    /// as late as the suspension lasted; a near one still wakes just past due.
+    #[test]
+    fn wait_is_just_past_due_and_bounded() {
+        let now = 1_700_000_000_000_i64;
+        assert_eq!(wait_ms(1_700_000_010, now), 10_025);
+        assert_eq!(wait_ms(1_699_999_990, now), 25, "an overdue slot wakes now");
+        assert_eq!(
+            wait_ms(1_700_000_000 + 9 * 3600, now),
+            MAX_WAIT_MS,
+            "a slot hours away is re-checked against the wall clock"
+        );
+        assert_eq!(wait_ms(i64::MAX, now), MAX_WAIT_MS);
     }
 
     /// THE-3415: both the replacement and the old task can be exiting when
