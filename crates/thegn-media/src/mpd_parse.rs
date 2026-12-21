@@ -7,26 +7,63 @@ use std::time::Duration;
 
 use crate::model::{LoopMode, MediaKind, MediaState, PlaybackState};
 
-/// A parsed `key: value` line from an MPD response.
-pub type Pair = (String, String);
+/// The `key: value` rows of one MPD response, stored in a single text buffer
+/// with one offset record per row, so collecting a reply costs no per-row
+/// string allocations (a tag-heavy `currentsong` used to pay three).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pairs {
+    text: String,
+    rows: Vec<Row>,
+}
 
-/// Split one MPD response line into a `(key, value)` pair on the first `": "`.
-/// Returns `None` for status lines (`OK`, `ACK …`) or anything without a colon.
-pub fn parse_line(line: &str) -> Option<Pair> {
+/// One row in a [`Pairs`] buffer: the key is `text[start..mid]`, the value
+/// `text[mid..end]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Row {
+    start: usize,
+    mid: usize,
+    end: usize,
+}
+
+impl Pairs {
+    /// Append one row, copying both halves into the shared buffer.
+    pub fn push(&mut self, key: &str, value: &str) {
+        let start = self.text.len();
+        self.text.push_str(key);
+        let mid = self.text.len();
+        self.text.push_str(value);
+        let end = self.text.len();
+        self.rows.push(Row { start, mid, end });
+    }
+
+    /// Number of rows collected.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The rows in wire order, borrowed from the shared buffer.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rows
+            .iter()
+            .map(|row| (&self.text[row.start..row.mid], &self.text[row.mid..row.end]))
+    }
+}
+
+/// Split one MPD response line into a borrowed `(key, value)` pair on the
+/// first `:`. Returns `None` for status lines (`OK`, `ACK …`) or anything
+/// without a colon. Nothing is allocated: both halves point into `line`.
+pub fn parse_line(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_end_matches(['\r', '\n']);
     if line == "OK" || line.starts_with("OK ") || line.starts_with("ACK") {
         return None;
     }
     let (k, v) = line.split_once(':')?;
-    Some((k.trim().to_string(), v.trim_start().to_string()))
+    Some((k.trim(), v.trim_start()))
 }
 
 /// The value for `key` (exact match; MPD keys have fixed casing), if present.
-pub fn field<'a>(pairs: &'a [Pair], key: &str) -> Option<&'a str> {
-    pairs
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+pub fn field<'a>(pairs: &'a Pairs, key: &str) -> Option<&'a str> {
+    pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
 /// MPD `state` (`play`/`pause`/`stop`) → [`PlaybackState`].
@@ -50,7 +87,7 @@ pub fn parse_loop(repeat: bool, single: bool) -> LoopMode {
 }
 
 /// Parse an MPD boolean flag (`"0"`/`"1"`).
-fn flag(pairs: &[Pair], key: &str) -> Option<bool> {
+fn flag(pairs: &Pairs, key: &str) -> Option<bool> {
     match field(pairs, key)?.trim() {
         "1" => Some(true),
         "0" => Some(false),
@@ -59,7 +96,7 @@ fn flag(pairs: &[Pair], key: &str) -> Option<bool> {
 }
 
 /// Parse a float-seconds field (`elapsed`, `duration`) into a `Duration`.
-fn secs(pairs: &[Pair], key: &str) -> Option<Duration> {
+fn secs(pairs: &Pairs, key: &str) -> Option<Duration> {
     let s: f64 = field(pairs, key)?.trim().parse().ok()?;
     if s.is_finite() && s >= 0.0 {
         Duration::try_from_secs_f64(s).ok()
@@ -70,7 +107,7 @@ fn secs(pairs: &[Pair], key: &str) -> Option<Duration> {
 
 /// Fold an MPD `status` + `currentsong` response into a [`MediaState`]. Pure so
 /// the wire format is fully unit-tested without a daemon.
-pub fn to_state(status: &[Pair], song: &[Pair]) -> MediaState {
+pub fn to_state(status: &Pairs, song: &Pairs) -> MediaState {
     let state = parse_state(field(status, "state").unwrap_or("stop"));
 
     let title = field(song, "Title").unwrap_or_default().to_string();
@@ -134,24 +171,71 @@ pub fn to_state(status: &[Pair], song: &[Pair]) -> MediaState {
 mod tests {
     use super::*;
 
-    fn pairs(lines: &[&str]) -> Vec<Pair> {
-        lines.iter().filter_map(|l| parse_line(l)).collect()
+    fn pairs(lines: &[&str]) -> Pairs {
+        let mut out = Pairs::default();
+        for (key, value) in lines.iter().filter_map(|l| parse_line(l)) {
+            out.push(key, value);
+        }
+        out
     }
 
     #[test]
     fn parse_line_splits_and_skips_status() {
         assert_eq!(
             parse_line("Title: Ezio's Family"),
-            Some(("Title".into(), "Ezio's Family".into()))
+            Some(("Title", "Ezio's Family"))
         );
         // Values may themselves contain colons (file paths, URLs).
         assert_eq!(
             parse_line("file: http://host:8000/stream"),
-            Some(("file".into(), "http://host:8000/stream".into()))
+            Some(("file", "http://host:8000/stream"))
         );
         assert_eq!(parse_line("OK"), None);
         assert_eq!(parse_line("OK MPD 0.24.0"), None);
         assert_eq!(parse_line("ACK [50@0] {play} No such song"), None);
+    }
+
+    #[test]
+    fn parse_line_borrows_both_halves_from_the_line() {
+        // THE-3844: the parse must not copy; both halves are slices of the
+        // caller's line buffer (trimmed the same way as before).
+        let line = String::from(" Title :  Ezio's Family\r\n");
+        let (key, value) = parse_line(&line).unwrap();
+        assert_eq!((key, value), ("Title", "Ezio's Family"));
+        let span = line.as_bytes().as_ptr_range();
+        for part in [key, value] {
+            let part = part.as_bytes().as_ptr_range();
+            assert!(span.start <= part.start && part.end <= span.end);
+        }
+        // An empty value is still a row, as before.
+        assert_eq!(parse_line("Comment:"), Some(("Comment", "")));
+    }
+
+    #[test]
+    fn pairs_keep_every_row_in_one_shared_buffer() {
+        // THE-3844: rows are offsets into one text buffer, not a key and a
+        // value `String` each.
+        let mut rows = Pairs::default();
+        rows.push("Title", "a: b");
+        rows.push("Comment", "");
+        rows.push("Title", "second");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().collect::<Vec<_>>(),
+            [("Title", "a: b"), ("Comment", ""), ("Title", "second")]
+        );
+        // First match wins, exactly like the old slice scan.
+        assert_eq!(field(&rows, "Title"), Some("a: b"));
+        assert_eq!(field(&rows, "Comment"), Some(""));
+        assert_eq!(field(&rows, "title"), None);
+        let span = rows.text.as_bytes().as_ptr_range();
+        for (key, value) in rows.iter() {
+            for part in [key, value] {
+                let part = part.as_bytes().as_ptr_range();
+                assert!(span.start <= part.start && part.end <= span.end);
+            }
+        }
+        assert_eq!(rows.text, "Titlea: bCommentTitlesecond");
     }
 
     #[test]
@@ -191,7 +275,7 @@ mod tests {
     #[test]
     fn no_mixer_volume_is_none_and_stopped() {
         let status = pairs(&["volume: -1", "state: stop", "repeat: 1", "single: 1"]);
-        let s = to_state(&status, &[]);
+        let s = to_state(&status, &Pairs::default());
         assert_eq!(s.volume, None);
         assert_eq!(s.state, PlaybackState::Stopped);
         // single overrides repeat → repeat-one.
@@ -211,20 +295,20 @@ mod tests {
     #[test]
     fn oversized_finite_times_are_unknown_without_panicking() {
         let status = pairs(&["elapsed: 1e30", "duration: 1e300"]);
-        let s = to_state(&status, &[]);
+        let s = to_state(&status, &Pairs::default());
         assert_eq!(s.position, None);
         assert_eq!(s.length, None);
     }
 
     #[test]
     fn malformed_or_missing_flags_remain_unknown() {
-        let missing = to_state(&pairs(&["state: play"]), &[]);
+        let missing = to_state(&pairs(&["state: play"]), &Pairs::default());
         assert_eq!(missing.loop_mode, None);
 
-        let oneshot = to_state(&pairs(&["repeat: 1", "single: oneshot"]), &[]);
+        let oneshot = to_state(&pairs(&["repeat: 1", "single: oneshot"]), &Pairs::default());
         assert_eq!(oneshot.loop_mode, None);
 
-        let random = to_state(&pairs(&["random: x"]), &[]);
+        let random = to_state(&pairs(&["random: x"]), &Pairs::default());
         assert_eq!(random.shuffle, None);
     }
 
@@ -236,7 +320,10 @@ mod tests {
         assert_eq!(parse_loop(true, true), LoopMode::Track);
 
         let status = pairs(&["state: play", "repeat: 0", "single: 1"]);
-        assert_eq!(to_state(&status, &[]).loop_mode, Some(LoopMode::None));
+        assert_eq!(
+            to_state(&status, &Pairs::default()).loop_mode,
+            Some(LoopMode::None)
+        );
     }
 
     #[test]
@@ -272,7 +359,7 @@ mod tests {
         let exact_line = format!("songid: {exact_id}");
         let exact_refs = [exact_line.as_str()];
         let exact_status = pairs(&exact_refs);
-        let exact = to_state(&exact_status, &[]).admitted();
+        let exact = to_state(&exact_status, &Pairs::default()).admitted();
         assert_eq!(exact.track_id.as_deref().map(str::len), Some(MAX_ID_BYTES));
         assert_eq!(exact.track_id.as_deref(), Some(exact_id.as_str()));
 
@@ -280,7 +367,7 @@ mod tests {
         let too_long_line = format!("songid: {too_long_id}");
         let too_long_refs = [too_long_line.as_str()];
         let too_long_status = pairs(&too_long_refs);
-        let too_long = to_state(&too_long_status, &[]).admitted();
+        let too_long = to_state(&too_long_status, &Pairs::default()).admitted();
         assert!(too_long.track_id.is_none());
     }
 }
