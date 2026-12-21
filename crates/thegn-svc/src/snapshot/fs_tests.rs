@@ -248,3 +248,67 @@ fn list_skips_stray_files_before_validating_their_names() {
 
     assert_eq!(s.list(&k).unwrap(), vec![m]);
 }
+
+#[test]
+fn publication_interrupted_between_link_and_unlink_stays_readable() {
+    // `write_atomic` hard-links its staging file to the final name and then
+    // unlinks the staging name. A crash in between leaves both links; the
+    // published object must stay readable and the key listable.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    s.put_manifest(&k, &m).unwrap();
+    let dir = tmp.path().join(k.prefix()).join(&m.id);
+    fs::hard_link(
+        dir.join("manifest.json"),
+        dir.join(".tmp-manifest.json-00112233445566778899aabbccddeeff"),
+    )
+    .unwrap();
+    fs::hard_link(
+        dir.join("bundle"),
+        dir.join(".tmp-bundle-00112233445566778899aabbccddeeff"),
+    )
+    .unwrap();
+
+    assert_eq!(s.get_manifest(&k, &m.id).unwrap(), m);
+    assert_eq!(s.get(&k, &m.id, "bundle").unwrap(), b"data");
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
+}
+
+#[test]
+fn reads_still_refuse_a_second_link_that_is_not_our_staging_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    let dir = tmp.path().join(k.prefix()).join(&m.id);
+    // An alias under another name, or a staging name for a different object.
+    let outside = tmp.path().join("alias");
+    fs::hard_link(dir.join("bundle"), &outside).unwrap();
+    let error = s.get(&k, &m.id, "bundle").unwrap_err();
+    assert!(format!("{error:#}").contains("multiple links"), "{error:#}");
+    fs::remove_file(&outside).unwrap();
+    fs::hard_link(
+        dir.join("bundle"),
+        dir.join(".tmp-patch-00112233445566778899aabbccddeeff"),
+    )
+    .unwrap();
+    assert!(s.get(&k, &m.id, "bundle").is_err());
+}
+
+#[test]
+fn list_skips_stray_directories_whose_names_are_not_snapshot_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let prefix = tmp.path().join(k.prefix());
+    fs::create_dir(prefix.join("stray\\dir")).unwrap();
+    fs::create_dir(prefix.join(OsStr::from_bytes(b"stray-\xff"))).unwrap();
+
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
+}

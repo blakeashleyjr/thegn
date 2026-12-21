@@ -874,7 +874,6 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
 
 #[test]
 fn frp_https_materializes_toml_and_derives_subdomain_url() {
-    unsafe { std::env::remove_var("FRP_TOKEN") };
     let frp = FrpConfig {
         server_addr: "frps.example.com".into(),
         subdomain_host: "share.example.com".into(),
@@ -2044,7 +2043,8 @@ fn spawned_client_sees_only_allowlisted_env() {
     let temp = tempfile::tempdir().expect("temporary client directory");
     let script_path = temp.path().join("fake-client");
     let dump_path = temp.path().join("environment.txt");
-    let script = "#!/bin/sh\nenv > \"$1\"\nprintf 'listening at fake.example:4123\\n'\nsleep 2\n";
+    let script =
+        "#!/bin/sh\nenv > \"$1\"\nprintf 'listening at fake.example:4123\\n'\nexec sleep 2\n";
     std::fs::write(&script_path, script).expect("write fake client");
 
     let plan = SharePlan {

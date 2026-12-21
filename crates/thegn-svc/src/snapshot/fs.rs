@@ -348,7 +348,61 @@ fn check_private_file(file: &File, path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+
+        /// `write_atomic` publishes by hard-linking its staging file to the
+        /// final name and then unlinking the staging name, so a published
+        /// object has two links for that instant, and keeps both forever if
+        /// the process dies in between. Accept exactly that alias: a
+        /// `.tmp-<name>-*` sibling in the same directory with the same inode,
+        /// or a second link that is already gone when we look again.
+        fn is_staging_alias(file: &File, metadata: &fs::Metadata, path: &Path) -> Result<bool> {
+            if metadata.nlink() != 2 {
+                return Ok(false);
+            }
+            let (Some(dir), Some(name)) = (
+                path.parent(),
+                path.file_name().and_then(|name| name.to_str()),
+            ) else {
+                return Ok(false);
+            };
+            let staging_prefix = format!(".tmp-{name}-");
+            let entries = fs::read_dir(dir)
+                .with_context(|| format!("list snapshot directory {}", dir.display()))?;
+            for entry in entries {
+                let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+                if !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|sibling| sibling.starts_with(&staging_prefix))
+                {
+                    continue;
+                }
+                match fs::symlink_metadata(entry.path()) {
+                    Ok(sibling)
+                        if sibling.file_type().is_file()
+                            && sibling.dev() == metadata.dev()
+                            && sibling.ino() == metadata.ino() =>
+                    {
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                    // The publisher unlinked it after read_dir saw it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("stat {}", entry.path().display()));
+                    }
+                }
+            }
+            let now = file
+                .metadata()
+                .with_context(|| format!("stat opened snapshot file {}", path.display()))?;
+            Ok(now.nlink() == 1)
+        }
+
+        if metadata.mode() & 0o077 != 0
+            || (metadata.nlink() != 1 && !is_staging_alias(file, &metadata, path)?)
+        {
             anyhow::bail!(
                 "snapshot file {} is not private or has multiple links",
                 path.display()
@@ -457,11 +511,22 @@ impl SnapshotStore for FsSnapshotStore {
                 );
                 continue;
             }
-            let id = entry
+            // Snapshot ids are UTF-8 path components we wrote ourselves; any
+            // other directory is a stray and, like a stray file, must not
+            // block restore or retention for the worktree.
+            let Some(id) = entry
                 .file_name()
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 snapshot directory name"))?;
-            check_component(&id)?;
+                .ok()
+                .filter(|id| check_component(id).is_ok())
+            else {
+                tracing::warn!(
+                    target: "thegn::lifecycle",
+                    path = %entry.path().display(),
+                    "skipping directory with an invalid snapshot id in snapshot prefix"
+                );
+                continue;
+            };
             match self.get_manifest(key, &id) {
                 Ok(manifest) => out.push(manifest),
                 Err(error)
