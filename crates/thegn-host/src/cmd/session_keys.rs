@@ -85,15 +85,19 @@ pub(crate) fn encode_keys(keys: &[KeySpec], app_cursor: bool) -> Result<Vec<u8>>
 }
 
 /// `text` wrapped in ESC[200~ … ESC[201~ when the pane enabled bracketed paste;
-/// refuses text that contains ESC[201~ (it would end the paste early).
+/// refuses text that contains the bracketed-paste end marker, either as
+/// `ESC[201~` or its 8-bit C1 CSI spelling `U+009B` + `201~` (either would end
+/// the paste early). The bracketed payload also strips controls through the
+/// shared paste sanitizer, like the compositor paste path.
 pub(crate) fn paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>> {
-    if text.contains("\x1b[201~") {
+    if text.contains("\x1b[201~") || text.contains("\u{9b}201~") {
         bail!("paste text contains the bracketed-paste end marker")
     }
     if bracketed {
-        let mut bytes = Vec::with_capacity(text.len() + 12);
+        let payload = thegn_term::input::sanitize_paste(text, true);
+        let mut bytes = Vec::with_capacity(payload.len() + 12);
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
         bytes.extend_from_slice(b"\x1b[201~");
         Ok(bytes)
     } else {
@@ -117,11 +121,22 @@ fn strip_title_controls(title: String) -> String {
     title.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Bound daemon-supplied snapshot geometry to the shared PTY limits before
+/// sizing an emulator, so a hostile or broken daemon cannot force a huge
+/// allocation with a tiny response.
+fn bounded_screen_geometry(rows: u16, cols: u16) -> (u16, u16) {
+    (
+        rows.clamp(1, thegn_svc::control::MAX_PTY_ROWS),
+        cols.clamp(1, thegn_svc::control::MAX_PTY_COLS),
+    )
+}
+
 /// Replay the snapshot's ANSI repaint into an emulator and read back its modes.
 pub(crate) fn screen_modes(rows: u16, cols: u16, ansi: &[u8]) -> ScreenModes {
     use crate::emulator::{MouseMode, PaneEmulator};
 
-    let mut emulator = crate::emulator::AlacrittyEmulator::new(rows.max(1), cols.max(1), 0);
+    let (rows, cols) = bounded_screen_geometry(rows, cols);
+    let mut emulator = crate::emulator::AlacrittyEmulator::new(rows, cols, 0);
     emulator.advance(ansi);
     let (cursor_row, cursor_col) = emulator.cursor();
     let (mouse_mode, sgr_mouse) = emulator.mouse_mode();
@@ -311,6 +326,28 @@ mod tests {
     fn paste_refuses_an_embedded_end_marker() {
         assert!(paste_bytes("before\x1b[201~after", false).is_err());
         assert!(paste_bytes("before\x1b[201~after", true).is_err());
+    }
+
+    #[test]
+    fn paste_refuses_a_c1_csi_end_marker() {
+        assert!(paste_bytes("before\u{9b}201~after", false).is_err());
+        assert!(paste_bytes("before\u{9b}201~after", true).is_err());
+    }
+
+    #[test]
+    fn bracketed_paste_strips_terminal_controls() {
+        let bytes = paste_bytes("a\x1b[31mb\u{9b}2Jc", true).unwrap();
+        assert_eq!(bytes, b"\x1b[200~a[31mb2Jc\x1b[201~");
+        assert_eq!(paste_bytes("a\x1b[31mb", false).unwrap(), b"a\x1b[31mb");
+    }
+
+    #[test]
+    fn screen_modes_bounds_daemon_geometry() {
+        assert_eq!(super::bounded_screen_geometry(0, 0), (1, 1));
+        assert_eq!(
+            super::bounded_screen_geometry(u16::MAX, u16::MAX),
+            (thegn_svc::control::MAX_PTY_ROWS, thegn_svc::control::MAX_PTY_COLS)
+        );
     }
 
     #[test]

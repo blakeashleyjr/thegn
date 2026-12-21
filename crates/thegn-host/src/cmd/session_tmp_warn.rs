@@ -33,11 +33,12 @@ pub(crate) fn warn_if_private_tmp(cfg: &Config, worktree: &str, prompt: &str) {
 }
 
 fn safe_warning_lines(env_name: &str, paths: &[String]) -> Vec<String> {
+    let env_name = thegn_core::pipeline_report::display_cell(env_name);
     let paths = paths
         .iter()
         .map(|path| thegn_core::pipeline_report::display_cell(path))
         .collect::<Vec<_>>();
-    thegn_core::sandbox_tmp_hint::warning_lines(env_name, &paths)
+    thegn_core::sandbox_tmp_hint::warning_lines(&env_name, &paths)
 }
 
 fn resolve_spec(
@@ -84,5 +85,17 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains('\n'));
         assert!(!lines[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn warning_env_name_cannot_add_terminal_control_or_diagnostic_lines() {
+        let lines = safe_warning_lines(
+            "hostile\u{1b}[31m\nforged\u{202e}",
+            &["/tmp/secret".into()],
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\u{1b}'));
+        assert!(!lines[0].contains('\u{202e}'));
     }
 }
