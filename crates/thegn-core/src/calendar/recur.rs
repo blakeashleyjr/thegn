@@ -1028,6 +1028,11 @@ fn expand_rule(
                 budget.expanded_local()?;
                 out.push(dt);
             }
+            if r.count.is_some_and(|c| emitted >= c) {
+                // The last counted occurrence is the rule's final instance;
+                // COUNT has already used up every later period.
+                return Ok(out);
+            }
         }
         // Stop once a whole period is past the window. A period's candidates
         // can start up to a week before its nominal date (a WKST-aligned week,
@@ -1156,10 +1161,18 @@ fn expand_subdaily(
         }
         steps += 1;
         budget.recurrence_work(cost.subdaily_filter)?;
+        if cur.date() > window.to {
+            break;
+        }
         if past_until(r, cur, zone, gap) {
-            // Resolved instants can move backwards around a DST gap for
-            // sub-hour intervals. Keep scanning until the nominal wall time
-            // is safely beyond the projected bound.
+            // A DATE or floating bound is monotonic in wall time, so once it
+            // is exceeded no later candidate can come back inside it.
+            if matches!(r.until_form, UntilForm::Date | UntilForm::Floating) {
+                break;
+            }
+            // A UTC bound resolves through the zone: around a DST gap a later
+            // nominal wall time can still resolve to an earlier instant, so
+            // keep scanning until the nominal time is safely beyond it.
             if until_bound(r, zone)
                 .and_then(|bound| bound.checked_add_signed(chrono::Duration::days(1)))
                 .is_some_and(|safe_end| cur > safe_end)
@@ -1171,9 +1184,6 @@ fn expand_subdaily(
             };
             cur = next;
             continue;
-        }
-        if cur.date() > window.to {
-            break;
         }
         let keep = day_matches(r, cur.date())
             && (r.by_month.is_empty() || r.by_month.contains(&cur.month()))
@@ -1191,6 +1201,11 @@ fn expand_subdaily(
             if cur.date() >= window.from {
                 budget.expanded_local()?;
                 out.push(cur);
+            }
+            if r.count.is_some_and(|c| emitted >= c) {
+                // Stop once the final counted occurrence has been processed,
+                // even when it lies before the window.
+                break;
             }
         }
         // The end of the representable calendar: nothing later exists.

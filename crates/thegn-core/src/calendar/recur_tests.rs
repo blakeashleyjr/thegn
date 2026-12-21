@@ -1191,6 +1191,80 @@ fn a_huge_count_stops_at_the_end_of_the_window() {
     assert_eq!(got.len(), 7);
 }
 
+#[test]
+fn an_exhausted_calendar_count_stops_before_the_next_matching_period() {
+    // COUNT=1 is used up on DTSTART, so the walk must not scan a year of
+    // rejected daily periods just to discover there is no second occurrence.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=DAILY;COUNT=1;BYMONTH=12").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(366, 10, 10, 1, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2025, 12, 31, 9, 0),
+        d(2025, 12, 31),
+        d(2026, 12, 31),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2025, 12, 31, 9, 0)]);
+}
+
+#[test]
+fn an_exhausted_subdaily_count_stops_before_scanning_rejected_candidates() {
+    // DTSTART consumes the sole COUNT occurrence before the February window;
+    // the rejected seconds after it must not exhaust the recurrence budget.
+    let rec = Recurrence {
+        rules: vec![
+            RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap(),
+        ],
+        rdates: vec![
+            EventTime::Zoned {
+                local: dt(2026, 2, 2, 9, 0),
+                zone: TzRef::new("UTC"),
+            },
+            EventTime::Zoned {
+                local: dt(2026, 2, 3, 9, 0),
+                zone: TzRef::new("UTC"),
+            },
+        ],
+        exdates: vec![EventTime::Zoned {
+            local: dt(2026, 2, 3, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(4, 10, 10, 4, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2026, 1, 31, 23, 59),
+        d(2026, 2, 1),
+        d(2026, 2, 4),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 2, 2, 9, 0)]);
+}
+
+#[test]
+fn a_subdaily_count_keeps_its_final_counted_occurrence() {
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(1, 10, 10, 1, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2026, 1, 31, 23, 59),
+        d(2026, 1, 31),
+        d(2026, 1, 31),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 1, 31, 23, 59)]);
+}
+
 // --- typed RDATE / EXDATE / UNTIL (THE-478) ----------------------------------
 
 fn chicago_start() -> EventTime {
@@ -1346,6 +1420,26 @@ fn a_utc_until_compares_a_gap_occurrence_by_its_realized_instant() {
         })
         .collect();
     assert_eq!(days, vec![7]);
+}
+
+#[test]
+fn a_monotonic_subdaily_until_stops_without_a_dst_margin_scan() {
+    for (rule, start) in [
+        ("FREQ=SECONDLY;UNTIL=20260101T000000", dt(2026, 1, 1, 0, 0)),
+        (
+            "FREQ=SECONDLY;UNTIL=20260101",
+            d(2026, 1, 1).and_hms_opt(23, 59, 59).unwrap(),
+        ),
+    ] {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        let mut budget = ExpansionBudget::limited(1, 10, 10, 1, 10, 10_000);
+        let got = expand_local_bounded(&rec, start, d(2026, 1, 1), d(2026, 1, 1), &mut budget)
+            .unwrap();
+        assert_eq!(got, vec![start], "{rule}");
+    }
 }
 
 #[test]

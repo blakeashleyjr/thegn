@@ -415,6 +415,11 @@ A recurring event SHALL include every instance whose span overlaps the window,
 including an instance that starts before the window (the expansion looks back by
 the event's own duration). A rule without COUNT MAY be fast-forwarded to the
 window; a COUNT rule is walked from DTSTART under the shared work budget.
+A COUNT rule SHALL stop once its final counted occurrence is processed, even
+when that occurrence lies before the window. A sub-daily rule SHALL check the
+local window before stepping beyond it and SHALL stop once a DATE or floating
+UNTIL bound is exceeded; only a UTC UNTIL, whose resolved instant can move
+backwards across a DST gap, keeps scanning within the nominal safety margin.
 
 A defect in ONE source row — a malformed span, or a payload/child-entry
 ceiling only that row exceeds — SHALL cost that row alone: it is skipped and
