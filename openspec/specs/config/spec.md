@@ -110,8 +110,9 @@ MUST NOT be classified as an invalid profile.
 
 The physical-line budget SHALL be inclusive: exactly 65,536 lines are
 accepted, including when the final line is unterminated. A string with no
-closing quote SHALL pass the pre-parse budget scan (within the string budget)
-so that it is refused as a located TOML syntax error, not as a size limit. Whitespace-only
+closing quote SHALL pass the pre-parse budget scan when all applicable
+admission budgets are satisfied, so that it is refused as a located TOML
+syntax error, not as a size limit. Whitespace-only
 `autopilot.trigger_label` values SHALL be rejected in both global and profile
 configuration. Calendar account capability grants SHALL be validated using the
 calendar plugin capability parser; malformed grants SHALL be rejected with an
