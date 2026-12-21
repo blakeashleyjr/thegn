@@ -1727,21 +1727,13 @@ mod tests {
             None,
             true,
         );
-        let mut failed = sprites_row(
-            "tg-failed\u{7}",
-            "ready",
-            &zero_reading(false),
-            None,
-            false,
-        );
+        let mut failed = sprites_row("tg-failed\u{7}", "ready", &zero_reading(false), None, false);
         failed.error = Some("HTTP 502: \u{1b}]0;owned\u{7}".into());
         usage[0].rows.extend([unreported, pending, failed]);
 
         let text = render_sprites(&usage);
         assert!(
-            !text.contains('\u{1b}')
-                && !text.contains('\u{7}')
-                && !text.contains('\u{202e}'),
+            !text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'),
             "{text:?}"
         );
         assert!(text.contains("no usage reported yet: tg-unreported\u{fffd}[31m"));
