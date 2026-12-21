@@ -1070,6 +1070,7 @@ fn config_overlay_apply_sets_every_field() {
         metrics_max_body_bytes: Some(4096),
         apps_default_tab: Some("chat".into()),
         apps_tab_order: Some(vec!["chat".into(), "work".into()]),
+        sidebar_inactive_workspaces: Some(InactiveWorkspaces::Main),
         log_level: Some(LogLevel::Debug),
         log_file: Some(true),
         log_dir: Some("/logs".into()),
@@ -1156,6 +1157,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.metrics.max_body_bytes, 4096);
     assert_eq!(cfg.apps.default_tab, "chat");
     assert_eq!(cfg.apps.tab_order, vec!["chat", "work"]);
+    assert_eq!(cfg.sidebar.inactive_workspaces, InactiveWorkspaces::Main);
     assert_eq!(cfg.log.level, LogLevel::Debug);
     assert!(cfg.log.file);
     assert_eq!(cfg.log.dir, "/logs");
@@ -1433,6 +1435,7 @@ fn env_overlay_bad_enum_values_yield_none() {
         ("THEGN_SANDBOX_BACKEND", "bogus"),
         ("THEGN_SANDBOX_NETWORK", "bogus"),
         ("THEGN_SANDBOX_ON_MISSING", "bogus"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "bogus"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.editor_provider, None);
@@ -1443,6 +1446,7 @@ fn env_overlay_bad_enum_values_yield_none() {
     assert_eq!(o.sandbox.backend, None);
     assert_eq!(o.sandbox.network, None);
     assert_eq!(o.sandbox.on_missing, None);
+    assert_eq!(o.sidebar_inactive_workspaces, None);
 }
 
 #[test]

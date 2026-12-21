@@ -1,0 +1,177 @@
+=== masthead
+z=0 clip=0.0,0.0 1920.0x106.0 translate=0.0,0.0
+q 0.0,0.0 1920.0x106.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
+q 0.0,103.0 1920.0x3.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+q 42.0,32.0 42.0x42.0 fill=#6ee7d8ff border=#00000000 bw=0.0 r=11.0 style=0
+q 53.0,43.0 20.0x20.0 fill=#10141fff border=#00000000 bw=0.0 r=5.0 style=0
+q 249.3,27.0 252.0x53.0 fill=#e6c26429 border=#e6c26466 bw=3.0 r=27.0 style=0
+q 270.0,43.0 21.0x21.0 fill=#e6c264ff border=#00000000 bw=0.0 r=10.5 style=0
+q 1560.0,16.0 318.0x74.0 fill=#151a28ff border=#6f788eff bw=3.0 r=16.0 style=0
+q 1242.0,16.0 117.0x74.0 fill=#00000000 border=#00000000 bw=3.0 r=16.0 style=0
+q 1401.0,43.0 32.0x20.0 fill=#00000000 border=#c6ccdbff bw=3.0 r=5.0 style=0
+q 1401.0,43.0 12.0x20.0 fill=#6ee7d899 border=#c6ccdbff bw=3.0 r=5.0 style=0
+q 1486.0,43.0 32.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 1506.0,43.0 12.0x20.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+t "thegn" @105.0,0.0 #edf0f8ff
+t "connecting" @302.0,27.0 fit=178.0 #e6c264ff
+t "Ctrl+Shift+P" @1618.0,16.0 fit=276.0 #c6ccdbff
+t "TUI" @1274.0,16.0 fit=75.0 #c6ccdbff
+t "5 live · 5 worktrees" @884.0,0.0 #c6ccdbff
+h Masthead 0.0,0.0 1920.0x106.0
+h MastPalette 1560.0,16.0 318.0x74.0
+h MastTui 1242.0,16.0 117.0x74.0
+h MastSidebar 1380.0,16.0 74.0x74.0
+h MastPanel 1465.0,16.0 74.0x74.0
+
+=== sidebar
+z=0 clip=0.0,106.0 721.0x910.0 translate=0.0,0.0
+q 0.0,106.0 721.0x910.0 fill=#151a28ff border=#00000000 bw=0.0 r=0.0 style=0
+q 718.0,106.0 3.0x910.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+t "5" @662.0,106.0 #9da2b2ff
+t "WORKTREES" @42.0,106.0 fit=598.5 #9da2b2ff
+h SidebarHeader 0.0,106.0 721.0x95.0
+
+=== sidebar-rows
+z=0 clip=0.0,201.0 721.0x815.0 translate=0.0,0.0
+q 74.0,313.0 21.0x21.0 fill=#00000000 border=#6ee7d8ff bw=4.0 r=5.0 style=0
+q 106.0,382.0 21.0x21.0 fill=#00000000 border=#7b8397ff bw=3.0 r=10.5 style=0
+q 74.0,451.0 21.0x21.0 fill=#00000000 border=#b69cf2ff bw=4.0 r=5.0 style=0
+q 616.0,435.0 63.0x53.0 fill=#7fdca029 border=#00000000 bw=0.0 r=27.0 style=0
+q 106.0,520.0 21.0x21.0 fill=#7fdca0ff border=#00000000 bw=0.0 r=10.5 style=0
+q 74.0,674.0 21.0x21.0 fill=#00000000 border=#6ee7d8ff bw=4.0 r=5.0 style=0
+q 616.0,658.0 63.0x53.0 fill=#7fdca029 border=#00000000 bw=0.0 r=27.0 style=0
+q 106.0,743.0 21.0x21.0 fill=#7fdca0ff border=#00000000 bw=0.0 r=10.5 style=0
+q 11.0,788.0 699.0x68.0 fill=#233b44ff border=#00000000 bw=3.0 r=16.0 style=0
+q 74.0,812.0 21.0x21.0 fill=#00000000 border=#b69cf2ff bw=4.0 r=5.0 style=0
+q 661.0,821.0 26.0x4.0 fill=#c6ccdbff border=#00000000 bw=0.0 r=0.0 style=0
+q 672.0,810.0 4.0x26.0 fill=#c6ccdbff border=#00000000 bw=0.0 r=0.0 style=0
+q 563.0,796.0 63.0x53.0 fill=#7fdca029 border=#00000000 bw=0.0 r=27.0 style=0
+q 106.0,881.0 21.0x21.0 fill=#7fdca0ff border=#00000000 bw=0.0 r=10.5 style=0
+q 106.0,945.0 21.0x21.0 fill=#7fdca0ff border=#00000000 bw=0.0 r=10.5 style=0
+q 5.0,934.0 5.0x42.0 fill=#6ee7d8ff border=#00000000 bw=0.0 r=3.0 style=0
+q 74.0,1014.0 21.0x21.0 fill=#00000000 border=#b69cf2ff bw=4.0 r=5.0 style=0
+q 616.0,998.0 63.0x53.0 fill=#7fdca029 border=#00000000 bw=0.0 r=27.0 style=0
+q 106.0,1083.0 21.0x21.0 fill=#7fdca0ff border=#00000000 bw=0.0 r=10.5 style=0
+t "▾" @51.0,223.0 fit=42.0 #9da2b2ff
+t "2" @659.0,201.0 #9da2b2ff
+t "MUSE" @95.0,201.0 fit=542.6 #c6ccdbff
+t "main" @116.0,286.0 fit=563.0 #c6ccdbff
+t "exited" @580.0,360.0 #7b8397ff
+t "cargo · test-9d0c" @148.0,360.0 fit=410.5 #7b8397ff
+t "1" @637.0,435.0 #7fdca0ff
+t "feat/agent-session" @116.0,424.0 fit=479.0 #c6ccdbff
+t "zsh · shell-0001" @148.0,498.0 fit=531.0 #c6ccdbff
+t "▾" @51.0,584.0 fit=42.0 #9da2b2ff
+t "3" @659.0,562.0 #9da2b2ff
+t "THEGN" @95.0,562.0 fit=542.6 #c6ccdbff
+t "1" @637.0,658.0 #7fdca0ff
+t "main" @116.0,647.0 fit=479.0 #c6ccdbff
+t "btop · top-a1b2" @148.0,721.0 fit=531.0 #c6ccdbff
+t "2" @584.0,796.0 #7fdca0ff
+t "tg/merry-stream" @116.0,785.0 fit=426.0 #edf0f8ff
+t "claude · agent-2c91" @148.0,859.0 fit=531.0 #c6ccdbff
+t "cargo · build-7f3a" @148.0,923.0 fit=531.0 #c6ccdbff
+t "1" @637.0,998.0 #7fdca0ff
+t "tg/quiet-river" @116.0,987.0 fit=479.0 #c6ccdbff
+t "tail · logs-55e0" @148.0,1061.0 fit=531.0 #c6ccdbff
+h SidebarEmpty 0.0,201.0 721.0x815.0
+h SidebarRow(0) 0.0,201.0 721.0x85.0
+h SidebarRow(1) 0.0,286.0 721.0x74.0
+h SidebarPlus(1) 642.0,292.0 64.0x64.0
+h SidebarRow(2) 0.0,360.0 721.0x64.0
+h SidebarRow(3) 0.0,424.0 721.0x74.0
+h SidebarPlus(3) 642.0,430.0 64.0x64.0
+h SidebarRow(4) 0.0,498.0 721.0x64.0
+h SidebarRow(5) 0.0,562.0 721.0x85.0
+h SidebarRow(6) 0.0,647.0 721.0x74.0
+h SidebarPlus(6) 642.0,653.0 64.0x64.0
+h SidebarRow(7) 0.0,721.0 721.0x64.0
+h SidebarRow(8) 0.0,785.0 721.0x74.0
+h SidebarPlus(8) 642.0,791.0 64.0x64.0
+h SidebarRow(9) 0.0,859.0 721.0x64.0
+h SidebarRow(10) 0.0,923.0 721.0x64.0
+h SidebarRow(11) 0.0,987.0 721.0x74.0
+h SidebarPlus(11) 642.0,993.0 64.0x64.0
+h SidebarRow(12) 0.0,1061.0 721.0x64.0
+
+=== tabs
+z=0 clip=721.0,106.0 1199.0x95.0 translate=0.0,0.0
+q 721.0,106.0 1199.0x95.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
+q 721.0,198.0 1199.0x3.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+q 721.0,106.0 593.0x95.0 fill=#0b0e16ff border=#00000000 bw=0.0 r=0.0 style=0
+q 721.0,106.0 593.0x5.0 fill=#6ee7d8ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1311.0,127.0 3.0x53.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+q 753.0,143.0 21.0x21.0 fill=#6ee7d8ff border=#00000000 bw=0.0 r=10.5 style=0
+q 1349.0,152.0 26.0x4.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1360.0,141.0 4.0x26.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+t "new shell  +1" @795.0,106.0 fit=434.0 #edf0f8ff
+t "×" @1250.0,133.0 fit=42.0 #9da2b2ff
+h TabBar 721.0,106.0 1199.0x95.0
+h Tab(0) 721.0,106.0 593.0x95.0
+h TabClose(0) 1235.0,122.0 64.0x64.0
+h NewTab 1314.0,106.0 95.0x95.0
+
+=== center
+z=0 clip=721.0,201.0 1199.0x815.0 translate=0.0,0.0
+q 721.0,201.0 1199.0x815.0 fill=#0b0e16ff border=#00000000 bw=0.0 r=0.0 style=0
+q 721.0,201.0 600.0x74.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
+q 721.0,272.0 600.0x3.0 fill=#6f788e99 border=#00000000 bw=0.0 r=0.0 style=0
+q 742.0,212.0 254.0x53.0 fill=#e6c26429 border=#00000000 bw=3.0 r=27.0 style=0
+q 1066.0,223.0 32.0x32.0 fill=#00000000 border=#6ee7d8ff bw=3.0 r=5.0 style=0
+q 1077.0,234.0 10.0x10.0 fill=#6ee7d899 border=#00000000 bw=0.0 r=5.0 style=0
+q 1130.0,223.0 32.0x32.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 1146.0,223.0 3.0x32.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1194.0,223.0 32.0x32.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 1194.0,239.0 32.0x3.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1321.0,201.0 599.0x74.0 fill=#233b44ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1321.0,272.0 599.0x3.0 fill=#6f788e99 border=#00000000 bw=0.0 r=0.0 style=0
+q 1342.0,212.0 254.0x53.0 fill=#6ee7d829 border=#00000000 bw=3.0 r=27.0 style=0
+q 1665.0,223.0 32.0x32.0 fill=#00000000 border=#7b8397ff bw=3.0 r=5.0 style=0
+q 1676.0,234.0 10.0x10.0 fill=#00000000 border=#7b8397ff bw=3.0 r=5.0 style=0
+q 1729.0,223.0 32.0x32.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 1745.0,223.0 3.0x32.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1793.0,223.0 32.0x32.0 fill=#00000000 border=#9da2b2ff bw=3.0 r=5.0 style=0
+q 1793.0,239.0 32.0x3.0 fill=#9da2b2ff border=#00000000 bw=0.0 r=0.0 style=0
+q 1320.0,201.0 3.0x815.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+t "OBSERVER" @763.0,212.0 fit=212.0 #e6c264ff
+t "×" @1257.0,218.0 fit=42.0 #9da2b2ff
+t "" @1017.0,201.0 fit=6.0 #c6ccdbff
+t "INTERACTIVE" @1363.0,212.0 fit=212.0 #6ee7d8ff
+t "×" @1856.0,218.0 fit=42.0 #9da2b2ff
+t "" @1617.0,201.0 fit=5.0 #edf0f8ff
+h Center 721.0,201.0 1199.0x815.0
+h Pane(1) 721.0,201.0 600.0x815.0
+h PaneHeader(1) 721.0,201.0 600.0x74.0
+h PaneMode(1) 742.0,207.0 254.0x64.0
+h PaneButton(1, Fit) 1050.0,207.0 64.0x64.0
+h PaneButton(1, SplitRight) 1114.0,207.0 64.0x64.0
+h PaneButton(1, SplitDown) 1178.0,207.0 64.0x64.0
+h PaneButton(1, Close) 1242.0,207.0 64.0x64.0
+h Pane(2) 1321.0,201.0 599.0x815.0
+h PaneHeader(2) 1321.0,201.0 599.0x74.0
+h PaneMode(2) 1342.0,207.0 254.0x64.0
+h PaneButton(2, Fit) 1649.0,207.0 64.0x64.0 disabled
+h PaneButton(2, SplitRight) 1713.0,207.0 64.0x64.0
+h PaneButton(2, SplitDown) 1777.0,207.0 64.0x64.0
+h PaneButton(2, Close) 1841.0,207.0 64.0x64.0
+
+=== center-top
+z=2 clip=721.0,201.0 1199.0x815.0 translate=0.0,0.0
+q 1321.0,201.0 599.0x815.0 fill=#00000000 border=#6ee7d8ff bw=5.0 r=0.0 style=0
+
+=== status
+z=0 clip=0.0,1016.0 1920.0x64.0 translate=0.0,0.0
+q 0.0,1016.0 1920.0x64.0 fill=#10141fff border=#00000000 bw=0.0 r=0.0 style=0
+q 0.0,1016.0 1920.0x3.0 fill=#6f788eff border=#00000000 bw=0.0 r=0.0 style=0
+q 21.0,1022.0 235.0x53.0 fill=#6ee7d829 border=#00000000 bw=0.0 r=27.0 style=0
+q 277.0,1022.0 147.0x53.0 fill=#7fb4ec29 border=#00000000 bw=0.0 r=27.0 style=0
+t "INTERACTIVE" @42.0,1022.0 #6ee7d8ff
+t "NORMAL" @298.0,1022.0 #91bfefff
+t "opening…  25×15" @445.0,1016.0 #c6ccdbff
+h Status 0.0,1016.0 1920.0x64.0
+
+=== handles
+z=3 clip=none translate=0.0,0.0
+h Splitter(0) 1310.5,201.0 21.0x815.0
+h SidebarEdge 711.0,106.0 21.0x910.0
+

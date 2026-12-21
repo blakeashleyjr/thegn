@@ -1,5 +1,7 @@
 //! Native audio/inference leaf. No core, host, terminal, or database dependency.
 //! Native handles belong exclusively to the disposable voice worker process.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 #[cfg(all(test, unix))]
 #[path = "build_support.rs"]
 mod build_support;
@@ -53,6 +55,7 @@ pub fn preview_snippet(text: &str) -> &str {
 /// Streaming area resampler. Carries fractional frames across callbacks;
 /// averages channels and integrates each input frame over 16 kHz output bins.
 /// Memory and output rate are independent of the hardware sample rate.
+#[derive(Debug)]
 pub struct Normalizer {
     rate: u32,
     channels: usize,
@@ -148,7 +151,7 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
 
 /// Revisions to the same window replace its tail. When a window advances,
 /// merge the longest word overlap, preserving the committed prefix.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct RollingTranscript {
     prefix: String,
     tail: String,
@@ -157,21 +160,21 @@ pub struct RollingTranscript {
 impl RollingTranscript {
     pub fn update(&mut self, start: usize, text: &str) -> String {
         let text = preview_tail(text).trim();
+        let words: Vec<_> = text.split_whitespace().collect();
         if start != self.start {
             let old: Vec<_> = self.tail.split_whitespace().collect();
-            let new: Vec<_> = text.split_whitespace().collect();
-            let overlap = (1..=old.len().min(new.len()).min(256))
+            let overlap = (1..=old.len().min(words.len()).min(256))
                 .rev()
                 .find(|&n| {
                     old[old.len() - n..]
                         .iter()
-                        .zip(&new[..n])
+                        .zip(&words[..n])
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
                 })
                 .unwrap_or(0);
             // Languages without word separators need character overlap. Keep
             // the search finite even when a remote provider returns huge text.
-            if overlap == 0 && old.len() == 1 && new.len() == 1 && !self.tail.is_ascii() {
+            if overlap == 0 && old.len() == 1 && words.len() == 1 && !self.tail.is_ascii() {
                 let keep = self
                     .tail
                     .char_indices()
@@ -199,7 +202,7 @@ impl RollingTranscript {
             self.prefix = preview_tail(&self.prefix).into();
             self.start = start;
         }
-        self.tail = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.tail = words.join(" ");
         format!("{}{}", self.prefix, self.tail).trim().into()
     }
 }
@@ -285,6 +288,14 @@ mod tests {
         assert_eq!(r.update(1, "世界另见"), "你好世界另见");
         let huge = "界".repeat(100_000);
         assert!(r.update(2, &huge).len() <= 64 * 1024 + 1);
+    }
+
+    #[test]
+    fn rolling_transcript_normalizes_whitespace_without_resplitting() {
+        let mut r = RollingTranscript::default();
+        assert_eq!(r.update(0, "  one   two\nthree  "), "one two three");
+        assert_eq!(r.update(0, "one\t two   four"), "one two four");
+        assert_eq!(r.update(1, "two   four   five"), "one two four five");
     }
 
     #[test]

@@ -73,7 +73,9 @@ When push is configured, every new approval request (a lane waiting to
 land, a proposed automation start, a rule asking to be armed, an outward
 action) is pushed with the title **thegn approval**. The body is the
 daemon's own trusted description of what you are approving (never the
-requester's free-text reason) and a reply line. Phone approval needs a
+requester's free-text reason; selector values are quoted and escaped,
+truncated values are marked, and free-text predicates are redacted) and a
+reply line. Phone approval needs a
 token-protected topic: when any push topic has no `env:`/`file:` token, no
 approval is pushed and you answer in the panel or CLI instead.
 
@@ -120,6 +122,14 @@ cannot redeem: the capability is never exposed over MCP, and every token
 caller over HTTP, the Lead included, is refused. The only paths are the
 signed inbox envelope and a caller on the local machine's own control socket. Never let an agent read the inbox secret: thegn
 hides `env:` and `file:` refs for it and the push tokens from the Lead.
+
+An inbox-admitted call is a remote caller, not you at the keyboard. It holds
+exactly the one capability its envelope names, at that capability's scope,
+and nothing else. It cannot read user-level topics (`views.get` of
+`notifications`, `calendar` or `shares`), the notification inbox
+(`notifications.list`, `overview.get`) or the whole `info.get` report; such a
+capability in `allow` answers `forbidden_topic` or a redacted report. It
+cannot invoke actions, mint a WebSocket ticket or open a stream.
 
 ## A terminal on your phone (mosh)
 

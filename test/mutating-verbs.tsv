@@ -1,0 +1,119 @@
+# Mutating control verb contract: verb, audited, pokes, precondition,
+# idempotent, confirm, long_running. Semicolon separates topics. Use
+# none:<reason> when no topic/precondition/confirmation applies. UNKNOWN is a
+# deliberate build failure pending resolution from implementation code.
+# audited follows control_audit::is_audited (every non-read verb, plus preview.fetch).
+# `by-key` means a retry with the same key is replayed by the HTTP adapter;
+# `naturally` and `by-precondition` retain their existing semantics.
+# The test refuses a missing row, an UNKNOWN or an unexplained none.
+verb	audited	pokes	precondition	idempotent	confirm	long_running
+ActionsInvoke	yes	none:the target verb pokes its own topics	none:per target; most targets have none	by-key	n/a	no
+AgentDispatch	yes	none:MCP-only, no HTTP route; the roster write happens in the MCP process	none:issue and agent resolve at call time; a retry dispatches again	naturally	no	yes
+AgentRun	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
+ApplyLayout	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+ApprovalsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+ApprovalsRedeem	yes	none:answers an approval row; the notifications view is not poked by this verb	none:single-use push nonce; a replay is refused as used	naturally	no	no
+ApprovalsRequest	yes	none:files an unread attention notification row; the notifications view is not poked by this verb yet	none:a retry files a second request row (R8 P1: needs a key)	naturally	no	no
+ApprovalsResolve	yes	none:writes a pipeline_approvals row; no view carries approvals	none:the request must be pending; a second resolve is refused	naturally	no	no
+ApprovePairing	yes	none:pairing state rides the events feed, not a view	none:pairing id must exist	naturally	no	no
+Attach	yes	sessions	none:session must exist; the client id replaces an earlier attach	naturally	no	no
+AutomationsEnable	yes	none:no view carries automation rules	none:rule name; the same enabled state twice is the same state	naturally	no	no
+AutomationsHalt	yes	sessions	none:a repeat halt finds nothing left to kill (only automation- or Lead-opened sessions are killed)	naturally	no	yes
+AutomationsPause	yes	none:no view carries the automation pause flag	none:the pause flag set twice is the same state	naturally	no	no
+AutomationsPut	yes	none:no view carries automation rules	none:rule name; the same rule twice is the same state	naturally	no	no
+AutomationsResume	yes	none:no view carries the automation pause flag	none:the pause flag cleared twice is the same state	naturally	no	no
+AutomationsRm	yes	none:no view carries automation rules	none:rule name; removing twice answers not removed	naturally	no	no
+AutomationsRuns	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+AutomationsTest	no	none:pure evaluation, writes nothing	none:read over POST	naturally	no	no
+BindingsSet	yes	none:no view topic carries bindings	none:last write wins; offline replay needs an expected value (R8 P1)	naturally	no	no
+CiCancel	yes	panel:git	none:run id on the provider	naturally	no	yes
+CiRerun	yes	panel:git	none:run id only; a retry reruns again (R8 P1: needs a key)	by-key	no	yes
+CiTrigger	yes	panel:git	none:workflow selector and inputs are validated per request; a retry triggers another run	no	no	yes
+ContainersControl	yes	none:no view carries containers	none:owned container name; restart repeats	by-key	no	no
+ContainersPrune	yes	none:no view carries containers	none:estate-wide and destructive	naturally	no	yes
+Detach	yes	sessions	none:client id	naturally	no	no
+DispatchesNote	yes	pipeline	none:dispatch row; a retry appends a duplicate note (R8 P1: needs a key)	by-key	no	no
+DispatchesPut	yes	pipeline	none:a retry adds a duplicate roster row (R8 P1: needs a key)	by-key	no	no
+DispatchesReport	yes	pipeline	none:dispatch row; a retry files a duplicate report (R8 P1: needs a key)	by-key	no	no
+DispatchesSetStatus	yes	pipeline	lease generation (expected status); Done to Done is accepted	naturally	no	no
+DoctorBundle	yes	none:writes a support bundle file, no view	none:CLI-local operator verb	by-key	no	yes
+FolderAssign	yes	sidebar;worktrees	expected folder (repo must match the worktree)	naturally	no	no
+ForkSession	yes	sessions	none:source session; a retry forks again (R8 P1: needs a key)	by-key	no	no
+GitCommit	yes	panel:git	expected_index_tree (HTTP only: gRPC and CLI commit what is staged now)	by-precondition	no	no
+GitDiscard	yes	panel:git;sidebar	expected_blob per file	by-precondition	yes	no
+GitStage	yes	panel:git	none:paths only; staging twice is harmless; takes the worktree reservation	naturally	no	no
+GitStageLines	yes	panel:git;sidebar	diff_id fingerprint	by-precondition	no	no
+GitSync	yes	panel:git	none:worktree reservation only; no expected head, so a replayed pull would merge again (R8 P1: key)	by-key	no	yes
+GitUnstage	yes	panel:git;sidebar	none:paths only; unstaging twice is harmless	naturally	no	no
+IssuePairing	yes	none:pairing state rides the events feed, not a view	none:a retry issues a second code	by-key	no	no
+IssuesComment	yes	none:issues are not a view topic	none:a retry posts a duplicate comment (R8 P1: needs a key)	by-key	no	no
+IssuesCreate	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+IssuesUpdate	yes	none:issues are not a view topic	none:the same patch twice is the same state	naturally	no	no
+KillSession	yes	sessions	none:session id; a retry answers not_found	naturally	no	no
+LaunchOpen	yes	sessions	none:catalog id; a retry launches a second agent (R8 P1: needs a key)	by-key	no	yes
+LaunchPreset	yes	sessions	none:preset name; CLI-local, a retry launches again	by-key	no	yes
+LayoutWrite	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+ListPairings	yes	none:read-only under admin scope	none:read	naturally	no	no
+McpProxyProfileEnv	no	none:read over POST, no state change	none:read over POST; answered only for the Lead's own profile or an admin caller	naturally	no	no
+McpProxyReload	yes	none:no view carries the proxy hub	none:reconcile again is harmless	naturally	no	no
+MergeAdd	yes	none:the merge queue is not a view topic	none:one queue row per worktree	naturally	no	no
+MergeClear	yes	none:the merge queue is not a view topic	none:clearing twice is a no-op	naturally	no	no
+MergeDrain	yes	none:the merge queue is not a view topic	none:single-flight per repo; a drain already running is refused	naturally	no	yes
+MigrateSession	yes	none:CLI-only admin operation, no daemon route	none:source profile store	by-key	no	no
+ModelProxyStart	yes	none:no view carries the model proxy	none:starting a running proxy is refused	naturally	no	yes
+ModelProxyStop	yes	none:no view carries the model proxy	none:stopping a stopped proxy is a no-op	naturally	no	no
+NotificationsAck	yes	none:marks rows read and feeds the Notice stream; the notifications view topic is not poked by this verb yet	none:notification id, worktree or all; acking twice is a no-op	naturally	no	no
+NotificationsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+NotifyMarkAllRead	yes	notifications	none:also marks rows that arrived after the read (R8 M12: needs up_to_id)	by-key	no	no
+NotifyMarkRead	yes	notifications	none:notification id	naturally	no	no
+NotifyPush	yes	notifications	none:a retry shows a duplicate notification (R8 P1: needs a key)	by-key	no	no
+OpenEditor	yes	none:queues an intent for the compositor, no view	none:validated worktree and file target	naturally	no	no
+OpenSession	yes	sessions	none:a retry opens a second session (R8 P1: needs a key)	by-key	no	yes
+OpenWorktree	yes	none:focuses a worktree in the compositor, no view	none:repo and branch	naturally	no	no
+OverviewGet	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+PlacementInspect	no	none:read-only dry-run, no state change	none:read over POST	naturally	no	no
+PoolTargetAdjust	yes	none:no view carries pool targets	none:a retry steps the target twice (R8 P1: needs expected_target)	by-key	no	no
+PrQueueAdd	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:one queue row per pull request, so queueing it again refreshes that row; a worktree on another branch than the PR head is refused	by-key	no	no
+PrQueueRefresh	yes	none:no view carries the PR queue; clients read it with pr_queue.list	none:single-flight per repository; a pass already running is joined, not duplicated	naturally	no	yes
+PreviewFetch	yes	none:bounded credential-free fetch, no state change	none:read over POST	naturally	no	no
+ProducersStatus	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+ProjectAssign	yes	sidebar	none:workspace and project ids	naturally	no	no
+ProjectCreate	yes	sidebar	none:project name must be new; a retry answers already exists	naturally	no	no
+ProjectNewFeature	yes	worktrees;sidebar	none:a retry creates a second feature set	by-key	no	yes
+ProjectRemove	yes	sidebar	none:project id; refused while non-empty unless forced	naturally	no	no
+ProjectRename	yes	sidebar	none:project id	naturally	no	no
+RecordSession	yes	none:writes a recording file, no view	none:session id; start and stop are both idempotent	naturally	no	no
+Resize	yes	sessions	none:session id; the same size twice is the same state	naturally	no	no
+RevokePairing	yes	none:pairing state rides the events feed, not a view	none:pairing id	naturally	no	no
+SearchQuery	no	none:read over POST, no state change	none:read over POST	naturally	no	yes
+SearchReplace	yes	panel:git	plan_id over the exact bytes scanned (apply refuses a stale plan)	by-precondition	no	yes
+SecretAudit	yes	none:no view carries secrets	none:read under admin scope	naturally	no	no
+SecretList	yes	none:no view carries secrets	none:read under admin scope	naturally	no	no
+SecretMigrate	yes	none:no view carries secrets	none:plaintext already moved is skipped	naturally	no	no
+SecretRm	yes	none:no view carries secrets	none:secret name	naturally	no	no
+SecretSet	yes	none:no view carries secrets	none:secret name; the same value twice is the same state	naturally	no	no
+SecretSshRotate	yes	none:no view carries secrets	none:scope of live instances; a retry rotates again	by-key	no	yes
+SendInput	yes	none:terminal output, not a view; the feed carries it	none:a retry types the keys twice (R8 P1: needs a seq or key)	by-key	no	no
+Shutdown	yes	none:stops the daemon, nothing to invalidate	none:a stopped daemon refuses the retry	naturally	no	no
+SidebarReorder	yes	sidebar	none:direction form has none (a retry may move again); anchor form is stable	by-key	no	no
+SkillsSeed	yes	none:writes skill files into a worktree, no view	none:local worktree; seeding twice is the same state	naturally	no	no
+Split	yes	sessions	none:a retry creates a second pane (R8 P1: needs a key)	by-key	no	no
+ToolsRun	yes	sessions	none:tool name; a retry runs the tool again (R8 P1: needs a key)	by-key	no	yes
+Wait	no	none:read over POST, no state change	none:read over POST	naturally	no	yes
+WorkersApprove	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersCancel	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersCollect	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersInterrupt	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersList	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersSend	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersSpawn	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
+WorkersStatus	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkersTranscript	no	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
+WorkspacesAdd	yes	sidebar;worktrees	none:path; adding twice upserts	naturally	no	no
+WorkspacesRemove	yes	sidebar;worktrees	none:workspace path; a retry answers not_found	naturally	no	no
+WorktreeCreate	yes	worktrees;sidebar	none:a retry after a lost response creates foo-2 (R8 P1: needs a key)	by-key	no	yes
+WorktreeRemove	yes	worktrees;sidebar	none:registry row; a retry answers not_found	naturally	no	yes
+WorktreeRename	yes	worktrees;sidebar	old path must exist (a retry answers not_found)	by-precondition	no	no
+WorktreeSandboxProfileSet	yes	none:no view carries sandbox profiles	none:the same profile twice is the same state	naturally	no	no
+WsTicket	no	none:mints a single-use ticket, no view	none:a retry mints another harmless ticket	by-key	no	no
+ZoneAssign	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no

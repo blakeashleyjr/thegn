@@ -45,7 +45,10 @@ rsync `--partial --inplace` when both ends have it) → sha256 verify →
 selection from probed caps + config prefs): SshStream+rsync > SshStream >
 RegistryPull > SkopeoRemoteCopy > RemoteBuild; cloud lowers to
 ProviderTemplate. Registry failure with transfer available is a fallback, not
-a failure.
+a failure. The public archive streaming seam reuses a complete destination
+only after its SHA-256 matches the local source, and verifies every assembled
+transfer. A corrupt resumed partial is discarded and resent once from byte
+zero.
 
 ## Multi-arch image model
 

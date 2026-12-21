@@ -1,0 +1,199 @@
+list Zone(0) z=0 clip=0.00,0.00 180.00x200.00 translate=0.00,0.00
+  q0 rect=0.00,0.00,180.00,200.00 fill=0.08,0.09,0.12,1.00 border=0.00,0.00,0.00,0.00 bw=0.00 r=0.00 x=0.00 s=0
+  q1 rect=8.00,44.00,164.00,26.00 fill=0.18,0.20,0.25,1.00 border=0.51,0.63,0.76,1.00 bw=1.00 r=6.00 x=0.00 s=0
+  g0 rect=16.00,19.00,7.00,9.00 uv=0.00,0.00,7.00,9.00 color=0.85,0.87,0.91,1.00 kind=0
+  g1 rect=24.00,17.00,7.00,11.00 uv=0.00,10.00,7.00,11.00 color=0.85,0.87,0.91,1.00 kind=0
+  g2 rect=32.00,21.00,8.00,7.00 uv=8.00,0.00,8.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g3 rect=40.00,21.00,7.00,10.00 uv=8.00,10.00,7.00,10.00 color=0.85,0.87,0.91,1.00 kind=0
+  g4 rect=48.00,21.00,7.00,7.00 uv=17.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g5 rect=20.00,53.00,5.00,9.00 uv=25.00,0.00,5.00,9.00 color=0.85,0.87,0.91,1.00 kind=0
+  g6 rect=25.00,55.00,8.00,10.00 uv=16.00,10.00,8.00,10.00 color=0.85,0.87,0.91,1.00 kind=0
+  g7 rect=33.00,53.00,5.00,11.00 uv=25.00,10.00,5.00,11.00 color=0.85,0.87,0.91,1.00 kind=0
+  g8 rect=38.00,55.00,12.00,7.00 uv=31.00,0.00,12.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g9 rect=51.00,55.00,7.00,7.00 uv=44.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g10 rect=59.00,55.00,5.00,7.00 uv=52.00,0.00,5.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g11 rect=64.00,55.00,5.00,7.00 uv=52.00,0.00,5.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g12 rect=69.00,55.00,8.00,10.00 uv=31.00,10.00,8.00,10.00 color=0.85,0.87,0.91,1.00 kind=0
+  g13 rect=76.00,58.00,5.00,1.00 uv=0.00,22.00,5.00,1.00 color=0.85,0.87,0.91,1.00 kind=0
+  g14 rect=81.00,55.00,7.00,7.00 uv=58.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g15 rect=88.00,53.00,5.00,9.00 uv=66.00,0.00,5.00,9.00 color=0.85,0.87,0.91,1.00 kind=0
+  g16 rect=94.00,55.00,5.00,7.00 uv=72.00,0.00,5.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g17 rect=98.00,55.00,8.00,7.00 uv=78.00,0.00,8.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g18 rect=106.00,55.00,7.00,7.00 uv=87.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g19 rect=115.00,55.00,11.00,7.00 uv=95.00,0.00,11.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g20 rect=21.00,85.00,11.00,7.00 uv=95.00,0.00,11.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g21 rect=33.00,85.00,7.00,7.00 uv=107.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g22 rect=41.00,82.00,3.00,10.00 uv=40.00,10.00,3.00,10.00 color=0.54,0.58,0.65,1.00 kind=0
+  g23 rect=45.00,85.00,7.00,7.00 uv=115.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+list Zone(1) z=0 clip=180.00,0.00 340.00x32.00 translate=0.00,0.00
+  q0 rect=180.00,0.00,520.00,32.00 fill=0.13,0.15,0.19,1.00 border=0.00,0.00,0.00,0.00 bw=0.00 r=0.00 x=0.00 s=0
+  q1 rect=188.00,4.00,112.84,24.00 fill=0.18,0.20,0.25,1.00 border=0.51,0.63,0.76,1.00 bw=1.00 r=5.00 x=0.00 s=0
+  q2 rect=306.84,4.00,56.48,24.00 fill=0.13,0.15,0.19,1.00 border=0.18,0.20,0.25,1.00 bw=1.00 r=5.00 x=0.00 s=0
+  q3 rect=369.32,4.00,54.13,24.00 fill=0.13,0.15,0.19,1.00 border=0.18,0.20,0.25,1.00 bw=1.00 r=5.00 x=0.00 s=0
+  g0 rect=201.00,14.00,11.00,7.00 uv=95.00,0.00,11.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g1 rect=213.00,14.00,8.00,7.00 uv=123.00,0.00,8.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g2 rect=221.00,14.00,6.00,7.00 uv=132.00,0.00,6.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g3 rect=226.00,14.00,6.00,7.00 uv=132.00,0.00,6.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g4 rect=231.00,14.00,8.00,10.00 uv=44.00,10.00,8.00,10.00 color=0.85,0.87,0.91,1.00 kind=0
+  g5 rect=239.00,17.00,4.00,1.00 uv=6.00,22.00,4.00,1.00 color=0.85,0.87,0.91,1.00 kind=0
+  g6 rect=243.00,14.00,7.00,7.00 uv=139.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g7 rect=250.00,12.00,5.00,9.00 uv=25.00,0.00,5.00,9.00 color=0.85,0.87,0.91,1.00 kind=0
+  g8 rect=256.00,14.00,5.00,7.00 uv=147.00,0.00,5.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g9 rect=260.00,14.00,8.00,7.00 uv=153.00,0.00,8.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g10 rect=269.00,14.00,7.00,7.00 uv=162.00,0.00,7.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g11 rect=277.00,14.00,11.00,7.00 uv=170.00,0.00,11.00,7.00 color=0.85,0.87,0.91,1.00 kind=0
+  g12 rect=320.00,14.00,11.00,7.00 uv=95.00,0.00,11.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g13 rect=332.00,14.00,7.00,7.00 uv=107.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g14 rect=340.00,11.00,3.00,10.00 uv=40.00,10.00,3.00,10.00 color=0.54,0.58,0.65,1.00 kind=0
+  g15 rect=344.00,14.00,7.00,7.00 uv=115.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g16 rect=381.00,10.00,8.00,11.00 uv=53.00,10.00,8.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g17 rect=389.00,14.00,8.00,7.00 uv=182.00,0.00,8.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g18 rect=397.00,14.00,7.00,7.00 uv=191.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g19 rect=404.00,14.00,7.00,7.00 uv=139.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+list Pane(1) z=1 clip=188.00,40.00 320.00x126.00 translate=188.00,40.00 grid=8x18 rows=7 off=0 base=14
+  q0 rect=0.00,0.00,320.00,126.00 fill=0.11,0.12,0.15,1.00 border=0.00,0.00,0.00,0.00 bw=0.00 r=0.00 x=0.00 s=0
+  cb0 cell=13,0 span=1 d=0,0 wh=0,0 style=0 p=0 color=ff8bcbeb
+  cb3 cell=18,2 span=7 d=0,0 wh=0,0 style=0 p=0 color=ffe9ded8
+  cb6 cell=0,3 span=13 d=0,0 wh=0,0 style=0 p=0 color=ff8bcbeb
+  cf0 cell=12,2 span=5 d=0,14 wh=0,1 style=0 p=0 color=ffe9ded8
+  cf3 cell=0,5 span=5 d=0,14 wh=0,3 style=1 p=0 color=ff6a61bf
+  cf4 cell=6,5 span=6 d=0,14 wh=0,3 style=4 p=0 color=ffe9ded8
+  cf5 cell=13,5 span=6 d=0,10 wh=0,1 style=0 p=0 color=ffe9ded8
+  cg0 cell=0,0 d=0,-7 wh=8,4 uv=312,0 color=8cbea3 flags=4
+  cg1 cell=1,0 d=0,-10 wh=8,12 uv=0,27 color=8cbea3 flags=4
+  cg2 cell=2,0 d=0,-10 wh=8,10 uv=101,10 color=8cbea3 flags=4
+  cg3 cell=3,0 d=1,-11 wh=7,11 uv=110,10 color=8cbea3 flags=4
+  cg4 cell=4,0 d=0,-8 wh=8,8 uv=321,0 color=8cbea3 flags=4
+  cg5 cell=5,0 d=0,-8 wh=8,11 uv=118,10 color=8cbea3 flags=4
+  cg6 cell=6,0 d=1,-8 wh=7,8 uv=330,0 color=8cbea3 flags=4
+  cg7 cell=8,0 d=1,-11 wh=7,13 uv=0,40 color=8cbea3 flags=4
+  cg8 cell=10,0 d=0,-11 wh=8,11 uv=127,10 color=8cbea3 flags=4
+  cg9 cell=11,0 d=1,-8 wh=7,8 uv=338,0 color=8cbea3 flags=4
+  cg14 cell=0,1 d=1,-8 wh=7,8 uv=346,0 color=c1a181 flags=4
+  cg15 cell=1,1 d=2,-8 wh=6,8 uv=354,0 color=c1a181 flags=4
+  cg16 cell=2,1 d=0,-8 wh=8,8 uv=361,0 color=c1a181 flags=4
+  cg17 cell=3,1 d=0,-10 wh=8,10 uv=136,10 color=c1a181 flags=4
+  cg18 cell=4,1 d=0,-8 wh=8,8 uv=370,0 color=c1a181 flags=4
+  cg19 cell=5,1 d=1,-8 wh=7,8 uv=379,0 color=c1a181 flags=4
+  cg20 cell=6,1 d=0,-10 wh=8,12 uv=9,27 color=c1a181 flags=4
+  cg21 cell=9,1 d=0,-11 wh=8,11 uv=145,10 color=c1a181 flags=4
+  cg22 cell=10,1 d=0,-8 wh=8,8 uv=387,0 color=c1a181 flags=4
+  cg23 cell=11,1 d=1,-8 wh=7,8 uv=346,0 color=c1a181 flags=4
+  cg24 cell=12,1 d=1,-8 wh=7,8 uv=379,0 color=c1a181 flags=4
+  cg25 cell=13,1 d=0,-10 wh=8,12 uv=9,27 color=c1a181 flags=4
+  cg26 cell=16,1 d=0,-8 wh=8,11 uv=154,10 color=c1a181 flags=4
+  cg27 cell=17,1 d=1,-8 wh=7,8 uv=396,0 color=c1a181 flags=4
+  cg28 cell=18,1 d=1,-11 wh=7,11 uv=163,10 color=c1a181 flags=4
+  cg29 cell=19,1 d=0,-10 wh=8,12 uv=9,27 color=c1a181 flags=4
+  cg30 cell=22,1 d=1,-11 wh=5,14 uv=0,54 color=c1a181 flags=4
+  cg31 cell=23,1 d=1,-8 wh=7,8 uv=396,0 color=c1a181 flags=4
+  cg32 cell=24,1 d=1,-8 wh=7,8 uv=379,0 color=c1a181 flags=4
+  cg33 cell=25,1 d=0,-10 wh=8,10 uv=136,10 color=c1a181 flags=4
+  cg34 cell=26,1 d=1,-11 wh=7,11 uv=171,10 color=c1a181 flags=4
+  cg35 cell=27,1 d=1,-11 wh=7,11 uv=163,10 color=c1a181 flags=4
+  cg36 cell=28,1 d=1,-11 wh=7,11 uv=179,10 color=c1a181 flags=4
+  cg37 cell=29,1 d=0,-8 wh=8,8 uv=370,0 color=c1a181 flags=4
+  cg46 cell=0,2 d=1,-11 wh=7,11 uv=187,10 color=e9ded8 flags=4
+  cg47 cell=1,2 d=0,-8 wh=8,8 uv=404,0 color=e9ded8 flags=4
+  cg48 cell=2,2 d=0,-11 wh=8,11 uv=127,10 color=e9ded8 flags=4
+  cg49 cell=3,2 d=0,-11 wh=8,11 uv=195,10 color=e9ded8 flags=4
+  cg50 cell=5,2 d=0,-11 wh=7,11 uv=204,10 color=e9ded8 flags=4
+  cg51 cell=6,2 d=1,-10 wh=7,10 uv=212,10 color=e9ded8 flags=4
+  cg52 cell=7,2 d=0,-8 wh=8,8 uv=413,0 color=e9ded8 flags=4
+  cg53 cell=8,2 d=2,-11 wh=5,11 uv=220,10 color=e9ded8 flags=4
+  cg54 cell=9,2 d=0,-11 wh=7,11 uv=204,10 color=e9ded8 flags=4
+  cg55 cell=10,2 d=1,-8 wh=7,8 uv=422,0 color=e9ded8 flags=4
+  cg56 cell=12,2 d=1,-8 wh=7,8 uv=396,0 color=e9ded8 flags=4
+  cg57 cell=13,2 d=1,-8 wh=7,8 uv=430,0 color=e9ded8 flags=4
+  cg58 cell=14,2 d=0,-11 wh=8,11 uv=145,10 color=e9ded8 flags=4
+  cg59 cell=15,2 d=0,-8 wh=8,8 uv=370,0 color=e9ded8 flags=4
+  cg60 cell=16,2 d=2,-8 wh=6,8 uv=354,0 color=e9ded8 flags=4
+  cg61 cell=18,2 d=1,-11 wh=7,11 uv=163,10 color=271f1b flags=0
+  cg62 cell=19,2 d=1,-8 wh=7,8 uv=430,0 color=271f1b flags=0
+  cg63 cell=20,2 d=0,-8 wh=8,8 uv=438,0 color=271f1b flags=0
+  cg64 cell=21,2 d=0,-8 wh=8,8 uv=370,0 color=271f1b flags=0
+  cg65 cell=22,2 d=2,-8 wh=6,8 uv=354,0 color=271f1b flags=0
+  cg66 cell=23,2 d=1,-8 wh=7,8 uv=379,0 color=271f1b flags=0
+  cg67 cell=24,2 d=0,-8 wh=8,8 uv=370,0 color=271f1b flags=0
+  cg75 cell=1,3 d=0,-8 wh=8,8 uv=447,0 color=271f1b flags=0
+  cg76 cell=2,3 d=0,-8 wh=8,8 uv=361,0 color=271f1b flags=0
+  cg77 cell=3,3 d=1,-11 wh=7,11 uv=163,10 color=271f1b flags=0
+  cg78 cell=4,3 d=1,-8 wh=7,8 uv=430,0 color=271f1b flags=0
+  cg79 cell=7,3 d=0,-8 wh=8,7 uv=456,0 color=271f1b flags=0
+  cg80 cell=8,3 d=1,-10 wh=7,10 uv=226,10 color=271f1b flags=0
+  cg81 cell=10,3 d=0,-5 wh=8,2 uv=7,24 color=271f1b flags=0
+  cg82 cell=11,3 d=1,-10 wh=7,10 uv=234,10 color=271f1b flags=0
+  cg87 cell=0,4 d=1,-11 wh=7,11 uv=242,10 color=e9ded8 flags=4
+  cg88 cell=1,4 d=0,-8 wh=8,8 uv=387,0 color=e9ded8 flags=4
+  cg89 cell=2,4 d=0,-8 wh=8,8 uv=465,0 color=e9ded8 flags=4
+  cg90 cell=3,4 d=3,-7 wh=3,7 uv=474,0 color=e9ded8 flags=4
+  cg91 cell=5,4 d=0,0 wh=8,18 uv=0,69 color=e9ded8 flags=2
+  cg92 cell=6,4 d=0,0 wh=8,18 uv=9,69 color=e9ded8 flags=2
+  cg93 cell=7,4 d=0,0 wh=8,18 uv=18,69 color=e9ded8 flags=2
+  cg94 cell=9,4 d=0,0 wh=8,18 uv=27,69 color=e9ded8 flags=2
+  cg95 cell=11,4 d=0,0 wh=8,18 uv=36,69 color=e9ded8 flags=2
+  cg96 cell=12,4 d=0,0 wh=8,18 uv=9,69 color=e9ded8 flags=2
+  cg97 cell=13,4 d=0,0 wh=8,18 uv=45,69 color=e9ded8 flags=2
+  cg98 cell=16,4 d=1,-11 wh=7,11 uv=250,10 color=e9ded8 flags=4
+  cg99 cell=17,4 d=1,-8 wh=7,8 uv=430,0 color=e9ded8 flags=4
+  cg100 cell=18,4 d=1,-11 wh=7,11 uv=258,10 color=e9ded8 flags=4
+  cg101 cell=19,4 d=1,-8 wh=7,8 uv=346,0 color=e9ded8 flags=4
+  cg102 cell=20,4 d=0,-11 wh=8,11 uv=266,10 color=e9ded8 flags=4
+  cg103 cell=21,4 d=0,-11 wh=8,11 uv=145,10 color=e9ded8 flags=4
+  cg104 cell=22,4 d=0,-12 wh=8,12 uv=18,27 color=e9ded8 flags=4
+  cg111 cell=0,5 d=1,-8 wh=7,8 uv=346,0 color=e9ded8 flags=4
+  cg112 cell=1,5 d=1,-8 wh=7,8 uv=396,0 color=e9ded8 flags=4
+  cg113 cell=2,5 d=2,-8 wh=6,8 uv=354,0 color=e9ded8 flags=4
+  cg114 cell=3,5 d=1,-11 wh=7,11 uv=179,10 color=e9ded8 flags=4
+  cg115 cell=4,5 d=0,-8 wh=8,11 uv=275,10 color=e9ded8 flags=4
+  cg116 cell=6,5 d=0,-11 wh=8,11 uv=145,10 color=e9ded8 flags=4
+  cg117 cell=7,5 d=0,-8 wh=8,8 uv=387,0 color=e9ded8 flags=4
+  cg118 cell=8,5 d=1,-8 wh=7,8 uv=396,0 color=e9ded8 flags=4
+  cg119 cell=9,5 d=1,-11 wh=7,11 uv=242,10 color=e9ded8 flags=4
+  cg120 cell=10,5 d=1,-11 wh=7,11 uv=179,10 color=e9ded8 flags=4
+  cg121 cell=11,5 d=0,-8 wh=8,8 uv=370,0 color=e9ded8 flags=4
+  cg122 cell=13,5 d=1,-8 wh=7,8 uv=379,0 color=e9ded8 flags=4
+  cg123 cell=14,5 d=0,-10 wh=8,10 uv=136,10 color=e9ded8 flags=4
+  cg124 cell=15,5 d=2,-8 wh=6,8 uv=354,0 color=e9ded8 flags=4
+  cg125 cell=16,5 d=1,-11 wh=7,11 uv=163,10 color=e9ded8 flags=4
+  cg126 cell=17,5 d=1,-11 wh=8,11 uv=284,10 color=e9ded8 flags=4
+  cg127 cell=18,5 d=0,-8 wh=8,8 uv=370,0 color=e9ded8 flags=4
+  cg128 cell=20,5 d=0,-11 wh=8,11 uv=145,10 color=887f7a flags=4
+  cg129 cell=21,5 d=1,-11 wh=7,11 uv=163,10 color=887f7a flags=4
+  cg130 cell=22,5 d=0,-8 wh=8,8 uv=447,0 color=887f7a flags=4
+  cg131 cell=24,5 d=4,-10 wh=8,12 uv=27,27 color=e9ded8 flags=4
+  cg132 cell=27,5 d=0,-12 wh=8,12 uv=18,27 color=e9ded8 flags=4
+list Zone(2) z=2 clip=180.00,176.00 340.00x24.00 translate=0.00,0.00
+  q0 rect=180.00,176.00,520.00,24.00 fill=0.13,0.15,0.19,1.00 border=0.00,0.00,0.00,0.00 bw=0.00 r=0.00 x=0.00 s=0
+  g0 rect=189.00,184.00,8.00,9.00 uv=199.00,0.00,8.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g1 rect=198.00,184.00,10.00,9.00 uv=208.00,0.00,10.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g2 rect=209.00,184.00,8.00,9.00 uv=219.00,0.00,8.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g3 rect=218.00,184.00,9.00,9.00 uv=228.00,0.00,9.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g4 rect=228.00,184.00,10.00,9.00 uv=238.00,0.00,10.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g5 rect=238.00,184.00,7.00,9.00 uv=249.00,0.00,7.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g6 rect=253.00,188.00,3.00,2.00 uv=0.00,24.00,3.00,2.00 color=0.54,0.58,0.65,1.00 kind=0
+  g7 rect=265.00,184.00,8.00,9.00 uv=257.00,0.00,8.00,9.00 color=0.54,0.58,0.65,1.00 kind=0
+  g8 rect=278.00,183.00,2.00,10.00 uv=62.00,10.00,2.00,10.00 color=0.54,0.58,0.65,1.00 kind=0
+  g9 rect=281.00,182.00,8.00,11.00 uv=53.00,10.00,8.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g10 rect=290.00,182.00,2.00,11.00 uv=65.00,10.00,2.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g11 rect=293.00,186.00,8.00,7.00 uv=78.00,0.00,8.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g12 rect=305.00,186.00,11.00,7.00 uv=266.00,0.00,11.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g13 rect=316.00,186.00,7.00,7.00 uv=107.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g14 rect=324.00,182.00,7.00,11.00 uv=68.00,10.00,7.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g15 rect=331.00,186.00,8.00,7.00 uv=123.00,0.00,8.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g16 rect=339.00,186.00,6.00,7.00 uv=278.00,0.00,6.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g17 rect=355.00,188.00,2.00,2.00 uv=4.00,24.00,2.00,2.00 color=0.54,0.58,0.65,1.00 kind=0
+  g18 rect=367.00,186.00,5.00,7.00 uv=72.00,0.00,5.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g19 rect=371.00,186.00,8.00,7.00 uv=153.00,0.00,8.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g20 rect=379.00,182.00,8.00,11.00 uv=76.00,10.00,8.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g21 rect=388.00,186.00,5.00,7.00 uv=52.00,0.00,5.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g22 rect=393.00,186.00,7.00,7.00 uv=107.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g23 rect=401.00,186.00,10.00,7.00 uv=285.00,0.00,10.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g24 rect=416.00,186.00,7.00,7.00 uv=296.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g25 rect=424.00,186.00,7.00,7.00 uv=304.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g26 rect=436.00,182.00,7.00,11.00 uv=85.00,10.00,7.00,11.00 color=0.54,0.58,0.65,1.00 kind=0
+  g27 rect=444.00,186.00,7.00,7.00 uv=87.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g28 rect=453.00,186.00,11.00,7.00 uv=95.00,0.00,11.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g29 rect=465.00,186.00,7.00,7.00 uv=107.00,0.00,7.00,7.00 color=0.54,0.58,0.65,1.00 kind=0
+  g30 rect=473.00,186.00,7.00,10.00 uv=93.00,10.00,7.00,10.00 color=0.54,0.58,0.65,1.00 kind=0
+  g31 rect=481.00,186.00,8.00,7.00 uv=78.00,0.00,8.00,7.00 color=0.54,0.58,0.65,1.00 kind=0

@@ -670,6 +670,7 @@ termios
 termwiz
 tg-kit
 thegn-cas
+thegn-client
 thegn-core
 thegn-guest-proto
 thegn-host
@@ -681,9 +682,13 @@ thegn-metrics
 thegn-plugin-sdk
 thegn-plugin-ui
 thegn-proc
+# thegn-proto is an internal leaf crate using existing dependencies.
+thegn-proto
 thegn-proxy
 thegn-sandbox-proto
 thegn-svc
+thegn-term
+thegn-ui-core
 thegn-voice
 thiserror
 thiserror-impl

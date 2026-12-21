@@ -124,11 +124,21 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
         inputs: &[(String, String)],
     ) -> Result<(), CiError>;
 
-    /// Re-run a run (all jobs or only the failed ones). Phase B.
-    fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError>;
+    /// Re-run a run. The default is the seam's unsupported optional operation;
+    /// providers set the matching `CiCaps` flags only when they override it.
+    fn rerun(&self, _loc: &GitLoc, _run_id: &str, _scope: RerunScope) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support rerun".to_owned(),
+        ))
+    }
 
-    /// Cancel an in-flight run. Phase B.
-    fn cancel(&self, loc: &GitLoc, run_id: &str) -> Result<(), CiError>;
+    /// Cancel an in-flight run. Providers without the matching cap inherit an
+    /// explicit unsupported response.
+    fn cancel(&self, _loc: &GitLoc, _run_id: &str) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support cancel".to_owned(),
+        ))
+    }
 
     fn caps(&self) -> CiCaps;
 }
@@ -1768,12 +1778,11 @@ impl CiProvider for GithubCi {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
-        let observed = value
-            .get("databaseId")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let run = gh_run_from_value(&value)
-            .ok_or_else(|| CiError::Other(format!("invalid provider run identifier {observed}")))?;
+        let run = gh_run_from_value(&value).ok_or_else(|| {
+            CiError::Malformed(
+                "malformed GitHub run response: missing or invalid run identifier".into(),
+            )
+        })?;
         let jobs = value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
@@ -2306,11 +2315,13 @@ impl CiProvider for GitlabCi {
             self.deadline,
         )?;
         let value: serde_json::Value = decode_provider_json(&pipe_json, "provider pipeline")?;
-        let observed = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let mut run = gitlab_pipeline_from_value(&value)
             .filter(|_| nonempty(&value, "status").is_some())
             .ok_or_else(|| {
-                CiError::Other(format!("invalid provider pipeline identifier {observed}"))
+                CiError::Malformed(
+                    "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+                        .into(),
+                )
             })?;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
@@ -5607,6 +5618,93 @@ esac
                 .to_string()
                 .contains("invalid workflow selector")
         );
+    }
+
+    #[test]
+    fn github_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' '{"databaseId":"ghp_fakefixturetoken1234567890"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(GithubRemote {
+                host: "github.com".into(),
+                repository: "owner/repo".into(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitHub run response"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ghp_fakefixturetoken1234567890"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+printf '%s\n' '{"id":"fixture-secret-token"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            binding: GitlabBinding::Bound(GitlabRemote {
+                host: "gitlab.example.test".into(),
+                project: "group/repo".into(),
+            }),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitLab pipeline response"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fixture-secret-token"), "{rendered}");
     }
 
     #[test]

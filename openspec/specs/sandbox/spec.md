@@ -632,6 +632,22 @@ wait; completion of other piped streams continues to determine the wait.
 - **THEN** that stream stops contributing to the reader-grace wait and its
   capture does not report EOF
 
+### Requirement: Fallback subprocess stdin writers have bounded shutdown
+
+The fallback subprocess supervisor SHALL stop and join its stdin feeder before
+returning, even when a descendant survives and retains the stdin pipe. Shutdown
+SHALL cancel a pending synchronous pipe write, preserve the number of bytes
+accepted and the terminal feed status observed before cancellation, and release
+the caller's input before return. Deliberate detach SHALL leave descendants
+running while closing only the supervisor's stdin writer.
+
+#### Scenario: A detached descendant retains stdin without reading
+
+- **WHEN** the leader exits and a surviving descendant retains stdin without
+  reading it
+- **THEN** the supervisor returns within the bounded shutdown interval, the
+  feeder has stopped and released its input, and the descendant remains alive
+
 ### Requirement: Projection transports have bounded process ownership
 
 SSHFS mount and unmount commands and remote sync transports SHALL run through
@@ -712,6 +728,39 @@ synced-state record untouched until the transfer completes.
 
 - **WHEN** a retry targets another authority, destination, or source generation
 - **THEN** the incomplete staging tree and marker are retained for reconciliation
+
+### Requirement: Remote worktree promotion and cleanup reject symlinked ownership paths
+
+SSH remote worktree promotion and attempt-marker cleanup SHALL reject a
+symlinked worktree root, staging directory, Git metadata entry, or ownership
+marker. Cleanup SHALL read and remove only regular ownership files whose
+contents match the current attempt identity. Cleanup SHALL validate every
+present owner before removing any of them, require the incomplete marker to
+match the current attempt, and remove that marker only after owner cleanup
+succeeds. Refresh SHALL validate a synced-state record as a regular non-symlink
+file before fetching or changing the checkout.
+Cleanup SHALL require both owner markers for a new staging attempt while
+allowing them to be absent for a reused destination.
+
+#### Scenario: Promotion parent changes to a symlink
+
+- **WHEN** the remote worktree root or staging path is a symlink at promotion
+- **THEN** promotion fails and keeps the staged tree for reconciliation
+
+#### Scenario: Attempt marker is a symlink
+
+- **WHEN** an attempt marker or owner file is a symlink during cleanup
+- **THEN** cleanup leaves it and its target untouched
+
+#### Scenario: A later owner belongs to another attempt
+
+- **WHEN** cleanup finds a valid incomplete marker and an owner for another attempt
+- **THEN** cleanup fails without removing the incomplete marker or any owner
+
+#### Scenario: A synced-state record is a dangling symlink
+
+- **WHEN** refresh finds a dangling synced-state record
+- **THEN** refresh fails before fetching and preserves the checkout and record
 
 ### Requirement: Sandboxing is per-worktree
 
@@ -1271,8 +1320,9 @@ record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
-resource name. Scoped rows SHALL use contained paths and exact-key compare
-updates/removals under the shared registry lock. Capacity checks SHALL include
+resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
+contained paths and exact-key compare updates/removals under the shared registry
+lock. Capacity checks SHALL include
 all controllers in the same provider authority and account, plus unreadable or
 ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
 available to Sprites and Vercel and may be migrated only after the caller's
@@ -1289,6 +1339,11 @@ id, and live controller-label proof SHALL remain unresolved and SHALL NOT
 authorize name-only cleanup. Until the reaper uses scoped keys, resources
 represented only by scoped rows SHALL be quarantined from its legacy
 name-keyed destructive decisions.
+Fly
+create, resolve, owner checks, and confirmed destroy SHALL use the exact scoped
+key. An ambiguous legacy Fly row SHALL remain intact and block reuse, and a
+scoped creating intent SHALL not enter the legacy name-only reaper's destructive
+candidate set.
 VPS and Sprites registry intent guards SHALL remove records through the
 registry lock only while the record still exactly matches the reserved intent.
 New guarded intents SHALL carry a unique identity so same-second replacements
@@ -1351,6 +1406,16 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: Fly lifecycle operations isolate identical names by scope
+
+- **WHEN** Fly rows share an app name but differ by provider authority, account,
+  or controller id
+- **THEN** reservation, ready publication, IP resolution, owner checks, and
+  confirmed retirement address only the exact scope
+- **AND** an ambiguous legacy Fly row remains intact and blocks a new create
+- **AND** a scoped in-flight create is not a destructive candidate for the
+  legacy name-only Fly reaper
 
 #### Scenario: A stale intent guard preserves a replacement record
 
@@ -1532,9 +1597,14 @@ near-free (unlike a billing stopped VPS): an idle Fly sandbox is **stopped**
 (not destroyed), and start/stop MUST poll the Machine's real state so a
 still-transitioning machine is never treated as ready. The env's
 `max_lifetime_secs` remains the hard destroy ceiling. A dedicated Fly reaper
-(Fly is not a `VpsKind`) SHALL reconcile the `provider = "fly"` ledger records:
-destroy a record past `max_lifetime_secs`, and reap a stale-`creating` record
-whose create crashed between the intent write and finalize.
+(Fly is not a `VpsKind`) MAY inspect legacy name-keyed `provider = "fly"`
+records, but SHALL NOT destroy or retire a legacy-only row through scoped
+lifecycle operations. Legacy reconciliation requires an explicit migration
+or legacy cleanup path with fresh provider evidence. The name-only reaper
+SHALL NOT treat scoped Fly rows as candidates or remove in-flight scoped
+reservations. Scoped-row lifetime and stale-intent reconciliation require
+exact-key provider identity checks and remain assigned to the scoped Fly
+reaper lane.
 
 #### Scenario: An idle Fly sandbox stops instead of being destroyed
 
@@ -1550,13 +1620,13 @@ whose create crashed between the intent write and finalize.
   waiting for a control-plane permit, and succeeds if a later status reports
   `started`; a non-transient status failure is returned immediately
 
-#### Scenario: The Fly reaper enforces the spend ceiling
+#### Scenario: The legacy Fly reaper enforces the spend ceiling
 
 - **WHEN** a `provider = "fly"` ledger record exceeds `max_lifetime_secs`
 - **THEN** the Fly reaper destroys the app/Machine (a running machine bills) and
   clears the record
 
-#### Scenario: A crashed Fly create cannot leak
+#### Scenario: A crashed legacy Fly create cannot leak
 
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
@@ -2304,6 +2374,39 @@ the clamped repo base.
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
 
+### Requirement: The sandbox shell override is a literal program behind a containing boundary
+
+A configured `[sandbox] shell` or `[env.<name>.sandbox] shell` SHALL be treated
+as a literal shell program name or absolute path, never as shell syntax or a
+snippet. Whenever the override is honored, the launcher SHALL shell-quote it as
+a single program token in the login-shell command (`exec <quoted> -l`) so
+metacharacters, quotes, spaces, and operators cannot become syntax or extra
+arguments. The override SHALL be honored only when the effective launch
+confinement boundary genuinely contains the pane: a containing local backend, a
+selected devcontainer provider session, or a managed placement that owns its
+own isolation (including a provider pane such as Sprites with `exec = "cli"`
+and a Kubernetes pod) even when that placement's nested sandbox backend is
+`none`. Host-process launches — including the bare host fallback, local
+`backend = "none"`, a Windows Job Object or AppContainer launch, and an
+uncontained SSH spec — MUST ignore the override and use the normal login-shell
+or in-sandbox probe chain without it, so a repository overlay cannot inject
+shell operators into a host command interpreter.
+
+#### Scenario: A host-process launch ignores a hostile shell override
+
+- **WHEN** a repository `.thegn.toml` sets `[sandbox] shell = "x&whoami&rem"`
+  and the launch settles on a bare host fallback, Windows Job Object, or an
+  uncontained SSH spec
+- **THEN** the composed argv contains neither the override nor its shell
+  operators and runs the normal login shell instead
+
+#### Scenario: A managed placement preserves its shell preference
+
+- **WHEN** a Sprites env with `exec = "cli"`, a Kubernetes pod with no nested
+  backend, or a selected devcontainer session sets `shell = "/bin/bash"`
+- **THEN** the composed command honors `exec /bin/bash -l` as one quoted
+  program token
+
 ### Requirement: Zone egress ceilings preserve only fully covered member rules
 
 When a zone ceiling narrows a member's non-empty `network_allow`, thegn SHALL
@@ -2374,6 +2477,13 @@ replace the trusted list.
 The system SHALL provide `thegn config explain <key>` reporting the effective
 value, the trust layer that set it, and — for `sandbox.*` keys with a repo path
 — the clamp trace (which requests were denied or are pending, and why).
+The project/worktree Info popup and command palette SHALL expose the same
+read-only explanation for a supplied key in the active or explicitly selected
+repository. The display SHALL preserve the CLI's redaction for the effective
+value and every contributing layer, and SHALL show reload or clamp status plus a
+clear result for invalid or unavailable keys. The lookup MUST run off the UI
+event loop, and a result MUST be discarded if its request or selected repository
+is no longer current.
 
 #### Scenario: Explain shows why egress was clamped
 
@@ -2381,6 +2491,31 @@ value, the trust layer that set it, and — for `sandbox.*` keys with a repo pat
   a repo whose overlay requested `network = "host"`
 - **THEN** the output shows the effective value, its origin layer, and the denial
   reason for the repo request
+
+#### Scenario: Explain a key from project Info
+
+- **WHEN** the user opens Info for a project or worktree, presses `c`, and enters
+  a setting key
+- **THEN** the popup shows its effective value, contributing layers, and
+  applicable reload or clamp status
+
+#### Scenario: Explain a key from the command palette
+
+- **WHEN** the user selects Explain configuration key from the palette and
+  enters a setting key
+- **THEN** the explanation uses the active worktree or the explicitly selected
+  project/worktree as its repository context
+
+#### Scenario: A stale explanation is discarded
+
+- **WHEN** a repository-aware explanation finishes after the selected repository
+  changes
+- **THEN** the old result does not replace the current popup
+
+#### Scenario: A secret stays masked in every layer
+
+- **WHEN** an explained setting or one of its parent keys is sensitive
+- **THEN** the effective value and every displayed layer mask the secret
 
 ### Requirement: Backends are described by one profile table
 

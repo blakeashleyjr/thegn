@@ -194,8 +194,10 @@ impl UnixTty for TtyWriteHandle {
     }
 }
 
-/// How long a split `ESC [` prefix is held waiting for the rest of the sequence.
+/// How long an ambiguous ESC/CSI prefix is held before resolving it as keys.
 const CSI_HOLD: Duration = Duration::from_millis(40);
+/// Keep a structurally recognized split SGR mouse report until its safety cap.
+const SGR_MOUSE_HOLD: Duration = Duration::from_secs(5);
 
 /// A unix style terminal
 pub struct UnixTerminal {
@@ -438,7 +440,12 @@ impl Terminal for UnixTerminal {
         let mut wait = wait;
         let mut hold_expired = false;
         if let Some(since) = self.csi_hold_since {
-            let left = CSI_HOLD.saturating_sub(since.elapsed());
+            let hold = if self.input_parser.has_pending_sgr_mouse() {
+                SGR_MOUSE_HOLD
+            } else {
+                CSI_HOLD
+            };
+            let left = hold.saturating_sub(since.elapsed());
             hold_expired = left.is_zero();
             wait = Some(wait.map_or(left, |w| w.min(left)));
         }
@@ -478,9 +485,13 @@ impl Terminal for UnixTerminal {
 
         if hold_expired && pfd[1].revents == 0 {
             self.csi_hold_since = None;
-            let input_queue = &mut self.input_queue;
-            self.input_parser
-                .flush_pending(|evt| input_queue.push_back(evt));
+            if self.input_parser.has_pending_sgr_mouse() {
+                self.input_parser.discard_pending_csi();
+            } else {
+                let input_queue = &mut self.input_queue;
+                self.input_parser
+                    .flush_pending(|evt| input_queue.push_back(evt));
+            }
             if let Some(event) = self.input_queue.pop_front() {
                 return Ok(Some(event));
             }

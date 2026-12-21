@@ -1069,6 +1069,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 44,
@@ -1093,6 +1094,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -1132,6 +1134,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 44,
@@ -1158,6 +1161,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 44,
@@ -1178,6 +1182,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 44,
@@ -1282,6 +1287,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 70,
@@ -1342,6 +1348,7 @@ mod tests {
             ..Default::default()
         };
         let out = flat(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1371,6 +1378,7 @@ mod tests {
             ..Default::default()
         };
         let out = flat(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &degraded,
             ui: &ui,
             cols: 100,
@@ -1458,6 +1466,7 @@ mod tests {
         };
         fn context<'a>(model: &'a crate::chrome::FrameModel, ui: &'a PanelUi) -> SectionCtx<'a> {
             SectionCtx {
+                pipeline_lane: None,
                 model,
                 ui,
                 cols: 44,
@@ -1585,6 +1594,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,

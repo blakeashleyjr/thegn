@@ -1440,6 +1440,14 @@ impl SpritesProvider {
         }
     }
 
+    /// Renew the creation-marker lease only after the local ownership ledger
+    /// still proves this listed sprite belongs to this controller and account.
+    pub async fn renew_owned_marker(&self, name: &str) -> Result<()> {
+        self.prove_listed_sprite(name).await?;
+        self.write_marker(name).await;
+        Ok(())
+    }
+
     /// A listed sprite is used only when this instance's ledger proves it
     /// created it: provisioning uploads login files into it. Refuses with the
     /// `thegn env adopt` hint otherwise. Never sends a mutating request.
@@ -6296,6 +6304,9 @@ impl Provider {
     /// As [`Self::ensure_exists`], also returning the exact listed or created
     /// provider object identity used by the lifecycle operation.
     pub async fn ensure_exists_with_object(&self, name: &str) -> Result<(bool, String)> {
+        if let Provider::Fly(provider) = self {
+            return provider.ensure_exists_scoped(name).await;
+        }
         if let Some(owner) = self.binding_owner() {
             let name = name.to_owned();
             let owner = owner.to_owned();

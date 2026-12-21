@@ -40,6 +40,36 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Selected worktree placement inspection is read-only and selection-bound
+
+thegn SHALL expose a fresh broker dry-run and the latest recorded placement
+decision for the exact selected worktree through a read-only control route and
+the native GUI. The GUI SHALL show the worktree identity, chosen placement,
+and every eligible or excluded candidate reason. It SHALL distinguish the
+fresh plan, the last recorded decision, and unavailable data. Replies for a
+worktree that is no longer selected MUST be discarded. Inspection MUST NOT
+reserve capacity or append a placement event.
+
+#### Scenario: Fresh plan and recorded decision are distinct
+
+- **WHEN** a selected worktree has an available planner and a recorded event
+- **THEN** the GUI labels and renders the fresh dry-run separately from the
+  latest persisted decision and its candidate reasons
+
+#### Scenario: Planner disabled and history empty
+
+- **WHEN** the placement engine is disabled and no decision exists for the
+  selected worktree
+- **THEN** the GUI reports that the fresh plan is unavailable and that no
+  decision has been recorded
+
+#### Scenario: Selection changes before the reply
+
+- **WHEN** the user selects another worktree while placement inspection is in
+  flight
+- **THEN** the reply for the former selection does not open or replace the
+  current inspection
+
 ### Requirement: Placement decisions are pure, deterministic, and explainable
 
 thegn SHALL compute every placement decision (dedicated / packed /

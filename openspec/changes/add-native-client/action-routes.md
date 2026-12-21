@@ -21,14 +21,14 @@ with the helper or picker commit it calls. The machine-readable twin is
 
 | Route            | Actions |
 | ---------------- | ------- |
-| `Local`          | 51      |
-| `Session`        | 49      |
+| `Local`          | 59      |
+| `Session`        | 51      |
 | `Catalog`        | 27      |
-| `CatalogMissing` | 16      |
-| `HostOnly`       | 15      |
-| **Total**        | **158** |
+| `CatalogMissing` | 17      |
+| `HostOnly`       | 16      |
+| **Total**        | **170** |
 
-`ACTION_SPECS` has 158 ids, not ~300 (150 at the audit base; main added
+`ACTION_SPECS` has 170 ids, not ~300 (150 at the audit base; main added
 `move-tab-left`, `move-tab-right`, `move-pane-to-prev-tab`,
 `move-pane-to-next-tab`, `break-pane-to-tab`, `jump-lead`, `open-info` and
 `retry-pullbacks` after the native branch point, and the audit now lists them):
@@ -55,26 +55,26 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 131 of the 158 ids. The eight that closed the Local, Session
+The GUI implements 136 of the 170 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
 
 | Route            | Implemented | Total   |
 | ---------------- | ----------- | ------- |
-| `Local`          | 51          | 51      |
-| `Session`        | 49          | 49      |
+| `Local`          | 51          | 59      |
+| `Session`        | 49          | 51      |
 | `Catalog`        | 27          | 27      |
-| `CatalogMissing` | 1           | 16      |
-| `HostOnly`       | 3           | 15      |
-| **Total**        | **131**     | **158** |
+| `CatalogMissing` | 1           | 17      |
+| `HostOnly`       | 8           | 16      |
+| **Total**        | **136**     | **170** |
 
 | Kind                       | Count | Ids                                                                                 |
 | -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 131   | every id in the table above                                                         |
+| Implemented                | 136   | every id in the table above                                                         |
 | of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
 | of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 121   | the rest                                                                            |
+| The TUI's own, in full     | 126   | the rest                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -93,34 +93,33 @@ covers three different things:
   showed contributes nothing (the caption says "N of M panes searched"); the TUI's
   workspace and profile scopes do not exist; only the smart-case literal match,
   not fuzzy, regex, whole-word or exact-case.
-- `enter-replay` and `export-cast` (`Local`; **native equivalent**): not the TUI's
-  feature. The TUI replays a pane's retained PTY output; this client has no such
-  ring, so both work on the GUI's own recordings (the asciicast files
-  `toggle-recorder` writes, so they exist only if the user recorded first). Replay
-  is a modal, read-only view of the newest recording; a playing replay owns one
-  deadline, the next event's, and none while the window is hidden. Export writes a
-  clean owner-only copy of the open (or newest) recording beside the recordings,
-  through the sanctioned writer. Both are desktop-only: the browser build has no
-  recorder and no download path.
+- `enter-replay` and `export-cast` (`Local`; **native pane-history equivalent**):
+  both capture the selected pane's retained PTY output at invocation, including
+  scrollback and its current screen. They do not read the composed GUI recording,
+  so another pane's output is never included. Replay is a modal, read-only view;
+  its existing pause, seek, speed and close controls remain, with no deadline
+  while paused or while the window is hidden. Export first asks for explicit
+  confirmation, with Cancel focused by default, then writes a readable asciicast
+  v2 file containing only that captured pane through the sanctioned owner-only
+  writer. `export-cast` from an open replay exports that same captured cast, and
+  fails without writing if that replay changed or closed before confirmation. An
+  empty pane history is reported without interrupting the live pane. Both remain
+  desktop-only: the browser build has no cast export path.
 - `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick` (`Session`, `SetDrawer`;
-  **partial**): a pane docked across the bottom band, its selection in this
-  window's own session model (`SetDrawer`, `SetDrawerSession`), not yet shared with
-  other clients. The program runs in a daemon PTY (`NetCmd::OpenDrawer`, never
-  abandoned by the driver). Every launch carries its own token, and a session is
-  recorded only for the current launch; a session the daemon reports for any other
-  launch (hidden, cycled or left behind meanwhile) is killed, and every release the
-  reducer asks for kills its session, including closing the worktree's last tab.
-  The one case that can still leave a session running is a lost reply (the daemon
-  started it but the answer never came, which the driver announces) and quitting
-  the window while a launch is in flight. Hiding detaches this client and leaves
-  the program running, so each worktree keeps its manager until it is cycled,
-  closed or ends (owner decision below). Limits: a fixed pair of occupants (the
-  file manager, running `yazi`, and lazygit) with no `[drawer]` or `[[tools]]`
-  config; no private file-manager config and no systemd memory containment, which
-  the TUI has for the manager's multi-gigabyte image-preview leaks; a missing
-  program shows an error in the pane, not the TUI's shell fallback; the TUI's
-  `Ctrl+Alt+F` is the GUI's own file search, so `files-drawer` has the leader form
-  only.
+  **partial**): a pane docked across the bottom band, with selection and daemon
+  pane-session identity stored in this window's local `SessionHost` model. This
+  is not yet the shared authority required by the native-client contract; the TUI
+  still uses its separate in-process `DrawerRuntime`. The GUI opens a daemon PTY
+  with a per-launch token and rejects stale launch replies. Hiding detaches this
+  client and leaves the recorded process available for reopen. A reducer release
+  with `Kill` ends the process, while `Detach` preserves it. Focus belongs to this
+  GUI client. Limits: a fixed pair of occupants (the file manager running `yazi`
+  and lazygit), with no configured `[[tools]]` catalog; no shared daemon pane
+  identity or concurrent cross-client launch guard; no authority-side effective
+  isolation check (the GUI only reads its own profile view); no private
+  file-manager config or systemd memory containment; a missing program shows an
+  error in the pane rather than the TUI's shell fallback; and `files-drawer` has
+  only its leader form because `Ctrl+Alt+F` is GUI file search.
 
 #### Owner decisions on the drawer (not code)
 
@@ -132,6 +131,10 @@ covers three different things:
   unsandboxed, in a sealed worktree. The proper fix is daemon-side (refuse raw
   opens of a sealed worktree, or a daemon-resolved drawer program kind that applies
   the profile).
+- **Effective isolation owner decision.** The GUI's profile read does not
+  establish the effective inherited worktree policy at the shared launch
+  authority. A parity-lead decision and daemon-side enforcement are still needed
+  before GUI and TUI drawer launches can share this route safely.
 - **Containment and the file-manager seam (D5).** A daemon drawer program kind that
   runs the TUI's `resolve_launch` and `contain_drawer_argv`.
 - **Warm or killed on hide (D8).** Kill on hide is closest to the TUI (its pool
@@ -176,10 +179,8 @@ The reasons:
   PTY but its runtime (`drawer_runtime`) lives in the loop, not in `Session`.
   `SetDrawer` assumes R1 moves the drawer into the session model; if it does
   not, these become `sessions.open` plus local placement.
-- Remaining media controls (5) and `voice-*` (2): chapter/fullscreen and
-  chooser actions still need their GUI follow-up; voice drives microphone
-  capture. The first nine playback actions and the Now Playing panel
-  (`media-open-panel`) are seat-local in the native GUI.
+- `voice-*` (2): voice drives microphone capture. All fifteen media actions
+  are seat-local in the native GUI and never route through the daemon.
 - `plugin-app-drafts`, `plugin-app-requests`: plugin app tabs are hosted by
   the UI process today. They stay `HostOnly` until plugin hosting has a
   client story.
@@ -377,11 +378,11 @@ The reasons:
 | `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`)                       |
 | `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
 | `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
-| `media-chapter-next`    | Media: Next chapter (video)           | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | 28557: `spawn_media_op` against the host machine's media backend _(low)_                                                     |
-| `media-select-playlist` | Media: Select playlist…               | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
-| `media-select-player`   | Media: Select player…                 | -      | 28605: `spawn_media_pick` queries the host media backend _(low)_                                                             |
+| `media-chapter-next`    | Media: Next chapter (video)           | -      | `App::dispatch` sends `MediaCommand::ChapterNext`; the native media worker gates `chapter_next` on `MediaCaps::chapters` |
+| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | `App::dispatch` sends `MediaCommand::ChapterPrev`; the native media worker gates `chapter_prev` on `MediaCaps::chapters` |
+| `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | `App::dispatch` sends `MediaCommand::Fullscreen`; the native media worker gates `toggle_fullscreen` on `MediaCaps::fullscreen` |
+| `media-select-playlist` | Media: Select playlist…               | -      | Registered in the GUI; picker and activation implementation pending review |
+| `media-select-player`   | Media: Select player…                 | -      | Registered in the GUI; picker and retained selection implementation pending review |
 | `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
 | `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
 | `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
@@ -713,5 +714,20 @@ arm and no spec, so it is missing from the palette and the help ratchet.
 `files-drawer` arm (run.rs:26016), which toggles the drawer with its last
 occupant, which may be a configured tool rather than yazi.
 
-Every other one of the 158 ids has exactly one live arm, and every id parses
+Every other one of the original 158 ids has exactly one live arm, and every id parses
 through `Action::from_key`.
+
+### Rows added when the stack was rebased onto main (alpha.180)
+
+Main added 11 action specs after the audit base. Each now has a row in
+`test/action-routes.tsv` (170 rows in all); the per-route counts in the summary and in the
+implemented table above include them, while the per-id tables below still describe the
+original 158. All 11 are judgement calls, not yet audited arm by arm:
+
+- `branch-from-issue`: CatalogMissing, proposed `worktrees.create_from_issue` (the
+  issue link has no catalog row; `worktrees.create` alone would drop it).
+- `rotate-split-cw`, `rotate-split-ccw`: Session, proposed `RotateSplit` (they
+  rewrite the `CenterTree`; no `SessionOp` variant exists yet).
+- `mark-unread`, `open-keys`, `open-logs`, `open-repo-map`, `palette-content`,
+  `palette-files`, `placement-explain`, `placement-plan`: Local (overlays,
+  pickers and per-client sidebar presentation).

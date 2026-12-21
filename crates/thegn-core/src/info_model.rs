@@ -533,6 +533,150 @@ pub fn age(now: i64, then: i64) -> String {
     }
 }
 
+/// The field keys a caller that is neither the local admin nor an `admin`
+/// pairing may read. Each is a fact a `read` token already reaches through
+/// another verb: `workspaces.list`, `worktrees.list`, `sessions.list`,
+/// `git.status`, `pr.status`, `ci.runs`, `merge.list` or
+/// `worktrees.sandbox_profile`. Nothing here is a path outside the registry, a
+/// host, an account or an environment value.
+const REMOTE_FIELD_KEYS: &[&str] = &[
+    keys::WORKSPACE_NAME,
+    keys::WORKSPACE_SLUG,
+    keys::WORKSPACE_REPO,
+    keys::WORKSPACE_KIND,
+    keys::WORKSPACE_DEFAULT_BRANCH,
+    keys::STATS_WORKTREES,
+    keys::STATS_SESSIONS,
+    keys::STATS_DISK,
+    keys::STATS_AHEAD,
+    keys::STATS_LAST_ACTIVE,
+    keys::WORKTREE_PATH,
+    keys::WORKTREE_BRANCH,
+    keys::WORKTREE_BASE,
+    keys::WORKTREE_UPSTREAM,
+    keys::WORKTREE_AHEAD_BASE,
+    keys::WORKTREE_AHEAD_UPSTREAM,
+    keys::WORKTREE_DIRTY,
+    keys::WORKTREE_PR,
+    keys::WORKTREE_CI,
+    keys::WORKTREE_ISSUE,
+    keys::WORKTREE_DISPATCH,
+    keys::WORKTREE_STAGE,
+    keys::WORKTREE_MERGE_QUEUE,
+    keys::WORKTREE_CREATED,
+    keys::WORKTREE_DISK,
+    keys::WORKTREE_ACTIVITY,
+    keys::OVERRIDE_PROFILE_PIN,
+];
+
+/// What replaces the explanation of a failed read in a field a remote caller
+/// may see: the reason can carry a database error or a path.
+const REMOTE_UNKNOWN: &str = "unavailable";
+
+/// Cut `report` down to what a remote caller may read, in place, and return
+/// what was withheld (field keys, then the whole-section names `settings`,
+/// `backends` and `notes`), sorted and without duplicates.
+///
+/// The rule is an allowlist ([`REMOTE_FIELD_KEYS`]): a key nobody has vetted is
+/// withheld, so a field added to the report later is redacted until someone
+/// decides otherwise. The effective settings, the backend candidates, the
+/// notes, the origin URL, the worktree location, the last agent, every
+/// override but the profile pin and the account facts never leave the host.
+/// Sessions keep their already-redacted rows. A read failure inside a field
+/// that stays is reported as `unavailable`, never with its cause.
+pub fn redact_for_remote(report: &mut InfoReport) -> Vec<String> {
+    // Every top-level field is named here, with no `..`: adding a field to
+    // `InfoReport` does not compile until this function decides its treatment.
+    let InfoReport {
+        // The schema number and the stamp name nothing.
+        schema: _,
+        generated_at: _,
+        // The registry paths the caller asked about; `worktrees.list` and
+        // `workspaces.list` already show them to a `read` token.
+        target: _,
+        workspace,
+        workspace_stats,
+        worktree,
+        // Already-redacted rows of `sessions.list`, filtered to the target.
+        sessions: _,
+        // `worktree <branch>` or `worktree <registry path>`.
+        settings_scope: _,
+        settings,
+        backends,
+        overrides,
+        notes,
+    } = report;
+    let mut withheld: Vec<String> = Vec::new();
+    for fields in [workspace, workspace_stats, worktree, overrides] {
+        fields.retain(|field| {
+            let keep = REMOTE_FIELD_KEYS.contains(&field.key.as_str());
+            if !keep {
+                withheld.push(field.key.clone());
+            }
+            keep
+        });
+        for field in fields.iter_mut() {
+            if matches!(field.shown, Shown::Unknown(_)) {
+                field.shown = Shown::Unknown(REMOTE_UNKNOWN.to_string());
+            }
+            // The layer that set a kept value may name a path or an
+            // environment; only the vetted layers are shown.
+            if field
+                .source
+                .as_ref()
+                .is_some_and(|s| !source_is_remote_safe(s))
+            {
+                field.source = None;
+            }
+        }
+    }
+    if !settings.is_empty() {
+        withheld.extend(settings.drain(..).map(|field| field.key));
+        withheld.push("settings".to_string());
+    }
+    if !backends.is_empty() {
+        backends.clear();
+        withheld.push("backends".to_string());
+    }
+    if !notes.is_empty() {
+        notes.clear();
+        withheld.push("notes".to_string());
+    }
+    withheld.sort();
+    withheld.dedup();
+    withheld
+}
+
+/// Whether the layer that set a value may be shown to a remote caller. The
+/// match is exhaustive on purpose: a new [`Source`] must be decided here.
+fn source_is_remote_safe(source: &Source) -> bool {
+    match source {
+        Source::Database
+        | Source::Git
+        | Source::Cache { .. }
+        | Source::Sidebar
+        | Source::Daemon
+        | Source::WorktreeDb
+        | Source::WorkspaceDb
+        | Source::Recorded
+        | Source::Probe => true,
+        // These carry a config path, an environment name, a zone or a profile
+        // table name.
+        Source::Builtin
+        | Source::Global
+        | Source::ProfileFile
+        | Source::Runtime
+        | Source::LoadedDiffers
+        | Source::ProfileTable(_)
+        | Source::Workspace(_)
+        | Source::Repo(_)
+        | Source::Env(_)
+        | Source::Placement
+        | Source::Zone(_)
+        | Source::WorktreePick => false,
+    }
+}
+
 pub mod keys {
     pub const WORKSPACE_NAME: &str = "workspace.name";
     pub const WORKSPACE_SLUG: &str = "workspace.slug";
@@ -602,6 +746,273 @@ pub mod keys {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn report_with_everything() -> InfoReport {
+        InfoReport {
+            schema: INFO_SCHEMA,
+            generated_at: 10,
+            target: InfoTarget {
+                repo_root: "/repo".into(),
+                worktree: Some("/repo/wt".into()),
+            },
+            workspace: vec![
+                Field::value(keys::WORKSPACE_NAME, "Name", "app", Source::Database),
+                Field::value(
+                    keys::WORKSPACE_ORIGIN,
+                    "Origin",
+                    "https://host/o/r",
+                    Source::Git,
+                ),
+            ],
+            workspace_stats: vec![Field::not_measured(keys::STATS_DISK, "Disk")],
+            worktree: vec![
+                Field::value(keys::WORKTREE_BRANCH, "Branch", "feat", Source::Database),
+                Field::value(
+                    keys::WORKTREE_LOCATION,
+                    "Location",
+                    "ssh builder:/srv/x",
+                    Source::Database,
+                ),
+                Field::unknown(
+                    keys::WORKTREE_DIRTY,
+                    "Dirty",
+                    "open /home/u/state.db: locked",
+                ),
+            ],
+            sessions: Some(vec![SessionRow {
+                id: "s1".into(),
+                program: "codex".into(),
+                worktree: Some("/repo/wt".into()),
+                attached: 1,
+            }]),
+            settings_scope: "worktree feat".into(),
+            settings: vec![Field::value(
+                keys::SANDBOX_NETWORK,
+                "Network",
+                "allow example.com",
+                Source::Global,
+            )],
+            backends: vec![BackendRow {
+                name: "bwrap".into(),
+                state: "ready".into(),
+                isolation: None,
+                meets_floor: None,
+                chosen: true,
+                remedy: None,
+            }],
+            overrides: vec![
+                Field::value(
+                    keys::OVERRIDE_PROFILE_PIN,
+                    "Profile pin",
+                    "sealed",
+                    Source::WorktreeDb,
+                ),
+                Field::value(
+                    keys::OVERRIDE_WORKTREE_ENV,
+                    "Worktree env",
+                    "work-bundle",
+                    Source::WorktreeDb,
+                ),
+            ],
+            notes: vec!["environment: /home/u/.config/thegn/config.toml".into()],
+        }
+    }
+
+    #[test]
+    fn remote_redaction_keeps_only_vetted_keys_and_names_what_it_cut() {
+        let mut report = report_with_everything();
+        let withheld = redact_for_remote(&mut report);
+
+        let kept = |fields: &[Field]| fields.iter().map(|f| f.key.clone()).collect::<Vec<_>>();
+        assert_eq!(kept(&report.workspace), [keys::WORKSPACE_NAME]);
+        assert_eq!(kept(&report.workspace_stats), [keys::STATS_DISK]);
+        assert_eq!(
+            kept(&report.worktree),
+            [keys::WORKTREE_BRANCH, keys::WORKTREE_DIRTY]
+        );
+        assert_eq!(kept(&report.overrides), [keys::OVERRIDE_PROFILE_PIN]);
+        assert!(report.settings.is_empty() && report.backends.is_empty());
+        assert!(report.notes.is_empty());
+        assert_eq!(report.sessions.as_ref().map(Vec::len), Some(1));
+
+        assert_eq!(
+            withheld,
+            [
+                "backends",
+                "notes",
+                keys::OVERRIDE_WORKTREE_ENV,
+                keys::SANDBOX_NETWORK,
+                "settings",
+                keys::WORKSPACE_ORIGIN,
+                keys::WORKTREE_LOCATION,
+            ]
+        );
+        let mut sorted = withheld.clone();
+        sorted.sort();
+        assert_eq!(withheld, sorted);
+    }
+
+    #[test]
+    fn remote_redaction_drops_a_source_that_names_a_path_or_an_environment() {
+        let mut report = report_with_everything();
+        report.worktree.push(Field::value(
+            keys::WORKTREE_BASE,
+            "Base",
+            "main",
+            Source::Repo("/home/u/repo/.thegn.toml".into()),
+        ));
+        report.worktree.push(Field::value(
+            keys::WORKTREE_CREATED,
+            "Created",
+            "now",
+            Source::Cache {
+                name: "worktrees".into(),
+                at: Some(3),
+            },
+        ));
+        redact_for_remote(&mut report);
+        let source_of = |key: &str| {
+            report
+                .worktree
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| f.source.clone())
+        };
+        assert_eq!(source_of(keys::WORKTREE_BASE), Some(None));
+        assert!(matches!(
+            source_of(keys::WORKTREE_CREATED),
+            Some(Some(Source::Cache { .. }))
+        ));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(".thegn.toml"), "{json}");
+    }
+
+    #[test]
+    fn remote_source_allowlist_is_the_vetted_database_and_git_layers_only() {
+        for safe in [
+            Source::Database,
+            Source::Git,
+            Source::Sidebar,
+            Source::Daemon,
+            Source::WorktreeDb,
+            Source::WorkspaceDb,
+            Source::Recorded,
+            Source::Probe,
+            Source::Cache {
+                name: "x".into(),
+                at: None,
+            },
+        ] {
+            assert!(source_is_remote_safe(&safe), "{safe:?}");
+        }
+        for unsafe_ in [
+            Source::Builtin,
+            Source::Global,
+            Source::ProfileFile,
+            Source::Runtime,
+            Source::LoadedDiffers,
+            Source::ProfileTable("t".into()),
+            Source::Workspace("w".into()),
+            Source::Repo("/r".into()),
+            Source::Env("e".into()),
+            Source::Placement,
+            Source::Zone("z".into()),
+            Source::WorktreePick,
+        ] {
+            assert!(!source_is_remote_safe(&unsafe_), "{unsafe_:?}");
+        }
+    }
+
+    #[test]
+    fn remote_redaction_hides_the_cause_of_a_failed_read_in_a_kept_field() {
+        let mut report = report_with_everything();
+        redact_for_remote(&mut report);
+        let dirty = report
+            .worktree
+            .iter()
+            .find(|f| f.key == keys::WORKTREE_DIRTY)
+            .expect("dirty is vetted");
+        assert_eq!(dirty.shown, Shown::Unknown("unavailable".to_string()));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("state.db"), "{json}");
+        assert!(!json.contains("work-bundle"), "{json}");
+        assert!(!json.contains("allow example.com"), "{json}");
+        assert!(!json.contains("builder"), "{json}");
+        assert!(!json.contains("/home/u"), "{json}");
+    }
+
+    #[test]
+    fn remote_redaction_withholds_a_key_nobody_vetted() {
+        let mut report = report_with_everything();
+        report.worktree.push(Field::value(
+            "worktree.future_field",
+            "Future",
+            "value",
+            Source::Database,
+        ));
+        let withheld = redact_for_remote(&mut report);
+        assert!(withheld.contains(&"worktree.future_field".to_string()));
+        assert!(
+            report
+                .worktree
+                .iter()
+                .all(|f| f.key != "worktree.future_field")
+        );
+    }
+
+    #[test]
+    fn remote_redaction_of_an_already_minimal_report_withholds_nothing() {
+        let mut report = report_with_everything();
+        redact_for_remote(&mut report);
+        let again = redact_for_remote(&mut report);
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn every_remote_key_is_a_real_report_key_and_never_a_sandbox_or_account_fact() {
+        let all = [
+            keys::WORKSPACE_ORIGIN,
+            keys::WORKSPACE_BLOCK,
+            keys::WORKSPACE_REPO_OVERLAY,
+            keys::WORKTREE_LOCATION,
+            keys::WORKTREE_AGENT,
+            keys::WORKTREE_OBSERVED_BACKEND,
+            keys::WORKTREE_DEVCONTAINER,
+            keys::ENV_NAME,
+            keys::ENV_PLACEMENT,
+            keys::ENV_PROVIDER,
+            keys::ENV_DATA,
+            keys::SANDBOX_ENABLED,
+            keys::SANDBOX_BACKEND,
+            keys::SANDBOX_PROFILE,
+            keys::SANDBOX_NETWORK,
+            keys::SANDBOX_DEFAULT_ENV,
+            keys::SANDBOX_MAIN_ENV,
+            keys::SANDBOX_LAUNCH_BACKEND,
+            keys::SANDBOX_SELECTED_BACKEND,
+            keys::SANDBOX_ISOLATION_FLOOR,
+            keys::SANDBOX_ON_FLOOR_MISS,
+            keys::AGENTS_DEFAULT,
+            keys::MERGE_QUEUE_GATE_COMMAND,
+            keys::WORKTREES_DIR,
+            keys::ISSUES_PROVIDER,
+            keys::OVERRIDE_WORKTREE_ENV,
+            keys::OVERRIDE_BACKEND_PICK,
+            keys::OVERRIDE_WORKSPACE_ENV,
+            keys::OVERRIDE_WORKSPACE_BLOCK,
+            keys::OVERRIDE_REPO_OVERLAY,
+            keys::OVERRIDE_ZONE,
+        ];
+        for key in all {
+            assert!(
+                !REMOTE_FIELD_KEYS.contains(&key),
+                "{key} must stay host-only"
+            );
+        }
+        for key in REMOTE_FIELD_KEYS {
+            assert!(key.contains('.'), "{key}");
+        }
+    }
 
     #[test]
     fn origin_of_table() {

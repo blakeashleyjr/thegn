@@ -178,8 +178,11 @@ pub fn read_entries() -> BTreeMap<String, ActivityEntry> {
 
 /// [`read_entries`] against an explicit snapshot path (testable).
 pub fn read_entries_at(path: &Path) -> BTreeMap<String, ActivityEntry> {
-    load(path)
-        .worktrees
+    activity_entries(load(path))
+}
+
+fn activity_entries(snap: Snapshot) -> BTreeMap<String, ActivityEntry> {
+    snap.worktrees
         .into_iter()
         .map(|(wt, e)| {
             (
@@ -226,6 +229,7 @@ pub struct PollInputs<'a> {
 static NO_JIFFIES: BTreeMap<String, u64> = BTreeMap::new();
 static NO_HINTS: BTreeMap<String, f64> = BTreeMap::new();
 static NO_AGENTS: BTreeMap<String, bool> = BTreeMap::new();
+static DEFAULT_CONFIG: std::sync::OnceLock<ActivityConfig> = std::sync::OnceLock::new();
 
 impl Default for PollInputs<'_> {
     fn default() -> Self {
@@ -239,25 +243,35 @@ impl Default for PollInputs<'_> {
 }
 
 impl PollInputs<'_> {
-    fn config(&self) -> ActivityConfig {
-        self.cfg.cloned().unwrap_or_default()
+    fn config(&self) -> &ActivityConfig {
+        self.cfg
+            .unwrap_or_else(|| DEFAULT_CONFIG.get_or_init(ActivityConfig::default))
     }
 }
 
-/// Advance the FSM one step over `managed` and persist. Cheap to call on a
-/// timer; skips the `/proc` walk if the last scan was under a second ago.
-pub fn poll_and_save(managed: &[ManagedWorktree]) {
-    poll_and_save_inputs(managed, &PollInputs::default());
+/// Advance the FSM one step over `managed` and persist, returning the entries
+/// readers see without reading the snapshot back on the successful fast path.
+/// Cheap to call on a timer; skips the `/proc` walk if the last scan was under a
+/// second ago.
+pub fn poll_and_save(managed: &[ManagedWorktree]) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_inputs(managed, &PollInputs::default())
 }
 
 /// [`poll_and_save`] with injected signals — see [`PollInputs`].
-pub fn poll_and_save_inputs(managed: &[ManagedWorktree], inputs: &PollInputs) {
-    poll_and_save_at_inputs(&state_path(), managed, inputs, unix_now());
+pub fn poll_and_save_inputs(
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs(&state_path(), managed, inputs, unix_now())
 }
 
 /// [`poll_and_save`] against an explicit path/clock (testable).
-pub fn poll_and_save_at(path: &Path, managed: &[ManagedWorktree], now: f64) {
-    poll_and_save_at_inputs(path, managed, &PollInputs::default(), now);
+pub fn poll_and_save_at(
+    path: &Path,
+    managed: &[ManagedWorktree],
+    now: f64,
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs(path, managed, &PollInputs::default(), now)
 }
 
 /// [`poll_and_save_inputs`] against an explicit path/clock (testable).
@@ -266,7 +280,18 @@ pub fn poll_and_save_at_inputs(
     managed: &[ManagedWorktree],
     inputs: &PollInputs,
     now: f64,
-) {
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs_with(path, managed, inputs, now, save)
+}
+
+/// [`poll_and_save_at_inputs`] with an injectable publication step (testable).
+fn poll_and_save_at_inputs_with(
+    path: &Path,
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+    now: f64,
+    publish: impl FnOnce(&Path, &Snapshot) -> bool,
+) -> BTreeMap<String, ActivityEntry> {
     // Serialize against the ack path so a poll can't load a pre-ack snapshot and
     // then save its stale `waiting` copy over a just-written ack (see WRITE_LOCK).
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -275,10 +300,16 @@ pub fn poll_and_save_at_inputs(
     // clock step (or a garbage future `polled_at`) the difference is negative
     // and would otherwise stall polling until the clock caught back up.
     if (0.0..MIN_SCAN_INTERVAL_SECS).contains(&(now - snap.polled_at)) {
-        return;
+        return activity_entries(snap);
     }
     poll(&mut snap, managed, inputs, now);
-    save(path, &snap);
+    if publish(path, &snap) {
+        activity_entries(snap)
+    } else {
+        // Keep consumers in agreement with the snapshot they can actually read,
+        // including a failure after the live rename or recovery from the backup.
+        activity_entries(load(path))
+    }
 }
 
 /// Mark a worktree's tab as read: a `waiting` "look at me" dot (filled red)
@@ -528,12 +559,30 @@ fn track_runaways(
 /// here (the elapsed window, the CPU threshold, the `/proc` scan); the decision
 /// lives in `activity_step::step`.
 fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, now: f64) {
+    poll_with_scan(snap, managed, inputs, now, scan_proc);
+}
+
+/// `poll` with an injectable scanner (testable).
+fn poll_with_scan(
+    snap: &mut Snapshot,
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+    now: f64,
+    scan: impl FnOnce(&[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>>,
+) {
     let clock_rolled_back = now < snap.polled_at;
     // Longest-prefix targets so a worktree nested under its repo root
-    // (worktree_mode = "in_repo") wins over the home tab.
+    // (worktree_mode = "in_repo") wins over the home tab. Remote worktrees
+    // still keep their local target so a nested remote path is never attributed
+    // to an enclosing local home, and so a bridge failure falls back to a
+    // continuous local baseline.
     let targets = scan_targets(managed.iter().map(|w| w.worktree.as_str()));
 
-    let by_pid = scan_proc(&targets);
+    let by_pid = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        scan(&targets)
+    };
 
     let cfg = inputs.config();
     let wall = (now - snap.polled_at).max(0.0);
@@ -544,8 +593,8 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
     // cycle (a transient DB-read gap, a not-yet-persisted tab) carry their state
     // forward unchanged instead of being reset to `none`.
     let mut next = std::mem::take(&mut snap.worktrees);
+    let empty = BTreeMap::new();
     for w in managed {
-        let empty = BTreeMap::new();
         let cur_pids = by_pid.get(&w.worktree).unwrap_or(&empty);
         // Remote/provider worktrees: the bridge's in-env scan is authoritative
         // (it is inserted even when 0, so a stray host process under a bind path
@@ -558,7 +607,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
         let mut e = next.remove(&w.worktree).unwrap_or(Entry {
             tab: w.tab.clone(),
             cpu_jiffies: cur_agg,
-            cpu_baselines: cur_pids.clone(),
+            cpu_baselines: BTreeMap::new(),
             hot_pids: BTreeMap::new(),
             state: "none".into(),
             quiet_since: None,
@@ -612,7 +661,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
                 && inputs
                     .output_hints
                     .get(&w.worktree)
-                    .is_some_and(|t| activity_step::output_is_fresh(*t, now, wall, &cfg));
+                    .is_some_and(|t| activity_step::output_is_fresh(*t, now, wall, cfg));
 
             let marks = activity_step::step(
                 activity_step::Marks {
@@ -625,7 +674,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
                     busy: cpu_busy || out_busy,
                     agent: activity_step::Agentness::from_map(inputs.agents, &w.worktree),
                 },
-                &cfg,
+                cfg,
                 now,
             );
             e.state = marks.state;
@@ -664,10 +713,20 @@ fn scan_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, S
 /// Longest-prefix wins (a nested worktree over its repo root). Linux reads
 /// /proc; every other platform (Windows, macOS) reads via sysinfo.
 pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
+    cpu_jiffies_by_path_with(paths, scan_proc)
+}
+
+fn cpu_jiffies_by_path_with(
+    paths: &[String],
+    scan: impl FnOnce(&[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>>,
+) -> BTreeMap<String, u64> {
     let targets = scan_targets(paths.iter().map(String::as_str));
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
     // The bridge wire format is one counter per path; the local FSM wants the
     // per-PID breakdown, so summing here keeps both honest from one scan.
-    scan_proc(&targets)
+    scan(&targets)
         .into_iter()
         .map(|(wt, pids)| (wt, pids.values().sum()))
         .collect()
@@ -760,9 +819,7 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
         // Keyed by pid, not summed: main tracks the live process SET so a
         // pane that exited stops contributing (see the linux arm).
         if let Some(jiffies) = macos_cpu_jiffies(pid) {
-            out.entry(wt.clone())
-                .or_default()
-                .insert(pid as u32, jiffies);
+            out.entry(wt.clone()).or_default().insert(pid as u32, jiffies);
         }
     }
     out
@@ -890,9 +947,7 @@ fn attribute_sysinfo_rows<'a>(
         // (CLK_TCK = 100, i.e. 10ms each). Convert ms → jiffy-equivalents so the
         // same threshold means the same fraction of a core on both platforms;
         // otherwise Windows would flip 'busy' at 1/10th the intended CPU.
-        out.entry(wt.clone())
-            .or_default()
-            .insert(row.pid, row.cpu_ms / 10);
+        out.entry(wt.clone()).or_default().insert(row.pid, row.cpu_ms / 10);
     }
     out
 }
@@ -1020,9 +1075,13 @@ fn read_snapshot_contents(path: &Path) -> Result<Option<(Snapshot, Vec<u8>)>, St
 /// a torn file and a crash cannot publish an empty one. The snapshot being
 /// replaced is first copied to a synced `activity.json.bak` for `load` to fall
 /// back on.
-fn save(path: &Path, snap: &Snapshot) {
-    if let Err(error) = save_with_sync(path, snap, crate::fsperm::sync_parent_dir) {
-        tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to publish activity snapshot");
+fn save(path: &Path, snap: &Snapshot) -> bool {
+    match save_with_sync(path, snap, crate::fsperm::sync_parent_dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to publish activity snapshot");
+            false
+        }
     }
 }
 
@@ -2667,6 +2726,218 @@ mod tests {
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(backup_path(&path)); // best-effort: test cleanup
+    }
+
+    #[test]
+    fn poll_returns_the_entries_it_persisted() {
+        let path = tmp("poll-entries");
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/returned".into(),
+            tab: "app/returned".into(),
+        }];
+        let entries = poll_and_save_at(&path, &managed, 1000.0);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/returned"].tab, "app/returned");
+    }
+
+    #[test]
+    fn poll_inputs_config_borrows_explicit_and_caches_default() {
+        let explicit = ActivityConfig {
+            cpu_percent: 7.0,
+            ..Default::default()
+        };
+        let inputs = PollInputs {
+            cfg: Some(&explicit),
+            ..Default::default()
+        };
+        assert!(std::ptr::eq(inputs.config(), &explicit));
+
+        let first: PollInputs<'_> = PollInputs::default();
+        let first_cfg = first.config();
+        let second: PollInputs<'_> = PollInputs::default();
+        let second_cfg = second.config();
+        assert!(std::ptr::eq(first_cfg, second_cfg));
+    }
+
+    #[test]
+    fn failed_publication_returns_the_readable_snapshot() {
+        let path = tmp("publish-failure");
+        let mut waiting = Snapshot::default();
+        waiting
+            .worktrees
+            .insert("/wt/a".into(), test_entry("app/fix", "waiting"));
+        save(&path, &waiting);
+        save(&path, &waiting);
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/a".into(),
+            tab: "app/renamed".into(),
+        }];
+        let syncs = std::cell::Cell::new(0);
+        let entries = poll_and_save_at_inputs_with(
+            &path,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |path, snap| {
+                save_with_sync(path, snap, |_| {
+                    syncs.set(syncs.get() + 1);
+                    if syncs.get() == 1 {
+                        Err(std::io::Error::other("injected pre-publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok()
+            },
+        );
+        assert_eq!(syncs.get(), 1);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/a"].tab, "app/fix");
+        assert_eq!(entries["/wt/a"].state, "waiting");
+    }
+
+    #[test]
+    fn failed_post_publish_sync_returns_new_entries() {
+        let path = tmp("publish-sync-failure");
+        let mut waiting = Snapshot::default();
+        waiting
+            .worktrees
+            .insert("/wt/a".into(), test_entry("app/fix", "waiting"));
+        save(&path, &waiting);
+        save(&path, &waiting);
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/a".into(),
+            tab: "app/renamed".into(),
+        }];
+        let syncs = std::cell::Cell::new(0);
+        let entries = poll_and_save_at_inputs_with(
+            &path,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |path, snap| {
+                save_with_sync(path, snap, |_| {
+                    syncs.set(syncs.get() + 1);
+                    if syncs.get() == 2 {
+                        Err(std::io::Error::other("injected post-publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok()
+            },
+        );
+        assert_eq!(syncs.get(), 2);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/a"].tab, "app/renamed");
+    }
+
+    #[test]
+    fn empty_scan_targets_skip_the_local_scanner() {
+        let mut calls = 0;
+        let inputs = PollInputs::default();
+        let mut snap = Snapshot::default();
+        poll_with_scan(&mut snap, &[], &inputs, 1000.0, |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        let managed = vec![ManagedWorktree {
+            worktree: String::new(),
+            tab: "app/empty".into(),
+        }];
+        poll_with_scan(&mut snap, &managed, &inputs, 1001.0, |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        let got = cpu_jiffies_by_path_with(&[String::new()], |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        assert!(got.is_empty());
+        assert_eq!(calls, 0, "empty target set invoked the scanner");
+    }
+
+    #[test]
+    fn nested_remote_target_is_preserved_for_local_attribution() {
+        let local = "/repo".to_string();
+        let nested = "/repo/nested".to_string();
+        let managed = vec![
+            ManagedWorktree {
+                worktree: local.clone(),
+                tab: "app/local".into(),
+            },
+            ManagedWorktree {
+                worktree: nested.clone(),
+                tab: "app/remote".into(),
+            },
+        ];
+        let extra = BTreeMap::from([(nested.clone(), 100_u64)]);
+        let inputs = PollInputs {
+            extra: &extra,
+            ..Default::default()
+        };
+        let mut snap = Snapshot::default();
+        let mut scanned: Vec<String> = Vec::new();
+        poll_with_scan(&mut snap, &managed, &inputs, 1000.0, |targets| {
+            scanned = targets.iter().map(|(_, name)| name.clone()).collect();
+            BTreeMap::from([(nested.clone(), BTreeMap::from([(42_u32, 10_u64)]))])
+        });
+        assert_eq!(scanned, vec![nested.clone(), local.clone()]);
+        let nested_entry = &snap.worktrees[&nested];
+        assert_eq!(nested_entry.cpu_jiffies, 100);
+        assert_eq!(nested_entry.cpu_baselines.get(&42), Some(&10));
+        let local_entry = &snap.worktrees[&local];
+        assert_eq!(local_entry.cpu_jiffies, 0);
+        assert!(local_entry.cpu_baselines.is_empty());
+    }
+
+    #[test]
+    fn remote_sample_then_absent_keeps_local_baseline() {
+        let worktree = "/wt/remote/nested".to_string();
+        let managed = vec![ManagedWorktree {
+            worktree: worktree.clone(),
+            tab: "app/remote".into(),
+        }];
+        let extra = BTreeMap::from([(worktree.clone(), 100_u64)]);
+        let mut snap = Snapshot::default();
+        poll_with_scan(
+            &mut snap,
+            &managed,
+            &PollInputs {
+                extra: &extra,
+                ..Default::default()
+            },
+            1000.0,
+            |targets| {
+                if targets.iter().any(|(_, name)| name == &worktree) {
+                    BTreeMap::from([(
+                        worktree.clone(),
+                        BTreeMap::from([(7_u32, 100_u64)]),
+                    )])
+                } else {
+                    BTreeMap::new()
+                }
+            },
+        );
+        assert_eq!(snap.worktrees[&worktree].cpu_baselines.get(&7), Some(&100));
+        poll_with_scan(
+            &mut snap,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |targets| {
+                if targets.iter().any(|(_, name)| name == &worktree) {
+                    BTreeMap::from([(
+                        worktree.clone(),
+                        BTreeMap::from([(7_u32, 200_u64)]),
+                    )])
+                } else {
+                    BTreeMap::new()
+                }
+            },
+        );
+        assert_eq!(snap.worktrees[&worktree].cpu_jiffies, 200);
+        assert_eq!(snap.worktrees[&worktree].state, "active");
     }
 
     /// THE-3259: a torn/corrupt `activity.json` used to reset silently to the

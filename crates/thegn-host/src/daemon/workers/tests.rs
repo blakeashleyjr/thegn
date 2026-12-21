@@ -83,6 +83,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         native_ids: Mutex::new(HashMap::new()),
         spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
         launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+        views: crate::daemon::views::ViewHub::new(events.clone()),
         events,
         db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
         grace_ms: 0,
@@ -91,7 +92,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
         config: Arc::new(config),
         profile_root: profile.path().to_path_buf(),
-        endpoint: "/tmp/test.sock".into(),
+        endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         workers: Default::default(),
     };
     let provider: Arc<dyn WorkerProvider> = Arc::new(provider);

@@ -5,7 +5,7 @@
 //! - **Control plane → MCP** (`mcp::Mcp0Client`): lifecycle (`vm_create` /
 //!   `vm_get_by_name` / `vm_list` / `vm_destroy` / `vm_start` / `vm_suspend`),
 //!   snapshots (`image_create` / `image_list`), and ssh-key import
-//!   (`ssh_key_create` / `ssh_key_list`).
+//!   (`ssh_key_create_public` / `ssh_key_list`).
 //! - **Data plane → ssh** (`crate::vps::ssh_shim::SshShim`): the interactive
 //!   pane (`ExecKind::Ssh`), one-shot `run_exec`, file sync, and the NixOS
 //!   `nixos-rebuild switch --flake` apply. machine0's MCP `ssh_exec` tool is
@@ -18,11 +18,8 @@
 //! `parse_vm`, `parse_vm_list`, `parse_image_list`, …) so the wire mapping is
 //! unit-tested without a live endpoint.
 //!
-//! NOTE: the machines/ssh-exec tool names (`vm_*`, `ssh_exec`) are confirmed
-//! from machine0's MCP docs; the keys/images tool names (`ssh_key_create`,
-//! `ssh_key_list`, `image_create`, `image_list`) are the documented category
-//! verbs and should be validated against a live `tools/list` — they are isolated
-//! in the `tool` consts below for a one-line fix if a name differs.
+//! Tool names are centralized in [`tools`] and checked against the live server
+//! by `thegn env test`.
 
 pub mod attest;
 pub mod mcp;
@@ -89,9 +86,8 @@ async fn create_lock() -> Result<std::fs::File> {
     acquire_create_lock(file, CREATE_LOCK_WAIT).await
 }
 
-/// MCP tool names (verified against a live machine0 `tools/list`), isolated so a
-/// future rename is a one-liner.
-mod tool {
+/// MCP tool names used by this provider.
+pub mod tools {
     pub const VM_CREATE: &str = "vm_create";
     pub const VM_GET_BY_NAME: &str = "vm_get_by_name";
     pub const VM_LIST: &str = "vm_list";
@@ -106,6 +102,31 @@ mod tool {
     pub const IMAGE_CREATE: &str = "image_create";
     pub const IMAGE_LIST: &str = "image_list";
     pub const SIZE_LIST: &str = "size_list";
+
+    /// Every MCP tool name called by this provider.
+    pub const ALL: &[&str] = &[
+        VM_CREATE,
+        VM_GET_BY_NAME,
+        VM_LIST,
+        VM_DESTROY,
+        VM_START,
+        VM_STOP,
+        VM_SUSPEND,
+        SSH_KEY_CREATE_PUBLIC,
+        SSH_KEY_LIST,
+        IMAGE_CREATE,
+        IMAGE_LIST,
+        SIZE_LIST,
+    ];
+}
+
+/// Return provider tool names absent from the server's `tools/list` response.
+pub fn tool_drift(listed: &[String]) -> Vec<&'static str> {
+    tools::ALL
+        .iter()
+        .copied()
+        .filter(|expected| !listed.iter().any(|name| name.as_str() == *expected))
+        .collect()
 }
 
 /// The remote user provisioning + attach run as (stock machine0 images — incl.
@@ -334,6 +355,11 @@ impl Machine0Provider {
         &self.spec
     }
 
+    /// List the MCP tool names currently advertised by machine0.
+    pub async fn list_tools(&self) -> Result<Vec<String>> {
+        self.mcp.list_tools().await
+    }
+
     fn pending_scope(&self) -> String {
         let material = match crate::provider::authority_key(self.mcp.endpoint()) {
             Ok(endpoint) if !self.spec.account_identity.is_empty() => {
@@ -391,7 +417,7 @@ impl Machine0Provider {
     /// destroy / existence checks). A genuine transport/API failure propagates.
     async fn vm_by_name(&self, name: &str) -> Result<Option<Machine0Vm>> {
         match self
-            .call(tool::VM_GET_BY_NAME, json!({ "name": name }))
+            .call(tools::VM_GET_BY_NAME, json!({ "name": name }))
             .await
         {
             Ok(v) => Ok(parse_vm(&v)),
@@ -404,7 +430,7 @@ impl Machine0Provider {
     /// unrecognized or ambiguous response must never be treated as absence.
     async fn vm_by_name_for_destroy(&self, name: &str) -> Result<Option<Machine0Vm>> {
         match self
-            .call_priority(tool::VM_GET_BY_NAME, json!({ "name": name }))
+            .call_priority(tools::VM_GET_BY_NAME, json!({ "name": name }))
             .await
         {
             Ok(v) => vm_for_destroy_response(&v, name),
@@ -418,7 +444,7 @@ impl Machine0Provider {
     /// `ssh_key_create_public` (import — we hold the private half) so our own ssh
     /// works; `ssh_key_create_managed` would keep the private key server-side.
     async fn ensure_ssh_key(&self) -> Result<String> {
-        let listed = self.call(tool::SSH_KEY_LIST, json!({})).await?;
+        let listed = self.call(tools::SSH_KEY_LIST, json!({})).await?;
         if let Some((id, _)) = parse_ssh_key_list(&listed)?
             .into_iter()
             .find(|(_, pk)| same_pubkey(pk, &self.spec.pubkey))
@@ -437,7 +463,7 @@ impl Machine0Provider {
         .context("machine0: the managed public key is not a valid OpenSSH key")?;
         let created = self
             .call(
-                tool::SSH_KEY_CREATE_PUBLIC,
+                tools::SSH_KEY_CREATE_PUBLIC,
                 json!({
                     "name": name,
                     "fileName": format!("{name}.pub"),
@@ -462,7 +488,7 @@ impl Machine0Provider {
         if self.spec.size_req.is_empty() {
             return Ok(DEFAULT_SIZE.to_string());
         }
-        let v = self.call(tool::SIZE_LIST, json!({})).await?;
+        let v = self.call(tools::SIZE_LIST, json!({})).await?;
         let sizes = parse_size_list(&v);
         pick_size(&sizes, &self.spec.size_req).ok_or_else(|| {
             anyhow!(
@@ -509,7 +535,7 @@ impl Machine0Provider {
         .context("machine0: pending create record worker failed")??;
 
         if let Err(error) = self
-            .call_with_request_id(tool::VM_CREATE, args, pending.request_id)
+            .call_with_request_id(tools::VM_CREATE, args, pending.request_id)
             .await
         {
             if mcp::is_definite_refusal(&error) || crate::provider::is_provider_auth_expired(&error)
@@ -827,7 +853,7 @@ impl Machine0Provider {
                     // not spam vm_start while the VM is booting.
                     if should_attempt_start(vm.id.is_empty(), &vm.status) {
                         match budget
-                            .within(self.call(tool::VM_START, json!({ "id": vm.id })))
+                            .within(self.call(tools::VM_START, json!({ "id": vm.id })))
                             .await
                         {
                             Some(Ok(_)) => {}
@@ -1236,7 +1262,7 @@ impl Machine0Provider {
             return Ok(()); // already parked / transitioning
         }
         *self.endpoint.lock().unwrap() = None;
-        self.call(tool::VM_SUSPEND, json!({ "id": vm.id }))
+        self.call(tools::VM_SUSPEND, json!({ "id": vm.id }))
             .await
             .map(|_| ())
     }
@@ -1501,7 +1527,7 @@ impl RemoteProvider for Machine0Provider {
             };
             *self.endpoint.lock().unwrap() = None;
             match self
-                .call_priority(tool::VM_DESTROY, json!({ "id": vm.id }))
+                .call_priority(tools::VM_DESTROY, json!({ "id": vm.id }))
                 .await
             {
                 Ok(_) => {
@@ -1548,7 +1574,7 @@ impl RemoteProvider for Machine0Provider {
 
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let v = self.call(tool::VM_LIST, json!({})).await?;
+            let v = self.call(tools::VM_LIST, json!({})).await?;
             parse_vm_list(&v)
         })
     }
@@ -1558,7 +1584,7 @@ impl Machine0Provider {
     /// The typed `thegn fleet` inventory: one unpaged `vm_list` call, parsed
     /// by [`parse_vm_infos`] (complete or an error, like [`RemoteProvider::list`]).
     pub async fn sandbox_inventory(&self) -> Result<crate::provider::InventoryReport> {
-        let v = self.call(tool::VM_LIST, json!({})).await?;
+        let v = self.call(tools::VM_LIST, json!({})).await?;
         Ok(crate::provider::InventoryReport::Complete(parse_vm_infos(
             &v,
         )?))
@@ -1644,7 +1670,7 @@ impl ProviderCheckpoints for Machine0Provider {
             }
             let created = self
                 .call(
-                    tool::IMAGE_CREATE,
+                    tools::IMAGE_CREATE,
                     json!({ "instanceName": id, "imageName": image_name }),
                 )
                 .await?;
@@ -1654,7 +1680,7 @@ impl ProviderCheckpoints for Machine0Provider {
 
     fn list_checkpoints<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Vec<CheckpointInfo>>> {
         Box::pin(async move {
-            let v = self.call(tool::IMAGE_LIST, json!({})).await?;
+            let v = self.call(tools::IMAGE_LIST, json!({})).await?;
             parse_image_list(&v)
         })
     }
@@ -1719,7 +1745,7 @@ impl Machine0Provider {
                 "machine0: vm {id} has no id after starting — cannot stop it to image"
             ));
         }
-        self.call(tool::VM_STOP, json!({ "id": vm_id })).await?;
+        self.call(tools::VM_STOP, json!({ "id": vm_id })).await?;
         self.wait_status(id, status_stopped, "STOPPED").await
     }
 }
@@ -2510,6 +2536,27 @@ mod tests {
     use super::*;
 
     const TEST_SCOPE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn tool_drift_reports_missing() {
+        let listed = tools::ALL
+            .iter()
+            .filter(|name| **name != tools::VM_STOP)
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(tool_drift(&listed), vec!["vm_stop"]);
+    }
+
+    #[test]
+    fn tool_drift_empty_when_all_present() {
+        let listed = tools::ALL
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+
+        assert!(tool_drift(&listed).is_empty());
+    }
 
     fn provider_for_scope(
         endpoint: &str,
@@ -3442,8 +3489,11 @@ mod tests {
     async fn destroy_does_not_treat_json_rpc_method_not_found_as_vm_absence() {
         let _state = thegn_core::testenv::IsolatedState::new();
         const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
-        let (endpoint, _server) = mcp::tests::fault_server(|_| {
-            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+            );
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -3504,7 +3554,10 @@ mod tests {
         const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
         let (endpoint, _server) = mcp::tests::fault_server(|request| {
             if request.contains("vm_get_by_name") {
-                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}"#;
+                let id = mcp::tests::request_rpc_id(request);
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}}}}"#
+                );
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

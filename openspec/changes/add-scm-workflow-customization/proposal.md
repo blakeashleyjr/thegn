@@ -23,7 +23,7 @@ control workflows" plus an "audit of current source control setup". The audit
   The object-DB fold may bypass drivers a repo depends on, and recurring
   duplicate-fix conflicts (the dominant drain-conflict class in practice) have
   no rerere story.
-- **No per-repo `[git]` overrides.** `[workspace.<slug>]` overlays exist for
+- **No per-repo `[git]` overrides.** `[project.<slug>]` overlays exist for
   `merge_queue`/`pr_queue` but not for `[git]`, so signing/fetch/strategy
   policy cannot differ between a work repo and a personal one.
 - **jj / Mercurial parity** (asked directly in THE-30): roadmap group **AS
@@ -47,11 +47,12 @@ worktree` support cuts at thegn's core model — is design.md §5.
    treatment it is missing. Signing _identity_ (which key, whose GNUPGHOME)
    stays with `add-decoupled-identities` — this change only decides _whether_
    thegn's own commits sign.
-3. **Merge drivers + rerere in the fold** — paths governed by a custom
-   `.gitattributes` merge driver are folded through the existing
-   throwaway-worktree real-merge path (the `regenerate_merge` machinery)
-   instead of silently bypassing the driver; opt-in `[merge_queue] rerere`
-   shares recorded resolutions across drains via the reused gate worktree.
+3. **Driver refusal + private rerere in the fold** — conflicted paths
+   governed by a custom `.gitattributes` merge driver defer without executing
+   repository-configured code, under the 17 October 2026 THE-133 decision;
+   isolated execution is owned separately by THE-226. Opt-in
+   `[merge_queue] rerere` uses a queue-private cache and imports shared
+   resolutions read-only.
 4. **jj colocation coexistence (not parity)** — detect `.jj/` beside `.git/`,
    report it in `thegn doctor`, badge the worktree, treat detached HEAD as
    normal there, warn on staging surfaces (jj ignores the index), and exclude
@@ -59,14 +60,16 @@ worktree` support cuts at thegn's core model — is design.md §5.
    (AS 587) is explicitly **not** built here; design.md records why.
 5. **Structural diff view** — `[git] structural_diff = "off" | "auto" |
 "difft"` renders read-only diff surfaces (the `Alt /` DiffView modal and
-   `thegn diff --structural`) through difftastic's ANSI output, with `difft`
-   acquirable as a managed tool. Stageable diffs keep `SANITIZED_DIFF`
+   `thegn wt diff --structural`) through difftastic's ANSI output, with `difft`
+   resolved from a configured path or PATH. Managed acquisition is deferred
+   until THE-182 supplies a reviewed release pin. Stageable diffs keep `SANITIZED_DIFF`
    unconditionally — structural output never feeds `git apply`.
 6. **Workflow posture in doctor** — one place that reports: git version vs the
    fold's `merge-tree --write-tree` floor (git ≥ 2.38), non-interactive
    signing readiness, declared custom merge drivers, jj colocation.
-7. **Per-workspace `[git]` overlay** — `[workspace.<slug>.git]` resolved by a
-   `Config::repo_git(root)` accessor, mirroring `repo_merge_queue`.
+7. **Per-workspace `[git]` overlay** — `[project.<slug>.git]` (with
+   `workspace` as a serde alias) resolved by `Config::repo_git(root)`,
+   mirroring `repo_merge_queue`.
 
 Every new key is documented in `config/config.toml.example`; no new
 capability-catalog rows are needed (the only external-surface change is a
@@ -79,8 +82,9 @@ verb's existing catalog row and scope).
   (commit signing) to thegn-created commits; records the deferral decision for
   **AS 587–589** (VCS backend abstraction / jj) — coexistence now, seam later;
   relates to **X 314** (weave merge driver — _not_ covered: that is a thegn-
-  authored semantic driver, this change only routes _user-declared_ git
-  drivers) and **AR 675** (signed tags — not covered).
+  authored semantic driver; this change refuses driver-governed conflicts
+  without executing user-declared git drivers) and **AR 675** (signed tags —
+  not covered).
 - **Specs:** `git-backend` (jj coexistence, per-workspace overlay, doctor
   posture), `merge-queue` (land strategy, signing, drivers/rerere), `panel`
   (structural diff view), `managed-tools` (difft tool).
@@ -93,16 +97,17 @@ verb's existing catalog row and scope).
   surface in that TUI's row detail; strategy/signing semantics do not depend
   on where the drain runs. `add-config-trust-resolution` governs whether an
   untrusted repo-root overlay could ever set these keys — it cannot: all new
-  keys live in the _trusted_ user config / `[workspace.<slug>]` layer only.
+  keys live in the _trusted_ user config / `[project.<slug>]` layer only
+  (`workspace` remains an accepted serde alias).
   `add-viewers-and-quick-open` is file-preview routing (path-keyed
   `preview::route_for`) and is not extended — a diff is not a file, so the
   structural view hangs off the diff surfaces directly.
 - **Code (host/svc/core):** `fold.rs` + `plumbing.rs` (strategy, `-S`),
-  `integrate.rs` (driver routing, rerere), `config.rs`/`config_defaults`
+  `integrate.rs` (driver refusal, rerere), `config.rs`/`config_defaults`
   (keys + overlay), new pure ANSI→cells parser in `thegn-core` (95% gate),
   `diff_view.rs` + `cmd/diff.rs` (structural route), `managed_tool.rs`
   (`difft`), `cmd/doctor.rs` (posture section), `hydrate.rs`/`sidebar.rs`
   (jj badge).
-- **No DB schema change.** New keybind/action for the structural toggle and
-  the jj badge glyph go through the help + glyph-literal ratchets
+- **No DB schema change.** The modal-local `t` structural toggle and the jj
+  badge glyph go through the help + glyph-literal ratchets
   (`docs/help/` update in the same change).
