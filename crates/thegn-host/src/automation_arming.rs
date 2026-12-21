@@ -34,6 +34,23 @@ fn requested(
     Some((body, level))
 }
 
+/// Whether an approved `commit_sha` names the rule body `digest`. The one
+/// predicate for every arming check (load, audit log, description), so an
+/// owner's upper-case or whitespace-padded digest reads the same everywhere.
+fn digest_matches(approved: &str, digest: &str) -> bool {
+    approved.trim().eq_ignore_ascii_case(digest)
+}
+
+/// The `outcome` logged by [`on_approved`] for the stored rule's current
+/// digest (`None` when no stored rule asks to be armed) and the approved sha.
+fn arming_outcome(current: Option<&str>, approved: &str) -> &'static str {
+    match current {
+        Some(digest) if digest_matches(approved, digest) => "armed",
+        Some(_) => "stale",
+        None => "unknown",
+    }
+}
+
 /// Whether `row` has a live arming approval for its current body at `now_ms`;
 /// `Some(digest)` when it does.
 fn live_digest(db: &Db, row: &LeadRuleRow, now_ms: i64) -> Option<String> {
@@ -53,7 +70,7 @@ fn live_digest(db: &Db, row: &LeadRuleRow, now_ms: i64) -> Option<String> {
     };
     if !latest
         .as_ref()
-        .is_some_and(|a| a.commit_sha.trim().eq_ignore_ascii_case(&sha))
+        .is_some_and(|a| digest_matches(&a.commit_sha, &sha))
     {
         return None;
     }
@@ -71,7 +88,6 @@ pub(crate) async fn on_approved(
     sha: &str,
 ) -> anyhow::Result<()> {
     let id = rule_id.to_string();
-    let approved = sha.to_string();
     let current = svc
         .with_db(move |db| {
             Ok(db
@@ -83,20 +99,20 @@ pub(crate) async fn on_approved(
         })
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    match current {
-        Some(digest) if digest == approved => tracing::info!(
+    match arming_outcome(current.as_deref(), sha) {
+        "armed" => tracing::info!(
             target: "thegn::automation",
             rule = %rule_id,
             outcome = "armed",
             "Lead rule armed by the owner"
         ),
-        Some(_) => tracing::warn!(
+        "stale" => tracing::warn!(
             target: "thegn::automation",
             rule = %rule_id,
             outcome = "stale",
             "arming approval does not match the stored rule (it was edited); the rule stays disarmed"
         ),
-        None => tracing::warn!(
+        _ => tracing::warn!(
             target: "thegn::automation",
             rule = %rule_id,
             outcome = "unknown",
@@ -141,7 +157,7 @@ pub(crate) fn describe(db: &Db, rule_id: &str, sha: &str) -> Option<String> {
         .into_iter()
         .find(|row| row.id == rule_id)?;
     let (body, level) = requested(&row)?;
-    (rule_arm_ids(&row.id, &row.body_json, level).2 == sha)
+    digest_matches(sha, &rule_arm_ids(&row.id, &row.body_json, level).2)
         .then(|| describe_body(&row.id, &body, level))
 }
 
@@ -161,8 +177,9 @@ fn describe_body(
     )
 }
 
-/// The set predicate fields as `key=value`, joined by ` and `; `always` when
-/// none is set. Free text is flagged rather than shown.
+/// The set predicate fields as `key="value"`, joined by ` and `; `always` when
+/// none is set. Values are quoted and escaped so a literal value cannot
+/// impersonate another selector, and free text is flagged rather than shown.
 fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
     let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(p) else {
         return "?".into();
@@ -178,7 +195,7 @@ fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
                 };
-                format!("{key}={}", clean(&shown, 64))
+                format!("{key}={}", quoted_selector(&shown, 64))
             }
         })
         .collect();
@@ -190,12 +207,43 @@ fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
     }
 }
 
-/// At most `max` characters of `s`, control characters replaced by spaces.
+/// A quoted selector value with quotes, backslashes and control characters
+/// escaped; values longer than `max` characters carry a visible truncation
+/// marker.
+fn quoted_selector(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut out = String::from("\"");
+    for c in chars.by_ref().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    if chars.next().is_some() {
+        out.push_str(" (truncated)");
+    }
+    out
+}
+
+/// At most `max` characters of `s`, control characters replaced by spaces,
+/// with a visible truncation marker when characters were dropped.
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
+    let mut chars = s.chars();
+    let mut out: String = chars
+        .by_ref()
         .take(max)
         .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+        .collect();
+    if chars.next().is_some() {
+        out.push_str(" (truncated)");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -294,13 +342,49 @@ mod tests {
         assert_eq!(
             describe(&db, "lead:start", &sha).as_deref(),
             Some(
-                "Arm Lead rule lead:start: when issue_matched if label=auto and project=core \
-                 then pipeline.start code at merge"
+                "Arm Lead rule lead:start: when issue_matched if label=\"auto\" and \
+                 project=\"core\" then pipeline.start code at merge"
             )
         );
         // A forged or stale digest, or an unknown rule, has no description.
         assert_eq!(describe(&db, "lead:start", &"0".repeat(40)), None);
         assert_eq!(describe(&db, "lead:nope", &sha), None);
+    }
+
+    /// THE-3413: an approval whose digest differs only in case or padding arms
+    /// the rule at load, so the description and the `on_approved` audit
+    /// outcome must accept it too rather than calling it forged or stale.
+    #[test]
+    fn upper_case_or_padded_digest_is_armed_described_and_logged_alike() {
+        let db = Db::open_memory().unwrap();
+        let now = 100 * DAY_MS;
+        let merge = body("merge", "code");
+        store(&db, "lead:start", &merge);
+        let (issue, stage, sha) = rule_arm_ids("lead:start", &merge, Autonomy::Merge);
+        let shouted = format!("  {}\n", sha.to_ascii_uppercase());
+        assert_ne!(shouted, sha);
+        db.grant_approval(&Approval {
+            issue_id: issue,
+            stage,
+            commit_sha: shouted.clone(),
+            approver: "owner".into(),
+            note: None,
+            granted_at_ms: now,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+        // What runs: the rule is armed.
+        assert_eq!(
+            armed_set(&db, now),
+            BTreeSet::from([("lead:start".to_string(), sha.clone())])
+        );
+        // What the owner is shown and what the audit log records agree.
+        assert!(describe(&db, "lead:start", &shouted).is_some());
+        assert_eq!(arming_outcome(Some(&sha), &shouted), "armed");
+        // A genuinely different digest is still stale, and no rule is unknown.
+        assert_eq!(arming_outcome(Some(&sha), &"0".repeat(40)), "stale");
+        assert_eq!(arming_outcome(None, &shouted), "unknown");
     }
 
     #[test]
@@ -312,11 +396,51 @@ mod tests {
         };
         assert_eq!(
             predicate_summary(&p),
-            "branch=tg/ x and message_regex=<free text>"
+            "branch=\"tg/\\nx\" and message_regex=<free text>"
         );
         assert_eq!(
             predicate_summary(&thegn_core::automation::AutomationPredicate::default()),
             "always"
+        );
+    }
+
+    #[test]
+    fn predicate_summary_quotes_escapes_and_marks_truncation() {
+        use thegn_core::automation::AutomationPredicate;
+        // A literal label containing selector syntax must not read like two
+        // selectors (`label=auto and project=core`).
+        let literal = AutomationPredicate {
+            label: Some("auto and project=core".into()),
+            ..Default::default()
+        };
+        let split = AutomationPredicate {
+            label: Some("auto".into()),
+            project: Some("core".into()),
+            ..Default::default()
+        };
+        assert_eq!(predicate_summary(&literal), "label=\"auto and project=core\"");
+        assert_eq!(
+            predicate_summary(&split),
+            "label=\"auto\" and project=\"core\""
+        );
+        assert_ne!(predicate_summary(&literal), predicate_summary(&split));
+
+        let quoted = AutomationPredicate {
+            label: Some("x\" and project=\"core".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_summary(&quoted),
+            "label=\"x\\\" and project=\\\"core\""
+        );
+
+        let truncated = AutomationPredicate {
+            branch: Some("a".repeat(65)),
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_summary(&truncated),
+            format!("branch=\"{}\" (truncated)", "a".repeat(64))
         );
     }
 }

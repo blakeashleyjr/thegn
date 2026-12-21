@@ -20,6 +20,12 @@ use thegn_svc::provider::{ExecSession, ExecSpec, Provider};
 pub(crate) trait ExecSource: Send + Sync {
     /// Open a fresh exec (the login shell etc.).
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>>;
+    /// Whether an `open` error proves the source did not launch a session and
+    /// that retrying the fresh open is safe. Unknown outcomes must not be
+    /// retried because the source may have launched an unowned shell.
+    fn retry_open_after_error(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
     /// Reattach to a persisted session id (the server replays scrollback or a
     /// screen snapshot).
     fn attach<'a>(

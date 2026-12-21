@@ -13,6 +13,14 @@ Configuration SHALL be resolved from built-in defaults, then
 not the TOML parser), then the active named profile's overlay
 `profiles/<name>/config.toml` (absent for the default profile), then
 `THEGN_<SECTION>_<KEY>` environment value overrides, then `--set key=value`.
+A `--set` value SHALL be coerced to the destination field's type: booleans and
+numbers retain typed input for typed fields, while string fields (including
+unset optional strings) retain unquoted numeric- or boolean-looking text as a
+string. A rejected override SHALL leave the preceding configuration intact,
+so a later valid override can still apply in tolerant loading.
+
+A Unix `$XDG_CONFIG_HOME` override MUST be non-empty and begin with `/`; an
+empty or relative value is ignored in favor of `$HOME/.config`.
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
@@ -20,10 +28,50 @@ detection/refusal table. A malformed trusted file or profile MUST refuse
 admission; a malformed repo overlay remains trust-clamped according to its
 own policy.
 
+Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
+sensitive actions (including remote Git operations, merge queue operations,
+quit, detach, key lock, pane synchronization, deletion, rollback, and port
+sharing), and other repo keybinds MUST have a modified first stroke or a leader
+first stroke followed by another stroke. Each ignored binding SHALL produce a
+warning.
+
+#### Scenario: Unsafe repo keybinds are ignored
+
+- **WHEN** a repo overlay binds `git-push` to `Enter` or `detach` to `e`
+- **THEN** neither binding is applied and the user receives an unsafe-keybind
+  warning
+
+#### Scenario: Safe repo keybind uses a modified chord
+
+- **WHEN** a repo overlay binds a non-sensitive action to `Ctrl Alt j`
+- **THEN** the binding is applied in that repo
+
+#### Scenario: A repo keybind's first stroke is safe
+
+- **WHEN** a repo overlay binds a non-sensitive action to `Enter Ctrl j`, `Space`, or `Leader`
+- **THEN** the binding is ignored and the interactive host displays an unsafe-keybind warning
+
+#### Scenario: Numeric-looking optional string override
+
+- **WHEN** `default_folder` is unset and `--set default_folder=1.5` is supplied
+- **THEN** admission accepts the value as the string `"1.5"`
+
+#### Scenario: Rejected override does not poison tolerant loading
+
+- **WHEN** tolerant loading receives `--set strip.ratio=1e100` followed by
+  `--set base_branch=release`
+- **THEN** it ignores the unrepresentable ratio override and applies
+  `base_branch = "release"`
+
 #### Scenario: Env beats file
 
 - **WHEN** `config.toml` sets `base_branch = "main"` and `THEGN_BASE_BRANCH=develop` is set
 - **THEN** the effective base branch is `develop`
+
+#### Scenario: Invalid Unix config home falls back
+
+- **WHEN** `XDG_CONFIG_HOME` is empty or relative on a Unix host
+- **THEN** config files are resolved beneath `$HOME/.config`
 
 #### Scenario: Profile overlay sits between file and env
 
@@ -52,6 +100,23 @@ degraded so it cannot authorize new launches; a later valid reload may recover.
 Byte and structure budgets SHALL be checked before TOML parsing. Final config
 file symlinks SHALL be refused by startup, reload and health validation.
 Diagnostics SHALL preserve source locations without echoing config values.
+Admission SHALL apply every `--set` override before checking cross-field
+semantics, so diagnostics name the override that leaves the final candidate
+invalid rather than an earlier override that only creates a temporary invalid
+state. Rejection details SHALL compose the base and selected profile layers
+when attributing overrides and SHALL report environment budget refusals without
+echoing values. A transient profile read failure SHALL remain retryable and
+MUST NOT be classified as an invalid profile.
+
+The physical-line budget SHALL be inclusive: exactly 65,536 lines are
+accepted, including when the final line is unterminated. Whitespace-only
+`autopilot.trigger_label` values SHALL be rejected in both global and profile
+configuration. Calendar account capability grants SHALL be validated using the
+calendar plugin capability parser; malformed grants SHALL be rejected with an
+indexed, value-free diagnostic.
+The tolerant display loader SHALL report an existing unreadable profile
+overlay with its path and reason rather than silently treating the profile as
+absent.
 
 #### Scenario: Malformed sandbox policy
 
@@ -65,13 +130,74 @@ Diagnostics SHALL preserve source locations without echoing config values.
 
 #### Scenario: Invalid sandbox deny ref
 
-- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob
+- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob, such as an exact ref ending in `.`
 - **THEN** admission fails at the source location instead of accepting a deny rule that can never match
+
+#### Scenario: Dot-ending component before a wildcard
+
+- **WHEN** a trusted config contains either `refs/heads/release./*` or `refs/heads/release./**` in `sandbox.git.deny_refs`
+- **THEN** admission accepts the glob because it can match valid refs such as `refs/heads/release./candidate`
+
+#### Scenario: Invalid overlay load limit
+
+- **WHEN** a `[profiles.<name>.sandbox.limits]` or `[env.<name>.sandbox.limits]` overlay sets `max_load` to a negative or non-finite value
+- **THEN** validation reports an error naming that layer (for example `env.ci.sandbox.limits.max_load`), as it does for the global `[sandbox.limits]`, instead of letting the applied overlay silently disable the load gate
+
+#### Scenario: Sandbox ref policy on a case-insensitive git dir
+
+- **WHEN** the repository has `core.ignorecase = true` and a sandbox ref differs from the merge target, the default branch or a `sandbox.git.deny_refs` glob only in ASCII case (for example `refs/heads/MAIN` against `main`, or a `TG/x` lane against target `tg/main`)
+- **THEN** pull-back, push-lane and the commit-only carve-out treat it as the protected ref, because the loose ref is the same file
 
 #### Scenario: Final config symlink
 
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file
 - **THEN** startup, reload and health validation report a source refusal without following the link
+
+#### Scenario: Override attribution follows the composed layers
+
+- **WHEN** a map-keyed `--set` targets an entry declared in the base or profile
+  layer and another setting ultimately causes admission to refuse
+- **THEN** the diagnostic identifies the failing source or override and does
+  not call the valid map-keyed override invalid because the entry is absent
+  from built-in defaults
+
+#### Scenario: Temporary semantic errors do not stop override replay
+
+- **WHEN** an early `--set` temporarily conflicts with a later override and a
+  subsequent override is invalid
+- **THEN** the diagnostic names the invalid override after all assignments
+  have been applied
+
+#### Scenario: Environment budget refusal is identified
+
+- **WHEN** a captured `THEGN_*` value exceeds an admission size limit
+- **THEN** the refusal detail identifies the environment size limit without
+  including the variable's value
+
+#### Scenario: Transient profile read failure remains retryable
+
+- **WHEN** reading the selected profile overlay fails transiently
+- **THEN** admission reports a retryable I/O failure rather than `ProfileInvalid`
+
+### Requirement: Runtime configuration warnings omit supplied values
+
+An environment or `--set` value that fails to parse SHALL be reported with a
+warning built only from the key and the expected value kind, recorded through
+the typed supplied-value signal rather than detected from warning prose. A
+selected repo overlay that fails to parse SHALL be warned about with its path,
+the line and column when the parser provides them, and a fixed error class
+(syntax or schema); the parser's message and rendered source snippet MUST NOT
+appear in the warning.
+
+#### Scenario: Malformed repo overlay holds a token
+
+- **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
+- **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Invalid environment value
+
+- **WHEN** `THEGN_SKILLS_ENABLED` holds a value that is not a boolean
+- **THEN** the warning reads `THEGN_SKILLS_ENABLED: invalid boolean value (ignored)` and does not contain the value
 
 ### Requirement: Every key is documented
 
@@ -96,21 +222,66 @@ Every top-level scalar key and every `section.key` one level deep SHALL either h
 - **WHEN** an env line is added to `env_overlay` but not to `env_overlay_covers_every_knob`
 - **THEN** the coverage test fails naming the knob
 
+#### Scenario: Worktree auto-suspend can be configured or disabled
+
+- **WHEN** `[worktree] auto_suspend_secs = 420` is set, or
+  `THEGN_WORKTREE_AUTO_SUSPEND_SECS=0` is supplied
+- **THEN** the effective value is respectively `420` or `0`
+
+### Requirement: Idle worktrees suspend reversibly
+
+An opened worktree SHALL become eligible for automatic suspension after
+`worktree.auto_suspend_secs` seconds without input, pane output, or visibility.
+The setting SHALL default to `300`; a value of `0` SHALL disable automatic
+suspension. A worktree that is visible, has foreground work or an agent
+session, has unread output or attention, or has a pending launch MUST NOT be
+suspended. Suspension SHALL preserve the live shell state through the
+reversible worktree suspend path, and selecting a suspended worktree SHALL
+resume that state.
+
+#### Scenario: Default idle deadline suspends an eligible worktree
+
+- **WHEN** an opened worktree has had no input or pane output for 300 seconds,
+  is not visible, and has no exclusion condition
+- **THEN** its live shell is suspended reversibly
+
+#### Scenario: Activity resets the idle deadline
+
+- **WHEN** input, pane output, or visibility occurs in an opened worktree
+- **THEN** its idle deadline restarts from that activity
+
+#### Scenario: Busy or attended worktrees remain active
+
+- **WHEN** an opened worktree has foreground work, an agent session, unread
+  output, attention, a pending launch, or is visible
+- **THEN** automatic suspension is deferred
+
+#### Scenario: Selecting a suspended worktree resumes its shell
+
+- **WHEN** the user selects a worktree suspended by the idle policy
+- **THEN** the preserved live shell state resumes
+
 ### Requirement: Unknown keys are reported by strict validation
 
 `thegn config validate` SHALL strict-check every configuration layer it can
 locate — the main file, the active profile overlay, and (when run inside a
 repository or given `--repo <path>`) the repo `.thegn.*` overlay in whichever
-of its supported formats it is written — reporting every key present in a
-document but absent from that layer's schema as `path: unknown key`, with a
-nearest-key hint when one is within two edits. Type failures MUST name the
-dotted key and expected/actual type. Every problem MUST be prefixed with the
-file that carries it. Map-valued tables accept any name; legacy sections the
-loader already warns about are not double-reported; an absent layer is
-skipped without comment. The exit code MUST be non-zero when any layer has a
-problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning, but a failure to
-deserialize the remaining configuration MUST still be reported as an error.
+of its supported formats it is written — reporting every genuine key absent
+from that layer's schema as `path: unknown key`, with a nearest-key hint when
+one is within two edits. A marker appearing inside an enum or other value
+diagnostic MUST NOT change that diagnostic's classification. Type failures
+MUST name the dotted key and expected/actual type. Every problem MUST be
+prefixed with the file that carries it. Map-valued tables accept any name;
+legacy sections the loader already warns about are not double-reported; an
+absent layer is skipped without comment. The exit code MUST be non-zero when
+any layer has a problem. Syntax diagnostics MUST identify their source
+format. Lenient load MUST keep dropping unknown keys with at most a warning,
+but a failure to deserialize the remaining configuration MUST still be
+reported as an error. The declared `metrics` serde aliases SHALL be accepted
+in trusted layers and compose as their canonical fields. Non-finite display
+floats in trusted layers SHALL be retained with warnings, while non-finite
+duration values and literal null for required numeric fields SHALL be
+rejected.
 
 #### Scenario: Typo'd key
 
@@ -123,6 +294,13 @@ deserialize the remaining configuration MUST still be reported as an error.
   contains `[sandbox] enabeld = true`
 - **THEN** the report names the `.thegn.toml` path alongside
   `sandbox.enabeld: unknown key` and the command exits non-zero
+
+#### Scenario: Repo overlay diagnostics preserve structured paths
+
+- **WHEN** `validate_repo_overlay` checks a document with the unknown quoted
+  key `"odd: key"` or a document-level type error from a root array
+- **THEN** the quoted key's diagnostic has `path = "odd: key"`, while the
+  document-level diagnostic has an empty `path` and retains its full message
 
 #### Scenario: Profile overlay is covered
 
@@ -142,14 +320,51 @@ deserialize the remaining configuration MUST still be reported as an error.
 - **THEN** validation warns about the unknown key and reports the deserialization
   failure as an error
 
+#### Scenario: Metrics aliases compose in trusted layers
+
+- **WHEN** the base file uses `metrics.interval-secs` and
+  `metrics.max-body-bytes` and the selected profile uses `metrics.timeout-ms`
+- **THEN** admission applies their values to the canonical metrics fields
+  without treating a serialized default and alias as duplicate fields
+
+#### Scenario: Non-finite display floats are retained with warnings
+
+- **WHEN** trusted layers set `media.volume_step` or an entry in
+  `stats.refresh_rates` to a non-finite float
+- **THEN** admission retains the effective value and reports a warning for
+  that display setting
+- **AND** a non-finite duration remains an admission error
+
+#### Scenario: Literal null is invalid for required numeric fields
+
+- **WHEN** a JSON or YAML repo overlay sets
+  `notifications.sound.volume` to `null`
+- **THEN** validation reports a numeric type error for that field
+
 ### Requirement: The home-manager module derives from the schema
 
-`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema and SHALL offer, for every `lib.types.enum` option, only values some `config_enum!` accepts (canonical or alias).
+`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields. The exposed notification rule and mode containers and their string values SHALL respect the corresponding TOML admission budgets.
 
 #### Scenario: Stale option
 
 - **WHEN** the module renders a key the schema no longer has
 - **THEN** `hm_module_drift` fails naming the key
+
+#### Scenario: Notification rules and modes retain their configured shape
+
+- **WHEN** a Home Manager configuration declares ordered notification rules and named modes
+- **THEN** generated TOML preserves the complete configured rule and mode structures, including order, empty values and modes without labels
+- **AND** `thegn config validate` accepts the generated file
+
+#### Scenario: Unsafe notification values are refused
+
+- **WHEN** a Home Manager rule declares a sound override or a push route
+- **THEN** Home Manager evaluation rejects the declaration
+
+#### Scenario: Notification admission limits
+
+- **WHEN** a Home Manager notification rule list, mode map or exposed string exceeds the Rust admission budget
+- **THEN** Home Manager evaluation rejects the declaration before writing the TOML file
 
 ### Requirement: Config command diagnostics carry source context
 
@@ -165,20 +380,66 @@ type, and `config set` MUST retain its atomic rollback behavior.
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
 
+#### Scenario: Digit-only value for a string key stays a string
+
+- **WHEN** `thegn config set weather.location 02134` targets a string-typed key
+- **THEN** the file holds `location = "02134"` (leading zero kept, not the
+  integer `2134`); the writer chooses the value's TOML type from the target
+  field's schema, so a leading-zero value for an integer-typed key such as
+  `window_margin` remains an integer. An inferred bool/integer/float that the
+  schema rejects where the literal string fits is written as a string, even if
+  another field in the existing document has a deserialization error.
+
+### Requirement: In-app config edits preserve inline table content
+
+The in-app config writer SHALL edit inline tables in place when applying
+dotted updates, preserving untouched sibling settings and comments. Removing a
+dotted key SHALL leave valid TOML, including when it removes the final dotted
+entry from an inline table with a trailing comma. This removal is provided by
+the in-app writer; `thegn config` has no `unset` action.
+
+#### Scenario: Dotted update preserves inline siblings and comments
+
+- **WHEN** the writer updates `env.dev.placement` in
+  `env = { dev = { placement = "provider", provider = "fly" }, selected = "other" } # keep local for offline work`
+- **THEN** the new placement is written while `provider`, `selected`, and the
+  trailing comment remain
+
+#### Scenario: Removing the final dotted inline key leaves valid TOML
+
+- **WHEN** the in-app writer removes `sandbox.vpn.provider` from
+  `sandbox = { vpn.provider = "tailscale", }`
+- **THEN** the setting is removed and the resulting file parses as valid TOML
+
+#### Scenario: Map keys containing separators keep their location
+
+- **WHEN** strict validation reports a key under a map table whose name contains
+  `.`, `[`, `]`, `:`, a quote or a backslash (for example `[env."a.b"]`)
+- **THEN** the diagnostic renders that name as a quoted TOML key
+  (`env."a.b".hots`) and still carries its `(line N, column M)` location
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, first existing
-file wins. When more than one `.thegn.*` candidate exists in a repo root, the
-load MUST warn once, naming the file used and the file(s) ignored, by path
-only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json`. Exactly one readable regular candidate may be
+loaded; symlinks, special files, and other unreadable candidates are reported
+as unreadable. When more than one `.thegn.*` candidate exists in a repo root,
+the load MUST refuse all of them and report the candidate paths without
+echoing file contents, and queue agent admission MUST refuse to proceed. A
+candidate over the source size limit is unreadable, and existing unreadable
+candidates MUST remain visible to config validation and health reporting.
 
-#### Scenario: A shadowed overlay is named
+#### Scenario: Multiple repo overlay formats are refused
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
-- **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
-  ignored
+- **THEN** neither file is applied and the diagnostic names both paths
+
+#### Scenario: An oversized overlay is skipped and reported
+
+- **WHEN** a repo root contains only an oversized `.thegn.toml`
+- **THEN** no repo overlay is applied
+- **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers
 
@@ -321,6 +582,13 @@ retain a deprecated compatibility option during the window.
 
 - **WHEN** both `projects_dir` and `workspaces_dir` are set
 - **THEN** `projects_dir` takes effect and validation reports both spellings
+
+#### Scenario: Per-project diagnostics name the canonical table
+
+- **WHEN** validation reports a semantic error inside a per-project table, such
+  as `[project.<slug>.autopilot]` or a `[project.<slug>.merge_queue]` template
+- **THEN** the diagnostic names `project.<slug>.…`, whether the user wrote the
+  canonical or the legacy `[workspace.<slug>]` spelling
 
 ### Requirement: Provider and machine config terms remain distinct
 

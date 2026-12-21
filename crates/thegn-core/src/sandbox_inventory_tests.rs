@@ -317,3 +317,16 @@ fn malformed_documents_and_wrong_field_types_never_panic() {
     assert_eq!(parse_docker_ps_ndjson("{}", "docker").skipped, 1);
     assert_eq!(parse_events("").skipped, 0);
 }
+
+#[test]
+fn podman4_events_with_an_rfc3339_time_are_parsed() {
+    let event = parse_event_line(
+        r#"{"ID":"a","Name":"thegn-wt-x","Status":"start","Time":"2023-11-14T22:13:20.123456789+00:00","Type":"container"}"#,
+    )
+    .expect("a podman 4 event with a string Time must not be skipped");
+    assert_eq!(event.time, 1_700_000_000);
+    assert_eq!(event.action, EventAction::Start);
+    assert!(
+        parse_event_line(r#"{"ID":"a","Name":"x","Status":"start","Time":"garbage"}"#).is_none()
+    );
+}

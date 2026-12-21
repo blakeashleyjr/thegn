@@ -170,7 +170,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             why,
         } => {
             let admin_why = if admin { why.as_deref() } else { None };
-            add_with(cfg, worktrees, all, false, admin_why)
+            add_with(cfg, worktrees, all, false, admin_why, false)
         }
         Action::Rm { target } => rm(cfg, target.get()),
         Action::Clear => clear(cfg),
@@ -309,19 +309,52 @@ fn conflicts(issue: &str, summary: bool, json: bool, decision_args: &[String]) -
         );
         return Ok(());
     }
-    let mut decisions = std::collections::BTreeMap::new();
-    for arg in decision_args {
-        let (key, text) = arg
-            .split_once('=')
-            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
-            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
-        decisions.insert(key.to_string(), text.to_string());
-    }
+    let decisions = parse_decisions(&files, decision_args)?;
     outln!(
         "{}",
         thegn_core::merge_classify::render_chunk(issue, &files, &decisions)
     );
     Ok(())
+}
+
+/// Parse `--decision KEY=TEXT` arguments against the conflicted items.
+///
+/// Paths may themselves contain `=`, so splitting at the first `=` attached
+/// `cfg/a=b.toml:12=keep both` to the nonexistent key `cfg/a`. Instead the key
+/// is the LONGEST known item key (`path:line` for a hunk, `path` for an
+/// unclassified file) that the argument starts with, followed by `=`. An
+/// argument matching no known key falls back to the first `=` so a typo still
+/// reaches the chunk as an unmatched (and therefore non-READY) decision.
+fn parse_decisions(
+    files: &[thegn_core::merge_classify::FileConflicts],
+    decision_args: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let known: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            file.hunks
+                .iter()
+                .map(|hunk| format!("{}:{}", file.path, hunk.line))
+                .chain(file.inspection_error.is_some().then(|| file.path.clone()))
+        })
+        .collect();
+    let mut decisions = std::collections::BTreeMap::new();
+    for arg in decision_args {
+        let matched = known
+            .iter()
+            .filter(|key| {
+                arg.strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.starts_with('='))
+            })
+            .max_by_key(|key| key.len())
+            .map(|key| (key.as_str(), &arg[key.len() + 1..]));
+        let (key, text) = matched
+            .or_else(|| arg.split_once('='))
+            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
+            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
+        decisions.insert(key.to_string(), text.to_string());
+    }
+    Ok(decisions)
 }
 
 /// Ask Git for raw, NUL-delimited paths. Newline parsing and Git's display
@@ -383,6 +416,12 @@ fn retry_message(
         )),
         MergeRetryOutcome::Claimed => Err(format!(
             "{wt} is being worked by a drain; retry it after the drain finishes"
+        )),
+        MergeRetryOutcome::Stale => Err(format!(
+            "{wt} changed while retry was being requested; refresh the merge queue and try again"
+        )),
+        MergeRetryOutcome::MissingTarget => Err(format!(
+            "{wt} has no saved target branch; repair its merge-queue record before retrying"
         )),
     }
 }
@@ -574,6 +613,42 @@ fn queue_error_context(err: anyhow::Error) -> anyhow::Error {
     err.context(format!("merge queue unavailable ({hint})"))
 }
 
+/// Emit the `--json` queue error document for `error` (when `json`) and hand
+/// the error back for the caller to return, so a failure never leaves a
+/// `--json` invocation without its one document on stdout.
+fn drain_json_error(json: bool, error: anyhow::Error) -> Result<anyhow::Error> {
+    drain_json_error_to(json, error, super::emit_json)
+}
+
+fn drain_json_error_to(
+    json: bool,
+    error: anyhow::Error,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<anyhow::Error> {
+    if json {
+        emit(&queue_error_json(&error))?;
+    }
+    Ok(error)
+}
+
+/// Return a fallible drain step's value, or emit its queue-error document
+/// before returning the original error.
+fn drain_checked<T>(
+    json: bool,
+    step: impl FnOnce() -> Result<T>,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<T> {
+    match step() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if json {
+                emit(&queue_error_json(&error))?;
+            }
+            Err(error)
+        }
+    }
+}
+
 fn queue_error_json(err: &anyhow::Error) -> serde_json::Value {
     let (kind, retryable) = queue_error_kind(err);
     serde_json::json!({
@@ -645,7 +720,7 @@ fn claim_suffix(claim: Option<&ClaimJson>, now_ms: i64) -> String {
     let Some(claim) = claim else {
         return String::new();
     };
-    let owner = claim.owner_hint.as_deref().unwrap_or("unknown owner");
+    let owner = terminal_row_text(claim.owner_hint.as_deref().unwrap_or("unknown owner"));
     if claim.live {
         let seconds = claim
             .lease_until_ms
@@ -667,7 +742,10 @@ fn list(json: bool) -> Result<()> {
     // Scope to the current repo (same membership rule as `drain`) so a shared
     // state DB holding several repos' queues doesn't leak other repos' rows into
     // this repo's listing — `merge` is per-repo, and `list` must match `drain`.
-    let root = repo_root()?;
+    let root = match repo_root() {
+        Ok(root) => root,
+        Err(error) => return Err(drain_json_error(json, error)?),
+    };
     let db = match Db::open() {
         Ok(db) => db,
         Err(error) if json => {
@@ -724,28 +802,45 @@ fn list(json: bool) -> Result<()> {
         outln!("Merge queue empty.");
         return Ok(());
     }
-    for (r, listed_row) in rows.iter().zip(&listed) {
-        let detail_text = if let Some(paths) = r.conflict_paths.as_deref() {
-            Some(paths.to_string())
-        } else {
-            r.error_detail.as_deref().map(|detail| {
-                thegn_core::merge_sweep::describe_reserved_detail(detail, thegn_core::util::now())
-                    .unwrap_or_else(|| detail.to_string())
-            })
-        };
-        let detail = detail_text
-            .map(|d| format!("  — {}", d.replace('\n', ", ")))
-            .unwrap_or_default();
-        let claim = claim_suffix(listed_row.claim.as_ref(), now_ms);
-        let landed = landed_suffix(listed_row.landed.as_ref());
-        outln!(
-            "  {} {} → {}{detail}{claim}{landed}",
-            r.status,
-            r.branch,
-            r.target_branch
-        );
+    for listed_row in &listed {
+        outln!("{}", list_line(listed_row, now_ms, thegn_core::util::now()));
     }
     Ok(())
+}
+
+/// Untrusted queue text (conflict paths, gate/agent detail) as one inert
+/// terminal row: newlines become `, ` and remaining controls are neutralised.
+fn terminal_row_text(text: &str) -> String {
+    thegn_core::terminal_text::display_text(&text.replace('\n', ", ")).into_owned()
+}
+
+/// One human `merge list` row. Conflict paths are arbitrary filenames and
+/// `error_detail` carries gate/agent output, so neither may reach the terminal
+/// raw (an ESC in either could rewrite the operator's screen).
+fn list_line(listed_row: &ListedRow<'_>, now_ms: i64, now_s: i64) -> String {
+    let r = listed_row.row;
+    let detail_text = if let Some(code) = r.headless_hold_code() {
+        r.headless_hold_reason()
+            .map(|reason| format!("{} — {reason}", code.as_str()))
+    } else if let Some(paths) = r.conflict_paths.as_deref() {
+        Some(paths.to_string())
+    } else {
+        r.error_detail.as_deref().map(|detail| {
+            thegn_core::merge_sweep::describe_reserved_detail(detail, now_s)
+                .unwrap_or_else(|| detail.to_string())
+        })
+    };
+    let detail = detail_text
+        .map(|d| format!("  — {}", terminal_row_text(&d)))
+        .unwrap_or_default();
+    let claim = claim_suffix(listed_row.claim.as_ref(), now_ms);
+    let landed = landed_suffix(listed_row.landed.as_ref());
+    format!(
+        "  {} {} → {}{detail}{claim}{landed}",
+        terminal_row_text(&r.status),
+        terminal_row_text(&r.branch),
+        terminal_row_text(&r.target_branch)
+    )
 }
 
 /// The host control endpoint + merge-scoped token injected into a sprite at
@@ -822,8 +917,13 @@ fn effective_remote_mode(
 
 /// `add`, with its human output suppressible so `drain --all --json` can enqueue
 /// without printing prose ahead of the single JSON document.
+#[cfg(test)]
 fn add_quiet(cfg: &Config, worktrees: Vec<String>, all: bool, quiet: bool) -> Result<()> {
-    add_with(cfg, worktrees, all, quiet, None)
+    add_with(cfg, worktrees, all, quiet, None, false)
+}
+
+fn add_for_drain(cfg: &Config, quiet: bool) -> Result<()> {
+    add_with(cfg, Vec::new(), true, quiet, None, true)
 }
 
 fn add_with(
@@ -832,6 +932,7 @@ fn add_with(
     all: bool,
     quiet: bool,
     admin_why: Option<&str>,
+    skip_legacy: bool,
 ) -> Result<()> {
     // route_to_host: a provisioned sprite (host control endpoint + token in its
     // env) sends the enqueue to the host's daemon so the host's queue owns the
@@ -874,6 +975,12 @@ fn add_with(
         let mut refused = 0usize;
         let mut refusal_details = Vec::new();
         for (branch, wt) in &cands.worktrees {
+            if skip_legacy
+                && db.list_merge_queue()?.iter().any(|row| row.worktree == *wt)
+                && db.merge_enqueue_identity(wt)?.is_none()
+            {
+                continue;
+            }
             match crate::merge_ops::enqueue_bound_local_with(&db, wt, branch, &target, admin_why) {
                 Ok(()) => {
                     crate::merge_lifecycle::apply(
@@ -993,6 +1100,9 @@ fn clear_error_context(err: anyhow::Error) -> anyhow::Error {
     if err
         .downcast_ref::<crate::merge_ops::ClearKeptClaimed>()
         .is_some()
+        || err
+            .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
+            .is_some()
     {
         err
     } else {
@@ -1125,7 +1235,7 @@ fn provider_row_warning(branch: &str, worktree: &str, env: &str, sandbox: &str) 
 }
 
 fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
-    let root = repo_root()?;
+    let root = drain_checked(json, repo_root, super::emit_json)?;
     let mq = &cfg.repo_merge_queue(&root);
     if std::env::var_os(crate::gate_sandbox::REQUIRE_SEALED_ENV).is_some()
         && (!mq.gate_on || mq.gate_command.trim().is_empty())
@@ -1141,7 +1251,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // `push` mode drains this clone locally and pushes to origin, so it skips the
     // remote-target guard; `route_to_host` keeps the fold on the target host.
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-    if !push_mode {
+    {
         let db = match Db::open().context("remote-target guard database unavailable") {
             Ok(db) => db,
             Err(error) if json => {
@@ -1150,7 +1260,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             }
             Err(error) => return Err(queue_error_context(error)),
         };
-        let guard = match crate::merge_ops::remote_target_guard(&db, &root) {
+        let guard = match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
             Ok(guard) => guard,
             Err(error) if json => {
                 super::emit_json(&queue_error_json(&error))?;
@@ -1160,7 +1270,8 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         };
         if let Some(msg) = guard {
             // Guard refusal: bail so the exit code is non-zero for scripting/CI.
-            anyhow::bail!("{msg}");
+            let error = anyhow::anyhow!("{msg}");
+            return Err(drain_checked(json, || Err(error), super::emit_json)?);
         }
     }
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
@@ -1170,16 +1281,21 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // stream of prose with one JSON object somewhere in the middle.
     let mut add_refusal_warning = None;
     if all {
-        add_refusal_warning =
-            crate::merge_ops::drain_add_result(add_quiet(cfg, Vec::new(), true, json))?;
+        add_refusal_warning = match crate::merge_ops::drain_add_result(add_for_drain(cfg, json)) {
+            Ok(warning) => warning,
+            Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+        };
     }
     let had_add_refusals = add_refusal_warning.is_some();
     let target = integrate::resolve_target(mq, &root);
     let rows = match rows_for_repo(&root) {
         Ok(rows) => rows,
         Err(error) if json => {
-            super::emit_json(&queue_error_json(&error))?;
-            return Err(error.context("merge queue unreadable"));
+            return Err(drain_checked(
+                json,
+                || Err(error.context("merge queue unreadable")),
+                super::emit_json,
+            )?);
         }
         Err(error) => return Err(queue_error_context(error)),
     };
@@ -1257,7 +1373,12 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         }
     }
 
-    let db = Db::open()?;
+    // `--json` promises exactly one document per invocation, so these late
+    // failures route through the same error document as the earlier DB paths.
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+    };
     // The run's effective target may differ from the one frozen on each row at
     // enqueue time (e.g. under `--set merge_queue.target_branch=…`), which is
     // why `merge list` used to keep showing the stale value. Re-stamp it.
@@ -1269,7 +1390,12 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
                 .chain()
                 .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>());
             let observed = if active_error {
-                Some(db.observe_merge_claim(&it.worktree)?)
+                match db.observe_merge_claim(&it.worktree) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => {
+                        return Err(drain_checked(json, || Err(error), super::emit_json)?);
+                    }
+                }
             } else {
                 None
             };
@@ -1401,13 +1527,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             );
         }
         for verdict in &out.gate_verdicts {
-            outln!(
-                "  {}: {}/{} — {}",
-                verdict.branch,
-                verdict.phase,
-                verdict.class,
-                verdict.reason
-            );
+            outln!("{}", gate_verdict_summary(verdict));
         }
     }
     if let Some(e) = push_err {
@@ -1486,6 +1606,16 @@ fn drain_json(
     })
 }
 
+fn gate_verdict_summary(verdict: &merge_driver::GateVerdictReport) -> String {
+    format!(
+        "  {}: {}/{} — {}",
+        terminal_row_text(&verdict.branch),
+        terminal_row_text(&verdict.phase),
+        terminal_row_text(&verdict.class),
+        terminal_row_text(&verdict.reason)
+    )
+}
+
 fn gate_result_isolated(
     gate_on: bool,
     gate_command: &str,
@@ -1509,22 +1639,25 @@ fn first_line(detail: &str) -> &str {
 }
 
 fn progress_line(status: MqStatus, branch: &str, detail: &str) -> Option<String> {
+    // `detail` is gate/agent output; keep it (and the branch) terminal-inert.
+    let branch = terminal_row_text(branch);
+    let head = terminal_row_text(first_line(detail));
+    let detail = terminal_row_text(detail);
     Some(match status {
         MqStatus::Landed => format!("  ✓ landed {branch} ({detail})"),
         MqStatus::Ready => format!("  ◆ ready  {branch} ({detail})"),
         MqStatus::Deferred | MqStatus::GateFailed => {
-            format!("  ✗ {branch} deferred — {}", first_line(detail))
+            format!("  ✗ {branch} deferred — {head}")
         }
         // Not a verdict about the branch — worded so it can't be misread.
         MqStatus::GateError => {
-            format!("  ! {branch} was NOT gated — {}", first_line(detail))
+            format!("  ! {branch} was NOT gated — {head}")
         }
-        MqStatus::AgentBlocked => format!(
-            "  ! {branch} agent dispatch blocked by environment/isolation policy — {}",
-            first_line(detail)
-        ),
+        MqStatus::AgentBlocked => {
+            format!("  ! {branch} agent dispatch blocked by environment/isolation policy — {head}")
+        }
         MqStatus::NeedsHuman => {
-            format!("  ⚑ {branch} needs a human — {}", first_line(detail))
+            format!("  ⚑ {branch} needs a human — {head}")
         }
         MqStatus::AgentRunning => format!("  … {branch} — {detail}"),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
@@ -1713,8 +1846,63 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod conflict_tests {
-    use super::parse_conflicted_paths;
+    use super::{parse_conflicted_paths, parse_decisions};
     use std::path::PathBuf;
+    use thegn_core::merge_classify::{FileConflicts, classify_file};
+
+    fn conflicted(path: &str) -> FileConflicts {
+        let body = "a\n<<<<<<< ours\nx = 1\n||||||| base\n=======\ny = 2\n>>>>>>> theirs\nb\n";
+        FileConflicts {
+            path: path.to_string(),
+            hunks: classify_file(body),
+            inspection_error: None,
+        }
+    }
+
+    fn unclassified(path: &str) -> FileConflicts {
+        FileConflicts {
+            path: path.to_string(),
+            hunks: vec![],
+            inspection_error: Some("binary conflict".to_string()),
+        }
+    }
+
+    /// THE-3305: a path containing `=` must not be split at its first `=`.
+    #[test]
+    fn decision_key_with_equals_in_path_matches_the_known_item() {
+        let file = conflicted("cfg/a=b.toml");
+        let line = file.hunks.first().expect("one hunk").line;
+        let key = format!("cfg/a=b.toml:{line}");
+        let decisions = parse_decisions(
+            &[file, unclassified("cfg/a")],
+            &[format!("{key}=keep both"), "cfg/a=b=c".to_string()],
+        )
+        .unwrap();
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep both"));
+        // `cfg/a=b=c`: the only known key it starts with (plus `=`) is the
+        // unclassified-file key `cfg/a`, so the text is `b=c`.
+        assert_eq!(decisions.get("cfg/a").map(String::as_str), Some("b=c"));
+        assert_eq!(decisions.len(), 2);
+    }
+
+    #[test]
+    fn classified_bare_path_does_not_shadow_another_files_hunk_key() {
+        let first = conflicted("cfg/a");
+        let line = first.hunks.first().expect("one hunk").line;
+        let second = conflicted(&format!("cfg/a:{line}=keep"));
+        let key = format!("cfg/a:{line}");
+        let decisions = parse_decisions(&[first, second], &[format!("{key}=keep=both")]).unwrap();
+
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep=both"));
+    }
+
+    #[test]
+    fn unknown_decision_key_falls_back_to_first_equals_and_empty_text_errors() {
+        let decisions = parse_decisions(&[], &["x.rs:3=ours".to_string()]).unwrap();
+        assert_eq!(decisions.get("x.rs:3").map(String::as_str), Some("ours"));
+        assert!(parse_decisions(&[conflicted("x.rs")], &["x.rs=  ".to_string()]).is_err());
+        assert!(parse_decisions(&[], &["no-equals".to_string()]).is_err());
+    }
 
     #[test]
     fn nul_paths_preserve_whitespace_quotes_and_newlines() {
@@ -1837,6 +2025,62 @@ mod queue_error_tests {
         assert_eq!(queue_error_kind(&error), ("queue_incompatible", false));
     }
 
+    fn injected_drain_failure(
+        error: anyhow::Error,
+    ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        let mut docs = Vec::new();
+        let result = super::drain_checked(
+            true,
+            || Err(error),
+            |doc| {
+                docs.push(doc.clone());
+                Ok(())
+            },
+        );
+        (result, docs)
+    }
+
+    #[test]
+    fn late_drain_database_open_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected late database open failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn claim_observation_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected claim observation failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn outside_repository_refusal_emits_one_error_document_and_fails() {
+        let (result, docs) = injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn drain_routes_late_failures_and_early_refusal_through_checked_emitter() {
+        let source = include_str!("merge.rs");
+        let start = source.find("\nfn drain(").expect("drain exists");
+        let end = start + source[start..].find("\n}\n").expect("drain ends");
+        let body = &source[start..end];
+        assert!(body.contains("drain_checked(json, repo_root, super::emit_json)?"));
+        assert!(body.contains(
+            "Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),"
+        ));
+        assert!(
+            body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);")
+        );
+    }
+
     #[test]
     fn unknown_database_failures_remain_unavailable() {
         let error = anyhow::anyhow!("unspecified queue failure");
@@ -1878,11 +2122,28 @@ mod progress_tests {
             );
         }
     }
+
+    #[test]
+    fn progress_neutralises_escape_sequences_in_branch_and_detail() {
+        for status in MqStatus::ALL {
+            let Some(line) = progress_line(
+                status,
+                "feat\u{1b}[2J",
+                "gate \u{1b}]52;c;cHduZWQ=\u{7}red\nlog tail",
+            ) else {
+                continue;
+            };
+            assert!(!line.chars().any(char::is_control), "{status:?}: {line:?}");
+            assert!(line.contains("gate"), "{status:?}: {line:?}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod gate_verdict_tests {
-    use super::{MqStatus, drain_json, gate_result_isolated, integrate, progress_line};
+    use super::{
+        MqStatus, drain_json, gate_result_isolated, gate_verdict_summary, integrate, progress_line,
+    };
     use crate::merge_driver::{DriveOutcome, GateVerdictReport};
 
     #[test]
@@ -1904,6 +2165,30 @@ mod gate_verdict_tests {
         assert_eq!(json["gate_verdicts"][0]["verdict"], "error");
         assert_eq!(json["gate_verdicts"][0]["phase"], "setup");
         assert_eq!(json["gate_verdicts"][0]["class"], "timeout");
+    }
+
+    #[test]
+    fn human_gate_verdict_summary_neutralises_controls_and_json_keeps_original_reason() {
+        let reason = "gate failed\u{1b}]52;c;cHduZWQ=\u{7}";
+        let verdict = GateVerdictReport {
+            branch: "feature".into(),
+            verdict: "failed".into(),
+            phase: "gate".into(),
+            class: "failure".into(),
+            reason: reason.into(),
+        };
+        let summary = gate_verdict_summary(&verdict);
+        assert!(!summary.chars().any(char::is_control), "{summary:?}");
+        assert!(summary.contains("gate failed"));
+
+        let outcome = DriveOutcome {
+            gate_verdicts: vec![verdict],
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_json("main", &outcome, None)["gate_verdicts"][0]["reason"],
+            reason
+        );
     }
 
     #[test]
@@ -2024,7 +2309,7 @@ mod retry_tests {
 
 #[cfg(test)]
 mod list_claim_tests {
-    use super::{ClaimJson, ListedRow, claim_json, claim_suffix, landed_suffix};
+    use super::{ClaimJson, ListedRow, claim_json, claim_suffix, landed_suffix, list_line};
     use std::path::Path;
     use thegn_core::db::{Db, MergeQueueRow};
     use thegn_core::db_merge_landed::MergeLandedProvenance;
@@ -2164,6 +2449,48 @@ mod list_claim_tests {
     }
 
     #[test]
+    fn listed_row_json_carries_headless_hold_code() {
+        let mut fixture_row = row();
+        fixture_row.status = "agent_blocked".to_owned();
+        fixture_row.error_detail = Some(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail("headless agent handoff is unsupported; held"),
+        );
+        let listed = ListedRow {
+            row: &fixture_row,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+
+        let value = serde_json::to_value(listed).unwrap();
+        assert_eq!(value["headless_hold_code"], "unsupported_headless_platform");
+        assert!(value["error_detail"].as_str().unwrap().contains("held"));
+    }
+
+    #[test]
+    fn gate_log_marker_is_not_decoded_as_a_headless_hold() {
+        let mut fixture_row = row();
+        fixture_row.status = "gate_failed".to_owned();
+        fixture_row.error_detail = Some(
+            "gate printed this literally\n[thegn-headless-hold:v1:unsupported_headless_platform]"
+                .to_owned(),
+        );
+        let listed = ListedRow {
+            row: &fixture_row,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+
+        let value = serde_json::to_value(&fixture_row).unwrap();
+        assert!(value["headless_hold_code"].is_null());
+        let line = list_line(&listed, 100, 100);
+        assert!(line.contains("gate printed this literally"), "{line}");
+        assert!(line.contains("[thegn-headless-hold:v1:"), "{line}");
+    }
+
+    #[test]
     fn listed_row_json_surfaces_cleanup_class_id() {
         let mut fixture_row = row();
         fixture_row.error_detail = Some(
@@ -2186,6 +2513,45 @@ mod list_claim_tests {
 
         let value = serde_json::to_value(listed).unwrap();
         assert_eq!(value["cleanup_class"], "removal");
+    }
+
+    #[test]
+    fn list_line_neutralises_hostile_conflict_paths_detail_and_owner() {
+        let mut conflicted = row();
+        conflicted.status = "deferred".to_owned();
+        conflicted.conflict_paths =
+            Some("src/a.rs\nevil\u{1b}[2J\u{1b}]0;pwned\u{7}.rs".to_owned());
+        let claim = ClaimJson {
+            phase: "claimed_no_child".to_owned(),
+            generation: 1,
+            lease_until_ms: Some(61_000),
+            owner_hint: Some("drain\u{1b}[31m".to_owned()),
+            live: true,
+        };
+        let listed = ListedRow {
+            row: &conflicted,
+            claim: Some(claim),
+            landed: None,
+            cleanup_class: None,
+        };
+        let line = super::list_line(&listed, 1_000, 1);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(
+            line.starts_with("  deferred feature → main  — src/a.rs, evil"),
+            "{line:?}"
+        );
+
+        let mut failed = row();
+        failed.error_detail = Some("gate red\n\u{1b}]52;c;Y2xpcA==\u{7}tail".to_owned());
+        let listed = ListedRow {
+            row: &failed,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+        let line = super::list_line(&listed, 1_000, 1);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("— gate red, "), "{line:?}");
     }
 
     #[test]

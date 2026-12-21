@@ -9,6 +9,8 @@
 //! - **config-derived** ([`ConfigSource`], and the pure
 //!   [`config_candidates`] behind it) — pure functions over an already-loaded
 //!   [`Config`], so the caller decides when (and whether) to pay for the load.
+//!   The one exception is `profile`, which also lists the profile roots under
+//!   `<base>/profiles/` (bounded, read-only, like the theme directory).
 //! - **in-process** ([`StaticSource`]) — theme presets plus bounded local theme
 //!   metadata, capability ids, and action ids. This path never creates state.
 //!
@@ -44,11 +46,18 @@ use crate::config::Config;
 
 const MAX_THEME_FILES: usize = 256;
 const MAX_THEME_FILE_BYTES: usize = 64 * 1024;
+/// Bounds on the `<base>/profiles/` listing behind `--profile` completion:
+/// entries inspected, and names kept (the lexically smallest, so the cap is
+/// deterministic).
+const MAX_PROFILE_DIR_ENTRIES: usize = 4096;
+const MAX_PROFILE_DIRS: usize = 256;
 
 /// Busy timeout for the read-only handle. Short on purpose: a `<TAB>` that
 /// blocks behind a compositor's write transaction should give up and complete
 /// nothing rather than stall the keypress.
 const BUSY_TIMEOUT_MS: u64 = 50;
+/// SQLite virtual-machine steps between deadline checks during query execution.
+const SQLITE_PROGRESS_OPS: i32 = 1_000;
 
 /// A source of candidate values for one [`SourceKind`].
 ///
@@ -153,18 +162,21 @@ impl CompletionSource for DbSource {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         let sql = self.query();
         if sql.is_empty() || deadline.expired() {
             return Vec::new();
         }
-        let Some(conn) = Self::open(&self.path) else {
+        let Some(mut conn) = Self::open(&self.path) else {
             return Vec::new();
         };
         // Every step from here is `ok()?`-shaped: an unrecognised schema (a
         // renamed column, a table this build predates) must complete nothing,
         // not fail the keypress.
+        let deadline = *deadline;
         let rows = (|| -> Option<Vec<Candidate>> {
+            conn.progress_handler(SQLITE_PROGRESS_OPS, Some(move || deadline.expired()))
+                .ok()?;
             let mut stmt = conn.prepare(sql).ok()?;
             let mapped = stmt
                 .query_map([], |r| {
@@ -174,38 +186,67 @@ impl CompletionSource for DbSource {
                     ))
                 })
                 .ok()?;
-            Some(
-                mapped
-                    .filter_map(Result::ok)
-                    .take(super::MAX_CANDIDATES * 4)
-                    .collect(),
-            )
+            Some(collect_db_candidates(mapped, self.kind, current, || {
+                deadline.expired()
+            }))
         })();
-        let mut out = rows.unwrap_or_default();
-        // `wt rm` takes "a worktree path OR a branch name", and the branch is
-        // already in the row we read — so offer it too. This is NOT the
-        // reserved `branch` source: that one is about arbitrary git refs, which
-        // would need a `git` invocation. Nothing here leaves the DB.
-        if self.kind == SourceKind::Worktree {
-            let branches: Vec<Candidate> = out
-                .iter()
-                .filter(|c| c.description.is_some())
-                .map(|c| Candidate::described(c.description.clone().unwrap_or_default(), &c.value))
-                .collect();
-            out.extend(branches);
-        }
-        // Same deal for repos: `thegn open` resolves a bare basename as well as
-        // a path, and the name column can be empty for a path-only row.
-        if self.kind == SourceKind::Repo {
-            let paths: Vec<Candidate> = out
-                .iter()
-                .map(|c| Candidate::described(c.description.clone().unwrap_or_default(), &c.value))
-                .collect();
-            out.retain(|c| !c.value.is_empty());
-            out.extend(paths);
-        }
-        out
+        rows.unwrap_or_default()
     }
+}
+
+/// Expand DB rows to their selectable values before applying the cap. Filtering
+/// and de-duplication here keeps metadata and aliases from spending slots that
+/// cannot survive the host's final candidate refinement.
+fn collect_db_candidates(
+    rows: impl IntoIterator<Item = rusqlite::Result<Candidate>>,
+    kind: SourceKind,
+    current: &str,
+    mut expired: impl FnMut() -> bool,
+) -> Vec<Candidate> {
+    let mut rows = rows.into_iter();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < super::MAX_CANDIDATES && !expired() {
+        let Some(row) = rows.next() else {
+            break;
+        };
+        let Ok(row) = row else {
+            continue;
+        };
+        let aliases = match kind {
+            SourceKind::Worktree => {
+                let mut candidates = vec![row.clone()];
+                if let Some(branch) = row.description.as_deref() {
+                    candidates.push(Candidate::described(branch, &row.value));
+                }
+                candidates
+            }
+            SourceKind::Repo => {
+                let mut candidates = Vec::with_capacity(2);
+                if !row.value.is_empty() {
+                    candidates.push(row.clone());
+                }
+                if let Some(path) = row.description.as_deref() {
+                    candidates.push(Candidate::described(path, &row.value));
+                }
+                candidates
+            }
+            _ => vec![row],
+        };
+        for candidate in aliases {
+            if !super::candidate::sanitize_value(&candidate.value)
+                || !candidate.value.starts_with(current)
+                || !seen.insert(candidate.value.clone())
+            {
+                continue;
+            }
+            out.push(candidate);
+            if out.len() >= super::MAX_CANDIDATES || expired() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 // ── config-derived ───────────────────────────────────────────────────────────
@@ -257,25 +298,64 @@ pub fn config_candidates(kind: SourceKind, cfg: &Config) -> Vec<Candidate> {
 }
 
 /// Every dotted key `thegn config get|set` (and `--set KEY=VALUE`) accepts,
-/// derived from the config's own serialization so it can never drift from the
+/// derived from the config inspection tree so it can never drift from the
 /// struct. Both leaves (`theme.accent`) and the tables above them (`theme`) are
 /// offered — `config get theme` prints the whole table.
+///
+/// The serialization alone misses every top-level table that is
+/// `skip_serializing_if = "is_empty"` and unset (`profiles`, `profile_order`,
+/// `env`, `identities`, …), so the top-level property names of the config's
+/// JSON schema are merged in: those keys are valid whether or not this config
+/// sets them.
 pub fn config_key_candidates(cfg: &Config) -> Vec<Candidate> {
-    let Ok(value) = serde_json::to_value(cfg) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    flatten_keys(&value, &mut String::new(), &mut out);
+    if let Some(value) = cfg.inspection_tree() {
+        flatten_keys(&value, &mut String::new(), &mut out);
+    }
+    let seen: std::collections::HashSet<String> = out.iter().map(|c| c.value.clone()).collect();
+    out.extend(
+        schema_root_keys()
+            .iter()
+            .filter(|key| !seen.contains(key.as_str()))
+            .map(Candidate::new),
+    );
     out
+}
+
+/// Top-level property names of `schema_for!(Config)`, generated once per
+/// process (a completion request is one process, so at most once per `<TAB>`).
+fn schema_root_keys() -> &'static [String] {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let schema = schemars::schema_for!(Config);
+        schema
+            .as_value()
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .map(|props| {
+                props
+                    .keys()
+                    .filter(|k| !k.is_empty() && !k.contains('.'))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// Depth-first walk emitting `a`, `a.b`, `a.b.c`. Arrays are leaves: their
 /// elements are addressed by index, which is not a thing `config set` takes.
+/// A map key containing `.` (or empty) is skipped with its subtree: its dotted
+/// path would be ambiguous with a nested key and `config set` cannot address
+/// it.
 fn flatten_keys(value: &serde_json::Value, prefix: &mut String, out: &mut Vec<Candidate>) {
     let serde_json::Value::Object(map) = value else {
         return;
     };
     for (k, v) in map {
+        if k.is_empty() || k.contains('.') {
+            continue;
+        }
         let base = prefix.len();
         if base > 0 {
             prefix.push('.');
@@ -307,12 +387,77 @@ impl CompletionSource for ConfigSource<'_> {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         if deadline.expired() {
             return Vec::new();
         }
-        config_candidates(self.kind, self.cfg)
+        match self.kind {
+            SourceKind::Profile => profile_candidates(self.cfg, current, deadline),
+            kind => config_candidates(kind, self.cfg),
+        }
     }
+}
+
+/// Process profiles `--profile` can select: the `[profiles.<name>]` config
+/// tables merged with the profile roots that exist on disk under
+/// `<base>/profiles/`. A profile created by `thegn --profile work` has a root
+/// but usually no config table, so the config alone misses the common case.
+pub fn profile_candidates(cfg: &Config, current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    // The completion path has run `profile::reroot` for any selected profile
+    // other than the value currently under the cursor, so step back out of the
+    // active root.
+    let base = crate::profile::base_for(&crate::profile::active());
+    profile_candidates_from_dir(cfg, &base.join("profiles"), current, deadline)
+}
+
+/// The listing is read-only and bounded (like the theme source): it never
+/// creates `profiles/`, inspects at most `MAX_PROFILE_DIR_ENTRIES` entries
+/// and keeps at most `MAX_PROFILE_DIRS` names. Only directories whose name
+/// is already the normalized selector are offered — anything else would not
+/// select that directory when typed back.
+fn profile_candidates_from_dir(
+    cfg: &Config,
+    dir: &Path,
+    current: &str,
+    deadline: &Deadline,
+) -> Vec<Candidate> {
+    let mut names: std::collections::BTreeSet<String> = cfg
+        .profiles
+        .keys()
+        .filter(|name| name.starts_with(current))
+        .cloned()
+        .collect();
+    let mut on_disk = std::collections::BTreeSet::new();
+    let is_real_directory =
+        std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir());
+    if is_real_directory
+        && !deadline.expired()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.take(MAX_PROFILE_DIR_ENTRIES).flatten() {
+            if deadline.expired() {
+                break;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with(current)
+                || name == "default"
+                || crate::profile::normalize_name(&name) != name
+            {
+                continue;
+            }
+            on_disk.insert(name);
+            if on_disk.len() > MAX_PROFILE_DIRS {
+                on_disk.pop_last();
+            }
+        }
+    }
+    names.extend(on_disk);
+    names.into_iter().map(Candidate::new).collect()
 }
 
 // ── in-process ───────────────────────────────────────────────────────────────
@@ -389,13 +534,28 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         let expected = format!("{identity}.toml");
         if !identity.is_empty()
             && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
-            && identities.insert(identity)
+            && !crate::theme_identity::is_builtin(&theme.meta.name)
         {
-            users.push(theme.meta.name);
+            users.push((identity, theme));
         }
     }
-    users.sort();
-    out.extend(users.into_iter().map(Candidate::new));
+    let mut identity_counts = std::collections::HashMap::<String, usize>::new();
+    let mut id_counts = std::collections::HashMap::<crate::theme_identity::ThemeId, usize>::new();
+    for (identity, theme) in &users {
+        *identity_counts.entry(identity.clone()).or_default() += 1;
+        *id_counts.entry(theme.id()).or_default() += 1;
+    }
+    let mut names = users
+        .into_iter()
+        .filter(|(identity, theme)| {
+            identity_counts.get(identity) == Some(&1)
+                && id_counts.get(&theme.id()) == Some(&1)
+                && identities.insert(identity.clone())
+        })
+        .map(|(_, theme)| theme.meta.name)
+        .collect::<Vec<_>>();
+    names.sort();
+    out.extend(names.into_iter().map(Candidate::new));
     out
 }
 
@@ -503,6 +663,19 @@ mod tests {
         let keys =
             ConfigSource::new(SourceKind::ConfigKey, &cfg).candidates("theme.acc", &deadline);
         assert!(keys.iter().any(|key| key.value == "theme.accent"));
+        let placement_keys = config_key_candidates(&cfg);
+        for key in [
+            "placement.mode",
+            "placement.pack_strategy",
+            "placement.on_exhaustion",
+        ] {
+            assert!(
+                placement_keys
+                    .iter()
+                    .any(|candidate| candidate.value == key),
+                "missing effective placement preference completion for {key}"
+            );
+        }
     }
 
     /// A seeded temp DB, built through the real `Db::open_at` path (the
@@ -588,6 +761,88 @@ mod tests {
         // The name-less row still completes by path, and never as "".
         assert!(all.contains(&"/code/beta".to_string()));
         assert!(!all.iter().any(String::is_empty));
+    }
+
+    #[test]
+    fn an_old_matching_row_survives_the_row_cap() {
+        // Regression: rows were capped at MAX_CANDIDATES * 4 BEFORE prefix
+        // filtering, so with enough newer worktrees an older one (or its
+        // branch) could never be completed, whatever the user typed.
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                 VALUES ('/old/target', 's', 'target', '/code/t', 'tg/target', 0)",
+                [],
+            )
+            .unwrap();
+            let n = super::super::MAX_CANDIDATES * 4 + 10;
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                     VALUES (?1, 's', 'x', '/code/x', NULL, ?2)",
+                    rusqlite::params![format!("/wt/new-{i:05}"), 1000 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            values(SourceKind::Worktree, &path, "/old/"),
+            ["/old/target"]
+        );
+        assert_eq!(values(SourceKind::Worktree, &path, "tg/tar"), ["tg/target"]);
+    }
+
+    #[test]
+    fn repo_alias_duplicates_do_not_consume_the_completion_cap() {
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            conn.execute("DELETE FROM repos", []).unwrap();
+            for index in 0..800 {
+                conn.execute(
+                    "INSERT INTO repos (path, name, last_opened) VALUES (?1, 'shared', ?2)",
+                    rusqlite::params![format!("/code/shared-{index:04}"), 10_000 - index],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO repos (path, name, last_opened) VALUES ('/code/shadow', 'shadow', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(values(SourceKind::Repo, &path, "sha"), ["shared", "shadow"]);
+    }
+
+    #[test]
+    fn host_descriptions_are_metadata_not_selectable_prefix_matches() {
+        let (_d, path) = seeded();
+        assert!(
+            DbSource::at(SourceKind::Host, &path)
+                .candidates("bui", &budget())
+                .is_empty()
+        );
+        assert_eq!(values(SourceKind::Host, &path, "h-"), ["h-1"]);
+    }
+
+    #[test]
+    fn db_candidate_collection_stops_when_its_budget_expires() {
+        let consumed = std::cell::Cell::new(0);
+        let rows = std::iter::from_fn(|| {
+            consumed.set(consumed.get() + 1);
+            Some(Ok(Candidate::new(format!("repo-{}", consumed.get()))))
+        });
+        let checks = std::cell::Cell::new(0);
+        let out = collect_db_candidates(rows, SourceKind::Repo, "", || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(consumed.get(), 1);
     }
 
     #[test]
@@ -697,6 +952,32 @@ mod tests {
     }
 
     #[test]
+    fn theme_completion_excludes_distinct_names_with_a_duplicate_persisted_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let mut first = crate::theme_user::UserTheme::from_palette("first", &cfg.palette());
+        let mut second = crate::theme_user::UserTheme::from_palette("second", &cfg.palette());
+        second.meta.id = first.meta.id.clone();
+        first.meta.name = "First Theme".into();
+        second.meta.name = "Second Theme".into();
+        std::fs::write(
+            dir.path().join("first-theme.toml"),
+            first.to_toml().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("second-theme.toml"),
+            second.to_toml().unwrap(),
+        )
+        .unwrap();
+
+        let candidates = theme_candidates_from_dir(dir.path());
+        assert!(!candidates.iter().any(|candidate| {
+            candidate.value == "First Theme" || candidate.value == "Second Theme"
+        }));
+    }
+
+    #[test]
     fn db_source_kind_round_trips_and_unknown_kinds_are_inert() {
         let (_d, path) = seeded();
         let src = DbSource::at(SourceKind::Repo, &path);
@@ -719,6 +1000,8 @@ mod tests {
         cfg.mcp_servers.insert("git".into(), Default::default());
         let named = |name: &str, command: &str| crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: Vec::new(),
@@ -769,6 +1052,141 @@ mod tests {
         let src = ConfigSource::new(SourceKind::Env, &cfg);
         assert_eq!(src.kind(), SourceKind::Env);
         assert_eq!(src.candidates("", &budget()).len(), 2);
+    }
+
+    #[test]
+    fn profile_completion_merges_on_disk_profile_roots_with_config_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        // `thegn --profile work` creates a root but no `[profiles.work]` table.
+        std::fs::create_dir_all(profiles.join("work")).unwrap();
+        std::fs::create_dir_all(profiles.join("shared")).unwrap();
+        // Junk the selector could never name back is not offered.
+        std::fs::create_dir_all(profiles.join("Not A Slug")).unwrap();
+        std::fs::write(profiles.join("stray-file"), "").unwrap();
+        let mut cfg = Config::default();
+        cfg.profiles.insert("shared".into(), Default::default());
+        cfg.profiles
+            .insert("keybinds-only".into(), Default::default());
+
+        let names: Vec<String> = profile_candidates_from_dir(&cfg, &profiles, "", &budget())
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(names, ["keybinds-only", "shared", "work"]);
+
+        // A missing `profiles/` completes the config tables and creates nothing.
+        let missing = dir.path().join("absent").join("profiles");
+        let names: Vec<String> = profile_candidates_from_dir(&cfg, &missing, "", &budget())
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
+        assert_eq!(names, ["keybinds-only", "shared"]);
+        assert!(!dir.path().join("absent").exists());
+    }
+
+    #[test]
+    fn profile_dir_listing_is_capped_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_PROFILE_DIRS + 5 {
+            std::fs::create_dir(dir.path().join(format!("p{i:04}"))).unwrap();
+        }
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "", &budget())
+                .into_iter()
+                .map(|c| c.value)
+                .collect();
+        assert_eq!(names.len(), MAX_PROFILE_DIRS);
+        assert_eq!(names.first().map(String::as_str), Some("p0000"));
+        assert_eq!(
+            names.last().cloned(),
+            Some(format!("p{:04}", MAX_PROFILE_DIRS - 1))
+        );
+    }
+
+    #[test]
+    fn profile_dir_prefix_is_applied_before_the_retention_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_PROFILE_DIRS {
+            std::fs::create_dir(dir.path().join(format!("a{i:04}"))).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "w", &budget())
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert_eq!(names, ["work"]);
+
+        let expired: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), dir.path(), "w", &Deadline::new(0))
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert!(expired.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_dir_listing_rejects_a_symlinked_profiles_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(outside.join("work")).unwrap();
+        let profiles = dir.path().join("profiles");
+        symlink(&outside, &profiles).unwrap();
+
+        let names: Vec<String> =
+            profile_candidates_from_dir(&Config::default(), &profiles, "", &budget())
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect();
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn empty_by_default_tables_still_complete_as_config_keys() {
+        let cfg = Config::default();
+        let keys: Vec<String> = config_key_candidates(&cfg)
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
+        // `skip_serializing_if = "is_empty"` drops these from a default
+        // config's serialization, but each is a valid `config get|set` key.
+        for key in ["profiles", "profile_order", "env", "identities"] {
+            assert!(keys.iter().any(|k| k == key), "missing {key}");
+        }
+        // Merged, not duplicated.
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len());
+        let profile_keys: Vec<String> = refine(config_key_candidates(&cfg), "prof")
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
+        assert!(profile_keys.contains(&"profile_order".to_string()));
+        // A suggested key is usable by the same config lookup path in both
+        // JSON and text mode; omitted empty arrays resolve to their typed value.
+        assert_eq!(cfg.value_at("profile_order"), Some(serde_json::json!([])));
+        assert_eq!(cfg.get_dotted("profile_order").as_deref(), Some(""));
+        assert_eq!(cfg.value_at("unknown_config_key"), None);
+        assert_eq!(cfg.value_at("profiles.unknown"), None);
+    }
+
+    #[test]
+    fn dotted_map_keys_are_not_offered_as_ambiguous_paths() {
+        let mut out = Vec::new();
+        flatten_keys(
+            &serde_json::json!({"env": {"a.b": {"c": 1}, "plain": {"c": 1}}}),
+            &mut String::new(),
+            &mut out,
+        );
+        let vals: Vec<&str> = out.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(vals, ["env", "env.plain", "env.plain.c"]);
     }
 
     #[test]

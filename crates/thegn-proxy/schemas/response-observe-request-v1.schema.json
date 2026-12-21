@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway response.observe request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_major",
+    "request_id",
+    "status",
+    "headers",
+    "usage",
+    "event_kinds"
+  ],
+  "properties": {
+    "api_major": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+    },
+    "headers": {
+      "type": "object",
+      "properties": {
+        "content-type": {
+          "type": "string"
+        },
+        "retry-after": {
+          "type": "string"
+        },
+        "x-request-id": {
+          "type": "string"
+        },
+        "request-id": {
+          "type": "string"
+        },
+        "openai-processing-ms": {
+          "type": "string"
+        },
+        "anthropic-ratelimit-requests-remaining": {
+          "type": "string"
+        },
+        "anthropic-ratelimit-tokens-remaining": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "event_kinds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "body": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

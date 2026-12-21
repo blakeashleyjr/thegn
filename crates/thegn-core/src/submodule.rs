@@ -70,6 +70,20 @@ pub fn validate_submodule_path(path: &str) -> Result<(), String> {
 
 /// Parse a strict `.gitmodules` fixture.
 pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, false)
+}
+
+/// Read validated submodule paths for LOC exclusion, tolerating per-submodule
+/// options that affect Git initialization but do not change the path boundary.
+pub fn parse_gitmodules_loc_boundaries(input: &str) -> Result<Vec<String>, SubmoduleParseError> {
+    parse_gitmodules_with_options(input, true)
+        .map(|specs| specs.into_iter().map(|spec| spec.path).collect())
+}
+
+fn parse_gitmodules_with_options(
+    input: &str,
+    allow_options: bool,
+) -> Result<Vec<SubmoduleSpec>, SubmoduleParseError> {
     let mut records: Vec<(usize, String, Option<String>, Option<String>)> = Vec::new();
     let mut current: Option<usize> = None;
 
@@ -108,10 +122,16 @@ pub fn parse_gitmodules(input: &str) -> Result<Vec<SubmoduleSpec>, SubmodulePars
         if value.is_empty() {
             return Err(parse_error(line_no, format!("{key} value is empty")));
         }
-        match key {
+        // Git config variable names are case-insensitive.
+        let key = key.to_ascii_lowercase();
+        match key.as_str() {
             "path" if record.2.is_none() => record.2 = Some(value.to_string()),
             "url" if record.3.is_none() => record.3 = Some(value.to_string()),
             "path" | "url" => return Err(parse_error(line_no, format!("duplicate {key}"))),
+            // The LOC reader only needs the path boundary; initialization uses
+            // the strict parser because Git also acts on these options.
+            "branch" | "update" | "ignore" | "shallow" | "fetchrecursesubmodules"
+                if allow_options => {}
             _ => {
                 return Err(parse_error(
                     line_no,
@@ -174,12 +194,26 @@ pub fn parse_submodule_status_line(line: &str) -> Result<SubmoduleState, String>
     if !matches!(marker, ' ' | '-' | '+' | 'U') {
         return Err(format!("unknown submodule status marker {marker:?}"));
     }
-    let mut fields = line[1..].split_whitespace();
-    let sha = fields.next().ok_or("submodule status has no object id")?;
+    let rest = line[1..].trim_start_matches(char::is_whitespace);
+    let (oid_end, delimiter_len) = rest
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(index, character)| (index, character.len_utf8()))
+        .ok_or("submodule status has no path")?;
+    let sha = &rest[..oid_end];
     if !is_object_id(sha) {
         return Err(format!("invalid submodule object id {sha:?}"));
     }
-    let path = fields.next().ok_or("submodule status has no path")?;
+    let path_and_decoration = &rest[oid_end + delimiter_len..];
+    let path = path_and_decoration
+        .rfind(" (")
+        .filter(|_| matches!(marker, ' ' | '+'))
+        .filter(|_| path_and_decoration.ends_with(')'))
+        .map(|open| &path_and_decoration[..open])
+        .unwrap_or(path_and_decoration);
+    if path.is_empty() {
+        return Err("submodule status has no path".into());
+    }
     validate_submodule_path(path)?;
     // The optional `(heads/main)` decoration is intentionally ignored. It is
     // display metadata, not a source of truth for pointer relationships.
@@ -556,6 +590,33 @@ mod tests {
     }
 
     #[test]
+    fn loc_boundaries_tolerate_options_but_initialization_stays_strict() {
+        // `git submodule add -b main` writes `branch`; the LOC reader only
+        // needs the path and can ignore options that affect initialization.
+        let input = "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tbranch = main\n\
+             \tignore = dirty\n\tshallow = true\n\tupdate = rebase\n\tfetchRecurseSubmodules = false\n\
+             [submodule \"tool\"]\n\tPath = tools/x\n\tURL = ../x.git\n";
+        let paths = parse_gitmodules_loc_boundaries(input).unwrap();
+        assert_eq!(
+            paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["vendor/lib", "tools/x"]
+        );
+        // This same metadata is passed to the production initialization policy
+        // by git_worktree::initialize and recursive_submodules_allowed.
+        for update in ["none", "!\"custom command\""] {
+            let metadata =
+                format!("[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\nupdate = {update}\n");
+            let err = parse_gitmodules(&metadata).unwrap_err();
+            assert!(err.message.contains("update"), "{err}");
+            let paths = parse_gitmodules_loc_boundaries(&metadata).unwrap();
+            assert_eq!(
+                paths.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["vendor/x"]
+            );
+        }
+    }
+
+    #[test]
     fn rejects_malformed_or_escaping_gitmodules_records() {
         for input in [
             "[submodule \"x\"]\npath = /tmp/x\nurl = x",
@@ -582,6 +643,34 @@ mod tests {
         assert_eq!(states[1].pointer, SubmodulePointer::Unknown);
         assert_eq!(states[2].pointer, SubmodulePointer::Moved);
         assert_eq!(states[3].pointer, SubmodulePointer::Conflict);
+    }
+
+    #[test]
+    fn parses_status_paths_with_spaces_and_optional_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "my lib");
+
+        let state = parse_submodule_status_line(" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib")
+            .unwrap();
+        assert_eq!(state.path, "my lib");
+
+        let state = parse_submodule_status_line(
+            "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  my lib (legacy) ",
+        )
+        .unwrap();
+        assert_eq!(state.path, " my lib (legacy) ");
+    }
+
+    #[test]
+    fn parses_status_path_with_parentheses_before_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa vendor/my lib (legacy) (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "vendor/my lib (legacy)");
     }
 
     #[test]

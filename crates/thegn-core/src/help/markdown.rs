@@ -345,6 +345,23 @@ pub fn inlines(text: &str) -> Vec<Inline> {
                 continue;
             }
         }
+        // ``code with a ` inside`` — the double-backtick span, the only way to
+        // show a backtick key in code. One padding space on either side is
+        // dropped, so ``Alt-` `` reads as the chord itself.
+        if let Some(after) = rest.strip_prefix("``")
+            && !after.starts_with('`')
+            && let Some(end) = after.find("``")
+        {
+            let raw = &after[..end];
+            let inner = raw.strip_prefix(' ').unwrap_or(raw);
+            let inner = inner.strip_suffix(' ').unwrap_or(inner);
+            if !inner.trim().is_empty() {
+                flush(&mut buf, &mut out);
+                out.push(Inline::Code(inner.to_string()));
+                i += 2 + end + 2;
+                continue;
+            }
+        }
         // `code`
         if let Some(after) = rest.strip_prefix('`')
             && let Some(end) = after.find('`')
@@ -700,6 +717,19 @@ mod tests {
         // Empty emphasis is literal.
         assert_eq!(inlines("****"), vec![text("****")]);
         assert_eq!(inlines("``"), vec![text("``")]);
+    }
+
+    /// `quick-reference.md` documents the backtick chord as ``Alt-` ``; a
+    /// single-backtick-only parser read it as a stray tick, `Alt-` in code
+    /// and two more stray ticks.
+    #[test]
+    fn double_backtick_span_holds_a_backtick() {
+        assert_eq!(
+            inlines("press ``Alt-` `` now"),
+            vec![text("press "), Inline::Code("Alt-`".into()), text(" now")]
+        );
+        assert_eq!(inlines("`` ` ``"), vec![Inline::Code("`".into())]);
+        assert_eq!(inlines("`` x"), vec![text("`` x")]);
     }
 
     #[test]

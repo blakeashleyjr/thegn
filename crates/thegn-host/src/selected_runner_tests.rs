@@ -6,6 +6,7 @@ const MISSING_VAR: &str = "THEGN_TEST_JOBS_TOKEN_NEVER_SET";
 
 fn pc(provider: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         provider: provider.into(),
         ..Default::default()
     }
@@ -13,6 +14,7 @@ fn pc(provider: &str) -> EnvProviderConfig {
 
 fn sprites(id: &str, token_var: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         id: id.into(),
         api_key_env: token_var.into(),
         ..pc("sprites")
@@ -21,6 +23,7 @@ fn sprites(id: &str, token_var: &str) -> EnvProviderConfig {
 
 fn vercel(team: &str, project: &str, token_var: &str) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         team_id: team.into(),
         project_id: project.into(),
         api_key_env: token_var.into(),
@@ -187,6 +190,68 @@ fn a_bound_vercel_env_builds_a_runner_with_the_project_alias() {
         .unwrap();
     assert_eq!(runner.alias(), "vercel-demo");
     assert!(matches!(runner, Runner::Vercel(_)));
+}
+
+#[test]
+fn an_ssh_placement_is_selected_by_the_factory_and_needs_no_provider_token() {
+    let rt = runtime();
+    let mut cfg = Config::default();
+    let mut env = EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        ..Default::default()
+    };
+    env.ssh.host = "build-host-1".into();
+    env.builder = Some(thegn_core::config::EnvBuilderConfig {
+        min_free_ram_mib: 2048,
+        ..Default::default()
+    });
+    cfg.env.insert("builder".into(), env);
+
+    let runner = build(&cfg, "builder", "demo", Path::new("."), rt.handle().clone())
+        .ok()
+        .unwrap();
+    assert!(matches!(runner, Runner::Ssh(_)));
+    assert_eq!(runner.alias(), "ssh-builder");
+}
+
+#[test]
+fn a_named_ssh_host_overrides_conflicting_inline_target_settings() {
+    let rt = runtime();
+    let mut cfg = Config::default();
+    let mut ssh_env = EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        host: "named-builder".into(),
+        ..Default::default()
+    };
+    ssh_env.ssh.host = "stale-inline@wrong-host".into();
+    ssh_env.ssh.jump_host = "wrong-jump".into();
+    cfg.env.insert("builder".into(), ssh_env);
+    cfg.host.insert(
+        "named-builder".into(),
+        thegn_core::host_config::HostConfig {
+            ssh: thegn_core::config::EnvSshConfig {
+                host: "build-host-1".into(),
+                jump_host: "jump.example.test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let runner = build(&cfg, "builder", "demo", Path::new("."), rt.handle().clone())
+        .ok()
+        .unwrap();
+    let Runner::Ssh(runner) = runner else {
+        panic!("expected an SSH selected runner");
+    };
+    let argv = runner.remote_argv("exit 0", &[]);
+    assert!(argv.contains(&"build-host-1".to_owned()), "{argv:?}");
+    assert!(!argv.contains(&"wrong-host".to_owned()), "{argv:?}");
+    let jump = argv
+        .iter()
+        .position(|arg| arg == "-J")
+        .expect("jump option");
+    assert_eq!(argv[jump + 1], "jump.example.test");
 }
 
 #[test]

@@ -70,6 +70,9 @@ pub struct EnvSpec {
     pub egress: Option<String>,
     // ssh placement
     pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub ssh_jump_host: Option<String>,
+    pub ssh_transport: Option<String>,
     // local placement
     pub sandbox_backend: Option<String>,
 }
@@ -343,16 +346,22 @@ impl Drop for ConfigTemp {
     }
 }
 
-/// Get-or-create a child table named `key` under `parent`, marking it implicit
-/// (so an empty table isn't emitted as a bare `[header]`).
-fn subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
+/// Get-or-create a child table named `key` under `parent`. Existing inline
+/// tables stay inline and are edited in place; other non-table values are
+/// replaced with a standard table.
+fn subtable<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+) -> &'a mut dyn toml_edit::TableLike {
     let entry = parent
         .entry(key)
         .or_insert_with(|| Item::Table(Table::new()));
-    if !entry.is_table() {
+    if !entry.is_table_like() {
         *entry = Item::Table(Table::new());
     }
-    entry.as_table_mut().expect("just ensured table")
+    entry
+        .as_table_like_mut()
+        .expect("just ensured table-like item")
 }
 
 /// Create or update `[env.<name>]` (+ its `.provider`/`.ssh`/`.sandbox` subtable)
@@ -361,8 +370,11 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
     anyhow::ensure!(!spec.name.trim().is_empty(), "env name is empty");
     let (mut doc, expected) = read_doc(config_path)?;
     let root = doc.as_table_mut();
+    subtable(root, "env");
+    if let Some(env) = root.get_mut("env").and_then(Item::as_table_mut) {
+        env.set_implicit(true);
+    }
     let env = subtable(root, "env");
-    env.set_implicit(true);
     let et = subtable(env, &spec.name);
     et.insert("placement", value(&spec.placement));
     if let Some(d) = &spec.data {
@@ -392,6 +404,11 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
         "ssh" => {
             let s = subtable(et, "ssh");
             put_str(s, "host", spec.ssh_host.as_ref());
+            if let Some(port) = spec.ssh_port {
+                s.insert("port", value(i64::from(port)));
+            }
+            put_str(s, "jump_host", spec.ssh_jump_host.as_ref());
+            put_str(s, "transport", spec.ssh_transport.as_ref());
         }
         "local" => {
             if spec.sandbox_backend.is_some() {
@@ -404,18 +421,26 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
     write_doc(config_path, &doc, expected.as_deref())
 }
 
-fn put_str(tbl: &mut Table, key: &str, v: Option<&String>) {
+fn put_str(tbl: &mut dyn toml_edit::TableLike, key: &str, v: Option<&String>) {
     if let Some(s) = v.filter(|s| !s.trim().is_empty()) {
         tbl.insert(key, value(s.as_str()));
     }
 }
 
+/// Return whether `[env.<name>]` exists in this config file. An absent file
+/// has no envs; an unreadable or invalid one is an error.
+pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(doc
+        .get("env")
+        .and_then(Item::as_table_like)
+        .is_some_and(|env| env.contains_key(name.trim())))
+}
+
 /// Remove `[env.<name>]` from the global config. Ok if it wasn't there.
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
-    if let Some(env) = doc.get_mut("env").and_then(Item::as_table_mut) {
-        env.remove(name);
-    }
+    remove_key_at(doc.as_table_mut(), &["env", name]);
     write_doc(config_path, &doc, expected.as_deref())
 }
 
@@ -459,12 +484,38 @@ fn typed_value(val: &str) -> Item {
     value(val)
 }
 
+/// Whether a candidate value for `dotted` deserializes as part of a minimal
+/// Config document, independently of unrelated errors in the user's file.
+fn key_value_parses_as_config(dotted: &str, candidate: Item) -> bool {
+    let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return false;
+    };
+    let mut doc = DocumentMut::new();
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for segment in parents {
+        table = subtable(table, segment);
+    }
+    table.insert(leaf, candidate);
+    let text = doc.to_string();
+    crate::config_compat::normalize(&text)
+        .is_ok_and(|n| toml::from_str::<crate::config::Config>(&n.body).is_ok())
+}
+
 /// Set one dotted key (`a.b.c = value`), creating intermediate tables. The
 /// value's type is inferred (see `typed_value`): `true`/`false` and bare
 /// integers/floats are written with their native TOML type, everything else as a
-/// string. The general `config set` counterpart to `config get`.
+/// string. An inferred scalar that the config schema rejects where the literal
+/// string fits (a string-typed key) is written as the string. The general
+/// `config set` counterpart to `config get`.
 pub fn set_key(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
     set_key_checked(config_path, dotted, val, |_, _| Ok(()))
+}
+
+/// Set one dotted key to a string, even when its contents look like a TOML
+/// boolean, integer, or float.
+pub fn set_key_string(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
+    set_key_item_checked(config_path, dotted, val, value(val), |_, _| Ok(()))
 }
 
 /// Remove one dotted key or whole table (`lead`, `daemon.enabled`). Ok and
@@ -475,17 +526,38 @@ pub fn remove_key(config_path: &Path, dotted: &str) -> Result<()> {
     let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty key");
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
-    for seg in &parts[..parts.len() - 1] {
-        match tbl.get_mut(seg).and_then(Item::as_table_mut) {
-            Some(t) => tbl = t,
-            None => return Ok(()),
-        }
-    }
-    if tbl.remove(parts[parts.len() - 1]).is_none() {
+    // Table-like traversal reaches inline keys and prunes empty dotted/inline
+    // parents, avoiding invalid `{, }` output after removing the last key.
+    if !remove_key_at(doc.as_table_mut(), &parts) {
         return Ok(());
     }
     write_doc(config_path, &doc, expected.as_deref())
+}
+
+fn remove_key_at(tbl: &mut dyn toml_edit::TableLike, parts: &[&str]) -> bool {
+    let Some((key, rest)) = parts.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return tbl.remove(key).is_some();
+    }
+    let Some(child) = tbl.get_mut(key).and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    if !remove_key_at(child, rest) {
+        return false;
+    }
+    let prune = match tbl.get(key) {
+        Some(Item::Table(child)) => child.is_dotted() && child.is_empty(),
+        Some(Item::Value(value)) => value
+            .as_inline_table()
+            .is_some_and(|child| child.is_empty()),
+        _ => false,
+    };
+    if prune {
+        tbl.remove(key);
+    }
+    true
 }
 
 /// Replace dictation configuration in a single fenced atomic write, preserving
@@ -521,10 +593,19 @@ pub fn set_key_checked(
     val: &str,
     check: impl FnOnce(&str, &str) -> Result<()>,
 ) -> Result<()> {
+    set_key_item_checked(config_path, dotted, val, typed_value(val), check)
+}
+
+fn set_key_item_checked(
+    config_path: &Path,
+    dotted: &str,
+    val: &str,
+    new_value: Item,
+    check: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
     let dotted = crate::config_compat::canonical_key(dotted);
     let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty key");
-    let new_value = typed_value(val);
     if dotted == "worktrees_dir" {
         crate::config_validate::validate_path_setting(&dotted, val).map_err(anyhow::Error::msg)?;
     }
@@ -541,11 +622,27 @@ pub fn set_key_checked(
         crate::config_validate::validate_ssh_host_setting(&key, val).map_err(anyhow::Error::msg)?;
     }
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
-    tbl.insert(parts[parts.len() - 1], new_value);
+    let leaf = parts[parts.len() - 1];
+    // Infer the scalar normally, then check it against this field in isolation.
+    // This keeps numeric fields such as `window_margin` numeric when given `04`,
+    // preserves digit strings such as ZIP codes, and is not affected by an
+    // unrelated invalid value elsewhere in the user's config.
+    let scalar_non_string = new_value
+        .as_value()
+        .is_some_and(|v| v.is_integer() || v.is_float() || v.is_bool());
+    let chosen_value = if scalar_non_string
+        && !key_value_parses_as_config(&dotted, new_value.clone())
+        && key_value_parses_as_config(&dotted, value(val))
+    {
+        value(val)
+    } else {
+        new_value
+    };
+    tbl.insert(leaf, chosen_value);
     write_document_fenced_checked(config_path, &doc, expected.as_deref(), check)
 }
 
@@ -562,7 +659,7 @@ pub fn set_string_array(config_path: &Path, dotted: &str, items: &[String]) -> R
         }
     }
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
@@ -588,8 +685,11 @@ pub fn upsert_host(config_path: &Path, name: &str, ssh: &str) -> Result<()> {
     crate::config_validate::validate_ssh_host_setting(&key, host).map_err(anyhow::Error::msg)?;
     let (mut doc, expected) = read_doc(config_path)?;
     let root = doc.as_table_mut();
+    subtable(root, "host");
+    if let Some(hosts) = root.get_mut("host").and_then(Item::as_table_mut) {
+        hosts.set_implicit(true);
+    }
     let hosts = subtable(root, "host");
-    hosts.set_implicit(true);
     let ht = subtable(hosts, name.trim());
     ht.insert("reach", value("ssh"));
     let st = subtable(ht, "ssh");
@@ -640,15 +740,21 @@ fn upsert_named_array_entry(
     let parts: Vec<&str> = array.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty array path");
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut parent = doc.as_table_mut();
+    let mut parent: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
-        parent.set_implicit(true);
+        if let Some(table) = parent.get_mut(seg).and_then(Item::as_table_mut) {
+            table.set_implicit(true);
+        }
         parent = subtable(parent, seg);
     }
     let entry = parent
         .entry(parts[parts.len() - 1])
         .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
     if !entry.is_array_of_tables() {
+        anyhow::ensure!(
+            entry.as_array().is_none(),
+            "{array} is an inline array and cannot be edited by this writer; convert it to [[{array}]] first"
+        );
         *entry = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
     let aot = entry.as_array_of_tables_mut().expect("just ensured aot");
@@ -720,30 +826,95 @@ pub fn upsert_issue_account(
     })
 }
 
-/// Rewrite ONLY the `token` of an existing `[[issue_accounts]]` entry (keyed by
-/// `name`), preserving every other field + comments. Used by
-/// `thegn secret migrate` to replace a pasted plaintext token with the
-/// SecretRef the broker returns.
+/// Upsert the `token` of a `[[issue_accounts]]` entry (keyed by `name`),
+/// preserving every other field + comments. Migration uses the fenced writer
+/// below so it cannot create an account or overwrite a concurrent edit.
 pub fn set_issue_account_token(config_path: &Path, name: &str, token_ref: &str) -> Result<()> {
     upsert_named_array_entry(config_path, "issues.issue_accounts", name, |t| {
         put_str_ref(t, "token", token_ref);
     })
 }
 
+/// Read an issue account's token and the exact config generation it came from.
+/// The generation is passed back to the fenced migration writer after the
+/// secret has been stored, so a concurrent edit cannot be overwritten.
+pub fn issue_account_token_snapshot(
+    config_path: &Path,
+    name: &str,
+) -> Result<(Option<String>, Vec<u8>)> {
+    let (doc, expected) = read_doc(config_path)?;
+    Ok((
+        named_entry_token(&doc, "issues", "issue_accounts", name),
+        expected.unwrap_or_default(),
+    ))
+}
+
+/// Rewrite an existing issue account token only if the config still has the
+/// exact generation checked before storing the replacement secret.
+pub fn set_issue_account_token_fenced(
+    config_path: &Path,
+    name: &str,
+    expected_token: &str,
+    expected_config: &[u8],
+    token_ref: &str,
+) -> Result<()> {
+    let (mut doc, current) = read_doc(config_path)?;
+    anyhow::ensure!(
+        current.as_deref().unwrap_or_default() == expected_config,
+        "config changed while migrating issue account token; retry the migration"
+    );
+    let account = doc
+        .get_mut("issues")
+        .and_then(Item::as_table_mut)
+        .and_then(|issues| issues.get_mut("issue_accounts"))
+        .and_then(Item::as_array_of_tables_mut)
+        .and_then(|accounts| {
+            accounts
+                .iter_mut()
+                .find(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+        });
+    let Some(account) = account else {
+        anyhow::bail!("issue account {name:?} is no longer defined in the config")
+    };
+    anyhow::ensure!(
+        account.get("token").and_then(Item::as_str) == Some(expected_token),
+        "issue account token changed while migrating; retry the migration"
+    );
+    put_str_ref(account, "token", token_ref);
+    write_doc(config_path, &doc, current.as_deref())
+}
+
+/// The `name`d entry of the `[[<section>.<key>]]` array of tables in `doc`.
+/// Inline arrays and absent entries yield `None`.
+fn named_entry<'a>(
+    doc: &'a DocumentMut,
+    section: &str,
+    key: &str,
+    name: &str,
+) -> Option<&'a Table> {
+    doc.get(section)
+        .and_then(Item::as_table)
+        .and_then(|t| t.get(key))
+        .and_then(Item::as_array_of_tables)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+        })
+}
+
+fn named_entry_token(doc: &DocumentMut, section: &str, key: &str, name: &str) -> Option<String> {
+    named_entry(doc, section, key, name)
+        .and_then(|entry| entry.get("token"))
+        .and_then(Item::as_str)
+        .map(str::to_owned)
+}
+
 /// Return whether `name` is an existing `[[calendar.accounts]]` entry in this
 /// config file. Inline arrays and absent entries are not considered writable.
 pub fn calendar_account_in_file(config_path: &Path, name: &str) -> Result<bool> {
     let (doc, _) = read_doc(config_path)?;
-    Ok(doc
-        .get("calendar")
-        .and_then(Item::as_table)
-        .and_then(|calendar| calendar.get("accounts"))
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|accounts| {
-            accounts
-                .iter()
-                .any(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
-        }))
+    Ok(named_entry(&doc, "calendar", "accounts", name).is_some())
 }
 
 /// Return the token string for `name`'s `[[calendar.accounts]]` entry in this
@@ -751,19 +922,67 @@ pub fn calendar_account_in_file(config_path: &Path, name: &str) -> Result<bool> 
 /// `None`.
 pub fn calendar_account_token_in_file(config_path: &Path, name: &str) -> Result<Option<String>> {
     let (doc, _) = read_doc(config_path)?;
-    Ok(doc
-        .get("calendar")
-        .and_then(Item::as_table)
-        .and_then(|calendar| calendar.get("accounts"))
-        .and_then(Item::as_array_of_tables)
-        .and_then(|accounts| {
-            accounts
-                .iter()
-                .find(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
-        })
-        .and_then(|account| account.get("token"))
+    Ok(named_entry_token(&doc, "calendar", "accounts", name))
+}
+
+/// Return whether `name` is an existing `[[issues.issue_accounts]]` entry in
+/// this config file (so a token rewrite updates it rather than appending a
+/// stub). Inline arrays and absent entries are not considered writable.
+pub fn issue_account_in_file(config_path: &Path, name: &str) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(named_entry(&doc, "issues", "issue_accounts", name).is_some())
+}
+
+/// Return the token string for `name`'s `[[issues.issue_accounts]]` entry in
+/// this config file. Inline arrays, absent entries, and non-string tokens
+/// return `None`.
+pub fn issue_account_token_in_file(config_path: &Path, name: &str) -> Result<Option<String>> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(named_entry_token(&doc, "issues", "issue_accounts", name))
+}
+
+/// Whether the account definition in this file supplies the effective
+/// account's identity and scope. This prevents a profile overlay with the same
+/// name and token but a different team or workspace from authorizing a rewrite.
+pub fn issue_account_matches_in_file(
+    config_path: &Path,
+    expected: &crate::config::IssueAccount,
+) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    let Some(entry) = named_entry(&doc, "issues", "issue_accounts", &expected.name) else {
+        return Ok(false);
+    };
+    let str_matches = |field: &str, value: &str| {
+        entry.get(field).and_then(Item::as_str).unwrap_or_default() == value
+    };
+    let provider = entry
+        .get("provider")
         .and_then(Item::as_str)
-        .map(str::to_owned))
+        .unwrap_or("none");
+    let enabled = entry.get("enabled").and_then(Item::as_bool).unwrap_or(true);
+    let flags: Vec<String> = entry
+        .get("extra_flags")
+        .and_then(Item::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(provider == expected.provider.as_str()
+        && enabled == expected.enabled
+        && str_matches("token", &expected.token)
+        && str_matches("team_id", &expected.team_id)
+        && str_matches("workspace_slug", &expected.workspace_slug)
+        && str_matches("base_url", &expected.base_url)
+        && str_matches("email", &expected.email)
+        && str_matches("project_key", &expected.project_key)
+        && str_matches("workspace_id", &expected.workspace_id)
+        && str_matches("project_id", &expected.project_id)
+        && str_matches("forge", &expected.forge)
+        && flags == expected.extra_flags)
 }
 
 /// Rewrite only the token of an existing `[[calendar.accounts]]` entry.
@@ -925,6 +1144,18 @@ mod tests {
             upsert_host(&path, "sample", &format!("example.invalid\n{payload}")).unwrap_err();
         assert!(error.to_string().contains("host.sample.ssh.host"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "");
+    }
+
+    #[test]
+    fn set_key_string_keeps_boolean_integer_and_float_names_as_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for name in ["true", "2", "1.5"] {
+            set_key_string(&path, "lead.agent", name).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed: toml::Value = toml::from_str(&text).unwrap();
+            assert_eq!(parsed["lead"]["agent"].as_str(), Some(name), "{text}");
+        }
     }
 
     #[test]
@@ -1397,6 +1628,21 @@ mod tests {
     }
 
     #[test]
+    fn upsert_issue_account_rejects_inline_array_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("inline-issue-accts.toml");
+        let original = "issues = { issue_accounts = [{ name = \"work\", provider = \"linear\", team_id = \"TEAM\" }] }\n";
+        std::fs::write(&p, original).unwrap();
+
+        let result =
+            upsert_issue_account(&p, "work", "linear", "keyring:new", "NEW", "", "", "", "");
+
+        let error = result.expect_err("inline arrays must not be replaced by this writer");
+        assert!(error.to_string().contains("inline array"), "{error}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
     fn calendar_account_token_rewrites_only_the_named_entry() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("calendar-accts.toml");
@@ -1510,6 +1756,140 @@ mod tests {
     }
 
     #[test]
+    fn set_key_under_an_inline_table_keeps_its_sibling_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_inline_parent.toml");
+        std::fs::write(&p, "sandbox = { backend = \"podman\" }\n").unwrap();
+        set_key(&p, "sandbox.enabled", "true").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["sandbox"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            doc["sandbox"]["backend"].as_str(),
+            Some("podman"),
+            "setting a key under an inline table must not discard its siblings"
+        );
+    }
+
+    #[test]
+    fn remove_key_reaches_into_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_inline.toml");
+        std::fs::write(
+            &p,
+            "sandbox = { backend = \"podman\", enabled = true }\n[daemon]\nlimits = { a = 1, b = 2 }\n",
+        )
+        .unwrap();
+        remove_key(&p, "sandbox.enabled").unwrap();
+        remove_key(&p, "daemon.limits.a").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(doc["sandbox"].get("enabled").is_none(), "{doc}");
+        assert_eq!(doc["sandbox"]["backend"].as_str(), Some("podman"));
+        assert!(doc["daemon"]["limits"].get("a").is_none(), "{doc}");
+        assert_eq!(doc["daemon"]["limits"]["b"].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn set_key_edits_nested_inline_tables_without_losing_comments_or_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_inline_comment.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = \"fly\" }, selected = \"other\" } # keep local for offline work\n",
+        )
+        .unwrap();
+
+        set_key(&p, "env.dev.placement", "local").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# keep local for offline work"), "{text}");
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["env"]["dev"]["placement"].as_str(), Some("local"));
+        assert_eq!(doc["env"]["dev"]["provider"].as_str(), Some("fly"));
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn upsert_env_edits_inline_tables_without_losing_comments_or_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("upsert_inline_env.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = { provider = \"fly\" } }, selected = \"other\" } # keep local for offline work\n",
+        )
+        .unwrap();
+
+        upsert_env(
+            &p,
+            &EnvSpec {
+                name: "dev".into(),
+                placement: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# keep local for offline work"), "{text}");
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["env"]["dev"]["placement"].as_str(), Some("local"));
+        assert_eq!(
+            doc["env"]["dev"]["provider"]["provider"].as_str(),
+            Some("fly")
+        );
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn remove_key_prunes_last_dotted_inline_key_with_trailing_comma() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_last_dotted.toml");
+        std::fs::write(&p, "sandbox = { vpn.provider = \"tailscale\", }\n").unwrap();
+
+        remove_key(&p, "sandbox.vpn.provider").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc.get("sandbox").is_none(), "{text}");
+    }
+
+    #[test]
+    fn remove_env_reaches_inline_env_table_and_keeps_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_inline_env.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = { provider = \"fly\" } }, selected = \"other\" }\n",
+        )
+        .unwrap();
+
+        remove_env(&p, "dev").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc["env"].get("dev").is_none(), "{text}");
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn remove_env_prunes_last_inline_entry_with_trailing_comma() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_last_inline_env.toml");
+        std::fs::write(&p, "env = { dev = { placement = \"local\" }, }\n").unwrap();
+
+        remove_env(&p, "dev").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc.get("env").is_none(), "{text}");
+    }
+
+    #[test]
     fn set_key_keeps_bracketed_prose_as_a_string() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("set_prose.toml");
@@ -1540,6 +1920,49 @@ mod tests {
         // caused (typed field := quoted string ⇒ load_layered discards everything).
         toml::from_str::<crate::config::Config>(&text)
             .expect("config with a bool/int set must still parse");
+    }
+
+    #[test]
+    fn set_key_keeps_digit_strings_for_string_typed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_digits.toml");
+        // Leading zeroes are preserved for string keys such as ZIP codes.
+        set_key(&p, "weather.location", "02134").unwrap();
+        // No leading zero: still string-typed, so must not become an integer.
+        set_key(&p, "base_branch", "12345").unwrap();
+        // Numeric keys still receive native integers when the CLI value has a
+        // leading zero; integer inference is resolved against the target field.
+        set_key(&p, "window_margin", "04").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["weather"]["location"].as_str(), Some("02134"));
+        assert_eq!(doc["base_branch"].as_str(), Some("12345"));
+        assert_eq!(doc["window_margin"].as_integer(), Some(4));
+        let cfg: crate::config::Config =
+            toml::from_str(&text).expect("string-typed digits must keep the file parseable");
+        assert_eq!(cfg.weather.location, "02134");
+        // Integer-typed keys are still written as integers.
+        set_key(&p, "pr.ttl_secs", "120").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["pr"]["ttl_secs"].as_integer(), Some(120));
+    }
+
+    #[test]
+    fn set_key_resolves_target_type_despite_unrelated_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_with_unrelated_error.toml");
+        std::fs::write(&p, "[stats]\nbattery_warn = 256\n").unwrap();
+
+        // The existing u8 error must not make the writer infer a numeric value
+        // for this String field and add a second deserialization error.
+        set_key(&p, "weather.location", "94110").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["weather"]["location"].as_str(), Some("94110"));
     }
 
     fn agent_names(text: &str) -> Vec<String> {

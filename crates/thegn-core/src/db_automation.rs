@@ -1,6 +1,6 @@
 //! SQLite implementation of the automation state/audit seam (schema v64).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
@@ -19,46 +19,18 @@ const IN_FLIGHT_WINDOW_SECS: i64 = 6 * 3_600;
 
 impl AutomationStore for Db {
     fn automation_state(&self, rule_id: &str) -> Result<Option<AutomationStateRow>> {
-        self.conn()
-            .query_row(
-                "SELECT rule_id, enabled_override, last_fired_at, recent_fires_json, \
-                        action_fires_json, once_keys_json, updated_at \
-                 FROM automation_state WHERE rule_id=?1",
-                params![rule_id],
-                |row| {
-                    let enabled: Option<i64> = row.get(1)?;
-                    let recent: String = row.get(3)?;
-                    let actions: String = row.get(4)?;
-                    let keys: String = row.get(5)?;
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        enabled.map(|value| value != 0),
-                        row.get::<_, Option<i64>>(2)?,
-                        recent,
-                        actions,
-                        keys,
-                        row.get::<_, i64>(6)?,
-                    ))
-                },
-            )
-            .optional()?
-            .map(
-                |(rule_id, enabled_override, last_fired_at, recent, actions, keys, updated_at)| {
-                    Ok(AutomationStateRow {
-                        rule_id,
-                        enabled_override,
-                        last_fired_at,
-                        recent_fires: serde_json::from_str(&recent)
-                            .context("automation_state.recent_fires_json")?,
-                        action_fires: serde_json::from_str::<BTreeMap<String, Vec<i64>>>(&actions)
-                            .context("automation_state.action_fires_json")?,
-                        once_keys: serde_json::from_str::<BTreeSet<EventKey>>(&keys)
-                            .context("automation_state.once_keys_json")?,
-                        updated_at,
-                    })
-                },
-            )
-            .transpose()
+        match self.automation_state_ledger(rule_id)? {
+            None => Ok(None),
+            Some(Ok(row)) => Ok(Some(row)),
+            Some(Err(error)) => Err(error),
+        }
+    }
+
+    fn automation_rule_ledger_readable(&self, rule_id: &str) -> Result<bool> {
+        Ok(matches!(
+            self.automation_state_ledger(rule_id)?,
+            None | Some(Ok(_))
+        ))
     }
 
     fn put_automation_state(&self, state: &AutomationStateRow) -> Result<()> {
@@ -98,23 +70,14 @@ impl AutomationStore for Db {
     ) -> Result<Vec<AutomationAdmission>> {
         self.conn().execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<Vec<AutomationAdmission>> {
-            let mut state = crate::automation::EvaluationState::new();
-            for rule in rules {
-                if let Some(row) = self.automation_state(&rule.id)? {
-                    state.insert(
-                        rule.id.clone(),
-                        crate::automation::RuleState {
-                            enabled_override: row.enabled_override,
-                            last_fired_at: row.last_fired_at,
-                            recent_fires: row.recent_fires,
-                            action_fires: row.action_fires,
-                            once_keys: row.once_keys,
-                        },
-                    );
-                }
+            let ledgers = self.load_rule_ledgers(rules)?;
+            let mut admitted = Vec::new();
+            for run_id in self.audit_unreadable_ledgers(&ledgers.unreadable, event, now)? {
+                admitted.push(AutomationAdmission::Skipped { run_id });
             }
-            let decisions = crate::automation::evaluate(rules, event, &state, now);
-            let mut admitted = Vec::with_capacity(decisions.len());
+            let decisions =
+                crate::automation::evaluate(&ledgers.readable, event, &ledgers.state, now);
+            admitted.reserve(decisions.len());
             for decision in decisions {
                 match decision {
                     crate::automation::EvaluationDecision::Planned(action) => {
@@ -190,26 +153,14 @@ impl AutomationStore for Db {
         now: i64,
         skip: crate::automation::SkipReason,
     ) -> Result<usize> {
-        let mut state = crate::automation::EvaluationState::new();
-        for rule in rules {
-            if let Some(row) = self.automation_state(&rule.id)? {
-                state.insert(
-                    rule.id.clone(),
-                    crate::automation::RuleState {
-                        enabled_override: row.enabled_override,
-                        last_fired_at: row.last_fired_at,
-                        recent_fires: row.recent_fires,
-                        action_fires: row.action_fires,
-                        once_keys: row.once_keys,
-                    },
-                );
-            }
-        }
+        let ledgers = self.load_rule_ledgers(rules)?;
+        let mut written = self
+            .audit_unreadable_ledgers(&ledgers.unreadable, event, now)?
+            .len();
         let decisions = crate::automation::skipped_decisions(
-            crate::automation::evaluate(rules, event, &state, now),
+            crate::automation::evaluate(&ledgers.readable, event, &ledgers.state, now),
             skip,
         );
-        let mut written = 0;
         for decision in decisions {
             let crate::automation::EvaluationDecision::Skipped {
                 rule_id,
@@ -310,6 +261,48 @@ impl AutomationStore for Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn lead_automation_runs(&self, limit: usize, now_secs: i64) -> Result<Vec<AutomationRunRow>> {
+        let limit =
+            i64::try_from(limit.clamp(1, MAX_AUDIT_QUERY)).unwrap_or(MAX_AUDIT_QUERY as i64);
+        let prefix = crate::automation_authoring::LEAD_RULE_PREFIX;
+        let mut stmt = self.conn().prepare(
+            "SELECT id,rule_id,event_id,event_key,trigger_kind,event_summary,action_cap, \
+                    action_summary,outcome,skip_reason,error,started_at,finished_at,autonomy \
+             FROM automation_runs \
+             WHERE (substr(rule_id,1,length(?1))=?1 OR action_cap='lead.wake') \
+               AND outcome NOT IN ('skipped','dropped') \
+             ORDER BY started_at DESC, id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![prefix, limit], run_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The history window is capped, but an unfinished wake must remain
+        // visible even when newer Lead rows fill that window.
+        let mut active = self.conn().prepare(
+            "SELECT id,rule_id,event_id,event_key,trigger_kind,event_summary,action_cap, \
+                    action_summary,outcome,skip_reason,error,started_at,finished_at,autonomy \
+             FROM automation_runs \
+             WHERE action_cap='lead.wake' AND outcome='started' AND finished_at IS NULL \
+               AND started_at > ?1 AND started_at <= ?2 \
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )?;
+        let active_rows = active
+            .query_map(
+                params![
+                    now_secs.saturating_sub(crate::lead_bar::HEADLESS_FLIGHT_SECS),
+                    now_secs
+                ],
+                run_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(run) = active_rows.into_iter().next()
+            && !rows.iter().any(|row| row.id == run.id)
+        {
+            rows.push(run);
+        }
+        Ok(rows)
+    }
+
     fn automation_budget_usage(
         &self,
         now_ms: i64,
@@ -343,12 +336,17 @@ impl AutomationStore for Db {
         let since_secs = (now_ms / 1000).saturating_sub(DAY_SECS);
         // A `pipeline.start` or `autopilot.run` still in flight (`started`) is
         // about to open a lane with no dispatch or autopilot row yet: it holds
-        // a lane slot.
+        // a lane slot. Like `automation_run_in_flight`, a started row older
+        // than IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a
+        // lane (it still counts as a spawn below for the full 24 h).
+        let in_flight_since = (now_ms / 1000).saturating_sub(IN_FLIGHT_WINDOW_SECS);
         let lanes_in_flight: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM automation_runs \
-             WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-               AND COALESCE(autonomy,'') <> 'propose' AND started_at >= ?1",
-            params![since_secs],
+            &format!(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
+                   AND NOT {PROPOSE_ONLY} AND started_at > ?1"
+            ),
+            params![in_flight_since],
             |row| row.get(0),
         )?;
         // automation_runs.started_at is unix seconds (see `now()` callers and
@@ -363,7 +361,7 @@ impl AutomationStore for Db {
                 "SELECT COUNT(*) FROM automation_runs \
                  WHERE action_cap IN ({}) \
                    AND outcome IN ('started','succeeded','failed','timed_out') \
-                   AND COALESCE(autonomy,'') <> 'propose' AND started_at >= ?1",
+                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1",
                 sql_list(&SPAWN_CAPS)
             ),
             params![since_secs],
@@ -411,7 +409,194 @@ impl AutomationStore for Db {
     }
 }
 
+/// Every rule's ledger, split into the rules whose ledger is readable (with
+/// their state) and the ones whose stored row is corrupt.
+struct RuleLedgers {
+    readable: Vec<crate::automation::AutomationRule>,
+    state: crate::automation::EvaluationState,
+    unreadable: Vec<(crate::automation::AutomationRule, anyhow::Error)>,
+}
+
+impl Db {
+    /// One rule's ledger row. The outer `Result` is a database failure; the
+    /// inner one is a row that exists but cannot be decoded (a column of the
+    /// wrong type, or JSON that does not parse), which is that rule's problem
+    /// alone.
+    fn automation_state_ledger(&self, rule_id: &str) -> Result<Option<Result<AutomationStateRow>>> {
+        let raw = self
+            .conn()
+            .query_row(
+                "SELECT rule_id, enabled_override, last_fired_at, recent_fires_json, \
+                        action_fires_json, once_keys_json, updated_at \
+                 FROM automation_state WHERE rule_id=?1",
+                params![rule_id],
+                |row| {
+                    Ok((
+                        row.get::<_, rusqlite::types::Value>(0)?,
+                        row.get::<_, rusqlite::types::Value>(1)?,
+                        row.get::<_, rusqlite::types::Value>(2)?,
+                        row.get::<_, rusqlite::types::Value>(3)?,
+                        row.get::<_, rusqlite::types::Value>(4)?,
+                        row.get::<_, rusqlite::types::Value>(5)?,
+                        row.get::<_, rusqlite::types::Value>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((rule_id, enabled, last_fired_at, recent, actions, keys, updated_at)) = raw else {
+            return Ok(None);
+        };
+        let decode = || -> Result<AutomationStateRow> {
+            let rule_id = Self::ledger_text(rule_id, "automation_state.rule_id")?;
+            let enabled =
+                Self::ledger_optional_integer(enabled, "automation_state.enabled_override")?;
+            let last_fired_at =
+                Self::ledger_optional_integer(last_fired_at, "automation_state.last_fired_at")?;
+            let recent = Self::ledger_text(recent, "automation_state.recent_fires_json")?;
+            let actions = Self::ledger_text(actions, "automation_state.action_fires_json")?;
+            let keys = Self::ledger_text(keys, "automation_state.once_keys_json")?;
+            let updated_at = Self::ledger_integer(updated_at, "automation_state.updated_at")?;
+            Ok(AutomationStateRow {
+                rule_id,
+                enabled_override: enabled.map(|value| value != 0),
+                last_fired_at,
+                recent_fires: serde_json::from_str(&recent)
+                    .context("automation_state.recent_fires_json")?,
+                action_fires: serde_json::from_str::<BTreeMap<String, Vec<i64>>>(&actions)
+                    .context("automation_state.action_fires_json")?,
+                once_keys: serde_json::from_str::<Vec<EventKey>>(&keys)
+                    .context("automation_state.once_keys_json")?,
+                updated_at,
+            })
+        };
+        Ok(Some(decode()))
+    }
+
+    /// Read the action-wide rate history independently so a malformed
+    /// once-key or debounce field cannot erase valid cap usage.
+    fn automation_action_fires(&self, rule_id: &str) -> Result<Option<BTreeMap<String, Vec<i64>>>> {
+        let raw = self
+            .conn()
+            .query_row(
+                "SELECT action_fires_json FROM automation_state WHERE rule_id=?1",
+                params![rule_id],
+                |row| row.get::<_, rusqlite::types::Value>(0),
+            )
+            .optional()?;
+        let Some(rusqlite::types::Value::Text(raw)) = raw else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&raw)
+            .context("automation_state.action_fires_json")
+            .ok())
+    }
+
+    /// Check one SQLite value without allowing a bad storage class to escape
+    /// the per-ledger decode boundary.
+    fn ledger_text(value: rusqlite::types::Value, field: &str) -> Result<String> {
+        match value {
+            rusqlite::types::Value::Text(value) => Ok(value),
+            _ => anyhow::bail!("{field} is not text"),
+        }
+    }
+
+    fn ledger_optional_integer(value: rusqlite::types::Value, field: &str) -> Result<Option<i64>> {
+        match value {
+            rusqlite::types::Value::Null => Ok(None),
+            rusqlite::types::Value::Integer(value) => Ok(Some(value)),
+            _ => anyhow::bail!("{field} is not an integer or NULL"),
+        }
+    }
+
+    fn ledger_integer(value: rusqlite::types::Value, field: &str) -> Result<i64> {
+        match value {
+            rusqlite::types::Value::Integer(value) => Ok(value),
+            _ => anyhow::bail!("{field} is not an integer"),
+        }
+    }
+
+    /// Load every rule's ledger. A corrupt row sets only its own rule aside
+    /// (fail closed for that rule); a database failure still aborts.
+    fn load_rule_ledgers(
+        &self,
+        rules: &[crate::automation::AutomationRule],
+    ) -> Result<RuleLedgers> {
+        let mut ledgers = RuleLedgers {
+            readable: Vec::with_capacity(rules.len()),
+            state: crate::automation::EvaluationState::new(),
+            unreadable: Vec::new(),
+        };
+        for rule in rules {
+            match self.automation_state_ledger(&rule.id)? {
+                None => ledgers.readable.push(rule.clone()),
+                Some(Ok(row)) => {
+                    ledgers.state.insert(
+                        rule.id.clone(),
+                        crate::automation::RuleState {
+                            enabled_override: row.enabled_override,
+                            last_fired_at: row.last_fired_at,
+                            recent_fires: row.recent_fires,
+                            action_fires: row.action_fires,
+                            once_keys: row.once_keys,
+                        },
+                    );
+                    ledgers.readable.push(rule.clone());
+                }
+                Some(Err(error)) => {
+                    if let Some(action_fires) = self.automation_action_fires(&rule.id)? {
+                        ledgers
+                            .state
+                            .entry(rule.id.clone())
+                            .or_default()
+                            .action_fires = action_fires;
+                    }
+                    ledgers.unreadable.push((rule.clone(), error));
+                }
+            }
+        }
+        Ok(ledgers)
+    }
+
+    /// Audit each unreadable-ledger rule the event would have reached as a
+    /// `failed` run, without touching its stored row. Returns the run ids.
+    fn audit_unreadable_ledgers(
+        &self,
+        unreadable: &[(crate::automation::AutomationRule, anyhow::Error)],
+        event: &crate::automation::AutomationEvent,
+        now: i64,
+    ) -> Result<Vec<i64>> {
+        let mut ids = Vec::new();
+        for (rule, error) in unreadable {
+            if !crate::automation::rule_matches_event(rule, event) {
+                continue;
+            }
+            tracing::warn!(
+                rule = %rule.id,
+                error = %format!("{error:#}"),
+                "automation rule skipped: its automation_state ledger is unreadable"
+            );
+            let run_id = self.start_automation_run(&NewAutomationRun {
+                rule_id: rule.id.clone(),
+                event_id: event.id.clone(),
+                event_key: event.key.0.clone(),
+                trigger_kind: event.kind.as_str().into(),
+                event_summary: bounded(event.message.as_deref().unwrap_or_default()),
+                action_cap: String::new(),
+                action_summary: String::new(),
+                started_at: now,
+                autonomy: None,
+            })?;
+            let detail = bounded(&format!("unreadable automation_state ledger: {error:#}"));
+            self.finish_automation_run(run_id, "failed", None, Some(&detail), now)?;
+            ids.push(run_id);
+        }
+        Ok(ids)
+    }
+}
+
 fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
+    let skip_reason: Option<String> = row.get(9)?;
+    let error: Option<String> = row.get(10)?;
     Ok(AutomationRunRow {
         id: row.get(0)?,
         rule_id: row.get(1)?,
@@ -422,8 +607,12 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
         action_cap: row.get(6)?,
         action_summary: row.get(7)?,
         outcome: row.get(8)?,
-        skip_reason: row.get(9)?,
-        error: row.get(10)?,
+        headless_capability_code: skip_reason
+            .as_deref()
+            .or(error.as_deref())
+            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail),
+        skip_reason,
+        error,
         started_at: row.get(11)?,
         finished_at: row.get(12)?,
         autonomy: row.get(13)?,
@@ -434,6 +623,12 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
 /// holds, as stored tokens. Pinned against `is_active` by a test.
 pub(crate) const ACTIVE_DISPATCH_TOKENS: [&str; 5] =
     ["queued", "spawning", "running", "waiting_human", "pr_open"];
+
+/// SQL predicate for the one run shape that is not a spawn: a
+/// `pipeline.start` at `propose` stores a proposal and starts nothing. Every
+/// other spawn cap (`sessions.open`, `lead.wake`, `autopilot.run`) ignores the
+/// autonomy ceiling and spawns at `propose` too, so it must still count.
+const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy,'') = 'propose')";
 
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
@@ -654,6 +849,35 @@ mod tests {
     }
 
     #[test]
+    fn budget_usage_exempts_only_a_proposed_pipeline_start() {
+        // `propose` gates `pipeline.start` alone; `autopilot.run`,
+        // `sessions.open` and `lead.wake` run regardless, so their `propose`
+        // rows must still hold spawns (and an in-flight pickup a lane).
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut pickup = run("auto", "pickup", now - 30);
+        pickup.action_cap = "autopilot.run".into();
+        pickup.autonomy = Some("propose".into());
+        db.start_automation_run(&pickup).unwrap();
+        for cap in ["sessions.open", "lead.wake"] {
+            let mut r = run("auto", &format!("done-{cap}"), now - 60);
+            r.action_cap = cap.into();
+            r.autonomy = Some("propose".into());
+            let id = db.start_automation_run(&r).unwrap();
+            db.finish_automation_run(id, "succeeded", None, None, now)
+                .unwrap();
+        }
+        let mut proposed = run("auto", "proposed-start", now - 30);
+        proposed.action_cap = "pipeline.start".into();
+        proposed.autonomy = Some("propose".into());
+        db.start_automation_run(&proposed).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1, "the in-flight autopilot pickup");
+        assert_eq!(usage.spawns_24h, 3, "all but the proposed pipeline.start");
+    }
+
+    #[test]
     fn active_dispatch_tokens_match_is_active() {
         use crate::issue::AgentDispatchStatus as S;
         let all = [
@@ -774,6 +998,14 @@ mod tests {
                 false,
             ),
             ("pipeline.start", "failed", Some("review"), now - 60, true),
+            // Only pipeline.start is free at propose: a session cap spawns.
+            (
+                "sessions.open",
+                "succeeded",
+                Some("propose"),
+                now - 60,
+                true,
+            ),
             ("sessions.open", "timed_out", None, now - 60, true),
             ("notify.push", "succeeded", None, now - 60, false),
             ("sessions.open", "succeeded", None, now - 86_401, false),
@@ -788,9 +1020,9 @@ mod tests {
         }
         let usage = db.automation_budget_usage(now_ms).unwrap();
         assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
-        // 5 counted runs + 2 parent-linked advances inside 24 h.
-        assert_eq!(counted, 5);
-        assert_eq!(usage.spawns_24h, 7);
+        // 6 counted runs + 2 parent-linked advances inside 24 h.
+        assert_eq!(counted, 6);
+        assert_eq!(usage.spawns_24h, 8);
     }
 
     #[test]
@@ -798,10 +1030,16 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let now_ms: i64 = 10 * 86_400_000;
         let now = now_ms / 1000;
-        // A started (in-flight) pipeline.start holds a spawn and a lane slot;
-        // a started sessions.open holds a spawn only.
-        for (cap, autonomy) in [("pipeline.start", Some("review")), ("sessions.open", None)] {
-            let mut r = run("r", &format!("inflight-{cap}"), now - 30);
+        // Autopilot starts work even at propose; pipeline.start at propose
+        // only raises an approval. Both other actions hold a spawn and the
+        // review pipeline also holds a lane slot.
+        for (cap, autonomy, suffix) in [
+            ("pipeline.start", Some("review"), "pipeline-review"),
+            ("pipeline.start", Some("propose"), "pipeline-propose"),
+            ("autopilot.run", Some("propose"), "autopilot-propose"),
+            ("sessions.open", None, "session"),
+        ] {
+            let mut r = run("r", &format!("inflight-{suffix}"), now - 30);
             r.action_cap = cap.into();
             r.autonomy = autonomy.map(str::to_string);
             db.start_automation_run(&r).unwrap();
@@ -823,8 +1061,169 @@ mod tests {
             )
             .unwrap();
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 2, "THE-9 plus the in-flight lane");
-        assert_eq!(usage.spawns_24h, 2, "both in-flight runs");
+        assert_eq!(usage.active_lanes, 3, "THE-9 plus both in-flight lanes");
+        assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
+    }
+
+    #[test]
+    fn budget_usage_frees_a_crash_orphaned_lane_after_the_in_flight_window() {
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        // A `pipeline.start` left `started` by a crash six hours ago is an
+        // orphan: it no longer holds a lane, but still counts as a spawn.
+        let mut orphan = run("r", "orphan", now - IN_FLIGHT_WINDOW_SECS);
+        orphan.action_cap = "pipeline.start".into();
+        orphan.autonomy = Some("review".into());
+        db.start_automation_run(&orphan).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 0, "orphan must not hold a lane");
+        assert_eq!(usage.spawns_24h, 1, "orphan still counts as a spawn");
+        // One second younger is still a live in-flight lane.
+        let mut live = orphan.clone();
+        live.event_id = "live".into();
+        live.action_cap = "autopilot.run".into();
+        live.started_at = now - IN_FLIGHT_WINDOW_SECS + 1;
+        db.start_automation_run(&live).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1);
+        assert_eq!(usage.spawns_24h, 2);
+    }
+
+    #[test]
+    fn one_unreadable_ledger_fails_only_its_own_rule() {
+        let db = Db::open_memory().unwrap();
+        let rules = vec![admission_rule("bad"), admission_rule("good")];
+        // Seed both ledgers, then corrupt one by hand.
+        let admitted = db
+            .admit_automation_event(&rules, &admission_event("e0", "k0", None), 9_000)
+            .unwrap();
+        assert_eq!(admitted.len(), 2);
+        db.conn()
+            .execute(
+                "UPDATE automation_state SET recent_fires_json='not json' WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+        let admitted = db
+            .admit_automation_event(&rules, &admission_event("e1", "k1", None), 10_000)
+            .unwrap();
+        assert_eq!(admitted.len(), 2, "{admitted:?}");
+        let good = &db.automation_runs(Some("good"), 1).unwrap()[0];
+        assert_eq!(
+            (good.event_id.as_str(), good.outcome.as_str()),
+            ("e1", "started")
+        );
+        let bad = &db.automation_runs(Some("bad"), 1).unwrap()[0];
+        assert_eq!(
+            (bad.event_id.as_str(), bad.outcome.as_str()),
+            ("e1", "failed")
+        );
+        assert!(
+            bad.error
+                .as_deref()
+                .is_some_and(|e| e.contains("recent_fires_json")),
+            "{bad:?}"
+        );
+        assert_eq!(bad.finished_at, Some(10_000));
+        // The corrupt row is left for the operator, not overwritten.
+        let raw: String = db
+            .conn()
+            .query_row(
+                "SELECT recent_fires_json FROM automation_state WHERE rule_id='bad'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, "not json");
+        // A rule the event does not target gets no audit row.
+        db.admit_automation_event(&rules, &admission_event("e2", "k2", Some("good")), 10_001)
+            .unwrap();
+        assert_eq!(
+            db.automation_runs(Some("bad"), 1).unwrap()[0].event_id,
+            "e1"
+        );
+        // The paused path also survives the corrupt row.
+        let written = db
+            .audit_paused_automation_event(&rules, &admission_event("e3", "k3", None), 10_002)
+            .unwrap();
+        assert_eq!(written, 2);
+        // A column of the wrong type is set aside the same way.
+        db.conn()
+            .execute(
+                "UPDATE automation_state SET recent_fires_json='[]', once_keys_json=X'FF' \
+                 WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+        let admitted = db
+            .admit_automation_event(&rules, &admission_event("e4", "k4", None), 20_000)
+            .unwrap();
+        assert_eq!(admitted.len(), 2);
+        assert_eq!(
+            db.automation_runs(Some("bad"), 1).unwrap()[0].outcome,
+            "failed"
+        );
+    }
+
+    #[test]
+    fn unreadable_once_keys_keep_valid_action_rate_history() {
+        let db = Db::open_memory().unwrap();
+        let mut bad = admission_rule("bad");
+        bad.max_action_per_hour = 1;
+        let mut limited = admission_rule("limited");
+        limited.max_action_per_hour = 1;
+        let mut available = admission_rule("available");
+        available.action.cap = "merge.add".into();
+        available.max_action_per_hour = 1;
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: bad.id.clone(),
+            action_fires: BTreeMap::from([("notify.push".into(), vec![9_999])]),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: limited.id.clone(),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: available.id.clone(),
+            updated_at: 9_999,
+            ..Default::default()
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE automation_state SET once_keys_json='not json' WHERE rule_id='bad'",
+                [],
+            )
+            .unwrap();
+
+        let admitted = db
+            .admit_automation_event(
+                &[bad, limited, available],
+                &admission_event("e1", "k1", None),
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(admitted.len(), 3);
+        assert_eq!(
+            db.automation_runs(Some("bad"), 1).unwrap()[0].outcome,
+            "failed"
+        );
+        assert_eq!(
+            db.automation_runs(Some("limited"), 1).unwrap()[0]
+                .skip_reason
+                .as_deref(),
+            Some("actionratelimited")
+        );
+        assert_eq!(
+            db.automation_runs(Some("available"), 1).unwrap()[0].outcome,
+            "started"
+        );
     }
 
     #[test]
@@ -884,7 +1283,7 @@ mod tests {
             last_fired_at: Some(99),
             recent_fires: vec![1, 99],
             action_fires: BTreeMap::from([("notify.push".into(), vec![99])]),
-            once_keys: BTreeSet::from([EventKey("k1".into())]),
+            once_keys: vec![EventKey("k2".into()), EventKey("k1".into())],
             updated_at: 100,
         };
         db.put_automation_state(&state).unwrap();
@@ -917,6 +1316,31 @@ mod tests {
         assert_eq!(db.prune_automation_runs(2).unwrap(), 1);
         assert_eq!(db.automation_runs(Some("r1"), 99).unwrap().len(), 2);
         assert_eq!(db.automation_runs(Some("r2"), 99).unwrap().len(), 1);
+    }
+
+    /// THE-3389: Lead runs are read on their own, newest first, so other
+    /// rules' runs cannot crowd them out of the Lead bar's window.
+    #[test]
+    fn lead_automation_runs_selects_lead_rules_and_wakes_only() {
+        let db = Db::open_memory().unwrap();
+        let mut wake = run("wake-lead", "w", 10);
+        wake.action_cap = "lead.wake".into();
+        db.start_automation_run(&wake).unwrap();
+        db.start_automation_run(&run("lead:triage", "l", 20))
+            .unwrap();
+        for i in 0..30 {
+            db.start_automation_run(&run("spawner", &format!("s{i}"), 100 + i))
+                .unwrap();
+        }
+        // Neither a near-miss prefix nor a LIKE wildcard counts.
+        db.start_automation_run(&run("leader:x", "n", 200)).unwrap();
+        db.start_automation_run(&run("leadx", "n2", 201)).unwrap();
+        // Past the wake's flight window, so the unfinished wake is history only.
+        let now = crate::lead_bar::HEADLESS_FLIGHT_SECS + 10_000;
+        let rows = db.lead_automation_runs(20, now).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(ids, ["lead:triage", "wake-lead"]);
+        assert_eq!(db.lead_automation_runs(1, now).unwrap().len(), 1);
     }
 
     #[test]

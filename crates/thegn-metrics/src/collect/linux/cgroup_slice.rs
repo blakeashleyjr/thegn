@@ -1,7 +1,7 @@
 //! Periodic aggregate reader for the thegn.slice cgroup.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::cgroup::{DeviceFilter, HeldFiles, cgroup2_root, read_group_held};
 use crate::collect::env::{self, Env};
@@ -60,7 +60,15 @@ pub fn discover_slice(root: &Path, self_cgroup_bytes: &[u8]) -> Option<PathBuf> 
 
 fn path_from_membership(root: &Path, relative: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    Some(root.join(std::ffi::OsStr::from_bytes(relative)))
+    let relative_path = Path::new(std::ffi::OsStr::from_bytes(relative));
+    if relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return None;
+    }
+    Some(root.join(relative_path))
 }
 
 #[derive(Default)]
@@ -107,8 +115,17 @@ pub struct CgroupSliceCollector {
 impl CgroupSliceCollector {
     fn configure(&mut self, root: PathBuf, membership: &[u8], path: PathBuf) {
         let own_membership = env::self_cgroup_v2(membership);
-        let own_leaf = own_membership
-            .and_then(|member| path_from_membership(&root, member.strip_prefix(b"/")?));
+        let own_leaf = own_membership.and_then(|member| {
+            let relative = member.strip_prefix(b"/")?;
+            // Membership text is kernel-supplied but must never walk above the root.
+            if relative
+                .split(|byte| *byte == b'/')
+                .any(|part| part == b"..")
+            {
+                return None;
+            }
+            path_from_membership(&root, relative)
+        });
         self.own_leaf = own_leaf.clone();
         self.own_chain.clear();
         if let Some(leaf) = own_leaf.as_ref() {
@@ -242,6 +259,36 @@ mod tests {
     use crate::collect::frame::MonitorFrame;
     use crate::collect::health::{Absent, Health};
     use crate::collect::{Collector, TickCtx, env::Env};
+
+    #[test]
+    fn own_membership_with_parent_dir_is_not_walked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("user.slice/thegn.slice")).unwrap();
+        let membership = b"0::/user.slice/thegn.slice/../outside\n";
+        let slice_path = discover_slice(&root, membership).unwrap();
+        let mut collector = CgroupSliceCollector::default();
+        collector.configure(root, membership, slice_path);
+        assert!(collector.own_leaf.is_none());
+        assert!(collector.own_chain.is_empty());
+    }
+
+    #[test]
+    fn repeated_leading_slashes_cannot_escape_the_cgroup_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let membership = b"0:://user.slice/user-1000.slice/user@1000.service/thegn.slice/run.scope\n";
+        assert!(discover_slice(&root, membership).is_none());
+
+        let mut collector = CgroupSliceCollector::default();
+        collector.configure(
+            root,
+            membership,
+            temp.path().join("user.slice/user-1000.slice/user@1000.service/thegn.slice"),
+        );
+        assert!(collector.own_leaf.is_none());
+        assert!(collector.own_chain.is_empty());
+    }
 
     #[test]
     fn collector_skips_absent_root_limits_and_holds_discovered_files() {

@@ -20,12 +20,13 @@ pub(crate) struct Context<'a> {
     pub runtime: &'a mut DrawerRuntime,
     pub cfg: &'a Config,
     pub active_dir: &'a Path,
+    pub active_identity: Option<&'a thegn_core::worktree::GitWorktreeIdentity>,
     pub panes: &'a mut Panes,
     pub rect: Rect,
 }
 
 /// Drain every available cold result. Results are matched by both scope key
-/// and occupant ID inside [`DrawerRuntime::apply_result`]; stale picker/cycle
+/// and occupant ID inside `DrawerRuntime::apply_result`; stale picker/cycle
 /// results are therefore harmless.
 pub(crate) fn drain(rx: &mut UnboundedReceiver<DrawerRegistryMsg>, ctx: Context<'_>) {
     while let Ok((request, result)) = rx.try_recv() {
@@ -33,7 +34,7 @@ pub(crate) fn drain(rx: &mut UnboundedReceiver<DrawerRegistryMsg>, ctx: Context<
             ctx.cfg,
             request,
             result,
-            ctx.active_dir,
+            (ctx.active_dir, ctx.active_identity),
             ctx.panes,
             ctx.rect,
         );
@@ -45,10 +46,11 @@ pub(crate) fn toggle_files(
     cfg: &Config,
     scope: DrawerScope,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) {
-    runtime.toggle(cfg, scope, dir, panes, rect);
+    runtime.toggle(cfg, scope, dir, git_identity, panes, rect);
 }
 
 pub(crate) fn cycle(
@@ -56,22 +58,25 @@ pub(crate) fn cycle(
     cfg: &Config,
     scope: DrawerScope,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) -> Option<String> {
-    runtime.cycle(cfg, scope, dir, panes, rect)
+    runtime.cycle(cfg, scope, dir, git_identity, panes, rect)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select(
     runtime: &mut DrawerRuntime,
     cfg: &Config,
     scope: DrawerScope,
     occupant_id: &str,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     panes: &mut Panes,
     rect: Rect,
 ) -> bool {
-    runtime.select(cfg, scope, occupant_id, dir, panes, rect)
+    runtime.select(cfg, scope, occupant_id, dir, git_identity, panes, rect)
 }
 
 #[cfg(test)]
@@ -83,6 +88,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "db".into(),
             command: "psql".into(),
             hints: Vec::new(),

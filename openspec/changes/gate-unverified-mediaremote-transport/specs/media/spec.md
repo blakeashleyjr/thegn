@@ -14,3 +14,10 @@ adapter command verbs remain callable through the backend contract.
   previous capability fields
 - **THEN** the snapshot reports both capabilities as false and the UI does not
   present either skip action
+
+#### Scenario: Unrepresentable timing values preserve the track snapshot
+
+- **WHEN** the AppleScript or MediaRemote backend returns track metadata with a
+  length or position that cannot be represented as a `Duration`
+- **THEN** the snapshot retains the track and leaves only the affected timing
+  field unknown

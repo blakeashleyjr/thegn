@@ -4,17 +4,16 @@
 //! provider-side adapter. Summaries are local-object-only and never fetch as a
 //! side effect of rendering.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use thegn_core::remote::GitLoc;
 use thegn_core::submodule::{
     AncestorFacts, SubmoduleConflict, SubmoduleDiff, SubmoduleDiffKind, SubmoduleDirection,
-    SubmoduleState, SubmoduleSummary, classify_pointer, direction_from_ancestors,
-    parse_submodule_status,
+    SubmoduleState, SubmoduleSummary, direction_from_ancestors,
 };
 
-use super::{FileStatus, parse_status_porcelain, run, run_text_strict, run_w};
+use super::{run, run_text_strict, run_w};
 
 /// Recursive initialization is blocked until the complete nested metadata
 /// closure can be pinned and approved at the executing repository authority.
@@ -37,7 +36,7 @@ impl std::error::Error for RecursiveSubmoduleInitRefused {}
 /// using the tab separator used by the human-readable form: `header\0path\0`.
 /// Keep accepting the tab form for small fixture callers, but parse the real
 /// wire format as pairs so live gitlink diffs cannot disappear.
-pub(crate) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
+pub(super) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
     let mut records = output.split('\0');
     let mut diffs = Vec::new();
     while let Some(record) = records.next() {
@@ -108,17 +107,31 @@ pub(crate) fn parse_raw_diffs(output: &str) -> Result<Vec<SubmoduleDiff>> {
     Ok(diffs)
 }
 
-fn has_gitmodules(loc: &GitLoc) -> bool {
+fn has_gitmodules(loc: &GitLoc) -> Result<bool> {
     match loc {
-        GitLoc::Local(path) => path.join(".gitmodules").is_file(),
+        GitLoc::Local(path) => {
+            anyhow::ensure!(path.is_dir(), "selected submodule worktree is unavailable");
+            anyhow::ensure!(
+                thegn_core::git_memo::git_dir(path).is_some(),
+                "selected path is not a valid worktree"
+            );
+            match std::fs::symlink_metadata(path.join(".gitmodules")) {
+                Ok(metadata) if metadata.is_file() => Ok(true),
+                Ok(_) => anyhow::bail!(".gitmodules exists but is not a regular file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error).context("stat .gitmodules"),
+            }
+        }
         // A remote/provider checkout cannot be inspected with local fs APIs.
-        // The committed root-level file is the useful lifecycle signal there.
+        // The committed root-level file is the useful lifecycle signal there
+        // (`states` reads `HEAD:.gitmodules`); a failed probe is an error.
         _ => super::run_status(loc, &["cat-file", "-e", "HEAD:.gitmodules"])
-            .is_ok_and(|(exit, _)| exit == 0),
+            .map(|(exit, _)| exit == 0),
     }
 }
 
-fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
+#[cfg(test)]
+pub(super) fn status_marks_submodule(status: &[super::FileStatus], path: &str) -> (bool, bool) {
     let mut dirty = false;
     let mut untracked = false;
     for row in status {
@@ -135,7 +148,7 @@ fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
     (dirty, untracked)
 }
 
-fn parse_stage_gitlinks(out: &str) -> Result<HashMap<String, String>> {
+pub(super) fn parse_stage_gitlinks(out: &str) -> Result<HashMap<String, String>> {
     let mut result = HashMap::new();
     for (index, record) in out
         .split('\0')
@@ -175,42 +188,58 @@ fn recorded_gitlinks(loc: &GitLoc) -> Result<HashMap<String, String>> {
     parse_stage_gitlinks(&out)
 }
 
-/// Read recursive submodule state plus ordinary status evidence in one
-/// provider-side operation. An absent root .gitmodules is an empty state, not
-/// an error, so ordinary git views remain usable.
+/// Read top-level submodule state from superproject metadata only. Nested
+/// worktrees are not inspected because they may contain repository-controlled
+/// config. An absent root .gitmodules is an empty state, not an error.
 pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
-    if !has_gitmodules(loc) {
+    if !has_gitmodules(loc)? {
         return Ok(Vec::new());
     }
-    let status_output = run(loc, &["submodule", "status", "--recursive"])?;
-    let ordinary_status = parse_status_porcelain(&run_text_strict(
-        loc,
-        &["status", "--porcelain=v1", "-z", "--no-renames"],
-    )?)?;
-    // The recorded pointer is part of the state read. If it cannot be read,
-    // fail the submodule field so the host can retain its last-known value;
-    // treating the missing map as empty would misclassify every initialized
-    // submodule as moved/dirty.
     let recorded = recorded_gitlinks(loc)?;
-    let mut states = parse_submodule_status(&status_output)
-        .map_err(|e| anyhow::anyhow!("parse submodule status: {e}"))?;
-    for state in &mut states {
-        if let Some(sha) = recorded.get(&state.path) {
-            state.recorded_sha = sha.clone();
-        }
-        let (dirty, untracked) = status_marks_submodule(&ordinary_status, &state.path);
-        state.dirty = dirty;
-        state.untracked = untracked;
-        if state.initialized && !state.checked_out_sha.is_empty() {
-            state.pointer = classify_pointer(
-                &state.recorded_sha,
-                &state.checked_out_sha,
-                true,
-                state.pointer == thegn_core::submodule::SubmodulePointer::Conflict,
-                AncestorFacts::default(),
-            );
-        }
-    }
+    let gitmodules = match loc {
+        GitLoc::Local(path) => std::fs::read_to_string(path.join(".gitmodules"))?,
+        _ => run_text_strict(loc, &["show", "HEAD:.gitmodules"])?,
+    };
+    let pointer_diffs = diffs(loc, "HEAD")?;
+    metadata_states(loc, &gitmodules, &recorded, &pointer_diffs)
+}
+
+/// Build conservative states from superproject metadata without launching Git
+/// with a submodule as its working directory. Nested worktree cleanliness and
+/// checked-out revisions remain unknown, so registered gitlinks are dirty
+/// until a sandbox-authorized read can establish their state.
+pub(crate) fn metadata_states(
+    loc: &GitLoc,
+    gitmodules: &str,
+    recorded: &HashMap<String, String>,
+    pointer_diffs: &[SubmoduleDiff],
+) -> Result<Vec<SubmoduleState>> {
+    let specs = thegn_core::submodule::parse_gitmodules(gitmodules)
+        .map_err(|error| anyhow::anyhow!("parse .gitmodules: {error}"))?;
+    let states = specs
+        .into_iter()
+        .filter_map(|spec| {
+            let recorded_sha = recorded.get(&spec.path)?.clone();
+            let initialized = match loc {
+                GitLoc::Local(root) => root.join(&spec.path).join(".git").exists(),
+                _ => false,
+            };
+            let pointer_changed = pointer_diffs.iter().any(|diff| diff.path == spec.path);
+            Some(SubmoduleState {
+                path: spec.path,
+                recorded_sha,
+                checked_out_sha: String::new(),
+                initialized,
+                dirty: true,
+                untracked: false,
+                pointer: if pointer_changed {
+                    thegn_core::submodule::SubmodulePointer::Moved
+                } else {
+                    thegn_core::submodule::SubmodulePointer::Unknown
+                },
+            })
+        })
+        .collect();
     Ok(states)
 }
 
@@ -226,9 +255,10 @@ pub(crate) fn dirty_from_states(states: &[SubmoduleState]) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn dirty_from_outputs(submodule_output: &str, ordinary_output: &str) -> Result<bool> {
-    let ordinary = parse_status_porcelain(ordinary_output)?;
-    let mut states = parse_submodule_status(submodule_output)
+    let ordinary = super::parse_status_porcelain(ordinary_output)?;
+    let mut states = thegn_core::submodule::parse_submodule_status(submodule_output)
         .map_err(|e| anyhow::anyhow!("parse submodule status: {e}"))?;
     for state in &mut states {
         let (dirty, untracked) = status_marks_submodule(&ordinary, &state.path);
@@ -239,19 +269,15 @@ pub(crate) fn dirty_from_outputs(submodule_output: &str, ordinary_output: &str) 
 }
 
 pub(crate) fn diffs(loc: &GitLoc, base: &str) -> Result<Vec<SubmoduleDiff>> {
-    let out = run(
-        loc,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--abbrev=64",
-            base,
-        ],
-    )?;
+    let mut args = vec!["-c", "core.quotePath=false", "diff"];
+    if base == "HEAD" {
+        // For the current worktree, compare only the index with HEAD. Gitlink
+        // entries are then read from superproject metadata without probing the
+        // nested checkout's HEAD.
+        args.push("--cached");
+    }
+    args.extend(["--raw", "-z", "--no-renames", "--abbrev=64", base]);
+    let out = run(loc, &args)?;
     parse_raw_diffs(&out)
 }
 
@@ -260,7 +286,8 @@ fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
     match exit {
         0 => Ok(Some(true)),
         1 => Ok(Some(false)),
-        _ => Ok(None),
+        128 => anyhow::bail!("git merge-base could not read an object: {}", older),
+        other => anyhow::bail!("git merge-base ancestor probe exited with status {other}"),
     }
 }
 
@@ -301,14 +328,7 @@ pub(crate) fn summary(
     let range = format!("{from}..{to}");
     let (exit, output) =
         super::run_status(loc, &["log", "--format=%h", "--max-count", &cap_s, &range])?;
-    if exit != 0 {
-        return Ok(SubmoduleSummary::bounded(
-            direction,
-            Vec::new(),
-            limit,
-            true,
-        ));
-    }
+    anyhow::ensure!(exit == 0, "git submodule log exited with status {exit}");
     Ok(SubmoduleSummary::bounded(
         direction,
         output
@@ -510,6 +530,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_gitmodules_metadata_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-invalid-gitmodules");
+        std::fs::create_dir(repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_gitmodules_link_is_an_error_not_absence() {
+        let repo = TestRepo::new("submodule-states-dangling-gitmodules");
+        std::os::unix::fs::symlink("missing-target", repo.dir.join(".gitmodules")).unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[test]
+    fn missing_worktree_is_an_error_not_empty_submodule_state() {
+        let repo = TestRepo::new("submodule-states-missing-worktree");
+        let missing = GitLoc::Local(repo.dir.join("missing-checkout"));
+        assert!(states(&missing).is_err());
+    }
+
+    #[test]
     fn recursive_initialization_is_refused_with_a_typed_reason() {
         let repo = TestRepo::new("submodule-recursive-refused");
         let error = init(&repo.loc(), true).unwrap_err();
@@ -671,5 +713,14 @@ mod tests {
         let output = format!("160000 {sha} 0\tvendor/lib\0");
         let got = parse_stage_gitlinks(&output).unwrap();
         assert_eq!(got["vendor/lib"], sha);
+    }
+
+    #[test]
+    fn dirty_from_outputs_joins_complete_spaced_submodule_path() {
+        let sha = "a".repeat(40);
+        let submodule = format!(" {sha} vendor/my lib\n");
+        assert!(!dirty_from_outputs(&submodule, " M other.txt\0").unwrap());
+        assert!(dirty_from_outputs(&submodule, " M vendor/my lib/tracked.txt\0").unwrap());
+        assert!(dirty_from_outputs(&submodule, "?? vendor/my lib/new.txt\0").unwrap());
     }
 }

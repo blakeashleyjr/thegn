@@ -40,7 +40,8 @@ use termwiz::surface::Surface;
 use termwiz::terminal::TerminalWaker;
 
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchCommand, SearchEngine, SearchFilter, SearchMatch, SearchScope,
+    SearchSource,
 };
 
 use crate::terminal_search_worker::{
@@ -85,6 +86,12 @@ pub enum SearchOutcome {
     Pending,
     /// User confirmed a result — jump to this match.
     Jump(SearchMatch),
+    /// A command result is selected; the overlay now offers copy or rerun.
+    ChooseCommand,
+    /// Copy the selected captured command to the clipboard.
+    CopyCommand(SearchMatch),
+    /// Rerun the selected captured command after an explicit confirmation.
+    RerunCommand(SearchMatch),
     /// The scope changed; the caller must rebuild sources and apply it.
     Rescope(SearchScope),
     /// User dismissed (Esc / Ctrl+g) — close the overlay.
@@ -124,7 +131,17 @@ pub struct SearchOverlay {
     pending_jump: bool,
     /// An outcome produced while draining (a deferred Enter), for the loop to act on.
     ready: Option<SearchOutcome>,
+    /// Command result awaiting a copy or rerun choice.
+    command_choice: Option<SearchMatch>,
+    /// The user selected rerun and must confirm it with Enter.
+    confirm_command_rerun: bool,
+    /// Show the pinned command with keyboard scrolling during confirmation.
+    inspect_command: bool,
+    inspect_command_row: usize,
+    inspect_command_col: usize,
     agent_panes: Vec<u32>,
+    commands: Vec<SearchCommand>,
+    commands_available: bool,
 }
 
 /// Where an edit is scored.
@@ -161,7 +178,14 @@ impl SearchOverlay {
             worker_stopped: false,
             pending_jump: false,
             ready: None,
+            command_choice: None,
+            confirm_command_rerun: false,
+            inspect_command: false,
+            inspect_command_row: 0,
+            inspect_command_col: 0,
             agent_panes: Vec::new(),
+            commands: Vec::new(),
+            commands_available: false,
         }
     }
 
@@ -184,6 +208,61 @@ impl SearchOverlay {
                 self.expect_scan();
             }
         }
+    }
+
+    /// Refresh captured command runs and whether this scope has prompt marks.
+    #[cfg(test)]
+    pub fn set_commands(&mut self, commands: &[SearchCommand], available: bool) {
+        self.set_command_availability(available);
+        self.set_command_snapshot(commands.to_vec());
+    }
+
+    /// Replace a newly collected command snapshot without copying it again.
+    pub fn set_command_snapshot(&mut self, commands: Vec<SearchCommand>) {
+        if self.commands.as_slice() != commands.as_slice() {
+            self.commands = commands;
+            if self.engine.filter() == SearchFilter::Commands {
+                self.engine.queue_commands(&self.commands);
+                self.expect_scan();
+            }
+        }
+    }
+
+    /// Update whether this scope has OSC 133 marks without collecting command
+    /// records. Losing integration while Commands is selected restores All.
+    pub fn set_command_availability(&mut self, available: bool) {
+        if self.commands_available == available {
+            return;
+        }
+        self.commands_available = available;
+        if !available && self.engine.filter() == SearchFilter::Commands {
+            self.engine
+                .queue_filter(SearchFilter::All, &self.agent_panes);
+            self.expect_scan();
+        }
+    }
+
+    /// Whether this key can start a command-filter scan that needs a fresh
+    /// command snapshot. Navigation and category exits reuse existing results.
+    pub fn needs_command_snapshot_for_key(&self, key: &KeyCode, mods: Modifiers) -> bool {
+        if self.command_choice.is_some() {
+            return false;
+        }
+        if matches!(key, KeyCode::Char('d' | 'D')) && mods == Modifiers::ALT {
+            return true;
+        }
+        if self.engine.filter() != SearchFilter::Commands {
+            return false;
+        }
+        if matches!(
+            key,
+            KeyCode::UpArrow | KeyCode::DownArrow | KeyCode::Enter | KeyCode::Escape
+        ) || (matches!(key, KeyCode::Char('g' | 'c')) && mods == Modifiers::CTRL)
+            || (matches!(key, KeyCode::Char('e' | 'E' | 'a' | 'A')) && mods == Modifiers::ALT)
+        {
+            return false;
+        }
+        true
     }
 
     /// Populate the result list before the user types. An empty query ranks
@@ -246,10 +325,55 @@ impl SearchOverlay {
             return SearchOutcome::Dismiss;
         }
 
+        if let Some(command) = self.command_choice.as_ref() {
+            if self.inspect_command {
+                match key {
+                    KeyCode::Char('v' | 'V') => self.inspect_command = false,
+                    KeyCode::UpArrow => {
+                        self.inspect_command_row = self.inspect_command_row.saturating_sub(1);
+                    }
+                    KeyCode::DownArrow => {
+                        self.inspect_command_row = self.inspect_command_row.saturating_add(1);
+                    }
+                    KeyCode::LeftArrow => {
+                        self.inspect_command_col = self.inspect_command_col.saturating_sub(1);
+                    }
+                    KeyCode::RightArrow => {
+                        self.inspect_command_col = self.inspect_command_col.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                return SearchOutcome::Pending;
+            }
+            match key {
+                KeyCode::Char('c' | 'C') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    return SearchOutcome::CopyCommand(command.clone());
+                }
+                KeyCode::Char('r' | 'R') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    self.confirm_command_rerun = true;
+                }
+                KeyCode::Char('v' | 'V') if mods.is_empty() || mods == Modifiers::SHIFT => {
+                    self.inspect_command = true;
+                    self.inspect_command_row = 0;
+                    self.inspect_command_col = 0;
+                }
+                KeyCode::Enter if self.confirm_command_rerun => {
+                    return SearchOutcome::RerunCommand(command.clone());
+                }
+                _ => {}
+            }
+            return SearchOutcome::Pending;
+        }
+
         match key {
             KeyCode::Enter => {
                 if let Some(m) = self.engine.selected() {
                     record_recent(self.engine.query());
+                    if m.command_run.is_some() {
+                        self.command_choice = Some(m.clone());
+                        self.confirm_command_rerun = false;
+                        return SearchOutcome::ChooseCommand;
+                    }
                     return SearchOutcome::Jump(m.clone());
                 }
                 if self.searching {
@@ -321,6 +445,17 @@ impl SearchOverlay {
                     SearchFilter::Agents
                 };
                 self.change_filter(scoring, next, sources);
+            }
+
+            KeyCode::Char('d') | KeyCode::Char('D') if mods == Modifiers::ALT => {
+                if self.commands_available {
+                    let next = if self.engine.filter() == SearchFilter::Commands {
+                        SearchFilter::All
+                    } else {
+                        SearchFilter::Commands
+                    };
+                    self.change_filter(scoring, next, sources);
+                }
             }
 
             KeyCode::Char('r') | KeyCode::Char('R') if mods == Modifiers::ALT => {
@@ -408,6 +543,11 @@ impl SearchOverlay {
             options: self.engine.options(),
             filter: self.engine.filter(),
             agent_panes: self.agent_panes.clone(),
+            commands: if self.engine.filter() == SearchFilter::Commands {
+                self.commands.clone()
+            } else {
+                Vec::new()
+            },
             sources: self.snapshot.clone(),
         };
         if let Some(worker) = self.worker.as_mut() {
@@ -422,6 +562,9 @@ impl SearchOverlay {
         self.searching = false;
         self.worker_stopped = false;
         self.snapshot.clear();
+        if self.engine.filter() == SearchFilter::Commands {
+            self.engine.queue_commands(&self.commands);
+        }
         self.engine.rescore(sources);
         self.refresh_preview(sources);
         self.settle_pending_jump();
@@ -491,8 +634,7 @@ impl SearchOverlay {
         self.ready.take()
     }
 
-    /// Resolve an Enter that arrived before any result: jump to the best hit
-    /// once there is one, dismiss if the finished query matched nothing.
+    /// Resolve an Enter that arrived before any result once the scan completes.
     fn settle_pending_jump(&mut self) {
         if !self.pending_jump {
             return;
@@ -500,7 +642,13 @@ impl SearchOverlay {
         if let Some(m) = self.engine.selected() {
             self.pending_jump = false;
             record_recent(self.engine.query());
-            self.ready = Some(SearchOutcome::Jump(m.clone()));
+            self.ready = Some(if m.command_run.is_some() {
+                self.command_choice = Some(m.clone());
+                self.confirm_command_rerun = false;
+                SearchOutcome::ChooseCommand
+            } else {
+                SearchOutcome::Jump(m.clone())
+            });
         } else if !self.searching {
             self.pending_jump = false;
             record_recent(self.engine.query());
@@ -585,8 +733,18 @@ impl SearchOverlay {
     ) {
         self.pending_jump = false;
         match scoring {
-            Scoring::Now => self.engine.set_filter(filter, &self.agent_panes, sources),
-            Scoring::Deferred => self.engine.queue_filter(filter, &self.agent_panes),
+            Scoring::Now => {
+                self.engine.set_filter(filter, &self.agent_panes, sources);
+                if filter == SearchFilter::Commands {
+                    self.engine.set_commands(&self.commands, sources);
+                }
+            }
+            Scoring::Deferred => {
+                self.engine.queue_filter(filter, &self.agent_panes);
+                if filter == SearchFilter::Commands {
+                    self.engine.queue_commands(&self.commands);
+                }
+            }
         }
         self.expect_scan();
         if scoring == Scoring::Now {
@@ -610,6 +768,9 @@ impl SearchOverlay {
         let Some(selected) = self.engine.selected() else {
             return;
         };
+        if selected.command_run.is_some() {
+            return;
+        }
         let Some((_, _, history)) = sources
             .iter()
             .find(|(pane_id, _, _)| *pane_id == selected.pane_id)
@@ -654,10 +815,21 @@ impl SearchOverlay {
         if options.whole_word {
             scope_pill.push_str(" ab");
         }
-        scope_pill.push_str(match engine.filter() {
-            SearchFilter::All => "  [all]  errors  agents  commands unavailable: OSC 133",
-            SearchFilter::Errors => "  all  [errors]  agents  commands unavailable: OSC 133",
-            SearchFilter::Agents => "  all  errors  [agents]  commands unavailable: OSC 133",
+        scope_pill.push_str(match (engine.filter(), self.commands_available) {
+            (SearchFilter::All, true) => "  [all]  errors  agents  commands (Alt+d)",
+            (SearchFilter::Errors, true) => "  all  [errors]  agents  commands (Alt+d)",
+            (SearchFilter::Agents, true) => "  all  errors  [agents]  commands (Alt+d)",
+            (SearchFilter::Commands, true) => "  all  errors  agents  [commands]",
+            (SearchFilter::All, false) => "  [all]  errors  agents  commands unavailable: OSC 133",
+            (SearchFilter::Errors, false) => {
+                "  all  [errors]  agents  commands unavailable: OSC 133"
+            }
+            (SearchFilter::Agents, false) => {
+                "  all  errors  [agents]  commands unavailable: OSC 133"
+            }
+            (SearchFilter::Commands, false) => {
+                "  all  errors  agents  commands unavailable: OSC 133"
+            }
         });
         match engine.mode() {
             MatchMode::Regex => scope_pill.push_str(" .*"),
@@ -723,72 +895,99 @@ impl SearchOverlay {
         // bullet(2) + label + [space + age(4)] + gap(2)
         let prefix_cols = 2 + label_cols + if show_age { 7 } else { 2 };
         let age_now = crate::e2e_freeze::clock();
-        for (row, (i, m)) in matches
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(result_rows)
-            .enumerate()
+        if self.inspect_command
+            && let Some(command) = self.command_choice.as_ref()
         {
-            let selected = i == selected_idx;
-            let bg = if selected { Tok::SelAccent } else { panel };
+            let mut lines = vec![format!("Origin: {}", command.pane_label)];
+            lines.extend(command.line.split('\n').map(str::to_string));
+            for (row, line) in lines
+                .iter()
+                .skip(self.inspect_command_row)
+                .take(result_rows)
+                .enumerate()
+            {
+                let text: String = line
+                    .chars()
+                    .skip(self.inspect_command_col)
+                    .take(inner.cols.saturating_sub(2))
+                    .collect();
+                seg::draw_line(
+                    surface,
+                    inner.x,
+                    inner.y + 2 + row,
+                    inner.cols,
+                    &Line::segs(vec![sp(2), seg(Tok::Slot(S::Text), text)]),
+                    Tok::SelAccent,
+                );
+            }
+        } else {
+            for (row, (i, m)) in matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(result_rows)
+                .enumerate()
+            {
+                let selected = i == selected_idx;
+                let bg = if selected { Tok::SelAccent } else { panel };
 
-            // Label column: "● label age" or "  label age"
-            let (bullet, label_tok) = if selected {
-                (
-                    seg(Tok::Slot(S::Accent), "● ").bold(),
-                    seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
-                )
-            } else {
-                (
-                    seg(Tok::Slot(S::Ghost3), "  "),
-                    seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
-                )
-            };
+                // Label column: "● label age" or "  label age"
+                let (bullet, label_tok) = if selected {
+                    (
+                        seg(Tok::Slot(S::Accent), "● ").bold(),
+                        seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
+                    )
+                } else {
+                    (
+                        seg(Tok::Slot(S::Ghost3), "  "),
+                        seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
+                    )
+                };
 
-            // Content column: the matched line, windowed around the hit.
-            let repeat_suffix = repeat_suffix(m.repeat);
-            let suffix_width = repeat_suffix
-                .as_deref()
-                .map_or(0, unicode_width::UnicodeWidthStr::width);
-            let line_avail = inner
-                .cols
-                .saturating_sub(prefix_cols)
-                .saturating_sub(suffix_width);
-            let (lcut, pre, hit, post, rcut) =
-                window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
-            let text_tok = if selected {
-                Tok::Slot(S::Text)
-            } else {
-                Tok::Slot(S::Dim)
-            };
-            let mut segs = vec![bullet, label_tok];
-            if show_age {
-                // How old the line was when captured: "now", "5m", "3h", "2d".
-                segs.push(sp(1));
-                segs.push(seg(Tok::Slot(S::Ghost3), age_cell(m.captured_at, age_now)));
+                // Content column: the matched line, windowed around the hit.
+                let repeat_suffix = repeat_suffix(m.repeat);
+                let suffix_width = repeat_suffix
+                    .as_deref()
+                    .map_or(0, unicode_width::UnicodeWidthStr::width);
+                let line_avail = inner
+                    .cols
+                    .saturating_sub(prefix_cols)
+                    .saturating_sub(suffix_width);
+                let (lcut, pre, hit, post, rcut) =
+                    window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
+                let text_tok = if selected {
+                    Tok::Slot(S::Text)
+                } else {
+                    Tok::Slot(S::Dim)
+                };
+                let mut segs = vec![bullet, label_tok];
+                if show_age {
+                    // How old the line was when captured: "now", "5m", "3h", "2d".
+                    segs.push(sp(1));
+                    segs.push(seg(Tok::Slot(S::Ghost3), age_cell(m.captured_at, age_now)));
+                }
+                segs.push(sp(2));
+                if lcut {
+                    segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
+                }
+                segs.push(seg(text_tok, pre.to_string()));
+                segs.push(seg(Tok::Slot(S::Accent), hit.to_string()).bold());
+                segs.push(seg(text_tok, post.to_string()));
+                if rcut {
+                    segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
+                }
+                if let Some(suffix) = repeat_suffix {
+                    segs.push(seg(Tok::Slot(S::Ghost3), suffix));
+                }
+                seg::draw_line(
+                    surface,
+                    inner.x,
+                    inner.y + 2 + row,
+                    inner.cols,
+                    &Line::segs(segs),
+                    bg,
+                );
             }
-            segs.push(sp(2));
-            if lcut {
-                segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
-            segs.push(seg(text_tok, pre.to_string()));
-            segs.push(seg(Tok::Slot(S::Accent), hit.to_string()).bold());
-            segs.push(seg(text_tok, post.to_string()));
-            if rcut {
-                segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
-            if let Some(suffix) = repeat_suffix {
-                segs.push(seg(Tok::Slot(S::Ghost3), suffix));
-            }
-            seg::draw_line(
-                surface,
-                inner.x,
-                inner.y + 2 + row,
-                inner.cols,
-                &Line::segs(segs),
-                bg,
-            );
         }
 
         // If no results, show a placeholder.
@@ -871,20 +1070,43 @@ impl SearchOverlay {
                 count_str
             };
             let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
+            let actions = self.command_choice.as_ref().map(|command| {
+                let action = if self.inspect_command {
+                    "v back"
+                } else if self.confirm_command_rerun {
+                    "Enter confirm rerun   v inspect   Esc cancel"
+                } else {
+                    "c copy   r rerun…   v inspect"
+                };
+                let detail = if self.inspect_command {
+                    "↑↓ lines ←→ columns · "
+                } else {
+                    ""
+                };
+                format!(
+                    "{detail}{action} · {} · {}",
+                    command.pane_label, command.line
+                )
+            });
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
                 min_l: 42,
-                l: vec![
-                    seg(Tok::Slot(S::Ghost2), "↑↓"),
-                    seg(Tok::Slot(S::Ghost), " move   "),
-                    seg(Tok::Slot(S::Ghost2), "↵"),
-                    seg(Tok::Slot(S::Ghost), " jump   "),
-                    seg(Tok::Slot(S::Ghost2), "Tab"),
-                    seg(Tok::Slot(S::Ghost), " scope   "),
-                    seg(Tok::Slot(S::Ghost2), "esc"),
-                    seg(Tok::Slot(S::Ghost), " dismiss"),
-                ],
+                l: actions.map_or_else(
+                    || {
+                        vec![
+                            seg(Tok::Slot(S::Ghost2), "↑↓"),
+                            seg(Tok::Slot(S::Ghost), " move   "),
+                            seg(Tok::Slot(S::Ghost2), "↵"),
+                            seg(Tok::Slot(S::Ghost), " jump   "),
+                            seg(Tok::Slot(S::Ghost2), "Tab"),
+                            seg(Tok::Slot(S::Ghost), " scope   "),
+                            seg(Tok::Slot(S::Ghost2), "esc"),
+                            seg(Tok::Slot(S::Ghost), " dismiss"),
+                        ]
+                    },
+                    |hint| vec![seg(Tok::Slot(S::Accent), seg::clip_end(&hint, inner.cols))],
+                ),
                 r: vec![
                     seg(Tok::Slot(S::Ghost3), count_str),
                     sp(2),
@@ -1612,7 +1834,12 @@ mod tests {
         ));
         ov.apply_scope(SearchScope::Workspace, &srcs);
         assert_eq!(ov.scope(), SearchScope::Workspace);
-        // Workspace wraps back to Pane; there is no separate profile scope.
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Tab, Modifiers::NONE, &srcs),
+            SearchOutcome::Rescope(SearchScope::Past)
+        ));
+        ov.apply_scope(SearchScope::Past, &srcs);
+        assert_eq!(ov.scope(), SearchScope::Past);
         assert!(matches!(
             ov.handle_key(&KeyCode::Tab, Modifiers::NONE, &srcs),
             SearchOutcome::Rescope(SearchScope::Pane(5))
@@ -1771,6 +1998,15 @@ mod tests {
     }
 
     #[test]
+    fn command_filter_is_enabled_when_scope_has_prompt_marks() {
+        let mut ov = overlay(1);
+        ov.set_commands(&[], true);
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("commands (Alt+d)"));
+        assert!(!rendered.contains("commands unavailable: OSC 133"));
+    }
+
+    #[test]
     fn selection_stays_drawn_when_scrolling_and_footer_counts() {
         let owned: Vec<String> = (0..415).map(|i| format!("hit {i}")).collect();
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -1874,6 +2110,265 @@ mod tests {
 
         // Nothing to fold in before a worker exists.
         assert!(!ov.drain_search());
+    }
+
+    #[test]
+    fn async_command_filter_preserves_runs_and_other_categories() {
+        let shell = buf_from(&[
+            "$ cargo test",
+            "cargo test",
+            "error: cargo test first",
+            "error: cargo test second",
+        ]);
+        let agent = buf_from(&["cargo test agent response"]);
+        let plain_shell = buf_from(&["cargo test shell response"]);
+        let srcs = vec![
+            (1, "integrated shell", &shell),
+            (2, "agent", &agent),
+            (3, "plain shell", &plain_shell),
+        ];
+        let commands = [
+            SearchCommand {
+                pane_id: 1,
+                pane_instance: 1,
+                run_id: 1,
+                line_idx: Some(0),
+                from_tail: Some(2),
+                command: "cargo test".into(),
+                pane_label: "integrated shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+            SearchCommand {
+                pane_id: 1,
+                pane_instance: 1,
+                run_id: 2,
+                line_idx: Some(0),
+                from_tail: Some(2),
+                command: "cargo test".into(),
+                pane_label: "integrated shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+        ];
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 1, 100);
+        ov.set_agent_panes(&[2]);
+        ov.set_commands(&commands, true);
+        for c in "cargo test".chars() {
+            ov.handle_key_async(&KeyCode::Char(c), Modifiers::NONE, &srcs);
+        }
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+
+        assert!(ov.needs_command_snapshot_for_key(&KeyCode::Char('d'), Modifiers::ALT));
+        ov.handle_key_async(&KeyCode::Char('d'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Commands);
+        assert_eq!(ov.engine().matches().len(), 2);
+        assert!(ov.engine().matches().iter().all(|hit| hit.repeat == 1));
+        assert!(
+            ov.preview.is_empty(),
+            "command results have no history preview"
+        );
+
+        ov.handle_key_async(&KeyCode::Char('e'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Errors);
+        assert_eq!(
+            ov.engine()
+                .matches()
+                .iter()
+                .map(|hit| hit.line.as_str())
+                .collect::<Vec<_>>(),
+            ["error: cargo test second", "error: cargo test first"]
+        );
+
+        ov.handle_key_async(&KeyCode::Char('a'), Modifiers::ALT, &srcs);
+        ov.start_pending_search_with(&srcs, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Agents);
+        assert!(ov.engine().matches().iter().all(|hit| hit.pane_id == 2));
+        assert!(
+            ov.engine()
+                .matches()
+                .iter()
+                .all(|hit| hit.line.contains("agent"))
+        );
+        drop(ov);
+    }
+
+    fn command_result_overlay() -> SearchOverlay {
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 2, 100);
+        ov.set_commands(
+            &[SearchCommand {
+                pane_id: 41,
+                pane_instance: 0,
+                run_id: 7,
+                line_idx: Some(0),
+                from_tail: Some(0),
+                command: "cargo test --lib".into(),
+                pane_label: "build-host-1 · tab 1 · zsh".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            }],
+            true,
+        );
+        ov.handle_key(&KeyCode::Char('d'), Modifiers::ALT, &srcs);
+        ov
+    }
+
+    #[test]
+    fn command_result_copy_returns_exact_command_and_origin() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        let copied = ov.handle_key(&KeyCode::Char('c'), Modifiers::NONE, &srcs);
+        let SearchOutcome::CopyCommand(copied) = copied else {
+            panic!("copy choice should return the selected command");
+        };
+        assert_eq!(copied.pane_id, 41);
+        assert_eq!(copied.command_run, Some(7));
+        assert_eq!(copied.line, "cargo test --lib");
+    }
+
+    #[test]
+    fn command_result_rerun_waits_for_confirmation_and_keeps_origin() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('r'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        let confirmed = ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs);
+        let SearchOutcome::RerunCommand(confirmed) = confirmed else {
+            panic!("rerun requires a second Enter confirmation");
+        };
+        assert_eq!(confirmed.pane_id, 41);
+        assert_eq!(confirmed.command_run, Some(7));
+        assert_eq!(confirmed.line, "cargo test --lib");
+    }
+
+    #[test]
+    fn command_confirmation_shows_its_pinned_origin_and_command() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('r'), Modifiers::NONE, &srcs),
+            SearchOutcome::Pending
+        ));
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("build-host-1 · tab 1 · zsh"));
+        assert!(rendered.contains("cargo test --lib"));
+        assert!(rendered.contains("Enter confirm rerun"));
+    }
+
+    #[test]
+    fn command_inspection_reveals_a_tail_clipped_from_the_result_row() {
+        let mut ov = command_result_overlay();
+        let mut choice = ov
+            .engine
+            .selected()
+            .expect("command result selected")
+            .clone();
+        choice.line =
+            "cargo test --features abcdefghijklmnopqrstuvwxyz -- --nocapture tail-visible".into();
+        ov.command_choice = Some(choice);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Char('v'), Modifiers::NONE, &[]),
+            SearchOutcome::Pending
+        ));
+        for _ in 0..60 {
+            ov.handle_key(&KeyCode::RightArrow, Modifiers::NONE, &[]);
+        }
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("tail-visible"));
+    }
+
+    #[test]
+    fn closing_command_choice_cancels_rerun() {
+        let mut ov = command_result_overlay();
+        let history = buf_from(&["cargo test output"]);
+        let srcs = sources(41, &history);
+
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Enter, Modifiers::NONE, &srcs),
+            SearchOutcome::ChooseCommand
+        ));
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Escape, Modifiers::NONE, &srcs),
+            SearchOutcome::Dismiss
+        ));
+    }
+
+    #[test]
+    fn async_command_filter_falls_back_when_narrowed_scope_lacks_marks() {
+        let integrated = buf_from(&["$ cargo test"]);
+        let unintegrated = buf_from(&["cargo test output"]);
+        let worktree = vec![
+            (1, "integrated", &integrated),
+            (2, "plain shell", &unintegrated),
+        ];
+        let tab = vec![(2, "plain shell", &unintegrated)];
+        let commands = [SearchCommand {
+            pane_id: 1,
+            pane_instance: 1,
+            run_id: 1,
+            line_idx: Some(0),
+            from_tail: Some(0),
+            command: "cargo test".into(),
+            pane_label: "integrated".into(),
+            captured_at: std::time::UNIX_EPOCH,
+        }];
+        let mut ov = SearchOverlay::new(SearchScope::Worktree, 1, 100);
+        ov.set_commands(&commands, true);
+        for c in "cargo test".chars() {
+            ov.handle_key_async(&KeyCode::Char(c), Modifiers::NONE, &worktree);
+        }
+        ov.start_pending_search_with(&worktree, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        ov.handle_key_async(&KeyCode::Char('d'), Modifiers::ALT, &worktree);
+        ov.start_pending_search_with(&worktree, Box::new(|| {}));
+        let _ = pump(&mut ov);
+        assert_eq!(ov.engine().filter(), SearchFilter::Commands);
+        assert_eq!(ov.engine().matches().len(), 1);
+
+        assert!(matches!(
+            ov.handle_key_async(&KeyCode::Tab, Modifiers::SHIFT, &worktree),
+            SearchOutcome::Rescope(SearchScope::Tab)
+        ));
+        ov.set_command_availability(false);
+        ov.apply_scope_async(SearchScope::Tab);
+        ov.start_pending_search_with(&tab, Box::new(|| {}));
+        let _ = pump(&mut ov);
+
+        assert_eq!(ov.engine().filter(), SearchFilter::All);
+        assert_eq!(ov.engine().matches().len(), 1);
+        assert_eq!(ov.engine().matches()[0].line, "cargo test output");
+        assert!(draw(&ov, 120, 30).contains("commands unavailable: OSC 133"));
+        drop(ov);
     }
 
     /// Fold worker output in until the deferred outcome (or the end of the

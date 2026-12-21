@@ -22,9 +22,9 @@ To keep a dev instance beside your stable one, see [[two-instances]].
 If you read about one of these elsewhere in this help and cannot find it,
 this is why:
 
-| Feature   | Covers                                                                         | Config     |
-| --------- | ------------------------------------------------------------------------------ | ---------- |
-| `lead`    | the Lead meta agent: a hosted agent CLI in a global tab                        | `[lead]`   |
+| Feature | Covers                                                  | Config   |
+| ------- | ------------------------------------------------------- | -------- |
+| `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
@@ -55,8 +55,14 @@ Remote offload (`remote`, `providers`, `placement`) graduated and is
 **stable**: Sprites and Vercel environments, SSH/mosh remotes, Kubernetes and
 other `[env.*]` placements, `[host.*]`, and `[placement]` all load on the
 stable channel. If a worktree's `[sandbox] default_env` names an env that is
-missing, its pane halts by default with a hint; `failover = "ask"` prompts
-instead. With `failover = "auto"`, the pane falls back to the host.
+missing, its pane halts with a hint; `failover = "ask"` prompts
+instead. `failover = "auto"` halts too: it never falls back to the host.
+
+Cloud workers remain experimental and require `THEGN_CHANNEL=dev`; stable
+clamps agent-only environments until the Claude Cloud worker adapter and two
+green live release proofs on different days are recorded. These environments
+have no shell transport and are not listed by `thegn fleet`; see
+[[configuration]] for `[workers]` routing settings.
 
 Issue trackers including Linear, Jira, Kaneo, and GitHub are available in both
 channels. GitHub PR viewing is also stable. See [[review-a-pr]].
@@ -78,8 +84,10 @@ Remote offload ships on the stable channel (the `remote`, `providers` and
 The panel's system → environments and hosts sections are shown on both
 channels. Real caveats remain: the **New environment…** wizard and `thegn
 fleet` (list, cost, inspect) cover Sprites and Vercel only on stable, and
-Kubernetes, direct iroh and the Fly / Hetzner / Machine0 / Daytona providers
-have no recorded live verification yet (see [[known-limitations]]).
+Kubernetes, stable-channel direct iroh (`serve --iroh-direct`, `pair direct`)
+and the Fly / Hetzner / Machine0 / Daytona providers have no recorded live
+verification yet. Relay mode (`serve --iroh-relay`) requires the dev channel
+until M-POL-15 graduates it. See [[known-limitations]].
 
 ## Stable features that start off or are easy to miss
 
@@ -132,14 +140,21 @@ commit, tag or push; review the diff and commit it yourself.
   version into the next patch.
 - `--from <ref>` (default `HEAD`) and `--branch <name>` (default
   `tg/release-<new version>`) pick where the work happens; a branch other than
-  the current one is created from `--from` with `git switch -c`.
+  the current one is created from `--from` with `git switch -c`. Reusing the
+  current branch requires `--from` to resolve to its current commit.
 - `--date YYYY-MM-DD` overrides today's date in the changelog heading.
 - `--lock-from <path>` takes `Cargo.lock` from another worktree (a directory or
   a lock file) before bumping.
 - `--dry-run` shows the files that would change and writes nothing (it also
   works with `--from <ref>`: the files are read from that ref). `--json`
   prints the result as one JSON object.
-- Every rewrite is computed before anything changes, so a refusal (already
-  bumped, a missing marker) leaves your branch and files untouched.
+- Every rewrite is computed and staged beside the originals before anything
+  changes. A refusal or staging error leaves your branch and files untouched,
+  including when `--from` points at another commit.
+- After staging succeeds, the release branch is created and the files are
+  replaced in order. If a replacement fails, the error names the branch, the
+  file that could not be replaced, and any files already replaced; inspect the
+  worktree before continuing because a late replacement failure can leave a
+  partial bump.
 
 Running it twice refuses: the changelog already has the new version's heading.

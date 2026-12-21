@@ -1,0 +1,42 @@
+# Hero clip timeline (output seconds). Coordinates are fractions of the frame.
+# length<TAB>seconds
+# caption<TAB>start<TAB>end<TAB>beat<TAB>text      (one beat per core-loop feature, in order)
+# key<TAB>start<TAB>end<TAB>label                  (key-press overlay)
+# camera<TAB>t<TAB>zoom<TAB>center-x<TAB>center-y   (keyframes; eased between consecutive rows)
+# highlight<TAB>start<TAB>end<TAB>x<TAB>y<TAB>w<TAB>h (box around the active area)
+# cursor<TAB>start<TAB>end<TAB>x<TAB>y              (cursor emphasis halo)
+length	18.0
+caption	0.0	2.6	open-repo	Open any repo
+caption	2.6	5.4	worktree-tabs	Every worktree is a tab
+caption	5.4	8.2	split-panes	Split into live panes
+caption	8.2	11.6	sandboxed-agent	Launch an agent in a sandbox
+caption	11.6	14.6	review-diff	Review the agent's diff
+caption	14.6	18.0	merge	Merge through the local queue
+key	2.5	2.8	Alt+S
+key	2.8	4.0	Alt+W
+key	5.6	6.6	Alt+P
+key	6.8	7.8	Alt+N
+key	8.0	8.4	Alt+S
+key	8.4	9.4	Alt+W
+key	11.8	12.8	Alt+/
+key	14.8	15.8	Ctrl+Space
+camera	0.0	1.00	0.50	0.50
+camera	2.0	1.00	0.50	0.50
+camera	3.2	1.35	0.18	0.30
+camera	5.0	1.35	0.18	0.30
+camera	6.0	1.25	0.60	0.50
+camera	7.8	1.25	0.60	0.50
+camera	8.8	1.40	0.62	0.55
+camera	11.2	1.40	0.62	0.55
+camera	12.2	1.15	0.50	0.50
+camera	14.2	1.15	0.50	0.50
+camera	15.2	1.30	0.82	0.40
+camera	17.0	1.30	0.82	0.40
+camera	18.0	1.00	0.50	0.50
+highlight	3.2	5.2	0.01	0.08	0.24	0.12
+highlight	6.0	8.0	0.27	0.08	0.72	0.86
+highlight	9.0	11.4	0.50	0.10	0.48	0.80
+highlight	15.4	17.4	0.68	0.10	0.31	0.50
+cursor	1.0	2.4	0.30	0.90
+cursor	6.6	8.0	0.55	0.60
+cursor	9.4	11.2	0.60	0.70

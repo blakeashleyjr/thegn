@@ -18,7 +18,9 @@
 use crate::sandbox::{Backend, SandboxLimits, SandboxSpec};
 use crate::sandbox_backend::HostOs;
 use crate::util;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Parent user slice that every capped worktree pane joins, so the *aggregate*
 /// CPU of all thegn panes is bounded by a single `CPUQuota` (set once at host
@@ -209,10 +211,116 @@ pub fn detect_cap_facts() -> CapFacts {
 /// wrapper passes these explicitly because some callers deliberately clear
 /// their child environment; the wrapped command removes them again before it
 /// enters the sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ScopeBusEnv {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScopeProbeKey {
     runtime_dir: Option<String>,
     bus_address: Option<String>,
+}
+
+type ScopeBusEnv = ScopeProbeKey;
+
+const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SCOPE_PROBE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeProbeResult {
+    usable: bool,
+    checked_at: Instant,
+}
+
+#[derive(Default)]
+struct ScopeProbeCache {
+    state: Mutex<ScopeProbeState>,
+}
+
+#[derive(Default)]
+struct ScopeProbeState {
+    results: HashMap<ScopeBusEnv, ScopeProbeResult>,
+    invalidations: HashMap<ScopeBusEnv, u64>,
+}
+
+static SCOPE_PROBES: OnceLock<ScopeProbeCache> = OnceLock::new();
+
+fn scope_probe_cache() -> &'static ScopeProbeCache {
+    SCOPE_PROBES.get_or_init(ScopeProbeCache::default)
+}
+
+fn cached_scope_probe(
+    cache: &ScopeProbeCache,
+    bus_env: &ScopeBusEnv,
+    now: Instant,
+) -> Option<bool> {
+    let mut state = cache.state.lock().ok()?;
+    state
+        .results
+        .retain(|_, result| now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL);
+    state.results.get(bus_env).map(|result| result.usable)
+}
+
+#[cfg(test)]
+fn remember_scope_probe(cache: &ScopeProbeCache, bus_env: ScopeBusEnv, usable: bool, now: Instant) {
+    if let Ok(mut state) = cache.state.lock() {
+        state
+            .results
+            .retain(|_, result| now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL);
+        state.results.insert(
+            bus_env,
+            ScopeProbeResult {
+                usable,
+                checked_at: now,
+            },
+        );
+    }
+}
+
+fn forget_scope_probe(cache: &ScopeProbeCache, bus_env: &ScopeBusEnv) {
+    if let Ok(mut state) = cache.state.lock() {
+        state.results.remove(bus_env);
+        let generation = state.invalidations.entry(bus_env.clone()).or_default();
+        *generation = generation.wrapping_add(1);
+    }
+}
+
+fn scope_usable_cached_with(
+    cache: &ScopeProbeCache,
+    bus_env: &ScopeBusEnv,
+    probe: impl Fn() -> bool,
+) -> bool {
+    loop {
+        let generation = {
+            let Ok(mut state) = cache.state.lock() else {
+                return probe();
+            };
+            let now = Instant::now();
+            state.results.retain(|_, result| {
+                now.saturating_duration_since(result.checked_at) < SCOPE_PROBE_TTL
+            });
+            if let Some(result) = state.results.get(bus_env) {
+                return result.usable;
+            }
+            *state.invalidations.get(bus_env).unwrap_or(&0)
+        };
+        let usable = probe();
+        let Ok(mut state) = cache.state.lock() else {
+            return usable;
+        };
+        let current_generation = *state.invalidations.get(bus_env).unwrap_or(&0);
+        if current_generation != generation {
+            continue;
+        }
+        state.results.insert(
+            bus_env.clone(),
+            ScopeProbeResult {
+                usable,
+                checked_at: Instant::now(),
+            },
+        );
+        return usable;
+    }
+}
+
+fn scope_usable_cached(bus_env: &ScopeBusEnv, probe: impl Fn() -> bool) -> bool {
+    scope_usable_cached_with(scope_probe_cache(), bus_env, probe)
 }
 
 fn scope_bus_env(
@@ -246,6 +354,61 @@ fn scope_bus_env(
     })
 }
 
+fn scope_bus_env_with_overlay(overlay: &[(String, String)]) -> Option<ScopeBusEnv> {
+    let base_env = util::host_base_env();
+    let mut runtime_dir = base_env
+        .iter()
+        .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| std::ffi::OsString::from(value));
+    let mut bus_address = base_env
+        .iter()
+        .find(|(key, _)| key == "DBUS_SESSION_BUS_ADDRESS")
+        .map(|(_, value)| std::ffi::OsString::from(value));
+    for (key, value) in overlay {
+        match key.as_str() {
+            "XDG_RUNTIME_DIR" => runtime_dir = Some(value.into()),
+            "DBUS_SESSION_BUS_ADDRESS" => bus_address = Some(value.into()),
+            _ => {}
+        }
+    }
+    scope_bus_env(runtime_dir.as_deref(), bus_address.as_deref())
+}
+
+/// Resolve the user-manager identity for an outer launch environment. Values
+/// supplied by the launch overlay take precedence over this process's env.
+pub fn scope_probe_key_for_env(overlay: &[(String, String)]) -> Option<ScopeProbeKey> {
+    scope_bus_env_with_overlay(overlay)
+}
+
+/// Resolve the manager key carried explicitly by a scoped argv, falling back
+/// to the launch environment when the argv inherits its manager variables.
+pub fn scope_probe_key_for_argv(
+    argv: &[String],
+    overlay: &[(String, String)],
+) -> Option<ScopeProbeKey> {
+    if argv.first().map(String::as_str) == Some("env") {
+        let mut runtime_dir = None;
+        let mut bus_address = None;
+        for word in argv.iter().skip(1) {
+            if word.rsplit('/').next() == Some("systemd-run") || word == "--" {
+                break;
+            }
+            if let Some(value) = word.strip_prefix("XDG_RUNTIME_DIR=") {
+                runtime_dir = Some(value.to_owned());
+            } else if let Some(value) = word.strip_prefix("DBUS_SESSION_BUS_ADDRESS=") {
+                bus_address = Some(value.to_owned());
+            }
+        }
+        if runtime_dir.is_some() || bus_address.is_some() {
+            return Some(ScopeProbeKey {
+                runtime_dir,
+                bus_address,
+            });
+        }
+    }
+    scope_bus_env_with_overlay(overlay)
+}
+
 fn current_scope_bus_env() -> Option<ScopeBusEnv> {
     scope_bus_env(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
@@ -261,6 +424,16 @@ fn cpu_cap_for_scope_env(facts: CapFacts, bus_env: Option<&ScopeBusEnv>) -> CpuC
         facts.nice,
     )
 }
+
+/// Prefix run inside the user scope so the inner command never sees the bus
+/// variables the scope wrapper itself needed.
+const SCOPE_INNER_UNSET: [&str; 5] = [
+    "env",
+    "-u",
+    "XDG_RUNTIME_DIR",
+    "-u",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
 
 fn keep_bus_for_scope_only(argv: Vec<String>, bus_env: &ScopeBusEnv) -> Vec<String> {
     let Some(separator) = argv.iter().position(|word| word == "--") else {
@@ -278,9 +451,10 @@ fn keep_bus_for_scope_only(argv: Vec<String>, bus_env: &ScopeBusEnv) -> Vec<Stri
     }
     wrapped.extend(argv[..separator].iter().cloned());
     wrapped.push("--expand-environment=no".into());
-    wrapped.push("--unsetenv=XDG_RUNTIME_DIR".into());
-    wrapped.push("--unsetenv=DBUS_SESSION_BUS_ADDRESS".into());
     wrapped.push("--".into());
+    // `systemd-run --unsetenv` only exists from systemd 256 (Ubuntu 24.04
+    // ships 255), so the bus variables are dropped inside the scope by `env`.
+    wrapped.extend(SCOPE_INNER_UNSET.iter().map(|word| (*word).to_string()));
     wrapped.extend(argv[separator + 1..].iter().cloned());
     wrapped
 }
@@ -393,24 +567,40 @@ pub fn detected_scope_skipped_note() -> Option<&'static str> {
 /// The aggregate ceiling must be derived from the hardware, so it is idempotent
 /// no matter where the process that computes it happens to live.
 ///
-/// Linux answers from sysfs (`/sys/devices/system/cpu/possible`), then
-/// `/proc/cpuinfo`; anywhere else both reads simply fail and it falls back to
-/// `available_parallelism`, which is the best available answer off Linux (and
-/// where there is no cgroup to skew it). No `#[cfg]` is needed for that — a
-/// missing path is already the "not Linux" signal, and this file's cgroup probe
-/// reads `/proc` the same way.
+/// Linux answers from sysfs (`/sys/devices/system/cpu/online`, then
+/// `…/possible`), then `/proc/cpuinfo`; anywhere else every read simply fails
+/// and it falls back to `available_parallelism`, which is the best available
+/// answer off Linux (and where there is no cgroup to skew it). No `#[cfg]` is
+/// needed for that — a missing path is already the "not Linux" signal, and this
+/// file's cgroup probe reads `/proc` the same way.
+///
+/// `online` comes first because `possible` counts CPU *hotplug slots*, not
+/// CPUs: firmware and hypervisors routinely advertise far more than exist (a
+/// 4-vCPU VM reporting `0-63`), and `auto` then published a slice ceiling of
+/// dozens of cores that bounds nothing. When `online` is unavailable, cpuinfo is
+/// a better count of present processors than the hotplug-slot mask.
 pub fn physical_ncpu() -> usize {
-    if let Some(n) = std::fs::read_to_string("/sys/devices/system/cpu/possible")
-        .ok()
+    physical_ncpu_from(&|path| std::fs::read_to_string(path).ok())
+}
+
+/// [`physical_ncpu`] over an injected file reader, so the source ladder is
+/// unit-testable without the host's own sysfs.
+fn physical_ncpu_from(read: &dyn Fn(&str) -> Option<String>) -> usize {
+    if let Some(n) = read("/sys/devices/system/cpu/online")
         .as_deref()
         .and_then(parse_cpu_possible)
     {
         return n;
     }
-    if let Some(n) = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
+    if let Some(n) = read("/proc/cpuinfo")
         .as_deref()
         .and_then(parse_cpuinfo_processors)
+    {
+        return n;
+    }
+    if let Some(n) = read("/sys/devices/system/cpu/possible")
+        .as_deref()
+        .and_then(parse_cpu_possible)
     {
         return n;
     }
@@ -484,16 +674,31 @@ fn cgroup_in_thegn_slice(cgroup: &str) -> bool {
     })
 }
 
-/// Translate a "cores" value (`"2"`, `"1.5"`, `"0.5"`) into a systemd
-/// `CPUQuota` percent (`"200%"`, `"150%"`, `"50%"`). `None` on non-positive or
-/// unparseable input, so junk config silently means "no cap" rather than a
-/// malformed unit property.
+/// Translate a "cores" value into a systemd `CPUQuota` percent. Systemd accepts
+/// hundredths of a percent and its parser stores the value in a signed 32-bit
+/// permyriad, so values below that precision or above that range are omitted.
 fn cpu_cores_to_percent(cores: &str) -> Option<String> {
     let cores: f64 = cores.trim().parse().ok()?;
     if !cores.is_finite() || cores <= 0.0 {
         return None;
     }
-    Some(format!("{}%", (cores * 100.0).round() as i64))
+    let hundredths = (cores * 10_000.0).round();
+    if !(1.0..=i32::MAX as f64).contains(&hundredths) {
+        return None;
+    }
+    format_cpu_quota_hundredths(hundredths as u32)
+}
+
+fn format_cpu_quota_hundredths(hundredths: u32) -> Option<String> {
+    let whole = hundredths / 100;
+    let fraction = hundredths % 100;
+    if fraction == 0 {
+        Some(format!("{whole}%"))
+    } else if fraction.is_multiple_of(10) {
+        Some(format!("{whole}.{}%", fraction / 10))
+    } else {
+        Some(format!("{whole}.{fraction:02}%"))
+    }
 }
 
 /// Resolve `[sandbox.limits] cpu_total` into an aggregate `CPUQuota` percent for
@@ -508,7 +713,7 @@ pub fn resolve_cpu_total(value: &str, ncpu: usize) -> Option<String> {
     }
     if v.eq_ignore_ascii_case("auto") {
         let cores = ncpu.saturating_sub(2).max(1);
-        return Some(format!("{}%", cores * 100));
+        return cpu_cores_to_percent(&cores.to_string());
     }
     cpu_cores_to_percent(v)
 }
@@ -570,7 +775,7 @@ pub fn format_mem_bytes(bytes: u64) -> String {
 }
 
 /// Turn a systemd `CPUQuotaPerSecUSec=` value — what `systemctl show` reports
-/// for a slice's **live** `CPUQuota` — back into the `NNN%` spelling
+/// for a slice's **live** `CPUQuota` — back into the percentage spelling
 /// [`resolve_cpu_total`] produces, so `thegn doctor` can compare configured
 /// against in-effect and flag drift.
 ///
@@ -584,8 +789,10 @@ pub fn quota_usec_to_percent(value: &str) -> Option<String> {
         return None;
     }
     let usec = parse_systemd_timespan_usec(v)?;
-    // 1 second of CPU per second == 100%.
-    Some(format!("{}%", usec / 10_000))
+    // 1 second of CPU per second == 100%. The unit property is in usec, so
+    // each hundredth of a percent is 100 usec.
+    let hundredths = u32::try_from(usec / 100).ok()?;
+    format_cpu_quota_hundredths(hundredths)
 }
 
 /// Sum a systemd timespan (`"1s 500ms"`, `"6s"`, `"2min"`) into microseconds.
@@ -620,14 +827,29 @@ fn parse_systemd_timespan_usec(v: &str) -> Option<u64> {
 /// for [`CPU_SLICE`]. Empty / `"off"` / `"none"` ⇒ no aggregate memory cap,
 /// which is also the default (unlike `cpu_total`, there is no `"auto"` — there
 /// is no defensible fraction of a machine's RAM to claim without being told).
-/// The value is passed through verbatim, so systemd's own suffixes (`G`, `M`,
-/// `%`) all work.
+/// Systemd accepts byte sizes, bare byte counts, and percentages of installed
+/// memory. Sizes are normalized to uppercase units; percentages are preserved.
 pub fn resolve_memory_total(value: &str) -> Option<String> {
     let v = value.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
         return None;
     }
-    systemd_bytes(v)
+    if let Some(percent) = v.strip_suffix('%') {
+        // systemd's parse_percent accepts canonical decimal integers only;
+        // Rust's float parser also accepts exponent notation such as `5e1`.
+        if percent.is_empty()
+            || (percent.len() > 1 && percent.starts_with('0'))
+            || !percent.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let percent = percent.parse::<u32>().ok()?;
+        if percent == 0 {
+            return None;
+        }
+        return (percent <= 100).then(|| v.to_string());
+    }
+    systemd_mem_arg(v)
 }
 
 /// A `[sandbox.limits]` memory value as **systemd** spells it.
@@ -667,7 +889,7 @@ fn systemd_bytes(value: &str) -> Option<String> {
     Some(format!("{num}{unit}"))
 }
 
-/// [`systemd_bytes`] with a passthrough for a bare byte count, for the argv
+/// `systemd_bytes` with a passthrough for a bare byte count, for the argv
 /// builders: `MemoryMax=1073741824` is as valid as `MemoryMax=1G`.
 fn systemd_mem_arg(value: &str) -> Option<String> {
     let v = value.trim();
@@ -675,7 +897,7 @@ fn systemd_mem_arg(value: &str) -> Option<String> {
         return None;
     }
     if v.chars().all(|c| c.is_ascii_digit()) {
-        return Some(v.to_string());
+        return v.parse::<u64>().ok().map(|_| v.to_string());
     }
     systemd_bytes(v)
 }
@@ -797,7 +1019,7 @@ pub(crate) fn wrap_pane_argv(spec: &SandboxSpec, argv: Vec<String>) -> Vec<Strin
     wrap_argv_role(spec, argv, false)
 }
 
-/// Like [`wrap_pane_argv`], for a sandboxed background job (sealed gate, stage
+/// Like `wrap_pane_argv`, for a sandboxed background job (sealed gate, stage
 /// executor, queue agent): background caps only, and any pane-only `-p`
 /// properties the Systemd backend wrote inline are peeled back off.
 pub(crate) fn wrap_background_entry_argv(spec: &SandboxSpec, argv: Vec<String>) -> Vec<String> {
@@ -842,7 +1064,7 @@ fn wrap_argv_role(spec: &SandboxSpec, argv: Vec<String>, background: bool) -> Ve
         argv
     };
     let argv_original = argv.clone();
-    let bus_env = current_scope_bus_env();
+    let bus_env = scope_bus_env_with_overlay(&spec.env);
     let facts = detect_cap_facts();
     // The scope's explicit environment is the same environment used to decide
     // whether `systemd-run --user` can reach the user manager. In particular,
@@ -868,6 +1090,14 @@ fn wrap_argv_role(spec: &SandboxSpec, argv: Vec<String>, background: bool) -> Ve
         mechanism,
         role,
     );
+    let wrapped = if has_systemd_scope(&wrapped) {
+        bus_env
+            .as_ref()
+            .map(|env| keep_bus_for_scope_only(wrapped.clone(), env))
+            .unwrap_or(wrapped)
+    } else {
+        wrapped
+    };
     pane_wrap_or_plain(wrapped, argv_original, false)
 }
 
@@ -1034,7 +1264,7 @@ pub fn wrap_uncontained_pane_argv(argv: Vec<String>) -> Vec<String> {
         if !background_scope_usable_with_env(&bus_env) {
             return argv;
         }
-        return wrapped;
+        return keep_bus_for_scope_only(wrapped, &bus_env);
     }
     wrapped
 }
@@ -1059,7 +1289,7 @@ pub fn publish_background_limits(limits: SandboxLimits) {
     BACKGROUND_LIMITS.get_or_init(|| limits);
 }
 
-/// Does `systemd-run --user --scope` actually work here? [`detect_cpu_cap`]
+/// Does `systemd-run --user --scope` actually work here? Cap detection
 /// establishes that the binary exists and that cgroup `cpu` is delegated, which
 /// is necessary but not sufficient — the user manager still has to accept the
 /// transient unit.
@@ -1069,37 +1299,104 @@ pub fn publish_background_limits(limits: SandboxLimits) {
 /// non-zero exit, which the fold gate cannot tell apart from "the test suite
 /// failed" — so a broken cap would silently blame a perfectly good branch. That
 /// is a worse bug than the one capping exists to fix, so pay one `true` spawn per
-/// process (memoized) to be sure. Only background callers reach this; the pane
-/// path must never spawn near the event loop.
+/// bus environment (cached for `SCOPE_PROBE_TTL`) to be sure. Blocking callers
+/// probe; the control API path only reads a fresh verdict and falls back
+/// promptly while the probe is cold or in flight.
 fn background_scope_usable() -> bool {
     current_scope_bus_env().is_some_and(|bus_env| background_scope_usable_with_env(&bus_env))
 }
 
 fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
-    let mut command = std::process::Command::new("env");
+    scope_usable_cached(bus_env, || {
+        probe_scope_with_command(bus_env, "systemd-run", SCOPE_PROBE_TIMEOUT)
+    })
+}
+
+/// A control request never probes: it uses a fresh cached verdict for this bus
+/// environment, or reports the scope unusable so the caller falls back promptly.
+/// The cache lock is never held across a probe, so this never waits on one.
+fn scope_probe_for_control_request(bus_env: &ScopeBusEnv) -> bool {
+    scope_probe_for_control_request_with(scope_probe_cache(), bus_env)
+}
+
+fn scope_probe_for_control_request_with(cache: &ScopeProbeCache, bus_env: &ScopeBusEnv) -> bool {
+    cached_scope_probe(cache, bus_env, Instant::now()).unwrap_or(false)
+}
+
+fn probe_scope_with_command(bus_env: &ScopeBusEnv, systemd_run: &str, timeout: Duration) -> bool {
+    let mut argv = vec!["env".to_string()];
     if let Some(runtime_dir) = &bus_env.runtime_dir {
-        command.arg(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+        argv.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
     }
     if let Some(bus_address) = &bus_env.bus_address {
-        command.arg(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+        argv.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
     }
-    command
-        .args([
-            "systemd-run",
+    argv.extend(
+        [
+            systemd_run,
             "--user",
             "--scope",
             "--quiet",
             "--collect",
             "--expand-environment=no",
-            "--unsetenv=XDG_RUNTIME_DIR",
-            "--unsetenv=DBUS_SESSION_BUS_ADDRESS",
             "--",
+            "env",
+            "-u",
+            "XDG_RUNTIME_DIR",
+            "-u",
+            "DBUS_SESSION_BUS_ADDRESS",
             "true",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command.status().map(|s| s.success()).unwrap_or(false)
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    crate::sandbox::status_with_timeout(&argv, timeout).unwrap_or(false)
+}
+
+/// Forget a cached user-manager scope check for the manager that was used to
+/// compose a launch. The key is carried with the launch so later environment
+/// changes cannot invalidate a different manager's result.
+pub fn invalidate_scope_probe_for(key: &ScopeProbeKey) {
+    forget_scope_probe(scope_probe_cache(), key);
+}
+
+fn scope_launch_attempt_with<T, E>(
+    cache: &ScopeProbeCache,
+    key: Option<&ScopeProbeKey>,
+    launch: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let result = launch();
+    if result.is_err()
+        && let Some(key) = key
+    {
+        forget_scope_probe(cache, key);
+    }
+    result
+}
+
+/// Run a scope-backed launch and invalidate its manager's probe if launch
+/// setup fails. The key must be the manager used to compose the launch.
+pub fn scope_launch_attempt<T, E>(
+    key: Option<&ScopeProbeKey>,
+    launch: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    scope_launch_attempt_with(scope_probe_cache(), key, launch)
+}
+
+/// Forget the cached user-manager scope check after a scope could not be
+/// launched. The next open will check the current manager again.
+pub fn invalidate_scope_probe() {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty());
+    let bus_address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty());
+    let bus_env = ScopeBusEnv {
+        runtime_dir,
+        bus_address,
+    };
+    forget_scope_probe(scope_probe_cache(), &bus_env);
 }
 
 /// Wrap a thegn-spawned **background job** — the merge-queue gate, an agent
@@ -1130,8 +1427,10 @@ pub fn wrap_background_argv(argv: Vec<String>) -> Vec<String> {
 /// How a background/control argv was wrapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundWrap {
-    /// Joined the aggregate slice (scope or nice prefix applied).
+    /// Joined the aggregate systemd slice.
     Wrapped,
+    /// The process did not join the aggregate systemd slice.
+    NotInSlice,
     /// The caller declared the argv already capped.
     AlreadyCapped,
     /// No resource policy was published.
@@ -1145,6 +1444,7 @@ fn background_wrap_outcome(
     has_policy: bool,
     wraps_with_scope: bool,
     scope_usable: bool,
+    joins_shared_slice: bool,
 ) -> BackgroundWrap {
     if already_capped {
         BackgroundWrap::AlreadyCapped
@@ -1152,16 +1452,37 @@ fn background_wrap_outcome(
         BackgroundWrap::NoPolicy
     } else if wraps_with_scope && !scope_usable {
         BackgroundWrap::ScopeUnusable
+    } else if !wraps_with_scope || !joins_shared_slice {
+        BackgroundWrap::NotInSlice
     } else {
         BackgroundWrap::Wrapped
     }
+}
+
+fn background_wrap_outcome_for_argv(
+    already_capped: bool,
+    has_policy: bool,
+    argv: &[String],
+    scope_usable: bool,
+) -> BackgroundWrap {
+    let wraps_with_scope = has_systemd_scope(argv);
+    let joins_shared_slice = argv
+        .iter()
+        .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE));
+    background_wrap_outcome(
+        already_capped,
+        has_policy,
+        wraps_with_scope,
+        scope_usable,
+        joins_shared_slice,
+    )
 }
 
 /// Like [`wrap_background_argv`], and report whether the aggregate cap applied.
 ///
 /// Callers must be off the event loop — the scope usability probe can spawn.
 pub fn wrap_background_argv_reporting(argv: Vec<String>) -> (Vec<String>, BackgroundWrap) {
-    wrap_control_argv_reporting(argv, false)
+    wrap_reporting_inner(argv, false, None, false, None, true)
 }
 
 /// Wrap an argv the **control plane** is about to spawn (the pane daemon's
@@ -1188,19 +1509,49 @@ pub fn wrap_background_argv_reporting(argv: Vec<String>) -> (Vec<String>, Backgr
 /// Fail-safe like the background path: with no published policy, or a scope
 /// wrapper that does not work here, the argv runs exactly as it would have.
 ///
-/// Callers must be off the event loop — the probe spawns.
+/// Reads a recent scope verdict without probing; cold or expired verdicts use
+/// the soft/no-cap fallback so a daemon request never waits on the probe.
 pub fn wrap_control_argv(argv: Vec<String>, already_capped: bool) -> Vec<String> {
     wrap_control_argv_reporting(argv, already_capped).0
 }
 
 /// Like [`wrap_control_argv`], and report whether the aggregate cap applied.
 ///
-/// Callers must be off the event loop — the scope usability probe can spawn.
+/// Reads a recent scope verdict without probing; cold or expired verdicts use
+/// the soft/no-cap fallback so a daemon request never waits on the probe.
 pub fn wrap_control_argv_reporting(
     argv: Vec<String>,
     already_capped: bool,
 ) -> (Vec<String>, BackgroundWrap) {
-    wrap_reporting_inner(argv, already_capped, None, false)
+    // Control API calls can arrive before startup finishes warming the probe.
+    // They must never spend the probe deadline on a daemon async worker.
+    wrap_reporting_inner(argv, already_capped, None, false, None, false)
+}
+
+/// Like [`wrap_control_argv_reporting`], using the launch environment overlay
+/// and returning the manager key associated with a scope wrapper.
+pub fn wrap_control_argv_reporting_for_env(
+    argv: Vec<String>,
+    already_capped: bool,
+    env: &[(String, String)],
+) -> (Vec<String>, BackgroundWrap, Option<ScopeProbeKey>) {
+    let bus_env = scope_bus_env_with_overlay(env);
+    let (wrapped, outcome) = wrap_reporting_inner(
+        argv,
+        already_capped,
+        None,
+        false,
+        Some(bus_env.clone()),
+        false,
+    );
+    let wrapped = match (has_systemd_scope(&wrapped), bus_env.as_ref()) {
+        (true, Some(bus_env)) => keep_bus_for_scope_only(wrapped, bus_env),
+        _ => wrapped,
+    };
+    let key = has_systemd_scope(&wrapped)
+        .then(|| scope_probe_key_for_argv(&wrapped, env))
+        .flatten();
+    (wrapped, outcome, key)
 }
 
 /// What a named background scope runs — the attribution popup groups the
@@ -1323,7 +1674,7 @@ pub fn wrap_background_argv_tagged_reporting(
     argv: Vec<String>,
     tag: &ScopeTag,
 ) -> (Vec<String>, BackgroundWrap) {
-    wrap_reporting_inner(argv, false, Some(tag), false)
+    wrap_reporting_inner(argv, false, Some(tag), false, None, true)
 }
 
 /// Like [`wrap_background_argv_tagged_reporting`], for entries whose child
@@ -1331,7 +1682,7 @@ pub fn wrap_background_argv_tagged_reporting(
 /// systemd client gets the validated host values, while systemd removes them
 /// from the inner service environment.
 pub fn wrap_background_argv_tagged_scrubbed(argv: Vec<String>, tag: &ScopeTag) -> Vec<String> {
-    wrap_reporting_inner(argv, false, Some(tag), true).0
+    wrap_reporting_inner(argv, false, Some(tag), true, None, true).0
 }
 
 fn wrap_reporting_inner(
@@ -1339,12 +1690,20 @@ fn wrap_reporting_inner(
     already_capped: bool,
     tag: Option<&ScopeTag>,
     scrubbed: bool,
+    bus_env_override: Option<Option<ScopeBusEnv>>,
+    probe_scope: bool,
 ) -> (Vec<String>, BackgroundWrap) {
     if already_capped {
-        return (argv, background_wrap_outcome(true, false, false, false));
+        return (
+            argv,
+            background_wrap_outcome(true, false, false, false, false),
+        );
     }
     let Some(limits) = BACKGROUND_LIMITS.get() else {
-        return (argv, background_wrap_outcome(false, false, false, false));
+        return (
+            argv,
+            background_wrap_outcome(false, false, false, false, false),
+        );
     };
     let host_os = crate::sandbox_backend::host_os();
     if host_os == HostOs::MacOs {
@@ -1354,16 +1713,22 @@ fn wrap_reporting_inner(
         let has_policy =
             slice_enabled(limits) || limits.memory.as_deref().and_then(systemd_mem_arg).is_some();
         if !has_policy {
-            return (argv, background_wrap_outcome(false, true, false, false));
+            return (
+                argv,
+                background_wrap_outcome(false, true, false, false, false),
+            );
         }
         if taskpolicy_usable() {
             return (
                 macos_background_argv(argv.clone(), true, Vec::new()),
-                background_wrap_outcome(false, true, false, false),
+                background_wrap_outcome(false, true, false, false, false),
             );
         }
         if !detect_cap_facts().nice {
-            return (argv, background_wrap_outcome(false, true, false, false));
+            return (
+                argv,
+                background_wrap_outcome(false, true, false, false, false),
+            );
         }
         let nice_wrapped = cap_prefix_named(
             Backend::None,
@@ -1376,16 +1741,20 @@ fn wrap_reporting_inner(
         );
         return (
             nice_wrapped,
-            background_wrap_outcome(false, true, false, false),
+            background_wrap_outcome(false, true, false, false, false),
         );
     }
-    let bus_env = current_scope_bus_env();
+    let bus_env = bus_env_override.unwrap_or_else(current_scope_bus_env);
     let facts = detect_cap_facts();
     let mut mech = cpu_cap_for_scope_env(facts, bus_env.as_ref());
     let scope_ready = mech != CpuCap::ScopeHard
-        || bus_env
-            .as_ref()
-            .is_some_and(background_scope_usable_with_env);
+        || bus_env.as_ref().is_some_and(|env| {
+            if probe_scope {
+                background_scope_usable_with_env(env)
+            } else {
+                scope_probe_for_control_request(env)
+            }
+        });
     if !scope_ready {
         mech = if facts.nice {
             CpuCap::NiceSoft
@@ -1406,10 +1775,9 @@ fn wrap_reporting_inner(
         CapRole::Background,
         unit.as_deref(),
     );
-    // Only the scope path can break the inner command; `nice` cannot.
     let wraps_with_scope = has_systemd_scope(&wrapped);
-    let scope_usable = wraps_with_scope && scope_ready;
-    let outcome = background_wrap_outcome(false, true, wraps_with_scope, scope_usable);
+    // Only the scope path can break the inner command; `nice` cannot.
+    let outcome = background_wrap_outcome_for_argv(false, true, &wrapped, scope_ready);
     let wrapped = if wraps_with_scope && scrubbed {
         bus_env
             .as_ref()
@@ -1455,8 +1823,8 @@ fn taskpolicy_usable() -> bool {
 ///
 /// The probe spawns a real `systemd-run … true`, which has no business
 /// happening on a control-API request path. A daemon calls this once at startup
-/// (off the runtime's worker threads) so every later `sessions.open` finds the
-/// answer already cached.
+/// away from runtime workers. The result is reused for 15 seconds; later cold
+/// or expired probes also need to run away from async request workers.
 ///
 /// Returns the verdict rather than discarding it, so the caller can log what it
 /// found — a ceiling that silently isn't there is worth a line in the log.
@@ -1493,7 +1861,7 @@ enum CapRole {
 
 /// Wrap a host-toolchain argv (bwrap / bare shell) so its whole process tree is
 /// CPU-capped. Pure over `mech` for testability. Attaches it to the shared
-/// [`CPU_SLICE`] (aggregate ceiling) and — for [`CapRole::Pane`] only, see that
+/// [`CPU_SLICE`] (aggregate ceiling) and — for `CapRole::Pane` only, see that
 /// type — adds the per-pane `CPUQuota` from `[sandbox.limits] cpu`. Returns
 /// `argv` unchanged when there is nothing to enforce, the backend isn't a local
 /// host-toolchain shell, or the argv already starts with `systemd-run` (the
@@ -1509,7 +1877,7 @@ fn cap_prefix(
     cap_prefix_named(backend, is_local, limits, argv, mech, role, None)
 }
 
-/// [`cap_prefix`] with an optional transient unit name. The name lands only on
+/// `cap_prefix` with an optional transient unit name. The name lands only on
 /// the [`CpuCap::ScopeHard`] prefix (`--unit=<name>`); `nice` has no unit.
 fn cap_prefix_named(
     backend: Backend,
@@ -1638,6 +2006,14 @@ mod tests {
         );
         let separator = wrapped.iter().position(|word| word == "--").unwrap();
         assert_eq!(
+            wrapped[separator + 1..separator + 6]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            SCOPE_INNER_UNSET.to_vec()
+        );
+        let separator = separator + SCOPE_INNER_UNSET.len();
+        assert_eq!(
             wrapped[separator + 1..separator + 4]
                 .iter()
                 .map(String::as_str)
@@ -1653,14 +2029,8 @@ mod tests {
         );
         assert!(wrapped.iter().any(|word| word == "--expand-environment=no"));
         assert!(
-            wrapped
-                .iter()
-                .any(|word| word == "--unsetenv=XDG_RUNTIME_DIR")
-        );
-        assert!(
-            wrapped
-                .iter()
-                .any(|word| word == "--unsetenv=DBUS_SESSION_BUS_ADDRESS")
+            !wrapped.iter().any(|word| word.starts_with("--unsetenv")),
+            "systemd-run --unsetenv needs systemd 256+"
         );
     }
 
@@ -1754,15 +2124,33 @@ mod tests {
         assert_eq!(resolve_memory_total(""), None);
         assert_eq!(resolve_memory_total("off"), None);
         assert_eq!(resolve_memory_total("NONE"), None);
+        assert_eq!(resolve_memory_total("0"), None);
+        assert_eq!(
+            resolve_memory_total("1073741824").as_deref(),
+            Some("1073741824")
+        );
+        assert_eq!(resolve_memory_total("50%").as_deref(), Some("50%"));
+        assert_eq!(resolve_memory_total("100%").as_deref(), Some("100%"));
+        assert_eq!(resolve_memory_total("0%"), None);
+        assert_eq!(resolve_memory_total("5e1%"), None);
+        assert_eq!(resolve_memory_total("50.0%"), None);
+        assert_eq!(resolve_memory_total("050%"), None);
         // Junk omits ONE property rather than poisoning the transaction.
         assert_eq!(resolve_memory_total("lots"), None);
-        assert_eq!(resolve_memory_total("12%"), None);
+        assert_eq!(resolve_memory_total("101%"), None);
+        assert_eq!(resolve_memory_total("-1%"), None);
+        assert_eq!(resolve_memory_total("twelve%"), None);
     }
 
     #[test]
     fn systemd_mem_arg_passes_a_bare_byte_count() {
         // `MemoryMax=1073741824` is as valid as `MemoryMax=1G`.
         assert_eq!(systemd_mem_arg("1073741824").as_deref(), Some("1073741824"));
+        assert_eq!(
+            systemd_mem_arg("18446744073709551615").as_deref(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(systemd_mem_arg("18446744073709551616"), None);
         assert_eq!(systemd_mem_arg("4g").as_deref(), Some("4G"));
         assert_eq!(systemd_mem_arg(""), None);
         assert_eq!(systemd_mem_arg("junk"), None);
@@ -2294,6 +2682,196 @@ mod tests {
     }
 
     #[test]
+    fn scope_probe_cache_is_keyed_by_manager_and_expires() {
+        let cache = ScopeProbeCache::default();
+        let now = Instant::now();
+        let first = ScopeBusEnv {
+            runtime_dir: Some("/runtime/build-host-1".into()),
+            bus_address: Some("unix:path=/runtime/build-host-1/bus".into()),
+        };
+        let moved = ScopeBusEnv {
+            runtime_dir: Some("/runtime/build-host-1".into()),
+            bus_address: Some("unix:path=/runtime/build-host-1/alternate-bus".into()),
+        };
+        remember_scope_probe(&cache, first.clone(), true, now);
+        assert_eq!(cached_scope_probe(&cache, &first, now), Some(true));
+        assert_eq!(cached_scope_probe(&cache, &moved, now), None);
+        assert_eq!(
+            cached_scope_probe(&cache, &first, now + SCOPE_PROBE_TTL),
+            None
+        );
+        forget_scope_probe(&cache, &first);
+    }
+
+    #[test]
+    fn scope_probe_is_reused_for_the_same_manager_and_repeated_after_a_bus_move() {
+        let cache = ScopeProbeCache::default();
+        let first = ScopeBusEnv {
+            runtime_dir: Some("/runtime/example-host".into()),
+            bus_address: Some("unix:path=/runtime/example-host/bus".into()),
+        };
+        let moved = ScopeBusEnv {
+            runtime_dir: first.runtime_dir.clone(),
+            bus_address: Some("unix:path=/runtime/example-host/moved-bus".into()),
+        };
+        let first_calls = std::cell::Cell::new(0);
+        assert!(scope_usable_cached_with(&cache, &first, || {
+            first_calls.set(first_calls.get() + 1);
+            true
+        }));
+        assert!(scope_usable_cached_with(&cache, &first, || {
+            first_calls.set(first_calls.get() + 1);
+            false
+        }));
+        assert_eq!(first_calls.get(), 1);
+        let moved_calls = std::cell::Cell::new(0);
+        assert!(!scope_usable_cached_with(&cache, &moved, || {
+            moved_calls.set(moved_calls.get() + 1);
+            false
+        }));
+        assert_eq!(moved_calls.get(), 1);
+        forget_scope_probe(&cache, &first);
+        forget_scope_probe(&cache, &moved);
+    }
+
+    #[test]
+    fn scoped_argv_carries_the_manager_environment_used_for_its_probe() {
+        let argv = vec![
+            "env".into(),
+            "XDG_RUNTIME_DIR=/runtime/build-host-1".into(),
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/build-host-1/bus".into(),
+            "systemd-run".into(),
+            "--user".into(),
+            "--scope".into(),
+            "--".into(),
+            "sh".into(),
+        ];
+        assert_eq!(
+            scope_probe_key_for_argv(&argv, &[]),
+            Some(ScopeProbeKey {
+                runtime_dir: Some("/runtime/build-host-1".into()),
+                bus_address: Some("unix:path=/runtime/build-host-1/bus".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn stopped_manager_probe_is_cached_as_unusable_until_expiry() {
+        let cache = ScopeProbeCache::default();
+        let now = Instant::now();
+        let stopped = ScopeBusEnv {
+            runtime_dir: Some("/runtime/stopped-manager".into()),
+            bus_address: Some("unix:path=/runtime/stopped-manager/bus".into()),
+        };
+        remember_scope_probe(&cache, stopped.clone(), false, now);
+        assert_eq!(cached_scope_probe(&cache, &stopped, now), Some(false));
+        assert_eq!(
+            cached_scope_probe(&cache, &stopped, now + SCOPE_PROBE_TTL),
+            None
+        );
+        forget_scope_probe(&cache, &stopped);
+    }
+
+    #[test]
+    fn rejected_scope_launch_invalidates_the_manager_probe() {
+        let cache = ScopeProbeCache::default();
+        let now = Instant::now();
+        let rejected = ScopeBusEnv {
+            runtime_dir: Some("/runtime/rejected-manager".into()),
+            bus_address: Some("unix:path=/runtime/rejected-manager/bus".into()),
+        };
+        remember_scope_probe(&cache, rejected.clone(), true, now);
+        assert_eq!(cached_scope_probe(&cache, &rejected, now), Some(true));
+        let launch: Result<(), &str> =
+            scope_launch_attempt_with(&cache, Some(&rejected), || Err("scope rejected"));
+        assert_eq!(launch, Err("scope rejected"));
+        assert_eq!(cached_scope_probe(&cache, &rejected, now), None);
+        let calls = std::cell::Cell::new(0);
+        assert!(!scope_usable_cached_with(&cache, &rejected, || {
+            calls.set(calls.get() + 1);
+            false
+        }));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn successful_scope_launch_keeps_probe_after_a_nonzero_shell_exit() {
+        let cache = ScopeProbeCache::default();
+        let key = ScopeBusEnv {
+            runtime_dir: Some("/runtime/example-host".into()),
+            bus_address: Some("unix:path=/runtime/example-host/bus".into()),
+        };
+        let probe_calls = std::cell::Cell::new(0);
+        assert!(scope_usable_cached_with(&cache, &key, || {
+            probe_calls.set(probe_calls.get() + 1);
+            true
+        }));
+        let launch: Result<u32, &str> = scope_launch_attempt_with(&cache, Some(&key), || Ok(42));
+        assert_eq!(launch, Ok(42));
+        let shell_exit = Some(23);
+        assert_ne!(shell_exit, Some(0));
+        assert!(scope_usable_cached_with(&cache, &key, || {
+            probe_calls.set(probe_calls.get() + 1);
+            false
+        }));
+        assert_eq!(probe_calls.get(), 1);
+    }
+
+    #[test]
+    fn invalidation_during_an_in_flight_probe_discards_its_result() {
+        let cache = std::sync::Arc::new(ScopeProbeCache::default());
+        let key = ScopeBusEnv {
+            runtime_dir: Some("/runtime/build-host-1".into()),
+            bus_address: Some("unix:path=/runtime/build-host-1/bus".into()),
+        };
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let finish = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_cache = cache.clone();
+        let worker_key = key.clone();
+        let worker_started = started.clone();
+        let worker_finish = finish.clone();
+        let worker_calls = calls.clone();
+        let worker = std::thread::spawn(move || {
+            scope_usable_cached_with(&worker_cache, &worker_key, || {
+                if worker_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    worker_started.wait();
+                    worker_finish.wait();
+                    true
+                } else {
+                    false
+                }
+            })
+        });
+        started.wait();
+        forget_scope_probe(&cache, &key);
+        finish.wait();
+        assert!(!worker.join().expect("probe worker"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            cached_scope_probe(&cache, &key, Instant::now()),
+            Some(false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresponsive_scope_probe_times_out_and_keeps_the_plain_shell_argv() {
+        let shell = crate::util::which_path("sh").expect("test shell");
+        let argv = vec![shell, "-c".into(), "sleep 30".into()];
+        let started = Instant::now();
+        let usable =
+            crate::sandbox::status_with_timeout(&argv, Duration::from_millis(50)).unwrap_or(false);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!usable);
+        let plain = vec!["sh".into(), "-i".into()];
+        assert_eq!(
+            pane_wrap_or_plain(vec!["systemd-run".into()], plain.clone(), !usable),
+            plain
+        );
+    }
+
+    #[test]
     fn pane_scope_fallback_returns_plain_argv_when_scope_is_known_unusable() {
         let wrapped = vec![
             "systemd-run".into(),
@@ -2712,6 +3290,131 @@ mod tests {
     }
 
     #[test]
+    fn physical_ncpu_prefers_online_over_hotplug_slots() {
+        // A 4-vCPU VM whose firmware advertises 64 hotplug slots: `possible`
+        // read 64 and `auto` published a 6200% ceiling on a 4-core box.
+        let read = |path: &str| match path {
+            "/sys/devices/system/cpu/online" => Some("0-3\n".to_string()),
+            "/sys/devices/system/cpu/possible" => Some("0-63\n".to_string()),
+            _ => None,
+        };
+        assert_eq!(physical_ncpu_from(&read), 4);
+        // Without `online`, the older sources still answer.
+        let possible_only =
+            |path: &str| (path == "/sys/devices/system/cpu/possible").then(|| "0-7".to_string());
+        assert_eq!(physical_ncpu_from(&possible_only), 8);
+        let cpuinfo_only = |path: &str| {
+            (path == "/proc/cpuinfo").then(|| "processor\t: 0\nprocessor\t: 1\n".to_string())
+        };
+        assert_eq!(physical_ncpu_from(&cpuinfo_only), 2);
+        let online_invalid_possible_many_cpuinfo_four = |path: &str| match path {
+            "/sys/devices/system/cpu/online" => Some("invalid".to_string()),
+            "/sys/devices/system/cpu/possible" => Some("0-63".to_string()),
+            "/proc/cpuinfo" => {
+                Some("processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n".to_string())
+            }
+            _ => None,
+        };
+        assert_eq!(
+            physical_ncpu_from(&online_invalid_possible_many_cpuinfo_four),
+            4
+        );
+    }
+
+    #[test]
+    fn fractional_cpu_quota_precision_and_systemd_range_are_preserved() {
+        assert_eq!(cpu_cores_to_percent("0.004").as_deref(), Some("0.4%"));
+        assert_eq!(cpu_cores_to_percent("0.00001"), None);
+        assert_eq!(resolve_cpu_total("0.004", 8).as_deref(), Some("0.4%"));
+        assert_eq!(quota_usec_to_percent("4000us").as_deref(), Some("0.4%"));
+        assert_eq!(cpu_cores_to_percent("1e100"), None);
+        assert_eq!(resolve_cpu_total("1e100", 8), None);
+        assert_eq!(cpu_cores_to_percent("1.234").as_deref(), Some("123.4%"));
+        let l = limits(Some("0.004"), None, Some("0.004"));
+        let argv = vec!["sh".to_string()];
+        let out = cap_prefix(
+            Backend::None,
+            true,
+            &l,
+            argv,
+            CpuCap::ScopeHard,
+            CapRole::Pane,
+        );
+        assert!(out.iter().any(|w| w == "CPUQuota=0.4%"), "{out:?}");
+        assert!(systemd_cap_args(&l).iter().any(|w| w == "CPUQuota=0.4%"));
+        let out_of_range = limits(Some("1e100"), None, Some("1e100"));
+        assert!(
+            systemd_cap_args(&out_of_range)
+                .iter()
+                .all(|word| !word.starts_with("CPUQuota="))
+        );
+        assert_eq!(resolve_cpu_total("1e100", 8), None);
+    }
+
+    #[test]
+    fn control_request_cache_lookup_does_not_wait_for_startup_probe() {
+        use std::sync::{Arc, mpsc};
+
+        let cache = Arc::new(ScopeProbeCache::default());
+        let bus_env = ScopeBusEnv {
+            runtime_dir: Some("/run/user/1000".into()),
+            bus_address: None,
+        };
+        let probe_cache = Arc::clone(&cache);
+        let probe_env = bus_env.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            scope_usable_cached_with(&probe_cache, &probe_env, || {
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                true
+            })
+        });
+
+        started_rx.recv().unwrap();
+        let request_cache = Arc::clone(&cache);
+        let request_env = bus_env.clone();
+        let (request_tx, request_rx) = mpsc::channel();
+        let request = std::thread::spawn(move || {
+            let result = scope_probe_for_control_request_with(&request_cache, &request_env);
+            request_tx.send(result).unwrap();
+        });
+        assert!(
+            !request_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .unwrap()
+        );
+        request.join().unwrap();
+        finish_tx.send(()).unwrap();
+        assert!(probe.join().unwrap());
+        assert!(scope_probe_for_control_request_with(&cache, &bus_env));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_scope_probe_path_honors_deadline_for_slow_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_systemd_run = dir.path().join("fake-systemd-run");
+        std::fs::write(&fake_systemd_run, "#!/bin/sh\nsleep 1\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake_systemd_run).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_systemd_run, permissions).unwrap();
+        let bus_env = ScopeBusEnv {
+            runtime_dir: Some("/run/user/1000".into()),
+            bus_address: None,
+        };
+
+        assert!(!probe_scope_with_command(
+            &bus_env,
+            fake_systemd_run.to_str().unwrap(),
+            std::time::Duration::from_millis(20),
+        ));
+    }
+
+    #[test]
     fn cpuinfo_processor_lines_are_counted() {
         let body = "processor\t: 0\nvendor_id\t: X\n\nprocessor\t: 1\nvendor_id\t: X\n";
         assert_eq!(parse_cpuinfo_processors(body), Some(2));
@@ -2777,24 +3480,79 @@ mod tests {
     #[test]
     fn background_wrap_outcome_names_every_case() {
         assert_eq!(
-            background_wrap_outcome(false, false, false, false),
+            background_wrap_outcome(false, false, false, false, false),
             BackgroundWrap::NoPolicy
         );
         assert_eq!(
-            background_wrap_outcome(true, false, false, false),
+            background_wrap_outcome(true, false, false, false, false),
             BackgroundWrap::AlreadyCapped
         );
         assert_eq!(
-            background_wrap_outcome(false, true, true, true),
+            background_wrap_outcome(false, true, true, true, true),
             BackgroundWrap::Wrapped
         );
         assert_eq!(
-            background_wrap_outcome(false, true, false, false),
-            BackgroundWrap::Wrapped
+            background_wrap_outcome(false, true, false, false, false),
+            BackgroundWrap::NotInSlice
         );
         assert_eq!(
-            background_wrap_outcome(false, true, true, false),
+            background_wrap_outcome(false, true, true, false, false),
             BackgroundWrap::ScopeUnusable
+        );
+    }
+
+    #[test]
+    fn background_wrapper_reports_only_shared_slice_membership_as_wrapped() {
+        let argv = sv(&["sh", "-c", "true"]);
+
+        let nice_limits = limits(None, None, Some("8"));
+        let nice = cap_prefix(
+            Backend::None,
+            true,
+            &nice_limits,
+            argv.clone(),
+            CpuCap::NiceSoft,
+            CapRole::Background,
+        );
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &nice, false),
+            BackgroundWrap::NotInSlice
+        );
+        assert!(nice.iter().any(|arg| arg == "nice"));
+
+        let plain = cap_prefix(
+            Backend::None,
+            true,
+            &nice_limits,
+            argv.clone(),
+            CpuCap::None,
+            CapRole::Background,
+        );
+        assert_eq!(plain, argv);
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &plain, false),
+            BackgroundWrap::NotInSlice
+        );
+
+        let memory_only = limits(None, Some("24G"), Some("off"));
+        let outside_slice = cap_prefix(
+            Backend::None,
+            true,
+            &memory_only,
+            sv(&["sh", "-c", "true"]),
+            CpuCap::ScopeHard,
+            CapRole::Background,
+        );
+        assert!(has_systemd_scope(&outside_slice));
+        assert!(outside_slice.iter().any(|arg| arg == "MemoryMax=24G"));
+        assert!(
+            !outside_slice
+                .iter()
+                .any(|arg| arg.strip_prefix("--slice=") == Some(CPU_SLICE))
+        );
+        assert_eq!(
+            background_wrap_outcome_for_argv(false, true, &outside_slice, true),
+            BackgroundWrap::NotInSlice
         );
     }
 

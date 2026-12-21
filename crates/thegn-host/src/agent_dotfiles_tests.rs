@@ -5,6 +5,8 @@ fn configured_agent() -> Config {
     Config {
         agents: vec![NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: Vec::new(),

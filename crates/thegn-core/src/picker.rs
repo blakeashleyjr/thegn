@@ -100,12 +100,13 @@ fn external(_prompt: &str, options: &[String], bin: &str, args: &[&str]) -> Opti
     if !out.status.success() {
         return None;
     }
-    let choice = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if choice.is_empty() {
-        None
-    } else {
-        Some(choice)
-    }
+    choice_from_stdout(&out.stdout)
+}
+
+fn choice_from_stdout(stdout: &[u8]) -> Option<String> {
+    let output = String::from_utf8_lossy(stdout);
+    let choice = output.strip_suffix('\n').unwrap_or(output.as_ref());
+    (!choice.is_empty()).then(|| choice.to_string())
 }
 
 fn select_fallback(prompt: &str, options: &[String]) -> Option<String> {
@@ -204,5 +205,27 @@ pub fn pick_repo(cfg: &Config) -> Option<String> {
         if url.is_empty() { None } else { Some(url) }
     } else {
         Some(choice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choice_from_stdout;
+
+    #[test]
+    fn external_picker_preserves_whitespace_in_selected_paths() {
+        assert_eq!(
+            choice_from_stdout(b"  /repo with spaces  \n").as_deref(),
+            Some("  /repo with spaces  ")
+        );
+    }
+
+    #[test]
+    fn external_picker_removes_only_its_line_terminator() {
+        assert_eq!(
+            choice_from_stdout(b"selected\n").as_deref(),
+            Some("selected")
+        );
+        assert_eq!(choice_from_stdout(b"\n"), None);
     }
 }

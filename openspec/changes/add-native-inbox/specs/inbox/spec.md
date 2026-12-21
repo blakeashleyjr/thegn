@@ -54,6 +54,8 @@ rule events.
   `inbox_item` fact
 - **AND** an item whose notification was not recorded remains eligible for
   routing on replay
+- **AND** a failed notification write leaves the account cursor and seen-set
+  unadvanced so the item remains eligible on replay
 
 ### Requirement: Untrusted items and secret custody
 
@@ -66,6 +68,64 @@ literal `token` or `password` SHALL fail validation.
 
 - **WHEN** an account sets `token = "abc"`
 - **THEN** `config validate` refuses it
+
+### Requirement: Command environment entries are valid
+
+For a `command` account, each environment key SHALL be non-empty and contain
+neither `=` nor NUL, and each environment value SHALL contain no NUL. Config
+validation SHALL refuse an account that violates any of these rules.
+
+#### Scenario: Invalid command environment entry
+
+- **WHEN** a command account has an empty environment key, a key containing
+  `=`, a key containing NUL, or a value containing NUL
+- **THEN** `config validate` refuses the account
+
+### Requirement: Command program paths
+
+A command account's program path SHALL be normalized identically by its
+availability probe and runner. A leading `~/` SHALL expand to the daemon
+user's home only when that path can be represented without lossy conversion;
+bare names, including `~`, SHALL remain eligible for `PATH` lookup.
+
+#### Scenario: Tilde-prefixed executable path
+
+- **WHEN** the configured program starts with `~/` and the home path is UTF-8
+- **THEN** the probe checks and the runner starts the same expanded path
+
+#### Scenario: Bare tilde executable name
+
+- **WHEN** the configured program is exactly `~`
+- **THEN** the probe and runner treat it as a bare executable name on `PATH`
+
+### Requirement: Incomplete backend snapshots
+
+A backend returning a partial snapshot SHALL set `truncated` when it exceeds
+the requested item limit or its pagination cap leaves another page unfetched.
+
+#### Scenario: Todoist page cap
+
+- **WHEN** Todoist returns a next-page cursor on every page through its page cap
+- **THEN** the returned snapshot is marked truncated, even below the requested
+  item limit
+
+#### Scenario: Todoist repeats a task across pages
+
+- **WHEN** Todoist returns the same task id on multiple pages
+- **THEN** the snapshot contains that task once and a duplicate does not count
+  toward the item limit
+
+#### Scenario: Repeated Todoist refresh
+
+- **WHEN** the daemon first sees a Todoist task after its account baseline,
+  notification routing records its row, and the daemon refreshes it again
+- **THEN** one durable inbox row and one new-item event exist for that task
+
+#### Scenario: Todoist rate limit recovers
+
+- **WHEN** Todoist returns HTTP 429 and a later account refresh succeeds
+- **THEN** the failed refresh is transient and the successful refresh returns
+  its tasks
 
 ### Requirement: Panel reports failed account refreshes
 
@@ -80,3 +140,50 @@ to render.
   has inbox items
 - **THEN** the panel shows a user-visible `work` refresh error
 - **AND** it continues to list the `personal` account's items
+
+### Requirement: Fetches honour the account's limits
+
+The timed backend I/O for one account fetch, whether by the daemon or by
+`thegn inbox test`, SHALL end within the account's `timeout_secs`, however
+many requests or pages it takes. Synchronous secret resolution may complete
+before the runtime can observe timeout expiry. Every implemented kind SHALL
+return up to `max_items` items (1 to 500).
+A `command` account whose configured `cwd` is not a directory SHALL fail to
+start and its probe SHALL report it unavailable, rather than running in the
+daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
+credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
+SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
+display SHALL use only the first mailbox and ignore comments when identifying
+its address or display name. A command stream that exceeds the subprocess
+output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
+terminate the command's process group, reap the direct child, and publish no
+partial page.
+
+#### Scenario: Endless pagination
+
+- **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
+test` runs against it
+- **THEN** timed backend I/O fails with a timeout no later than the account's
+  `timeout_secs`, including all pagination
+
+#### Scenario: First mailbox sender display
+
+- **WHEN** an IMAP `From` header contains multiple mailboxes or an angle
+  address inside a comment
+- **THEN** sender display uses the first mailbox and ignores comment text
+
+#### Scenario: Misspelled cwd
+
+- **WHEN** a `command` account sets `cwd` to a path that does not exist
+- **THEN** its fetch fails with `cwd not found` and its probe is unavailable
+
+#### Scenario: Oversized command output
+
+- **WHEN** a command writes a line beyond the subprocess output limit
+- **THEN** the fetch fails as incomplete instead of returning a partial page
+
+#### Scenario: Cancelled command fetch
+
+- **WHEN** the daemon cancels a command fetch by dropping its future
+- **THEN** the command's process group is terminated, its direct child is
+  reaped, and no partial page is published

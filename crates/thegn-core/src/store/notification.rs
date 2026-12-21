@@ -28,6 +28,10 @@ pub trait NotificationStore {
     /// claim. Used to re-arm on recovery and to discard prior reset periods.
     fn rearm_usage_alerts(&self, account_window: &str, keep_claim_key: Option<&str>) -> Result<()>;
 
+    /// Retire claims belonging to one ended reset period, preserving claims
+    /// already recorded for later periods of the same account window.
+    fn rearm_usage_alert_period(&self, account_window: &str, ended_period: i64) -> Result<()>;
+
     /// Append a notification.  Returns the new row id.
     fn put_notification(
         &self,
@@ -58,6 +62,27 @@ pub trait NotificationStore {
         worktree_path: &str,
     ) -> Result<usize>;
 
+    /// Insert or replace the single notification for a source in one immediate
+    /// transaction. Existing read state is preserved and legacy duplicate rows
+    /// are consolidated, so concurrent producers cannot create competing rows.
+    fn upsert_notification_by_source(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<()>;
+
+    /// Insert only when no notification exists for the source. The check and
+    /// insert are serialized; existing message and read state stay untouched.
+    fn put_notification_if_source_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<bool>;
+
     /// Emit-once variant returning the inserted row identity. `None` means an
     /// identical row already existed. Normalized automation events use this id
     /// so repeated appends can never collide at whole-second resolution.
@@ -65,6 +90,16 @@ pub trait NotificationStore {
         &self,
         kind: &str,
         issue_id: &str,
+        message: &str,
+        worktree_path: &str,
+    ) -> Result<Option<i64>>;
+
+    /// Append only when no unread row has the exact `(kind, source, message)`.
+    /// Returns the inserted row id; the condition and insert are one statement.
+    fn put_notification_if_unread_absent(
+        &self,
+        kind: &str,
+        source_ref: &str,
         message: &str,
         worktree_path: &str,
     ) -> Result<Option<i64>>;
@@ -80,9 +115,40 @@ pub trait NotificationStore {
     /// All unread notifications, newest first.
     fn get_unread_notifications(&self) -> Result<Vec<crate::notification::Notification>>;
 
+    /// Unread notifications, newest first, capped at `limit`.
+    fn get_unread_notifications_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
     /// All notifications (read and unread), newest first, capped at `limit`.
     fn get_all_notifications(&self, limit: usize)
     -> Result<Vec<crate::notification::Notification>>;
+
+    /// All `inbox_item` notifications (read and unread), newest first, capped
+    /// at `limit`. The kind filter runs in SQL so a flood of newer agent or
+    /// pipeline rows can never crowd older inbox items out of the cap.
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
+    /// List matching notifications newest first and count every unread row
+    /// from the same database snapshot. The count is independent of filters.
+    fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        since: Option<i64>,
+        worktree: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::notification::Notification>, usize)>;
+
+    /// The newest notification matching a source reference, regardless of read state.
+    fn get_latest_notification_by_source(
+        &self,
+        source_ref: &str,
+    ) -> Result<Option<crate::notification::Notification>>;
 
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.
@@ -91,8 +157,10 @@ pub trait NotificationStore {
         limit: usize,
     ) -> Result<Vec<crate::notification::Notification>>;
 
-    /// Mark a single notification as read.
-    fn mark_notification_read(&self, id: i64) -> Result<()>;
+    /// Mark a single notification as read. Returns the number of rows matched
+    /// (0 when no notification has `id`), so callers can tell "marked" from
+    /// "nothing there".
+    fn mark_notification_read(&self, id: i64) -> Result<usize>;
 
     /// Mark matching source notifications read after a successful rerun.
     fn mark_notification_read_by_source(
@@ -150,8 +218,13 @@ pub trait NotificationStore {
         alert_kinds: &[&str],
     ) -> Result<std::collections::BTreeMap<String, usize>>;
 
-    /// Delete a single notification row (dismiss).
-    fn delete_notification(&self, id: i64) -> Result<()>;
+    /// Delete a single notification row (dismiss). Returns the number of rows
+    /// deleted (0 when no notification has `id`).
+    fn delete_notification(&self, id: i64) -> Result<usize>;
+
+    /// Delete every notification row in one statement (so a concurrent push
+    /// cannot interleave with a partial dismissal). Returns the rows deleted.
+    fn delete_all_notifications(&self) -> Result<usize>;
 
     /// Acknowledge (quiet) a worktree's live "Needs you" signal: UPSERT the
     /// `(reason, since, episode)` currently showing so it's suppressed until that

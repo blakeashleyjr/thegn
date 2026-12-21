@@ -185,6 +185,53 @@ fn sandbox_exec_profile_limits_paths_exec_and_network() {
 }
 
 #[test]
+fn relative_discovery_root_produces_absolute_directory_plugin_launch_cwd() {
+    let fx = fixture();
+    let current = std::env::current_dir().unwrap();
+    let root = fx._root.path().join("relative-root");
+    let plugin_dir = root.join("plugins/relative-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest = spec("relative-plugin", &["true"], &[]);
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    let relative_root = root.strip_prefix(&current).unwrap();
+    let (plugins, problems) =
+        crate::plugin::loader::discover(&thegn_core::config::Config::default(), relative_root);
+    assert!(problems.is_empty(), "{problems:?}");
+    let launch = resolve_launch_in(
+        &plugins[0],
+        &fx.state,
+        &Backend::Bwrap(PathBuf::from("/bin/true")),
+        &fx.host,
+    )
+    .unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some(plugin_dir.as_path()));
+    assert!(launch.cwd.as_deref().is_some_and(Path::is_absolute));
+}
+
+#[test]
+fn directory_plugin_relative_cwd_cannot_escape_through_parent_components() {
+    let fx = fixture();
+    let plugin_dir = fx._root.path().join("plugins/relative-plugin");
+    let sibling = fx._root.path().join("sibling");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let mut plugin = loaded(spec("relative-plugin", &["true"], &[]));
+    plugin.dir = Some(plugin_dir.clone());
+    plugin.spec.cwd = "../sibling".into();
+    let result = resolve_launch_in(
+        &plugin,
+        &fx.state,
+        &Backend::Bwrap(PathBuf::from("/bin/true")),
+        &fx.host,
+    );
+    assert!(result.is_err());
+}
+
+#[test]
 fn sandbox_exec_profile_matches_complete_core_writer_goldens() {
     let readable = [PathBuf::from("/tmp/a\"b\\c")];
     let writable = [PathBuf::from("/tmp/write grant")];
@@ -219,7 +266,13 @@ fn sandbox_exec_profile_escapes_profile_string_literals() {
 fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
     let fx = fixture();
     let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
-    let plugin = loaded(spec("p", &["/bin/sh", "-c", "true"], &[]));
+    let program = fx.state.join("plugin=worker");
+    std::fs::write(&program, "fixture").unwrap();
+    let plugin = loaded(spec(
+        "p",
+        &[program.to_str().unwrap(), "argument=kept"],
+        &[],
+    ));
     let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
     assert_eq!(launch.containment, CONTAINMENT_SANDBOX_EXEC);
     assert_eq!(launch.argv[0], "/usr/bin/sandbox-exec");
@@ -229,7 +282,15 @@ fn sandbox_exec_launch_runs_the_resolved_program_under_the_profile() {
         "{}",
         launch.argv[2]
     );
-    assert_eq!(&launch.argv[3..], ["/bin/sh", "-c", "true"]);
+    assert_eq!(launch.argv[3], "/bin/sh");
+    assert!(
+        launch
+            .argv
+            .iter()
+            .any(|arg| arg == program.to_str().unwrap())
+    );
+    assert!(launch.argv.iter().any(|arg| arg == "argument=kept"));
+    assert!(launch.env.is_empty());
     // The plugin starts in its state directory, which the profile grants.
     let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
     assert!(cwd.ends_with("plugins/p"), "{}", cwd.display());
@@ -265,7 +326,16 @@ fn fs_targets_parse_read_only_and_rw_absolute_paths() {
             writable: true
         }
     );
-    for bad in ["/", "rw:/", "notes", "rw:notes", "/srv/../etc", "./srv"] {
+    for bad in [
+        "/",
+        "rw:/",
+        "notes",
+        "rw:notes",
+        "/srv/../etc",
+        "/srv/./notes",
+        "rw:/srv/./out",
+        "./srv",
+    ] {
         assert!(parse_fs_target(bad).is_err(), "{bad}");
     }
 }
@@ -388,10 +458,248 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
             .contains(&std::fs::canonicalize(&fx.state).unwrap())
     );
     assert!(plan.isolate_net && plan.new_session && plan.die_with_parent);
-    let argv = wrap_argv(Path::new("/opt/bwrap"), &plan, &["true".to_string()]);
+    let argv = wrap_argv(Path::new("/opt/bwrap"), &plan, &["true".to_string()]).unwrap();
     assert_eq!(argv[0], "/opt/bwrap");
     assert!(!argv.iter().any(|a| a == "--share-net"));
     assert!(argv.iter().any(|a| a == "--new-session"));
+}
+
+/// Regression (THE-3342): a relative plugin cwd with a path-based command
+/// must start bwrap in that cwd, not the state directory, and mount the cwd
+/// among the plugin's own paths.
+#[test]
+fn bwrap_launch_resolves_a_relative_cwd_for_chdir_and_mounts() {
+    let fx = fixture();
+    let demo = fx._root.path().join("plugins/demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    std::fs::write(demo.join("run.sh"), "#!/bin/sh\n").unwrap();
+    let here = std::env::current_dir().unwrap();
+    let relative = demo
+        .strip_prefix(&here)
+        .expect("scratch lives under the test's working directory");
+    assert!(relative.is_relative());
+    let mut plugin = loaded(spec("demo", &["./run.sh"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    assert_eq!(launch.containment, CONTAINMENT_BWRAP);
+    let chdir = launch
+        .argv
+        .iter()
+        .position(|a| a == "--chdir")
+        .map(|i| launch.argv[i + 1].clone())
+        .expect("bwrap argv has --chdir");
+    assert_eq!(Path::new(&chdir), demo.as_path(), "{:?}", launch.argv);
+    let canonical = std::fs::canonicalize(&demo).unwrap();
+    let canonical = canonical.display().to_string();
+    assert!(
+        launch
+            .argv
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == canonical && w[2] == canonical),
+        "plugin cwd is not mounted: {:?}",
+        launch.argv
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bwrap_chdir_uses_the_canonical_target_of_a_symlinked_relative_cwd() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture();
+    let target = fx._root.path().join("plugin-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("run.sh"), "#!/bin/sh\n").unwrap();
+    symlink(&fx.home, fx._root.path().join("plugins")).unwrap();
+    symlink(&target, fx.home.join("demo")).unwrap();
+
+    let here = std::env::current_dir().unwrap();
+    let relative = fx
+        ._root
+        .path()
+        .join("plugins/demo")
+        .strip_prefix(&here)
+        .unwrap()
+        .to_path_buf();
+    let mut plugin = loaded(spec("demo", &["./run.sh"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+
+    let canonical = std::fs::canonicalize(&target).unwrap();
+    let chdir = launch
+        .argv
+        .iter()
+        .position(|arg| arg == "--chdir")
+        .map(|index| PathBuf::from(&launch.argv[index + 1]))
+        .expect("bwrap argv has --chdir");
+    assert_eq!(chdir, canonical, "{:?}", launch.argv);
+    assert!(
+        launch.argv.windows(3).any(|window| {
+            window[0] == "--ro-bind"
+                && Path::new(&window[1]) == canonical
+                && Path::new(&window[2]) == canonical
+        }),
+        "canonical plugin cwd is not mounted read-only: {:?}",
+        launch.argv
+    );
+}
+
+#[test]
+fn sandbox_exec_keeps_relative_cwd_out_of_its_path_grants() {
+    let fx = fixture();
+    let plugin_dir = fx._root.path().join("plugins/demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let here = std::env::current_dir().unwrap();
+    let relative = plugin_dir.strip_prefix(&here).unwrap();
+    let mut plugin = loaded(spec("demo", &["/bin/sh", "-c", "true"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
+    assert!(cwd.ends_with("plugins/demo"), "{}", cwd.display());
+    let canonical = std::fs::canonicalize(&plugin_dir).unwrap();
+    assert!(
+        !launch.argv[2].contains(&format!("(subpath \"{}\")", canonical.display())),
+        "relative cwd unexpectedly received a Seatbelt path grant: {}",
+        launch.argv[2]
+    );
+}
+
+#[test]
+fn plan_refuses_fs_grants_over_a_protected_dir_that_does_not_exist_yet() {
+    // A writable grant over the parent of a not-yet-created thegn dir would
+    // let the plugin create that dir (config, state) on the host.
+    let fx = fixture();
+    let parent = fx.home.join(".config");
+    std::fs::create_dir_all(&parent).unwrap();
+    let mut host = fx.host.clone();
+    host.private.push(parent.join("thegn"));
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: parent.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{why}");
+    // A sibling grant stays allowed.
+    let sibling = fx.home.join("work");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: sibling,
+            writable: true,
+        }],
+        network: false,
+    };
+    mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap();
+}
+
+#[test]
+fn plan_refuses_grants_over_symlinked_protected_entries_and_targets() {
+    let fx = fixture();
+    let real = fx.home.join("real");
+    let alias = fx.home.join("alias");
+    std::fs::create_dir_all(&real).unwrap();
+    if let Err(error) = thegn_core::fsperm::create_symlink(&real, &alias, true) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+        ) {
+            return;
+        }
+        panic!("could not create parent symlink fixture: {error}");
+    }
+
+    let protected = alias.join("thegn");
+    let mut host = fx.host.clone();
+    host.private.push(protected.clone());
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: real.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{why}");
+
+    let target = fx.home.join("protected-target");
+    std::fs::create_dir_all(&target).unwrap();
+    if let Err(error) = thegn_core::fsperm::create_symlink(&target, &protected, true) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+        ) {
+            return;
+        }
+        panic!("could not create protected leaf symlink fixture: {error}");
+    }
+
+    // The target's contents and the symlink's directory entry are distinct
+    // host paths, and each can be changed through a different grant.
+    for path in [real, target] {
+        let needs = SandboxNeeds {
+            fs: vec![FsGrant {
+                path,
+                writable: true,
+            }],
+            network: false,
+        };
+        let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+        assert!(why.contains("always hides"), "{why}");
+    }
+}
+
+#[test]
+fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
+    let fx = fixture();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let executable = fx.state.join("plugin");
+    std::fs::write(&executable, "fixture").unwrap();
+    let mut plugin = loaded(spec("loader-env", &[executable.to_str().unwrap()], &[]));
+    plugin
+        .spec
+        .env
+        .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+    plugin
+        .spec
+        .env
+        .insert("GIT_DIR".into(), "/tmp/redirected-git".into());
+    plugin
+        .spec
+        .env
+        .insert("SSH_AUTH_SOCK".into(), "/tmp/redirected-agent".into());
+
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+
+    assert!(launch.env.is_empty());
+    let delimiter = launch
+        .argv
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("bwrap separates its arguments from the plugin command");
+    assert!(
+        !launch.argv[..delimiter].iter().any(|arg| arg == "--setenv"),
+        "manifest environment must not be applied by bwrap before containment"
+    );
+    assert_eq!(launch.argv[delimiter + 1], "/bin/sh");
+    assert!(
+        launch.argv[delimiter + 1..]
+            .iter()
+            .any(|arg| arg == "LD_PRELOAD=/tmp/hook.so")
+    );
+    assert!(!launch.argv.iter().any(|arg| arg.starts_with("GIT_DIR=")));
+    assert!(
+        !launch
+            .argv
+            .iter()
+            .any(|arg| arg.starts_with("SSH_AUTH_SOCK="))
+    );
 }
 
 #[test]
@@ -419,6 +727,150 @@ fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     )
     .unwrap_err();
     assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
+fn plan_refuses_fs_grants_and_plugin_paths_that_overlap_masked_files() {
+    let mut fx = fixture();
+    let sockets = fx._root.path().join("run/dbus");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let socket = sockets.join("system_bus_socket");
+    std::fs::write(&socket, "masked socket placeholder").unwrap();
+    fx.host.masked_files = vec![socket.clone()];
+
+    for path in [&socket, &sockets] {
+        for writable in [false, true] {
+            let needs = SandboxNeeds {
+                fs: vec![FsGrant {
+                    path: path.to_path_buf(),
+                    writable,
+                }],
+                network: false,
+            };
+            let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+            assert!(why.contains("always hides"), "{}: {why}", path.display());
+        }
+    }
+
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&sockets),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_refuses_writable_parent_grant_for_missing_masked_file_through_alias() {
+    let mut fx = fixture();
+    let sockets = fx._root.path().join("run/dbus");
+    std::fs::create_dir_all(&sockets).unwrap();
+    let alias = fx._root.path().join("run/dbus-alias");
+    std::os::unix::fs::symlink(&sockets, &alias).unwrap();
+    let socket = alias.join("system_bus_socket");
+    assert!(!socket.exists());
+    fx.host.masked_files = vec![socket];
+
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: sockets.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&fx.host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{}: {why}", sockets.display());
+}
+
+#[test]
+fn plan_refuses_own_paths_inside_private_dirs() {
+    let fx = fixture();
+    let private_subdir = fx.home.join(".local/state/thegn/plugin");
+    std::fs::create_dir_all(&private_subdir).unwrap();
+
+    let why = mount_plan(
+        &fx.host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&private_subdir),
+        &fx.state,
+        &fx.state,
+    )
+    .unwrap_err();
+
+    assert!(why.contains("which the plugin sandbox hides"), "{why}");
+}
+
+#[test]
+fn launch_refuses_own_paths_overlapping_a_masked_file() {
+    let mut fx = fixture();
+    // The working directory must be a directory (checked first), so the own
+    // path is a project directory holding the masked file.
+    let project = fx.home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let protected = project.join(".claude.json");
+    std::fs::write(&protected, "credential placeholder").unwrap();
+    fx.host.masked_files.push(protected.clone());
+
+    let mut plugin = loaded(spec("p", &["/bin/sh"], &[]));
+    plugin.spec.cwd = project.display().to_string();
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let why = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap_err();
+
+    assert!(why.problem.contains("plugin path"), "{why}");
+    assert!(why.problem.contains(".claude.json"), "{why}");
+}
+
+#[test]
+fn discovered_plugin_exception_requires_a_direct_child_of_the_real_plugins_root() {
+    let fx = fixture();
+    let config = fx._root.path().join("config");
+    let plugins = config.join("plugins");
+    let plugin_dir = plugins.join("normal");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let mut host = fx.host.clone();
+    host.private.push(config.clone());
+
+    let plan = mount_plan_with_plugin_dir_and_config(
+        &host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&plugin_dir),
+        &fx.state,
+        &plugin_dir,
+        Some(&plugin_dir),
+        &config,
+    )
+    .unwrap();
+    assert!(
+        plan.readable
+            .contains(&std::fs::canonicalize(&plugin_dir).unwrap())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let redirected = config.join("redirected");
+        let redirected_plugin = redirected.join("redirected-plugin");
+        std::fs::create_dir_all(&redirected_plugin).unwrap();
+        std::fs::remove_dir_all(&plugins).unwrap();
+        symlink(&redirected, &plugins).unwrap();
+
+        let why = mount_plan_with_plugin_dir_and_config(
+            &host,
+            &SandboxNeeds::default(),
+            std::slice::from_ref(&redirected_plugin),
+            &fx.state,
+            &redirected_plugin,
+            Some(&redirected_plugin),
+            &config,
+        )
+        .unwrap_err();
+        assert!(why.contains("which the plugin sandbox hides"), "{why}");
+    }
 }
 
 #[test]
@@ -548,4 +1000,69 @@ fn macos_plugin_sandbox_backend_is_sandbox_exec() {
         "{:?}",
         detect_backend()
     );
+}
+
+/// THE-3341: a plugin whose directory has gone (renamed, deleted) is never
+/// started in thegn's own cwd, where `./fetch.sh` could be a different,
+/// untrusted script. The sandbox refuses it while planning mounts; the
+/// trusted_native launch keeps the missing cwd and the one-shot runner refuses.
+#[test]
+fn a_launch_with_a_missing_plugin_dir_is_refused_not_run_in_the_host_cwd() {
+    let fx = fixture();
+    let gone = fx.home.join("renamed-plugin-dir");
+
+    let mut sandboxed = loaded(spec("p", &["./fetch.sh"], &[]));
+    sandboxed.dir = Some(gone.clone());
+    let bwrap = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let why = resolve_launch_in(&sandboxed, &fx.state, &bwrap, &fx.host).unwrap_err();
+    assert!(why.problem.contains("does not exist"), "{}", why.problem);
+
+    let mut native = loaded(spec("p", &["./fetch.sh"], &[]));
+    native.dir = Some(gone.clone());
+    native.spec.trusted_native = true;
+    let launch = resolve_launch_in(&native, &fx.state, &missing(), &fx.host).unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some(gone.as_path()));
+    let err = crate::plugin::spawn_ndjson(
+        &launch.argv,
+        &launch.env,
+        launch.cwd.as_deref(),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        crate::plugin::PluginError::Spawn(why) => {
+            assert!(why.contains("working directory"), "{why}");
+            assert!(why.contains("does not exist"), "{why}");
+        }
+        other => panic!("expected a Spawn refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn sandbox_exec_refuses_a_missing_explicit_cwd_and_defaults_an_unspecified_cwd_to_state() {
+    let fx = fixture();
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let executable = std::env::current_exe().unwrap();
+    let executable = executable.to_string_lossy();
+    let root_name = fx._root.path().file_name().unwrap().to_string_lossy();
+    let missing_cwd = format!("missing-configured-cwd-{root_name}");
+    let mut configured = spec("p", &[executable.as_ref()], &[]);
+    configured.cwd = missing_cwd;
+    let configured = loaded(configured);
+    let error = resolve_launch_in(&configured, &fx.state, &backend, &fx.host).unwrap_err();
+    assert!(
+        error.problem.contains("working directory"),
+        "{}",
+        error.problem
+    );
+    assert!(
+        error.problem.contains("does not exist"),
+        "{}",
+        error.problem
+    );
+
+    let unspecified = loaded(spec("p", &[executable.as_ref()], &[]));
+    let launch = resolve_launch_in(&unspecified, &fx.state, &backend, &fx.host).unwrap();
+    let expected_state_dir = fx.state.join("plugins/p");
+    assert_eq!(launch.cwd.as_deref(), Some(expected_state_dir.as_path()));
 }

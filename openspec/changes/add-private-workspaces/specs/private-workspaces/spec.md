@@ -151,6 +151,14 @@ built from broker-owned baseline and candidate blobs in a sanitised temporary ob
 mode and hash manifest and content blobs for binary additions, with no commit graph, refs, hooks or sandbox
 configuration. Rendered names and content MUST neutralise terminal escapes.
 
+Before persistence, the candidate validator SHALL accept only canonical portable relative paths restricted
+to ASCII and regular file entries. It SHALL reject malformed digests, protected metadata names, destination
+aliases, links and special entries, and SHALL compare each declared length and SHA-256 digest with bytes
+consumed from the bounded reader. Expansion limits SHALL use an encoded-byte count measured by the decoder
+or established by verified source framing, not an archive entry claim. File-count, per-file, aggregate and
+decoded-to-encoded expansion limits SHALL be checked while validating entries; validation SHALL not depend
+on broker persistence.
+
 #### Scenario: Hostile archive paths are rejected before review
 
 - **WHEN** an export contains `../escape`, an absolute path, a `.git` component and two names that normalise to the same name
@@ -159,7 +167,7 @@ configuration. Rendered names and content MUST neutralise terminal escapes.
 #### Scenario: An escaping symlink is not followed
 
 - **WHEN** the private tree contains a symlink whose target lies outside the tree
-- **THEN** the exporter records the link without dereferencing it and rejects it on sync
+- **THEN** the exporter rejects the link before quarantine publication or review and does not dereference its target
 
 #### Scenario: Review carries no repository metadata
 

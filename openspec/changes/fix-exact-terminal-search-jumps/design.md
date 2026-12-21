@@ -23,10 +23,12 @@ logical line can occupy several physical rows when output wraps.
 
 ### Count logical lines, not physical rows
 
-`locate_line_span` numbers the logical lines that end above the cursor row
-(ordinal 0 is the newest line the history ring holds) while it joins wrapped
-rows. The cursor row holds the unterminated partial line and the rows below it
-are blank, so neither is counted. `consider` compares that ordinal with
+`locate_line_span` numbers logical lines newest-first while it joins wrapped
+rows, using the same rule as `scrollback_text(_, true)`, the rendered text the
+search sources are built from: trailing blank logical lines (the rows below the
+cursor) get no ordinal, and every line above them, including a non-blank
+unterminated prompt on the cursor row, is counted (ordinal 0 is the newest
+source line). `consider` compares that ordinal with
 `hint_from_bottom`; the physical `top` offset remains the returned scroll
 target. This mirrors the distance the search engine computed and is stable
 across wrapping and `clear`.

@@ -5,6 +5,26 @@ use crate::panel::hints::panel_help_pairs;
 use crate::sidebar_view::{build_sidebar, draw_sidebar, hit_rows, row_at, scroll_to_reveal};
 
 #[test]
+fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
+    use thegn_core::store::ZoneStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db =
+        thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db")).unwrap();
+    for index in 0..100 {
+        db.create_zone(&format!("zone-{index:03}"), index).unwrap();
+    }
+
+    let catalog = ZoneCatalog::read(&db);
+    assert_eq!(catalog.names.len(), 100);
+    let menu = crate::zone_ui::pick_menu(&catalog, None);
+    assert_eq!(
+        menu.items().last().unwrap().label,
+        "+80 more: thegn zone assign"
+    );
+}
+
+#[test]
 fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let content = crate::panel::PanelUi::default();
     assert!(!panel_reference_blocks_allowed(&content));
@@ -63,6 +83,30 @@ fn panel_key_reference_blocks_render_only_on_help_or_an_empty_panel() {
     let rendered = surface.screen_chars_to_string();
     assert!(rendered.contains("PANE KEYS"));
     assert!(rendered.contains("LAYOUT KEYS"));
+}
+
+#[test]
+fn layout_hint_label_budget_matches_the_rendered_keycap_padding() {
+    let mut model = layout_hint_model();
+    model
+        .chord_hints
+        .insert("resize-left".into(), "Ctrl Alt Shift Left".into());
+    let pairs = crate::panel::layout_hints::rows(&model, 30, 4);
+    let resize_index = pairs
+        .iter()
+        .position(|(chord, label)| chord.starts_with("Ctrl") && label.ends_with('…'))
+        .expect("resize hint is clipped to the producer's width budget");
+    let expected_label = &pairs[resize_index].1;
+
+    let rect = Rect::full(30, pairs.len() + 1);
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_panel_hints(&mut surface, rect, " LAYOUT KEYS ", &pairs);
+
+    assert!(
+        lines(&surface)[resize_index + 1].contains(expected_label),
+        "label {expected_label:?} must survive painter fitting: {:?}",
+        lines(&surface)[resize_index + 1]
+    );
 }
 
 fn lines(s: &Surface) -> Vec<String> {
@@ -2860,6 +2904,189 @@ fn plugin_view_is_host_rendered_with_semantic_roles() {
     assert!(text.contains("ok warn"), "{text:?}");
 }
 
+/// Regression: the `update` chip is a `Widget` pushed after the badges, and a
+/// widget only got a separator after another widget, so it was painted flush
+/// against the preceding badge chip with no gap.
+#[test]
+fn widget_after_a_badge_keeps_a_one_cell_gap() {
+    use crate::seg::{Seg, Tok};
+    let items = vec![
+        (
+            BarItemId::Badge(BarBadge::Attention),
+            vec![Seg::chip(Tok::Slot(S::Dim), " a ")],
+        ),
+        (
+            BarItemId::Widget("update".into()),
+            vec![Seg::chip(Tok::Slot(S::Dim), " u ")],
+        ),
+    ];
+    let (_, spans) = statusbar_right_layout(&items, None);
+    // Badge: leading space at 0, chip at 1..4; then a gap at 4, update at 5.
+    assert_eq!(spans[0].1, 1);
+    assert_eq!(spans[1].1, 5, "{spans:?}");
+}
+
+/// Regression: a plugin span holding a zero-width control (U+200B) advanced the
+/// cursor by its raw width (2) but painted three cells (`a�b`), so the next
+/// span overwrote the `b`.
+#[test]
+fn plugin_view_advances_by_the_sanitized_span_width() {
+    use thegn_core::plugin_api::{Span, StyleRole, View};
+
+    let mut s = Surface::new(20, 1);
+    let view = View::line([
+        Span::styled("a\u{200B}b", StyleRole::Default),
+        Span::styled("c", StyleRole::Default),
+    ]);
+    draw_plugin_view(
+        &mut s,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 1,
+        },
+        &view,
+        theme::TEAL,
+    );
+    let text = s.screen_chars_to_string();
+    assert!(text.starts_with("a\u{FFFD}bc"), "{text:?}");
+}
+
+/// Regression: a leading combining grapheme has zero Unicode display width,
+/// but the terminal surface reserves a cell for it; clipping and the next
+/// span's origin must use the same painted-cell measure.
+#[test]
+fn plugin_view_clips_and_advances_by_painted_grapheme_width() {
+    use thegn_core::plugin_api::{Span, StyleRole, View};
+
+    let view = View::line([
+        Span::styled("\u{0301}ab", StyleRole::Default),
+        Span::styled("cd", StyleRole::Default),
+    ]);
+    let mut surface = Surface::new(4, 1);
+    draw_plugin_view(
+        &mut surface,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        },
+        &view,
+        theme::TEAL,
+    );
+    let text = surface.screen_chars_to_string();
+    assert!(text.starts_with("\u{0301}abc"), "{text:?}");
+    assert!(!text.contains('d'), "second span must be clipped: {text:?}");
+}
+
+/// Regression: the worktree leaf was measured raw but painted sanitized, so a
+/// zero-width character in the name made the label one cell wider than its
+/// reservation and the issue badge painted over its last letter.
+#[test]
+fn worktree_label_reserves_its_sanitized_width() {
+    let model = FrameModel {
+        worktree: "app/fe\u{200B}at".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "412".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut s = Surface::new(80, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    assert!(
+        text.contains("fe\u{FFFD}at \u{25c8}412"),
+        "label and badge must both be whole: {text:?}"
+    );
+}
+
+/// Regression: the issue badge itself must be measured after sanitization, or
+/// zero-width characters in its number let the first tab chip overwrite it.
+#[test]
+fn issue_badge_reserves_its_sanitized_width_before_tab_hits() {
+    let model = FrameModel {
+        worktree: "example-host/feature".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "4\u{200B}\u{200B}\u{200B}12".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(80, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    let row: Vec<char> = surface.screen_chars_to_string().chars().collect();
+    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12"
+        .chars()
+        .collect();
+    let badge_start = row
+        .windows(badge.len())
+        .position(|cells| cells == badge.as_slice())
+        .expect("full sanitized issue badge should be painted");
+    let first_tab = strip_chip_spans(&model, strip)
+        .first()
+        .expect("first tab should have a hit span")
+        .0;
+    assert!(
+        first_tab >= badge_start + badge.len(),
+        "first tab hit at {first_tab} overlaps badge ending at {}",
+        badge_start + badge.len()
+    );
+}
+
+/// Regression: pin chips were right-aligned by their raw width, but their segs
+/// paint sanitized text, so a zero-width character in a label pushed the
+/// chip's closing pad past the strip edge.
+#[test]
+fn pin_chips_right_align_by_sanitized_width() {
+    let model = FrameModel {
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            label: "a\u{200B}b".into(),
+            glyph: 'x',
+        }],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 30,
+        rows: 1,
+    };
+    let mut s = Surface::new(30, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    let row = text.lines().next().unwrap_or_default();
+    assert!(row.ends_with(" x a\u{FFFD}b "), "{row:?}");
+    assert_eq!(pin_chip_hit(&model, strip, 29), Some(1));
+}
+
 #[test]
 fn plugin_span_slots_resolve_through_palette_with_role_fallback() {
     use thegn_core::plugin_api::{SPAN_SLOTS, Span, StyleRole};
@@ -3364,6 +3591,197 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
         .find(|chip| chip.tab_index == Some(model.active_tab))
         .unwrap();
     assert!(lines(&surface)[0].contains(active.text.as_str()));
+}
+
+#[test]
+fn strip_lists_all_tabs_wide() {
+    let cases = [
+        (1, 40, vec!["1"]),
+        (1, 80, vec!["1"]),
+        (1, 120, vec!["1"]),
+        (5, 40, vec!["1", "2", "3", "4", "5"]),
+        (5, 80, vec!["1", "2", "3", "4", "5"]),
+        (5, 120, vec!["1", "2", "3", "4", "5"]),
+        (
+            30,
+            40,
+            vec!["‹23", "24", "25", "26", "27", "28", "29", "30"],
+        ),
+        (
+            30,
+            80,
+            vec![
+                "‹15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27",
+                "28", "29", "30",
+            ],
+        ),
+        (
+            30,
+            120,
+            vec![
+                "‹6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+                "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+            ],
+        ),
+    ];
+    for (count, cols, expected_chips) in cases {
+        let model = FrameModel {
+            tabs: (0..count).map(|index| (index + 1).to_string()).collect(),
+            active_tab: count - 1,
+            ..FrameModel::default()
+        };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        let preset = theme::preset("light").expect("shipped theme preset");
+        with_test_palette(preset.clone(), || {
+            draw_center_tabs(&mut surface, strip, &model);
+            let row = lines(&surface).remove(0);
+            let mut expected_row = " ".to_string();
+            for (index, chip) in expected_chips.iter().enumerate() {
+                if index > 0 {
+                    expected_row.push(' ');
+                }
+                if chip.starts_with('‹') || chip.starts_with('+') {
+                    expected_row.push_str(chip);
+                } else {
+                    expected_row.push(' ');
+                    expected_row.push_str(chip);
+                    expected_row.push(' ');
+                }
+            }
+            expected_row.push_str(&" ".repeat(cols.saturating_sub(expected_row.chars().count())));
+            assert_eq!(row, expected_row, "{count} tabs at {cols} cols");
+
+            let active = expected_chips.last().unwrap();
+            assert!(
+                row.contains(*active),
+                "focused tab {active:?} missing from {row:?}"
+            );
+            let chips = strip_chip_layout(&model, strip);
+            let active_chip = chips
+                .iter()
+                .find(|chip| chip.tab_index == Some(model.active_tab))
+                .expect("the active tab is always painted");
+            let active_bg = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            let inactive_chip = chips.iter().find(|chip| {
+                chip.tab_index
+                    .is_some_and(|index| index != model.active_tab)
+            });
+            let cells = surface.screen_cells();
+            for cell in cells[0].iter().skip(active_chip.x).take(active_chip.width) {
+                assert_eq!(cell.attrs().background(), active_bg);
+            }
+            if let Some(inactive) = inactive_chip {
+                let inactive_bg = theme_color(slot_rgb(&preset, S::Panel));
+                for cell in cells[0].iter().skip(inactive.x).take(inactive.width) {
+                    assert_eq!(cell.attrs().background(), inactive_bg);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn strip_overflow_shows_plus_n() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 17,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 12,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is painted");
+    assert!(chips.iter().any(|chip| chip.text == "+29"));
+    let row = lines(&surface).remove(0);
+    assert!(row.contains("+29"));
+    assert!(
+        row.contains(active.text.as_str()),
+        "focused chip missing from {row:?}"
+    );
+}
+
+#[test]
+fn focused_tab_never_dropped_when_narrow() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 29,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.tab_index == Some(model.active_tab))
+    );
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is laid out");
+    assert!(lines(&surface)[0].contains(active.text.as_str()));
+}
+
+#[test]
+fn strip_repaints_after_tab_added() {
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    let mut session = crate::session::Session {
+        id: "frame-refresh".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "app/home",
+            crate::session::GroupKind::Home,
+            "/tmp/app",
+        )],
+        active: 0,
+    };
+    let mut model = FrameModel::default();
+    let mut sidebar = crate::run::SidebarState::default();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let initial = lines(&surface).remove(0);
+
+    session.active_group_mut().unwrap().add_tab();
+    session.active_tab_mut().unwrap().title = "agent task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let added = lines(&surface).remove(0);
+    assert_ne!(initial, added);
+    assert!(added.contains("agent task"), "{added:?}");
+
+    session.active_tab_mut().unwrap().title = "renamed task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let renamed = lines(&surface).remove(0);
+    assert_ne!(added, renamed);
+    assert!(renamed.contains("renamed task"), "{renamed:?}");
 }
 
 #[test]
@@ -5792,6 +6210,175 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
     }
 }
 
+#[test]
+fn statusbar_never_overlaps() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            bottom_right: vec!["loc".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+        status: "status: 你好 — a long message that must be clipped at a cell boundary".into(),
+        key_locked: true,
+        keyhints: vec![("Alt-n".into(), "next pane".into())],
+        ..Default::default()
+    };
+
+    for cols in 10..=200 {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let items = crate::chrome::statusbar_items_fitted(&model, cols);
+        let (right, _) = crate::chrome::statusbar_right_layout(&items, None);
+        let right_width = crate::seg::seg_width(&right);
+        let left_budget = crate::chrome::statusbar_left_budget(&model, rect);
+        assert!(
+            right_width <= cols && left_budget + right_width <= cols,
+            "clusters overlap at width {cols}: left budget={left_budget}, right={right_width}"
+        );
+
+        let left_spans = crate::statusbar_left::left_item_spans(&model, rect);
+        let right_spans = crate::chrome::statusbar_item_spans(&model, rect);
+        for (id, span) in left_spans.iter().chain(right_spans.iter()) {
+            assert!(
+                span.x + span.cols <= cols,
+                "{id:?} span {span:?} escapes width {cols}"
+            );
+        }
+        for (_, left) in &left_spans {
+            for (_, right) in &right_spans {
+                assert!(
+                    left.x + left.cols <= right.x || right.x + right.cols <= left.x,
+                    "spans overlap at width {cols}: {left:?} and {right:?}"
+                );
+            }
+        }
+
+        let mut surface = Surface::new(cols, 1);
+        draw_statusbar(&mut surface, rect, &model);
+        let row = surface.screen_chars_to_string();
+        assert!(
+            thegn_core::ui_text::text_cells(row.lines().next().unwrap_or_default()) <= cols,
+            "rendered row exceeds width {cols}: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn statusbar_keeps_locked_and_daemon_chips_visible_with_aligned_spans() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            ..Default::default()
+        },
+        daemon_state: crate::chrome::DaemonChipState::Persist,
+        key_locked: true,
+        keyhints: vec![("Alt-n".into(), "next pane".into())],
+        ..Default::default()
+    };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 10,
+        rows: 1,
+    };
+    let items = crate::chrome::statusbar_items_fitted(&model, rect.cols);
+    assert_eq!(
+        items.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        [
+            BarItemId::Badge(BarBadge::Lock),
+            BarItemId::Badge(BarBadge::Persist)
+        ]
+    );
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_statusbar(&mut surface, rect, &model);
+    let row = lines(&surface)[0].clone();
+    assert!(row.contains('⌁'), "compact lock marker missing: {row:?}");
+    assert!(row.contains('◆'), "daemon marker missing: {row:?}");
+    for (id, span) in crate::chrome::statusbar_item_spans(&model, rect) {
+        let painted: String = row.chars().skip(span.x).take(span.cols).collect();
+        let expected = items
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, segs)| segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+            .expect("every painted keeper has an item");
+        assert_eq!(painted.trim(), expected.trim(), "{id:?}: {span:?}");
+        assert!(span.x + span.cols <= rect.cols, "out of row: {span:?}");
+    }
+}
+
+#[test]
+fn statusbar_left_and_right_match_fixed_golden_frames() {
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        let mut sidebar_status = crate::sidebar::SidebarStatus::default();
+        sidebar_status.attention.insert(
+            "/wt/b".into(),
+            thegn_core::attention::AttentionScore {
+                tier: thegn_core::attention::AttentionTier::Blocked,
+                sub: 0,
+                reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
+                since: None,
+                episode: 0,
+            },
+        );
+        let model = FrameModel {
+            bars: thegn_core::config::BarsConfig {
+                bottom_left: vec!["help".into(), "keyhints".into()],
+                bottom_right: vec!["loc".into()],
+                ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+            daemon_state: crate::chrome::DaemonChipState::Persist,
+            key_locked: true,
+            sync_panes: true,
+            keyhints: vec![("Alt-n".into(), "next pane".into())],
+            sidebar_status,
+            ..Default::default()
+        };
+        let golden_left = "  ?  Alt-n next pane";
+        let golden_right = "12.3k LOC  ✋ 1   ⌁ LOCKED   ⧉ SYNC   ◆  ";
+        for cols in [30usize, 50, 80, 120, 200] {
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let (left, _) = crate::statusbar_left::left_layout(
+                &model,
+                crate::chrome::statusbar_left_budget(&model, rect),
+            );
+            let left_text: String = left.iter().map(|seg| seg.text.as_str()).collect();
+            let expected_left = if cols >= 80 { golden_left } else { "  ?  " };
+            assert_eq!(left_text, expected_left, "left cluster at {cols}");
+            assert_eq!(
+                crate::seg::seg_width(&left),
+                thegn_core::ui_text::text_cells(expected_left),
+                "left cluster width at {cols}"
+            );
+
+            let expected_right = if cols == 30 {
+                "  ✋ 1   ⌁ LOCKED   ◆  "
+            } else {
+                golden_right
+            };
+            let left_width = thegn_core::ui_text::text_cells(expected_left);
+            let right_width = thegn_core::ui_text::text_cells(expected_right);
+            let expected = format!(
+                "{expected_left}{}{expected_right}",
+                " ".repeat(cols - left_width - right_width)
+            );
+            let mut surface = Surface::new(cols, 1);
+            draw_statusbar(&mut surface, rect, &model);
+            assert_eq!(lines(&surface)[0], expected, "golden at {cols}");
+        }
+    });
+}
+
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
 /// old fit could never shed) the masthead at laptop widths ate the brand and
 /// the active app chip — ` þ theg…` with no `work`/`observe` pill at all.
@@ -6629,6 +7216,7 @@ fn fleet_snap(
             ..FleetCost::default()
         },
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 
@@ -6657,6 +7245,90 @@ fn fleet_widget_shows_sprites_usage_spend_as_an_estimate() {
     assert_eq!(
         fleet_widget(&idle, false),
         Some(("$0.00/h".to_string(), false))
+    );
+}
+
+/// THE-3460: an incomplete Sprites usage window makes the bar figure a lower
+/// bound (`≥`), so a partial read is never shown as the whole burn.
+#[test]
+fn fleet_widget_marks_a_partial_sprites_window_as_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.0, 0, 0);
+    snap.cost.total_hourly = 0.12;
+    snap.cost.sprites = Some(SpritesSpend {
+        today_usd: 0.5,
+        burn_usd_per_hour: 0.12,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.12/h est.".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_keeps_zero_partial_sprites_usage_visible_without_fleet_rows() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, true),
+        Some(("≥$0.00/h".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_rounds_partial_burn_down_to_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.004, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.004,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.00/h est.".to_string(), false))
+    );
+
+    snap.cost.total_hourly = 0.116;
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.116,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.11/h est.".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_shows_worker_spend_today_and_marks_stale_reports() {
+    use thegn_core::worker_budget::WorkerSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.workers = WorkerSpend {
+        today_usd: 1.5,
+        metered_today_usd: 1.5,
+        stale: false,
+    };
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("$0.00/h wk $1.50".to_string(), false))
+    );
+    snap.workers.stale = true;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $1.50".to_string())
+    );
+    snap.workers.today_usd = 0.0;
+    assert_eq!(
+        fleet_widget(&snap, false).map(|(t, _)| t),
+        Some("$0.00/h wk ≥ $0.00".to_string())
     );
 }
 
@@ -6992,4 +7664,94 @@ fn panel_width_word_click_works_on_the_git_full_help_row() {
         ),
         Some(PanelHit::Expand)
     );
+}
+
+/// THE-3376: PR route markers are recognized at the URL suffix, even when a
+/// valid repository path itself contains `pull` or a PR number.
+#[test]
+fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/sub/project/-/merge_requests/7").as_deref(),
+        Some("group/sub/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/project/-/merge_requests/7").as_deref(),
+        Some("group/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/pull/7").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/issues/3").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7")
+            .as_deref(),
+        Some("group/sub/pull/42/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/acme/pull/pull/7").as_deref(),
+        Some("acme/pull")
+    );
+    assert_eq!(forge_repo_from_url("https://github.com/owner/pull/7"), None);
+    assert_eq!(forge_repo_from_url("not a url"), None);
+}
+
+mod statusbar_fit_parity_tests {
+    use super::*;
+    use crate::seg::{Line, Tok, seg, seg_width};
+
+    fn row(items: &[(BarItemId, Vec<crate::seg::Seg>)]) -> String {
+        let (segs, _) = statusbar_right_layout(items, None);
+        let width = seg_width(&segs);
+        let mut surface = Surface::new(width, 1);
+        crate::seg::draw_line(
+            &mut surface,
+            0,
+            0,
+            width,
+            &Line::segs(segs),
+            Tok::Slot(S::Panel),
+        );
+        surface.screen_chars_to_string().trim_end().to_string()
+    }
+
+    fn fixture() -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
+        vec![
+            (
+                BarItemId::Widget("loc".into()),
+                vec![seg(Tok::Slot(S::Dim), "12.3k LOC")],
+            ),
+            (
+                BarItemId::Widget("status".into()),
+                vec![seg(Tok::Slot(S::Dim), "A界BCDEFGHIJKLMNOPQRSTUVWXYZ")],
+            ),
+            (
+                BarItemId::Badge(BarBadge::Persist),
+                vec![crate::seg::Seg::chip(Tok::Slot(S::Dim), " ◆ ")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn terminal_fit_preserves_fitting_rows_and_widget_separators() {
+        let items = fixture();
+        let fitted = crate::statusbar_fit::fit(items, 80);
+        assert_eq!(row(&fitted), "12.3k LOC │ A界BCDEFGHIJKLMNOPQRSTUVWXYZ  ◆");
+    }
+
+    #[test]
+    fn terminal_fit_preserves_unicode_and_ascii_clipped_rows() {
+        let items = fixture();
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let fitted = crate::statusbar_fit::fit(items.clone(), 25);
+            assert_eq!(row(&fitted), "A界BCDEFGHIJKLM…  ◆");
+        });
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+            let fitted = crate::statusbar_fit::fit(items, 25);
+            assert_eq!(row(&fitted), "A界BCDEFGHIJK...  ◆");
+        });
+    }
 }

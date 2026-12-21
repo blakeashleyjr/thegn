@@ -8,7 +8,7 @@
 //!
 //! Pure over its inputs, like [`crate::onboarding::OnboardingWizard`]:
 //! `handle_key` returns a [`TourOutcome`]; probes, config writes and the
-//! palette preview are loop-side glue in [`crate::handlers::onboarding`].
+//! palette preview are loop-side glue in `crate::handlers::onboarding`.
 //! Nothing animates — the tour is static by design (reduced motion, e2e
 //! determinism), and no state is carried by colour alone: every status has a
 //! word and a glyph that degrades through `caps::active_glyphs()`.
@@ -148,9 +148,63 @@ impl Drill {
     }
 }
 
+/// The picker row for a configured keymap preset. Aliases and case
+/// (`IntelliJ`, `code`) select the preset they load, so an unchanged
+/// walk-through never rewrites a working preset to `default`.
+fn keymap_index(preset: &str) -> usize {
+    let canonical = crate::keymap::canonical_keymap_preset(preset);
+    KEYMAP_PRESETS
+        .iter()
+        .position(|k| *k == canonical)
+        .unwrap_or(0)
+}
+
 /// Position of `v` in `list`, or 0.
 fn index_of(list: &[String], v: &str) -> usize {
     list.iter().position(|x| x == v).unwrap_or(0)
+}
+
+fn render_backend_status(r: &BackendSupport) -> Vec<Line> {
+    let (g, hue, word) = match r.state {
+        BackendState::Ready => (Glyph::Check, Hue::Green, "ready"),
+        BackendState::NotRunning => (Glyph::HalfDot, Hue::Amber, "not running"),
+        BackendState::NotInstalled => (Glyph::Cross, Hue::Red, "not installed"),
+        BackendState::Unsupported => (Glyph::Cross, Hue::Red, "not on this OS"),
+        BackendState::Unreachable => (Glyph::Cross, Hue::Red, "unreachable"),
+    };
+    let mut segs = vec![
+        sp(2),
+        seg(Tok::Hue(hue), format!("{} ", glyph(g))),
+        seg(Tok::Slot(S::Text), format!("{}  ", r.name)),
+        seg(Tok::Slot(S::Dim), word.to_string()),
+    ];
+    if r.state.usable()
+        && let Some(caveat) = &r.caveat
+    {
+        segs.push(seg(Tok::Slot(S::Faint), format!(" — {caveat}")));
+    }
+    let mut lines = vec![Line::segs(segs)];
+    if r.state == BackendState::NotRunning
+        && let Some(remedy) = &r.remedy
+    {
+        lines.extend(wrap_remedy(remedy));
+    }
+    lines
+}
+
+fn wrap_remedy(remedy: &str) -> Vec<Line> {
+    const WIDTH: usize = 76;
+    const PREFIX: &str = "    remedy: ";
+    wrap(remedy, WIDTH - UnicodeWidthStr::width(PREFIX))
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            faint(&format!(
+                "{}{line}",
+                if i == 0 { PREFIX } else { "            " }
+            ))
+        })
+        .collect()
 }
 
 /// The practice workspace: what the diagram draws and the drill mutates.
@@ -287,12 +341,14 @@ pub struct WelcomeTour {
     backends: Vec<String>,
     init_backend: String,
     backend_sel: usize,
+    auto_chain: Vec<String>,
     sandbox: Probe<Vec<BackendSupport>>,
     // Agents
     agents: Probe<Vec<AgentInfo>>,
     init_agent: Option<String>,
     agent_init_sel: Option<usize>,
     agent_sel: Option<usize>,
+    agent_confirmed: bool,
     agent_keep: Vec<(String, String)>,
     agent_note: Option<String>,
     /// The user pressed `w`: wire the detected agents for thegn at finish.
@@ -325,7 +381,7 @@ impl WelcomeTour {
         let init_keymap = if cfg.keymap_preset.is_empty() {
             "default".to_string()
         } else {
-            cfg.keymap_preset.clone()
+            crate::keymap::canonical_keymap_preset(&cfg.keymap_preset).to_string()
         };
         let init_tier = cfg.sandbox.profile.as_str().to_string();
         let mut tiers: Vec<String> = TIERS.iter().map(|t| t.to_string()).collect();
@@ -333,8 +389,17 @@ impl WelcomeTour {
             tiers.push(init_tier.clone());
         }
         let init_backend = cfg.sandbox.backend.as_str().to_string();
+        let auto_chain = cfg.sandbox.backend_chain.clone();
+        // `auto` walks `backend_chain`, so the chain comes first, in its own
+        // order: the status rows under "in this order" are probed from this
+        // list. A configured backend outside the chain is kept as an extra.
         let mut backends = vec!["auto".to_string()];
-        for b in std::iter::once(&init_backend).chain(cfg.sandbox.backend_chain.iter()) {
+        for b in cfg
+            .sandbox
+            .backend_chain
+            .iter()
+            .chain(std::iter::once(&init_backend))
+        {
             if !backends.contains(b) {
                 backends.push(b.clone());
             }
@@ -360,10 +425,7 @@ impl WelcomeTour {
             theme_sel: index_of(&themes, &init_theme),
             themes,
             init_theme,
-            keymap_sel: KEYMAP_PRESETS
-                .iter()
-                .position(|k| *k == init_keymap)
-                .unwrap_or(0),
+            keymap_sel: keymap_index(&init_keymap),
             init_keymap,
             sandbox_enabled: cfg.sandbox.enabled,
             tier_sel: index_of(&tiers, &init_tier),
@@ -371,12 +433,14 @@ impl WelcomeTour {
             init_tier,
             backend_sel: index_of(&backends, &init_backend),
             backends,
+            auto_chain,
             init_backend,
             sandbox: Probe::Idle,
             agents: Probe::Idle,
             init_agent: cfg.default_agent_name().map(str::to_string),
             agent_init_sel: None,
             agent_sel: None,
+            agent_confirmed: false,
             agent_keep: cfg
                 .agents
                 .iter()
@@ -397,11 +461,11 @@ impl WelcomeTour {
     // ---- probes ------------------------------------------------------------
 
     fn sandbox_chain(&self) -> Vec<String> {
-        self.backends
-            .iter()
-            .filter(|b| *b != "auto")
-            .cloned()
-            .collect()
+        let mut chain = self.auto_chain.clone();
+        if self.init_backend != "auto" && !chain.contains(&self.init_backend) {
+            chain.push(self.init_backend.clone());
+        }
+        chain
     }
 
     /// Deliver an off-thread probe answer.
@@ -413,10 +477,9 @@ impl WelcomeTour {
                     .init_agent
                     .as_deref()
                     .and_then(|cur| list.iter().position(|a| a.id == cur));
-                let sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
-                self.agent_init_sel = sel;
+                self.agent_init_sel = current;
                 if self.agent_sel.is_none() {
-                    self.agent_sel = sel;
+                    self.agent_sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
                 }
                 self.agents = Probe::Done(list);
             }
@@ -506,10 +569,7 @@ impl WelcomeTour {
                     .iter()
                     .position(|t| *t == self.init_theme)
                     .unwrap_or(0);
-                self.keymap_sel = KEYMAP_PRESETS
-                    .iter()
-                    .position(|k| *k == self.init_keymap)
-                    .unwrap_or(0);
+                self.keymap_sel = keymap_index(&self.init_keymap);
                 if was != self.init_theme {
                     revert = Some(self.init_theme.clone());
                 }
@@ -528,6 +588,7 @@ impl WelcomeTour {
             }
             Chapter::Agents => {
                 self.agent_sel = self.agent_init_sel;
+                self.agent_confirmed = false;
                 self.wire_accepted = false;
             }
             _ => {}
@@ -574,7 +635,7 @@ impl WelcomeTour {
             });
         }
         let keymap = KEYMAP_PRESETS[self.keymap_sel];
-        if keymap != self.init_keymap {
+        if keymap != crate::keymap::canonical_keymap_preset(&self.init_keymap) {
             out.push(Change {
                 key: "keymap preset",
                 old: self.init_keymap.clone(),
@@ -609,6 +670,7 @@ impl WelcomeTour {
         if let (Probe::Done(list), Some(i)) = (&self.agents, self.agent_sel)
             && let Some(a) = list.get(i)
             && a.path.is_some()
+            && self.agent_confirmed
             && self.agent_sel != self.agent_init_sel
             && self.init_agent.as_deref() != Some(a.id.as_str())
         {
@@ -708,10 +770,9 @@ impl WelcomeTour {
             // `r` re-checks the runtimes after the user starts one; the probe
             // cache would otherwise re-serve the stale negative answer.
             (Chapter::Sandbox, KeyCode::Char('r' | 'R')) if self.sandbox != Probe::Pending => {
-                thegn_core::sandbox_backend::clear_probe_cache();
                 self.sandbox = Probe::Pending;
                 TourOutcome::Do(TourEffects {
-                    probes: vec![ProbeRequest::Sandbox(self.sandbox_chain())],
+                    probes: vec![ProbeRequest::RecheckSandbox(self.sandbox_chain())],
                     ..TourEffects::default()
                 })
             }
@@ -752,6 +813,11 @@ impl WelcomeTour {
                         a.name
                     ));
                     return TourOutcome::Pending;
+                }
+                if let (Probe::Done(list), Some(i)) = (&self.agents, self.agent_sel)
+                    && list.get(i).is_some_and(|agent| agent.path.is_some())
+                {
+                    self.agent_confirmed = true;
                 }
                 self.next()
             }
@@ -970,8 +1036,8 @@ impl WelcomeTour {
             ],
             Chapter::Agents => &[
                 ("up/down", "agent"),
-                ("w", "set up for thegn"),
-                ("l", "set up the Lead"),
+                ("w", "wire"),
+                ("l", "Lead setup"),
                 ("enter", "next"),
                 ("tab", "skip"),
                 ("esc", "leave"),
@@ -1146,14 +1212,25 @@ impl WelcomeTour {
     }
 
     fn sandbox_lines(&self) -> Vec<Line> {
+        // Column widths sized so the widest row (`sealed-tunnel`, selected and
+        // current) still fits the 76 columns an 80-column terminal leaves.
+        const TIER_COL: usize = 14;
+        const OUTSIDE_COL: usize = 17;
+        const HOME_COL: usize = 20;
         let mut lines = vec![
             text("A sandbox fences what a pane can touch. Pick the tier new panes get."),
             blank(),
             Line::segs(vec![
                 sp(2),
-                seg(Tok::Slot(S::Faint), format!("{:<10}", "tier")),
-                seg(Tok::Slot(S::Faint), format!("{:<20}", "outside worktree")),
-                seg(Tok::Slot(S::Faint), format!("{:<24}", "home + credentials")),
+                seg(Tok::Slot(S::Faint), format!("{:<TIER_COL$}", "tier")),
+                seg(
+                    Tok::Slot(S::Faint),
+                    format!("{:<OUTSIDE_COL$}", "outside worktree"),
+                ),
+                seg(
+                    Tok::Slot(S::Faint),
+                    format!("{:<HOME_COL$}", "home + credentials"),
+                ),
                 seg(Tok::Slot(S::Faint), "network".to_string()),
             ]),
         ];
@@ -1161,7 +1238,7 @@ impl WelcomeTour {
             let (outside, home, net) = tier_row(tier);
             let selected = i == self.tier_sel;
             let fg = if selected { S::Text } else { S::Dim };
-            let mut name = seg(Tok::Slot(fg), format!("{tier:<10}"));
+            let mut name = seg(Tok::Slot(fg), format!("{tier:<TIER_COL$}"));
             if selected {
                 name = name.bold();
             }
@@ -1172,8 +1249,8 @@ impl WelcomeTour {
                     sp(2)
                 },
                 name,
-                seg(Tok::Slot(fg), format!("{outside:<20}")),
-                seg(Tok::Slot(fg), format!("{home:<24}")),
+                seg(Tok::Slot(fg), format!("{outside:<OUTSIDE_COL$}")),
+                seg(Tok::Slot(fg), format!("{home:<HOME_COL$}")),
                 seg(Tok::Slot(fg), net.to_string()),
             ];
             if *tier == self.init_tier {
@@ -1194,7 +1271,7 @@ impl WelcomeTour {
             ),
         ]));
         lines.push(text(
-            "  native plugins always run unsandboxed. standard guards accidents, not malice.",
+            "  Native plugins run unsandboxed. standard guards accidents, not malice.",
         ));
         lines.push(blank());
         lines.push(Line::segs(vec![
@@ -1227,47 +1304,34 @@ impl WelcomeTour {
             }
             Probe::Done(rows) => rows,
         };
-        let mut lines: Vec<Line> = rows
+        let chain_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| self.auto_chain.contains(&r.name))
+            .collect();
+        let pinned = (self.init_backend != "auto" && !self.auto_chain.contains(&self.init_backend))
+            .then(|| rows.iter().find(|r| r.name == self.init_backend))
+            .flatten();
+        let mut lines: Vec<Line> = chain_rows
             .iter()
             .take(SHOWN)
-            .map(|r| {
-                let (g, hue, word) = match r.state {
-                    BackendState::Ready => (Glyph::Check, Hue::Green, "ready"),
-                    BackendState::NotRunning => (Glyph::HalfDot, Hue::Amber, "not running"),
-                    BackendState::NotInstalled => (Glyph::Cross, Hue::Red, "not installed"),
-                    BackendState::Unsupported => (Glyph::Cross, Hue::Red, "not on this OS"),
-                    BackendState::Unreachable => (Glyph::Cross, Hue::Red, "unreachable"),
-                };
-                let mut segs = vec![
-                    sp(2),
-                    seg(Tok::Hue(hue), format!("{} ", glyph(g))),
-                    seg(Tok::Slot(S::Text), format!("{:<10}", r.name)),
-                    seg(Tok::Slot(S::Dim), word.to_string()),
-                ];
-                if r.state == BackendState::NotRunning
-                    && let Some(remedy) = &r.remedy
-                {
-                    segs.push(seg(Tok::Slot(S::Faint), format!(" — {remedy}")));
-                } else if r.state.usable()
-                    && let Some(caveat) = &r.caveat
-                {
-                    segs.push(seg(Tok::Slot(S::Faint), format!(" — {caveat}")));
-                }
-                Line::segs(segs)
-            })
+            .flat_map(|r| render_backend_status(r))
             .collect();
-        if rows.len() > SHOWN {
+        if chain_rows.len() > SHOWN {
             lines.push(faint(&format!(
                 "  +{} more: thegn doctor lists them all",
-                rows.len() - SHOWN
+                chain_rows.len() - SHOWN
             )));
         }
-        if !rows.iter().any(|r| r.state.usable()) {
+        if let Some(pinned) = pinned {
+            lines.push(faint("  configured backend (outside Auto chain):"));
+            lines.extend(render_backend_status(pinned));
+        }
+        if !chain_rows.iter().any(|r| r.state.usable()) {
             lines.push(Line::segs(vec![
                 seg(Tok::Hue(Hue::Amber), format!("{} ", glyph(Glyph::Warn))),
                 seg(
                     Tok::Slot(S::Text),
-                    "Nothing here can sandbox a pane yet: sandboxed launches are refused"
+                    "No Auto backend can sandbox a pane yet: sandboxed launches are refused"
                         .to_string(),
                 ),
             ]));
@@ -1373,7 +1437,7 @@ impl WelcomeTour {
             "Your own [[agents]] entries stay as they are; only the first one changes.",
         ));
         lines.push(faint(
-            "Press l to leave the tour and set up the Lead (a preview; unsaved picks are dropped).",
+            "l leaves the tour for the Lead setup (a preview); unsaved picks are dropped.",
         ));
         lines
     }
@@ -1799,7 +1863,9 @@ mod tests {
     }
 
     fn tour() -> WelcomeTour {
-        WelcomeTour::new(&cfg())
+        let mut tour = WelcomeTour::new(&cfg());
+        tour.config_path = "/tmp/thegn-config/config.toml".into();
+        tour
     }
 
     fn press(t: &mut WelcomeTour, k: KeyCode) -> TourOutcome {
@@ -2023,6 +2089,74 @@ mod tests {
     }
 
     #[test]
+    fn agent_fallback_selection_is_not_treated_as_the_configured_default() {
+        let cfg = Config::default();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        press(&mut t, KeyCode::Enter);
+        assert_eq!(t.chapter(), Chapter::Remote);
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+
+        // A configured agent outside the probe registry has no selected
+        // baseline row either, so the installed fallback remains saveable.
+        let cfg: Config =
+            toml::from_str("[[agents]]\nname = \"custom\"\ncommand = \"custom-agent\"\n").unwrap();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        press(&mut t, KeyCode::Enter);
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+    }
+
+    #[test]
+    fn late_agent_probe_does_not_turn_a_skipped_or_pending_choice_into_a_write() {
+        for leave_key in [KeyCode::Tab, KeyCode::Enter] {
+            let mut t = WelcomeTour::new(&Config::default());
+            goto(&mut t, Chapter::Agents);
+            press(&mut t, leave_key);
+            assert_eq!(t.chapter(), Chapter::Remote);
+
+            t.apply_probe(agents(&["claude", "codex"]));
+            goto(&mut t, Chapter::Finish);
+            assert!(
+                writes(press(&mut t, KeyCode::Enter))
+                    .iter()
+                    .all(|write| !matches!(write, WriteOp::PromoteAgent { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn keymap_aliases_are_selected_without_pending_writes() {
+        for (alias, canonical) in [
+            ("IntelliJ", "jetbrains"),
+            ("code", "vscode"),
+            ("VSCode", "vscode"),
+        ] {
+            let cfg = Config {
+                keymap_preset: alias.into(),
+                ..Config::default()
+            };
+            let t = WelcomeTour::new(&cfg);
+            assert_eq!(KEYMAP_PRESETS[t.keymap_sel], canonical, "{alias}");
+            assert!(
+                !t.changes()
+                    .iter()
+                    .any(|change| matches!(&change.op, WriteOp::KeymapPreset(_)))
+            );
+        }
+    }
+
+    #[test]
     fn l_on_the_agents_chapter_asks_to_open_the_lead_setup() {
         let mut t = tour();
         goto(&mut t, Chapter::Agents);
@@ -2127,6 +2261,232 @@ mod tests {
         t.chapter = Chapter::Keys;
         t.mini.palette = true;
         assert!(t.body_lines(76).len() <= 20);
+    }
+
+    /// Every chapter's body and footer fit the 76-column content width an
+    /// 80x24 terminal gets: `draw_line` cuts anything wider, which silently
+    /// dropped the tail of warnings and the footer's `esc leave`.
+    #[test]
+    fn every_chapter_fits_80_columns() {
+        const WIDTH: usize = 76;
+        let mut t = tour();
+        t.apply_probe(agents(&["claude", "codex", "pi"]));
+        t.apply_probe(ProbeResult::Sandbox(vec![]));
+        t.sandbox_enabled = false;
+        // The widest tier row: the extra `sealed-tunnel` tier, selected and current.
+        t.tiers.push("sealed-tunnel".into());
+        t.init_tier = "sealed-tunnel".into();
+        t.tier_sel = t.tiers.len() - 1;
+        t.agent_note = Some("x".into());
+        let width_of = |l: &Line| match l {
+            Line::Segs(s) => segs_width(s),
+            _ => 0,
+        };
+        let mut over = Vec::new();
+        for c in CHAPTERS {
+            t.chapter = *c;
+            for l in t
+                .body_lines(WIDTH)
+                .iter()
+                .chain(std::iter::once(&t.footer()))
+            {
+                let w = width_of(l);
+                if w > WIDTH {
+                    let text: String = match l {
+                        Line::Segs(s) => s.iter().map(|s| s.text.as_str()).collect(),
+                        _ => String::new(),
+                    };
+                    over.push(format!("{c:?} ({w}): {text}"));
+                }
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "lines wider than {WIDTH}:\n{}",
+            over.join("\n")
+        );
+    }
+
+    #[test]
+    fn stopped_runtime_remedy_fits_and_is_fully_visible() {
+        let mut t = tour();
+        t.auto_chain = vec!["podman-rootful".into()];
+        t.apply_probe(ProbeResult::Sandbox(vec![BackendSupport {
+            backend: thegn_core::sandbox::Backend::PodmanRootful,
+            name: "podman-rootful".into(),
+            state: BackendState::NotRunning,
+            isolation: None,
+            remedy: Some("needs passwordless `sudo podman` (`sudo -n podman version`)".into()),
+            caveat: None,
+        }]));
+        t.chapter = Chapter::Sandbox;
+        let lines = t.body_lines(76);
+        let rendered: Vec<String> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("podman-rootful  not running"))
+        );
+        let remedy = "needs passwordless `sudo podman` (`sudo -n podman version`)";
+        assert!(rendered.join(" ").contains(remedy));
+        assert!(
+            lines.len() <= 20,
+            "sandbox chapter has {} body rows",
+            lines.len()
+        );
+        assert!(lines.iter().all(|line| match line {
+            Line::Segs(segs) => segs_width(segs) <= 76,
+            _ => true,
+        }));
+    }
+
+    /// Auto status follows `backend_chain`; an out-of-chain configured backend
+    /// is probed after it and shown separately.
+    #[test]
+    fn backend_status_separates_pinned_backend_from_auto_chain() {
+        let cfg: Config =
+            toml::from_str("[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\"]\n")
+                .unwrap();
+        let mut t = WelcomeTour::new(&cfg);
+        let probes = match press(&mut t, KeyCode::Enter) {
+            TourOutcome::Do(fx) => fx.probes,
+            o => panic!("expected effects, got {o:?}"),
+        };
+        assert!(
+            probes.contains(&ProbeRequest::Sandbox(vec![
+                "bwrap".into(),
+                "docker".into()
+            ])),
+            "{probes:?}"
+        );
+        t.apply_probe(ProbeResult::Sandbox(vec![
+            BackendSupport {
+                backend: thegn_core::sandbox::Backend::Bwrap,
+                name: "bwrap".into(),
+                state: BackendState::NotInstalled,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            },
+            BackendSupport {
+                backend: thegn_core::sandbox::Backend::Docker,
+                name: "docker".into(),
+                state: BackendState::Ready,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            },
+        ]));
+        t.chapter = Chapter::Sandbox;
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        assert!(body.contains("docker  ready"));
+        assert!(body.contains("No Auto backend can sandbox a pane yet"));
+        assert_eq!(t.backends[t.backend_sel], "docker");
+        assert!(t.changes().is_empty());
+        press(&mut t, KeyCode::LeftArrow);
+        press(&mut t, KeyCode::LeftArrow);
+        assert_eq!(t.backends[t.backend_sel], "auto");
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        // The configured status stays visible after selecting Auto.
+        assert!(!t.changes().is_empty());
+
+        let filled: Config = toml::from_str(
+            "[sandbox]\nbackend = \"docker\"\n\
+             backend_chain = [\"bwrap\", \"podman-rootless\", \"apple\", \"smol\"]\n",
+        )
+        .unwrap();
+        let mut t = WelcomeTour::new(&filled);
+        t.apply_probe(ProbeResult::Sandbox(
+            [
+                (
+                    thegn_core::sandbox::Backend::Bwrap,
+                    "bwrap",
+                    BackendState::NotInstalled,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Podman,
+                    "podman-rootless",
+                    BackendState::NotInstalled,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Apple,
+                    "apple",
+                    BackendState::Unsupported,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Smol,
+                    "smol",
+                    BackendState::Unsupported,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Docker,
+                    "docker",
+                    BackendState::Ready,
+                ),
+            ]
+            .into_iter()
+            .map(|(backend, name, state)| BackendSupport {
+                backend,
+                name: name.into(),
+                state,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            })
+            .collect(),
+        ));
+        t.chapter = Chapter::Sandbox;
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        assert!(body.contains("docker  ready"));
+        assert!(body.contains("smol  not on this OS"));
+        assert!(body.contains("No Auto backend can sandbox a pane yet"));
+    }
+
+    /// A keymap preset spelled as an alias or in another case loads the same
+    /// overlay; walking the tour unchanged must not rewrite it to `default`.
+    #[test]
+    fn keymap_alias_is_kept_on_an_unchanged_walk_through() {
+        for preset in ["IntelliJ", "code", "VSCode", "idea"] {
+            let mut c = cfg();
+            c.keymap_preset = preset.into();
+            let mut t = WelcomeTour::new(&c);
+            goto(&mut t, Chapter::Finish);
+            assert!(t.changes().is_empty(), "{preset}: {:?}", t.changes());
+            assert_ne!(KEYMAP_PRESETS[t.keymap_sel], "default", "{preset}");
+        }
     }
 
     #[test]

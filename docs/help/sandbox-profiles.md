@@ -10,7 +10,8 @@ actions: [sandbox-profile, zone-assign]
 `standard` is an accident guard. It hides well-known credential files and the
 repositories beside the worktree, but it is not a boundary against a hostile
 agent: the rest of home is readable, network is direct by default, and the
-kernel is shared.
+kernel is shared. Atuin history remains writable, while its key, session, and
+metadata database are hidden so sync credentials stay with the host.
 `sealed` is the hardened tier. See [[sandbox-security-model]] for the full
 posture.
 
@@ -42,15 +43,22 @@ personal layers. The `[sandbox.home]` atuin key and session and the dotfiles are
 not copied into the container, and thegn logs one warning per provisioning run
 when it drops them.
 
+Remote sandboxes never receive Atuin history databases. On Atuin versions whose
+login state is not represented by the copied key and session files, run
+`atuin login` inside a trusted remote environment before using sync there.
+
+A local sealed pane has a private writable Atuin store under thegn state for
+that worktree. Automatic sync is disabled, and host history is not mounted.
+
 Compose-backed sandboxes refuse launch when the selected profile or sandbox
 settings require controls Compose does not apply, including capability changes,
 port mappings, GPU access, or `[sandbox] volumes`. Compose remains an explicit
 lower-trust option only when the resolved spec requests none of those controls.
 
 A sealed container provisioned by an older thegn is scrubbed once on its next
-open: the stale atuin key, session and config, and any carried dotfile that
-still matches the host file, are removed. A mount point or a symlink target is
-never touched, and a failed scrub is retried on the next open.
+open: the stale atuin key and session, and any carried dotfile that still
+matches the host file, are removed. A mount point or a symlink target is never
+touched, and a failed scrub is retried on the next open.
 
 Profile precedence is worktree pin, `[env.<name>]` sandbox profile, repository
 and workspace configuration, global `[sandbox] profile`, then the built-in
@@ -62,7 +70,15 @@ effective profile for locally resolved launches.
 
 A zone groups workspaces under one egress ceiling, sandbox floor and credential
 sub-vault. Zones only tighten: egress is intersected down and the sandbox floor
-only rises. Create zones with `thegn zone create <name>`.
+only rises. On launch paths that apply the zone clamp and use a backend that
+supports its deny-all policy, if none of a member's allowed rules is covered by
+the zone ceiling, the effective policy blocks all egress (`*`) instead of
+leaving an unrestricted allow list. `thegn env provision` does not currently
+apply the zone clamp. Create zones with `thegn zone create <name>`. When any
+zone is configured and thegn cannot read a worktree's zone membership from its
+state database, the launch is refused rather than run without the zone's
+limits; without `[zone.*]` policy, membership does not affect launch.
+`thegn doctor` checks the database.
 
 The command palette action **Assign workspace to zone…** (`zone-assign`) lists
 the zones for the active repository workspace. The current zone is marked

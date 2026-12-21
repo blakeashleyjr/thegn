@@ -127,10 +127,13 @@ impl LayoutSpec {
                         }
                         // A nested non-leaf in a stack is flattened to its first
                         // spawnable leaf (stacks are tab strips of single panes).
-                        other => other.build(spawn, first).and_then(|t| match t {
-                            CenterTree::Leaf(id) => Some(id),
-                            _ => t.pane_ids().first().copied(),
-                        }),
+                        // Spawn only that leaf: building the whole subtree would
+                        // start a pane per leaf and orphan all but the first.
+                        other => {
+                            let id = other.spawn_first_leaf(spawn)?;
+                            first.get_or_insert(id);
+                            Some(id)
+                        }
                     })
                     .collect();
                 match ids.len() {
@@ -142,6 +145,22 @@ impl LayoutSpec {
                     }),
                 }
             }
+        }
+    }
+
+    /// Spawn the first leaf (depth-first, top-left) that spawns successfully,
+    /// and nothing else. Used to flatten a nested split/stack into one stack
+    /// member without leaving extra panes outside the built tree.
+    fn spawn_first_leaf(
+        &self,
+        spawn: &mut impl FnMut(Option<&str>) -> Option<PaneId>,
+    ) -> Option<PaneId> {
+        match self {
+            LayoutSpec::Leaf { command } => spawn(command.as_deref()),
+            LayoutSpec::Split { children, .. } => children
+                .iter()
+                .find_map(|b| b.child.spawn_first_leaf(spawn)),
+            LayoutSpec::Stack { panes, .. } => panes.iter().find_map(|p| p.spawn_first_leaf(spawn)),
         }
     }
 
@@ -184,11 +203,28 @@ impl LayoutSpec {
 pub(crate) fn worktree_templates_with_imports(
     cfg: &thegn_core::config::Config,
 ) -> Vec<thegn_core::config::WorktreeTemplate> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let config_home = import_config_home(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    );
     merged_worktree_templates(cfg, config_home.as_deref())
+}
+
+/// The config home the layout importer scans: an absolute `$XDG_CONFIG_HOME`,
+/// else an absolute `$HOME/.config`. A relative or empty value of either is
+/// ignored — joining it would resolve against the host's working directory and
+/// import whatever `.config/tmuxinator` happens to sit there.
+fn import_config_home(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    xdg.map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })
 }
 
 /// [`worktree_templates_with_imports`] with an explicit config home for tests.
@@ -351,6 +387,89 @@ mod tests {
         let (tree, focus) = spec.apply(&mut spawn).unwrap();
         assert_eq!(focus, 5);
         assert_eq!(tree, CenterTree::Leaf(5));
+    }
+
+    #[test]
+    fn stack_flattens_nested_split_without_orphan_spawns() {
+        // An imported layout may nest a split inside a stack. The stack keeps
+        // one pane for that member, so only one pane may be spawned for it:
+        // every pane spawned must end up in the built tree.
+        let spec = LayoutSpec::Stack {
+            panes: vec![
+                LayoutSpec::Leaf { command: None },
+                LayoutSpec::Split {
+                    dir: Dir::Row,
+                    children: vec![
+                        LayoutBranch {
+                            weight: 1.0,
+                            child: LayoutSpec::Leaf {
+                                command: Some("boom".into()),
+                            },
+                        },
+                        LayoutBranch {
+                            weight: 1.0,
+                            child: LayoutSpec::Leaf {
+                                command: Some("nvim".into()),
+                            },
+                        },
+                        LayoutBranch {
+                            weight: 1.0,
+                            child: LayoutSpec::Leaf {
+                                command: Some("htop".into()),
+                            },
+                        },
+                    ],
+                },
+            ],
+            active: 1,
+        };
+        let mut next = 1u32;
+        let mut spawned: Vec<PaneId> = Vec::new();
+        let mut spawn = |cmd: Option<&str>| {
+            if cmd == Some("boom") {
+                return None;
+            }
+            let id = next;
+            next += 1;
+            spawned.push(id);
+            Some(id)
+        };
+        let (tree, focus) = spec.apply(&mut spawn).expect("layout applied");
+        assert_eq!(focus, 1);
+        // The failed first leaf falls through to the next spawnable one.
+        assert_eq!(
+            tree,
+            CenterTree::Stack {
+                panes: vec![1, 2],
+                active: 1
+            }
+        );
+        assert_eq!(spawned, tree.pane_ids(), "no pane spawned outside the tree");
+    }
+
+    #[test]
+    fn import_config_home_ignores_relative_values() {
+        use std::ffi::OsString;
+        let home = std::env::current_dir()
+            .expect("current directory is absolute")
+            .join("home-u");
+        let xdg = home.join("xdg");
+        let abs = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            import_config_home(
+                Some(xdg.clone().into_os_string()),
+                Some(home.clone().into_os_string()),
+            ),
+            Some(xdg)
+        );
+        assert_eq!(
+            import_config_home(abs("rel"), Some(home.clone().into_os_string())),
+            Some(home.join(".config"))
+        );
+        // An empty or relative HOME must not resolve against the cwd.
+        assert_eq!(import_config_home(None, abs("")), None);
+        assert_eq!(import_config_home(abs(""), abs("home")), None);
+        assert_eq!(import_config_home(None, None), None);
     }
 
     #[test]

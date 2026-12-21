@@ -17,28 +17,18 @@ pub fn request(query: &str, variables: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "query": query, "variables": variables })
 }
 
-/// Extract `data`, surfacing `errors[].message` as an `Err` (GraphQL returns 200
-/// with an `errors` array on failure).
+/// Extract `data`, surfacing a safe diagnostic for GraphQL errors (GraphQL
+/// returns 200 with an `errors` array on failure).
 pub fn data(resp: &serde_json::Value) -> Result<&serde_json::Value> {
     if let Some(errs) = resp.get("errors").and_then(|e| e.as_array())
         && !errs.is_empty()
     {
-        // Vendor-authored messages only, bounded in count and length; the raw
-        // response document is never echoed.
-        let msg = errs
-            .iter()
-            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-            .take(4)
-            .map(|m| {
-                let mut end = m.len().min(200);
-                while !m.is_char_boundary(end) {
-                    end -= 1;
-                }
-                &m[..end]
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(anyhow!("fly graphql error: {msg}"));
+        // GraphQL messages can reflect credentials or control characters.
+        // Keep only safe structural information in errors propagated to users.
+        return Err(anyhow!(
+            "fly graphql response contained {} error(s)",
+            errs.len()
+        ));
     }
     resp.get("data")
         .ok_or_else(|| anyhow!("fly graphql: no data in response"))
@@ -56,15 +46,36 @@ pub fn app_ips_query(app: &str) -> serde_json::Value {
 }
 
 /// The first dedicated-IPv4 (`type == "v4"`) already on the app, if any.
-pub fn parse_app_ipv4(resp: &serde_json::Value) -> Option<String> {
-    data(resp)
-        .ok()?
-        .pointer("/app/ipAddresses/nodes")?
-        .as_array()?
-        .iter()
-        .find(|n| n.get("type").and_then(|t| t.as_str()) == Some("v4"))
-        .and_then(|n| n.get("address").and_then(|a| a.as_str()))
-        .map(str::to_string)
+///
+/// A GraphQL `errors` response or malformed address list is an `Err`, never
+/// "no IPv4": the caller allocates a new billed address on `Ok(None)`.
+pub fn parse_app_ipv4(resp: &serde_json::Value) -> Result<Option<String>> {
+    let nodes = data(resp)?
+        .pointer("/app/ipAddresses/nodes")
+        .and_then(|nodes| nodes.as_array())
+        .ok_or_else(|| anyhow!("fly graphql: malformed app IPv4 address list"))?;
+    let mut malformed_row = false;
+    for node in nodes {
+        let Some(kind) = node.get("type").and_then(|kind| kind.as_str()) else {
+            malformed_row = true;
+            continue;
+        };
+        let Some(address) = node
+            .get("address")
+            .and_then(|address| address.as_str())
+            .filter(|address| !address.is_empty())
+        else {
+            malformed_row = true;
+            continue;
+        };
+        if kind == "v4" {
+            return Ok(Some(address.to_string()));
+        }
+    }
+    if malformed_row {
+        return Err(anyhow!("fly graphql: malformed app IPv4 address row"));
+    }
+    Ok(None)
 }
 
 const ALLOCATE_IPV4_MUTATION: &str = "\
@@ -100,7 +111,21 @@ mod tests {
         let ok = serde_json::json!({ "data": { "x": 1 } });
         assert_eq!(data(&ok).unwrap(), &serde_json::json!({ "x": 1 }));
         let err = serde_json::json!({ "errors": [ { "message": "nope" } ] });
-        assert!(data(&err).unwrap_err().to_string().contains("nope"));
+        assert_eq!(
+            data(&err).unwrap_err().to_string(),
+            "fly graphql response contained 1 error(s)"
+        );
+    }
+
+    #[test]
+    fn graphql_error_diagnostic_does_not_echo_remote_text() {
+        let canary = "credential-canary\u{1b}[31m\r\n";
+        let err = serde_json::json!({ "errors": [{ "message": canary }] });
+        let rendered = data(&err).unwrap_err().to_string();
+        assert!(!rendered.contains("credential-canary"), "{rendered:?}");
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\r'), "{rendered:?}");
+        assert!(!rendered.contains('\n'), "{rendered:?}");
     }
 
     #[test]
@@ -112,10 +137,43 @@ mod tests {
             { "address": "2a09:8280::1", "type": "v6" },
             { "address": "137.66.60.73", "type": "v4" }
         ]}}}});
-        assert_eq!(parse_app_ipv4(&resp).as_deref(), Some("137.66.60.73"));
+        assert_eq!(
+            parse_app_ipv4(&resp).unwrap().as_deref(),
+            Some("137.66.60.73")
+        );
         // No v4 present ⇒ None (caller allocates one).
         let none = serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [] } } } });
-        assert!(parse_app_ipv4(&none).is_none());
+        assert!(parse_app_ipv4(&none).unwrap().is_none());
+        for malformed in [
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": null } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": {} } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [{}] } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+                { "type": "v4" }
+            ] } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+                { "type": "v4", "address": "" }
+            ] } } } }),
+        ] {
+            assert!(parse_app_ipv4(&malformed).is_err(), "{malformed}");
+        }
+        let malformed_then_valid = serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+            { "type": "v4" },
+            { "type": "v4", "address": "137.66.60.73" }
+        ] } } } });
+        assert_eq!(
+            parse_app_ipv4(&malformed_then_valid).unwrap().as_deref(),
+            Some("137.66.60.73")
+        );
+    }
+
+    #[test]
+    fn app_ipv4_query_errors_are_not_an_empty_address_list() {
+        // An errored lookup must not read as "no v4", or the caller allocates
+        // a second billed IPv4 for an app that may already have one.
+        let err = serde_json::json!({ "data": null, "errors": [ { "message": "unauthorized" } ] });
+        assert!(parse_app_ipv4(&err).is_err());
+        assert!(parse_app_ipv4(&serde_json::json!({})).is_err());
     }
 
     #[test]

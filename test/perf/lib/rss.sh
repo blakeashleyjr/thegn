@@ -32,3 +32,59 @@ proc_rss_kb() { # $1 = pid -> KiB resident
   esac
   printf '%s' "$kb"
 }
+
+perf_rss_peak_kb() { # samples in KiB -> positive peak or JSON null
+  local peak=0 sample
+  for sample in "$@"; do
+    case "$sample" in
+    '' | *[!0-9]*) continue ;;
+    esac
+    if [ "$sample" -gt "$peak" ]; then peak="$sample"; fi
+  done
+  if [ "$peak" = 0 ]; then
+    printf 'null'
+  else
+    printf '%s' "$peak"
+  fi
+}
+
+perf_monotonic_seconds() {
+  python3 -c 'import time; print("%.9f" % time.monotonic())'
+}
+
+# Sample until an absolute monotonic deadline so reader latency does not extend
+# the CPU measurement window. Write no value if the reader never yielded RSS.
+perf_rss_sample_until() { # pid, monotonic deadline, output file
+  local pid="$1" deadline="$2" out="$3" now sampled_at value peak=0 sampled=0 remaining
+  while :; do
+    now="$(perf_monotonic_seconds)"
+    awk -v now="$now" -v deadline="$deadline" 'BEGIN { exit !(now < deadline) }' || break
+    value="$(proc_rss_kb "$pid")"
+    sampled_at="$(perf_monotonic_seconds)"
+    awk -v now="$sampled_at" -v deadline="$deadline" 'BEGIN { exit !(now < deadline) }' || break
+    case "$value" in
+    '' | *[!0-9]*) ;;
+    0) ;;
+    *)
+      sampled=1
+      [ "$value" -le "$peak" ] || peak="$value"
+      ;;
+    esac
+    remaining="$(awk -v now="$sampled_at" -v deadline="$deadline" 'BEGIN { left=deadline-now; print (left < 1 ? (left > 0 ? left : 0) : 1) }')"
+    [ "$remaining" = 0 ] && break
+    sleep "$remaining"
+  done
+  [ "$sampled" = 1 ] || return 1
+  printf '%s\n' "$peak" >"$out"
+}
+
+perf_check_rss_ceiling() { # metric name, measured KiB (or null), ceiling KiB
+  if [ "$2" = null ]; then
+    echo "FAIL: $1 could not be measured" >&2
+    return 1
+  fi
+  if LC_ALL=C awk -v measured="$2" -v ceiling="$3" 'BEGIN { exit !(measured > ceiling) }'; then
+    echo "FAIL: $1=$2 exceeds ceiling=$3 KiB" >&2
+    return 2
+  fi
+}

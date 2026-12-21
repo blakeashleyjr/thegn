@@ -17,15 +17,39 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is ~10x slower with the bar
 $log = 'C:\thegn-provision.log'
 Start-Transcript -Path $log -Append | Out-Null
+Remove-Item -Force 'C:\thegn-provision.done' -ErrorAction SilentlyContinue
+Remove-Item -Force 'C:\thegn-provision-wsl.status' -ErrorAction SilentlyContinue
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$optionsPath = Join-Path $here 'thegn-options.json'
+$options = if (Test-Path $optionsPath) { Get-Content $optionsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ wsl = $false; engine = '' } }
+$resumeTask = 'ThegnVmProvisionResume'
+$localScript = 'C:\thegn-provision.ps1'
+if ($MyInvocation.MyCommand.Path -ne $localScript) {
+  Copy-Item -Force $MyInvocation.MyCommand.Path $localScript
+  Copy-Item -Force (Join-Path $here 'thegn-options.json') 'C:\thegn-options.json' -ErrorAction SilentlyContinue
+  Copy-Item -Force (Join-Path $here 'thegn-winvm.pub') 'C:\thegn-winvm.pub'
+}
+
+function Resume-After-Reboot {
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$localScript`""
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+  $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
+  Register-ScheduledTask -TaskName $resumeTask -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+  Restart-Computer -Force
+  exit
+}
+
+if (Get-ScheduledTask -TaskName $resumeTask -ErrorAction SilentlyContinue) {
+  Unregister-ScheduledTask -TaskName $resumeTask -Confirm:$false
+}
 
 function Have-Winget { [bool](Get-Command winget -ErrorAction SilentlyContinue) }
 
 function Winget-Install([string]$id, [string]$extra = '') {
   $wargs = @('install', '--id', $id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
   if ($extra) { $wargs += @('--override', $extra) }
-  & winget @wargs
-  return ($LASTEXITCODE -eq 0)
+  & winget @wargs 2>&1 | Out-Host
+  return [bool]($LASTEXITCODE -eq 0)
 }
 
 function Download([string]$url, [string]$name) {
@@ -64,6 +88,30 @@ Set-Content -Path $cfg -Value (@('PasswordAuthentication no', 'KbdInteractiveAut
 Restart-Service sshd
 Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True
 
+# --- 1a. Windows cumulative updates --------------------------------------------
+# The unattended consumer image can be behind the minimum MXC build. Install
+# applicable software updates and resume this script at the next logon if one
+# requires a reboot; the host-side `up` command waits for the final marker.
+$session = New-Object -ComObject Microsoft.Update.Session
+$searcher = $session.CreateUpdateSearcher()
+$updates = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0").Updates
+$pending = New-Object -ComObject Microsoft.Update.UpdateColl
+foreach ($update in $updates) {
+  if (-not $update.EulaAccepted) { $update.AcceptEula() }
+  [void]$pending.Add($update)
+}
+if ($pending.Count -gt 0) {
+  $downloader = $session.CreateUpdateDownloader()
+  $downloader.Updates = $pending
+  $downloadResult = $downloader.Download()
+  if ($downloadResult.ResultCode -notin 2, 3) { throw "Windows Update download failed: $($downloadResult.ResultCode)" }
+  $installer = $session.CreateUpdateInstaller()
+  $installer.Updates = $pending
+  $installResult = $installer.Install()
+  if ($installResult.ResultCode -notin 2, 3) { throw "Windows Update install failed: $($installResult.ResultCode)" }
+  if ($installResult.RebootRequired) { Resume-After-Reboot }
+}
+
 # --- 2. Visual Studio Build Tools (MSVC) ---------------------------------------
 $vsArgs = '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -100,5 +148,59 @@ if (-not (Test-Path $cargo)) {
 }
 & $cargo --version
 
-Set-Content -Path 'C:\thegn-provision.done' -Value (Get-Date -Format o)
+# Only 24H2 and 25H2 builds are provisioned here. Keep base readiness
+# independent of optional WSL boot capability so baseline device checks can run.
+$buildUbr = @{
+  26100 = 9278
+  26200 = 9278
+}
+$version = [System.Environment]::OSVersion.Version
+$build = $version.Build
+$ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+if (-not $buildUbr.ContainsKey($build) -or $ubr -lt $buildUbr[$build]) {
+  throw "Unsupported Windows build $build.$ubr; minimums: 26100.9278 (24H2), 26200.9278 (25H2)"
+}
+# --- 5. Optional device-test capabilities --------------------------------------
+if ($options.wsl) {
+  $wslStatus = 'failed'
+  try {
+    $wslFeature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+    if ($wslFeature.State -ne 'Enabled') {
+      Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux, VirtualMachinePlatform -NoRestart | Out-Null
+      Resume-After-Reboot
+    }
+    $installedDistros = @((wsl -l -q) -replace "`0", '' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { throw "wsl -l -q exited $LASTEXITCODE" }
+    if ($installedDistros -notcontains 'Ubuntu') {
+      wsl --install --distribution Ubuntu --no-launch
+      if ($LASTEXITCODE -ne 0) { throw "Ubuntu install exited $LASTEXITCODE" }
+      Resume-After-Reboot
+    }
+    wsl --set-version Ubuntu 2
+    if ($LASTEXITCODE -ne 0) { throw "Ubuntu WSL2 selection exited $LASTEXITCODE" }
+    wsl -d Ubuntu -u root -- uname -r
+    if ($LASTEXITCODE -ne 0) { throw "Ubuntu did not start: $LASTEXITCODE" }
+    $wslStatus = 'passed: Ubuntu WSL2 runs uname -r'
+  } catch {
+    $wslStatus = "failed: $($_.Exception.Message)"
+    Write-Warning "Optional WSL setup failed; base provisioning remains ready: $wslStatus"
+  }
+  Set-Content -Path 'C:\thegn-provision-wsl.status' -Value $wslStatus
+}
+switch ($options.engine) {
+  'docker' {
+    if (-not (Test-Path 'C:\Program Files\Docker\Docker\Docker Desktop.exe')) {
+      if (-not ((Have-Winget) -and (Winget-Install 'Docker.DockerDesktop'))) { throw 'Docker Desktop install failed' }
+    }
+  }
+  'podman' {
+    if (-not (Get-Command podman -ErrorAction SilentlyContinue)) {
+      if (-not ((Have-Winget) -and (Winget-Install 'RedHat.Podman'))) { throw 'Podman install failed' }
+    }
+  }
+  '' { }
+  default { throw "unsupported engine option: $($options.engine)" }
+}
+
+Set-Content -Path 'C:\thegn-provision.done' -Value "$build.$ubr"
 Stop-Transcript | Out-Null

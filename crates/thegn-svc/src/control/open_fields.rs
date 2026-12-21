@@ -15,7 +15,7 @@
 //! 2. **Refusal.** Every client path that opens a session goes through
 //!    [`ControlClient::open`](super::client::ControlClient::open), which runs
 //!    [`check_honoured`] over
-//!    [`OpenSpec::security_fields`](super::OpenSpec::security_fields). On a miss it kills
+//!    [`OpenSpecSecurity::security_fields`]. On a miss it kills
 //!    the session it just opened and returns the [`DaemonSkew`] refusal
 //!    (id `daemon-skew`): "the running pane daemon predates `<fields>`; restart
 //!    it". A doctor line or a docs note is not an alternative to the refusal.
@@ -32,13 +32,21 @@
 //!    [`NON_SECURITY_FIELDS`] with a reason; a test enforces it.
 //!
 //! Owners after WS00: each field's owner item adds the `OpenSpec` field, maps it
-//! in `OpenSpec::security_fields`, echoes its name from the daemon's open
+//! in `OpenSpecSecurity::security_fields`, echoes its name from the daemon's open
 //! handler, and adds the test `older_daemon_<field>_refused`: `env_scrub`
 //! (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell` (WS09-P5-05).
 //!
 //! Known bypasses of rule 2 today (harmless while no security field exists;
-//! the first owner above to add a field must close both before it ships):
+//! the first owner above to add a field must close every one before it ships):
 //!
+//! - [`ControlClient::split`](super::client::ControlClient::split),
+//!   [`ControlClient::fork`](super::client::ControlClient::fork) and
+//!   [`ControlClient::tools_run`](super::client::ControlClient::tools_run) each
+//!   create a session (`POST /v1/sessions/{id}/split`, `/v1/sessions/fork`,
+//!   `/v1/tools/run`) without running [`check_honoured`]. None sends an
+//!   `OpenSpec` from the client today, so there is nothing to echo yet; a field
+//!   that reaches one of these paths must route its reply through the same
+//!   refusal as `open`.
 //! - `thegn api call sessions.open` goes through
 //!   [`ControlClient::call_raw`](super::client::ControlClient::call_raw), which
 //!   POSTs `/v1/sessions` directly and never runs [`check_honoured`].
@@ -55,14 +63,17 @@ pub enum OpenField {
     EgressLease,
     /// `shell` (WS09-P5-05): a shell intent resolved by the daemon.
     Shell,
+    /// `secret_env_file_path`: daemon-owned cleanup after PTY spawn acceptance.
+    SecretEnvFile,
 }
 
 impl OpenField {
     /// Every security-relevant field, in a stable order.
-    pub const ALL: [OpenField; 3] = [
+    pub const ALL: [OpenField; 4] = [
         OpenField::EnvScrub,
         OpenField::EgressLease,
         OpenField::Shell,
+        OpenField::SecretEnvFile,
     ];
 
     /// The field's `OpenSpec` property name, as echoed in `honoured`.
@@ -71,6 +82,30 @@ impl OpenField {
             OpenField::EnvScrub => "env_scrub",
             OpenField::EgressLease => "egress_lease",
             OpenField::Shell => "shell",
+            OpenField::SecretEnvFile => "secret_env_file_path",
+        }
+    }
+}
+
+/// The security-relevant fields an [`OpenSpec`](super::OpenSpec) sets, which the
+/// daemon must echo in the open reply's `honoured`. Always empty until the
+/// first such field lands; its owner (WS02-P4-15, WS04-P2-09, WS09-P5-05) adds
+/// the mapping in the impl below.
+///
+/// An extension trait rather than an inherent `impl OpenSpec`: `OpenSpec` now
+/// lives in `thegn-proto` and `OpenField` here, so an inherent impl would break
+/// the orphan rule. Bring the trait into scope to call `spec.security_fields()`.
+pub trait OpenSpecSecurity {
+    /// The security-relevant fields this spec sets.
+    fn security_fields(&self) -> Vec<OpenField>;
+}
+
+impl OpenSpecSecurity for super::OpenSpec {
+    fn security_fields(&self) -> Vec<OpenField> {
+        if self.secret_env_file_path.is_some() {
+            vec![OpenField::SecretEnvFile]
+        } else {
+            Vec::new()
         }
     }
 }
@@ -93,7 +128,23 @@ pub const PRE_PROGRAMME_FIELDS: &[&str] = &[
 /// `OpenSpec` properties added since the programme began that carry no
 /// security property, each with the reason. A new property must be listed
 /// here or in [`OpenField::ALL`].
-pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[];
+pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[
+    (
+        "pane_request_id",
+        "compositor launch-telemetry correlation token; never gates or alters the session",
+    ),
+    (
+        "program",
+        "names a daemon-resolved program (e.g. the TUI) with no caller argv; scope is that of a \
+         raw sessions.open, env is limited to SESSION_PROGRAM_ENV_ALLOWLIST, and the Lead \
+         confinement refuses it",
+    ),
+    (
+        "parent_session",
+        "lineage and kill-cascade hint only; the daemon ignores it unless it names a live \
+         session, and an older daemon that drops it opens a normal, unlinked session",
+    ),
+];
 
 /// The refusal returned when the daemon did not echo a security-relevant field
 /// the client sent: the running daemon predates it.
@@ -155,15 +206,28 @@ mod tests {
     #[test]
     fn open_field_names_are_stable() {
         let names: Vec<&str> = OpenField::ALL.iter().map(|f| f.as_str()).collect();
-        assert_eq!(names, ["env_scrub", "egress_lease", "shell"]);
+        assert_eq!(
+            names,
+            ["env_scrub", "egress_lease", "shell", "secret_env_file_path"]
+        );
     }
 
     #[test]
     fn check_honoured_passes_when_nothing_sent() {
         assert_eq!(check_honoured(&[], &[]), Ok(()));
         assert_eq!(check_honoured(&[], &names(&["env_scrub"])), Ok(()));
-        // WS00: no OpenSpec sets a security field, so every open passes.
         assert!(OpenSpec::default().security_fields().is_empty());
+    }
+
+    #[test]
+    fn secret_env_file_path_requires_a_daemon_acknowledgement() {
+        let spec = OpenSpec {
+            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            ..Default::default()
+        };
+        assert_eq!(spec.security_fields(), vec![OpenField::SecretEnvFile]);
+        assert!(check_honoured(&spec.security_fields(), &[]).is_err());
+        assert!(check_honoured(&spec.security_fields(), &names(&["secret_env_file_path"])).is_ok());
     }
 
     #[test]
@@ -217,6 +281,7 @@ mod tests {
             value.get("honoured").is_none(),
             "an empty echo is never serialised, so existing replies are byte-identical"
         );
+        assert!(value.get("provider_sandbox").is_none());
         let back: SessionInfo = serde_json::from_value(value).unwrap();
         assert!(back.honoured.is_empty());
         assert_eq!(back, info);
@@ -231,6 +296,53 @@ mod tests {
             serde_json::from_value::<SessionInfo>(value).unwrap(),
             echoed
         );
+    }
+
+    /// Rule 2's bypass list names every `ControlClient` method that returns a
+    /// new session without going through `open` (THE-3417: `split`, `fork`
+    /// and `tools_run` were missing). A new session-creating client method
+    /// must either run `check_honoured` through `open` or be listed.
+    #[test]
+    fn single_line_session_creators_are_open_or_listed_bypasses() {
+        let client = include_str!("client.rs");
+        let module_doc: String = include_str!("open_fields.rs")
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bypasses = module_doc
+            .split("Known bypasses of rule 2")
+            .nth(1)
+            .expect("open_fields documents its known bypasses");
+        for name in ["split", "fork", "tools_run"] {
+            assert!(
+                bypasses.contains(&format!("ControlClient::{name}")),
+                "known session creator ControlClient::{name} must remain documented"
+            );
+        }
+        let mut creators = Vec::new();
+        for line in client.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("pub async fn ") else {
+                continue;
+            };
+            if !line.contains("-> Result<SessionInfo>") {
+                continue;
+            }
+            let name = rest.split('(').next().unwrap_or_default();
+            creators.push(name.to_string());
+        }
+        assert!(
+            creators.iter().any(|name| name == "open"),
+            "the scan must still see ControlClient::open: {creators:?}"
+        );
+        for name in creators.iter().filter(|name| name.as_str() != "open") {
+            assert!(
+                bypasses.contains(&format!("ControlClient::{name}")),
+                "ControlClient::{name} creates a session without check_honoured; list it \
+                 under open_fields' known bypasses of rule 2 (or route it through open)"
+            );
+        }
     }
 
     #[test]

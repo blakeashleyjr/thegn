@@ -13,7 +13,8 @@ Part of [[sandboxing]]. CPU, memory and process limits, and the caches a sandbox
 
 ```toml
 [sandbox.limits]
-cpu    = "2"
+cpu    = "2"       # per-pane CPU cores; fractional values are supported
+cpu_total = "auto" # shared CPU ceiling; "off" disables it
 memory = "4g"
 memory_high = "85%"        # per-pane throttle line; size or % of memory
 memory_swap = "4g"         # per-pane swap cap; "0" = none, "off" = unbounded
@@ -25,6 +26,10 @@ max_load = 0.0     # absolute 1-minute load-average ceiling; 0 disables
 cargo-registry = "/root/.cargo/registry"
 node-modules   = "/root/.npm"
 ```
+
+CPU limits are expressed in cores, so `"0.004"` requests a 0.4% CPU quota.
+Values too small to represent at systemd's quota precision or outside its
+supported range are ignored.
 
 A process that exceeds the per-pane `memory` cap on a backend with a hard
 memory ceiling is killed and the pane stays open (the shell survives the

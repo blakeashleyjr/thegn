@@ -24,24 +24,24 @@ pub fn grid_rows(panels: &[Panel]) -> u32 {
 /// Map one `GridPos` to a terminal `Rect` inside `area`, given the dashboard's
 /// total grid-row span. Always within `area` bounds.
 pub fn panel_rect(area: Rect, gp: &GridPos, total_rows: u32) -> Rect {
-    let col_w = area.width as f32 / GRID_COLS as f32;
-    let row_h = area.height as f32 / total_rows.max(1) as f32;
+    let col_w = f64::from(area.width) / f64::from(GRID_COLS);
+    let row_h = f64::from(area.height) / f64::from(total_rows.max(1));
 
-    let x = area
-        .x
-        .saturating_add((gp.x as f32 * col_w).round() as u16)
-        .min(area.right());
-    let y = area
-        .y
-        .saturating_add((gp.y as f32 * row_h).round() as u16)
-        .min(area.bottom());
-    let w = ((gp.w as f32 * col_w).round() as u16).min(area.right().saturating_sub(x));
-    let h = ((gp.h as f32 * row_h).round() as u16).min(area.bottom().saturating_sub(y));
+    // Round the edges, not the sizes: adjacent panels then share an exact
+    // boundary (no 1-cell gap or overlap from independently rounded x and w).
+    let edge = |origin: u16, cell: u32, size: f64, limit: u16| -> u16 {
+        let off = (f64::from(cell) * size).round().min(f64::from(u16::MAX)) as u16;
+        origin.saturating_add(off).min(limit)
+    };
+    let x0 = edge(area.x, gp.x, col_w, area.right());
+    let x1 = edge(area.x, gp.x.saturating_add(gp.w), col_w, area.right());
+    let y0 = edge(area.y, gp.y, row_h, area.bottom());
+    let y1 = edge(area.y, gp.y.saturating_add(gp.h), row_h, area.bottom());
     Rect {
-        x,
-        y,
-        width: w,
-        height: h,
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
     }
 }
 
@@ -127,6 +127,33 @@ mod tests {
         );
         assert!(r.y <= area.bottom());
         assert_eq!(r.height, 0);
+    }
+
+    #[test]
+    fn adjacent_panels_share_an_exact_edge() {
+        // 50 columns: 3 grid cols = 6.25 cells, so rounding x and w
+        // separately left a gap (ended at 12, neighbour began at 13).
+        let area = Rect::new(0, 0, 50, 16);
+        let gp = |x, w| GridPos { x, y: 0, w, h: 16 };
+        let left = panel_rect(area, &gp(3, 3), 16);
+        let right = panel_rect(area, &gp(6, 3), 16);
+        assert_eq!(left.x + left.width, right.x);
+
+        let offset_area = Rect::new(10, 5, 50, 16);
+        let upper = panel_rect(offset_area, &GridPos { x: 0, y: 3, w: 24, h: 3 }, 12);
+        let lower = panel_rect(offset_area, &GridPos { x: 0, y: 6, w: 24, h: 3 }, 12);
+        assert_eq!(upper.y + upper.height, lower.y);
+
+        for w in 20..120u16 {
+            let area = Rect::new(0, 0, w, 16);
+            let mut end = 0;
+            for x in (0..24).step_by(3) {
+                let r = panel_rect(area, &gp(x, 3), 16);
+                assert_eq!(r.x, end, "width {w} x {x}");
+                end = r.x + r.width;
+            }
+            assert_eq!(end, w);
+        }
     }
 
     #[test]

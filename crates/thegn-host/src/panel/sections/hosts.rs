@@ -267,8 +267,14 @@ fn detail_rows(h: &HostSnapshot, ctx: &SectionCtx, width: usize) -> Vec<PanelRow
         "help",
         "thegn help panel (hosts) · thegn host status".into(),
     );
-    if ctx.deep() && !h.events.is_empty() {
+    if ctx.deep() && (h.events_unavailable || !h.events.is_empty()) {
         rows.push(PanelRow::plain(Line::segs(vec![seg(g2(), "  EVENTS")])));
+        if h.events_unavailable {
+            rows.push(PanelRow::plain(Line::segs(vec![
+                seg(g(), "   · "),
+                seg(f(), "history unavailable"),
+            ])));
+        }
         for ev in h.events.iter().take(5) {
             rows.push(PanelRow::plain(Line::segs(vec![
                 seg(g(), "   · "),
@@ -331,6 +337,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols,
@@ -498,6 +505,28 @@ mod tests {
         );
         assert!(!text.contains("sampled"), "{text}");
         assert!(text.contains("beat"), "{text}");
+    }
+
+    #[test]
+    fn event_history_error_is_visible_without_hiding_host_details() {
+        let text = render_panel_at(
+            vec![HostSnapshot {
+                name: "builder".into(),
+                reach: "ssh".into(),
+                target: "build-host-1".into(),
+                state: "ready".into(),
+                image: "thegn/base:v1".into(),
+                events_unavailable: true,
+                ..Default::default()
+            }],
+            100,
+            PanelWidth::Half,
+        )
+        .join("\n");
+
+        assert!(text.contains("thegn/base:v1 · ready"), "{text}");
+        assert!(text.contains("EVENTS"), "{text}");
+        assert!(text.contains("history unavailable"), "{text}");
     }
 
     #[test]

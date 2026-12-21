@@ -32,7 +32,13 @@ pub(crate) enum ValidationEnd {
 #[derive(Debug)]
 pub(crate) struct ValidationRun {
     pub(crate) end: ValidationEnd,
+    /// Retained stdout + stderr. When either stream was trimmed to its
+    /// retained tail, the text starts with an `[earlier output truncated]`
+    /// line so the report never reads as the command's whole output.
     pub(crate) text: String,
+    /// Whether either stream was trimmed, retained separately because report
+    /// digests select only a subset of the captured lines.
+    pub(crate) truncated: bool,
 }
 
 /// Run `cmd` in its own process group to a bounded, fully reaped end.
@@ -41,12 +47,30 @@ pub(crate) struct ValidationRun {
 pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> ValidationRun {
     use crate::agent_run::bounded;
     let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-    let mut text = String::from_utf8_lossy(&run.stdout.bytes).into_owned();
-    text.push_str(&String::from_utf8_lossy(&run.stderr.bytes));
+    let mut text = String::new();
+    let truncated = run.stdout.truncated || run.stderr.truncated;
+    if truncated {
+        text.push_str("[earlier output truncated]\n");
+    }
+    text.push_str(&join_output(&run.stdout.bytes, &run.stderr.bytes));
     ValidationRun {
         end: end_of(&run.outcome),
         text,
+        truncated,
     }
+}
+
+/// Stdout then stderr, lossily decoded. A stdout tail with no trailing newline
+/// gets one, so its last line and stderr's first never fuse into one line
+/// (`ok 3 testserror: …`) in the report a reviewer reads.
+#[cfg(unix)]
+fn join_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    if !text.is_empty() && !stderr.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
 }
 
 /// No bounded group runner off unix: refuse, never run on the host.
@@ -55,6 +79,7 @@ pub(crate) fn run(_cmd: &mut Command, _timeout_secs: u64, _cancel: &AtomicBool) 
     ValidationRun {
         end: ValidationEnd::Failed("unsupported on this platform".to_owned()),
         text: String::new(),
+        truncated: false,
     }
 }
 
@@ -79,9 +104,35 @@ fn end_of(outcome: &crate::agent_run::bounded::AgentRunOutcome) -> ValidationEnd
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{ValidationEnd, end_of};
+    use super::{ValidationEnd, end_of, join_output, run};
     use crate::agent_run::bounded::AgentRunOutcome;
     use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn run_keeps_unterminated_stdout_separate_from_stderr() {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'out tail'; printf 'err line\\n' >&2"]);
+
+        let result = run(&mut cmd, 5, &cancel);
+
+        assert_eq!(result.end, ValidationEnd::Exited(Some(0)));
+        assert_eq!(result.text, "out tail\nerr line\n");
+    }
+
+    #[test]
+    fn stdout_and_stderr_never_fuse_into_one_line() {
+        assert_eq!(
+            join_output(b"ok 3 tests", b"error: boom\n"),
+            "ok 3 tests\nerror: boom\n"
+        );
+        // Already newline-terminated, or one side empty: nothing is added.
+        assert_eq!(join_output(b"ok\n", b"err"), "ok\nerr");
+        assert_eq!(join_output(b"ok", b""), "ok");
+        assert_eq!(join_output(b"", b"err"), "err");
+    }
 
     #[test]
     fn bounded_outcomes_map_to_portable_ends() {
@@ -109,5 +160,36 @@ mod tests {
             end_of(&AgentRunOutcome::Spawn(std::io::Error::other("x"))),
             ValidationEnd::Failed(why) if why.contains("spawn")
         ));
+    }
+
+    #[test]
+    fn noisy_output_says_its_head_was_dropped() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' x; echo; echo final-line",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let run = super::run(&mut cmd, 60, &cancel);
+        assert_eq!(run.end, ValidationEnd::Exited(Some(0)));
+        assert!(
+            run.text.starts_with("[earlier output truncated]\n"),
+            "a trimmed tail must say so: {:?}",
+            &run.text[..run.text.len().min(80)]
+        );
+        assert!(run.text.trim_end().ends_with("final-line"));
+    }
+
+    #[test]
+    fn short_output_carries_no_truncation_marker() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let run = super::run(&mut cmd, 60, &cancel);
+        assert_eq!(run.text, "out\nerr\n");
     }
 }

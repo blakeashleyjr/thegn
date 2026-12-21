@@ -21,6 +21,17 @@ fn partial(diff: &str, sel: &Selection, reverse: bool) -> Result<String> {
 }
 
 pub trait StageOps: GitBackend {
+    /// Unstage one literal path. Control-plane callers treat paths as names,
+    /// never as git pathspec programs.
+    fn unstage_literal(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["reset", "-q", "HEAD", "--", path],
+        )
+        .map(|_| ())
+    }
+
     /// Stage the selected lines of an unstaged diff
     /// (`git apply --cached -`).
     fn stage_lines(&self, loc: &GitLoc, diff: &str, sel: &Selection) -> Result<()> {
@@ -62,8 +73,16 @@ pub trait StageOps: GitBackend {
 
     /// Record an untracked file in the index without content
     /// (`git add --intent-to-add`), making it line-stageable.
+    /// The path is a literal file name: `add` interprets pathspec magic by
+    /// default, so a file named `:!x` would be read as "everything except x"
+    /// and mark every other untracked file.
     fn intent_to_add(&self, loc: &GitLoc, path: &str) -> Result<()> {
-        run_w(loc, &[], &["add", "--intent-to-add", "--", path]).map(|_| ())
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["add", "--intent-to-add", "--", path],
+        )
+        .map(|_| ())
     }
 
     /// Discard a whole file: restore **from HEAD** for tracked content
@@ -131,14 +150,27 @@ pub trait StageOps: GitBackend {
         }
     }
 
+    /// Discard reviewed unstaged tracked content while preserving the index.
+    /// The daemon checks that the index still matches HEAD before calling this.
+    fn discard_worktree_file(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["restore", "--source=HEAD", "--worktree", "--", path],
+        )
+        .map(|_| ())
+    }
+
     /// Stage everything (`git add -A`).
     fn stage_all(&self, loc: &GitLoc) -> Result<()> {
         run_w(loc, &[], &["add", "-A"]).map(|_| ())
     }
 
-    /// Unstage everything (`git reset -q HEAD`).
+    /// Unstage everything (`git reset -q`). No explicit `HEAD` operand: on an
+    /// unborn branch `reset HEAD` fails ("ambiguous argument"), while the bare
+    /// form resets the index to the empty tree.
     fn unstage_all(&self, loc: &GitLoc) -> Result<()> {
-        run_w(loc, &[], &["reset", "-q", "HEAD"]).map(|_| ())
+        run_w(loc, &[], &["reset", "-q"]).map(|_| ())
     }
 }
 
@@ -503,6 +535,29 @@ mod tests {
         // Index-only ops never move HEAD or create commits.
         assert_eq!(repo.subjects(), vec!["base"]);
         assert_eq!(repo.head(), repo.sha_of("base"));
+    }
+
+    #[test]
+    fn intent_to_add_treats_the_path_literally() {
+        let repo = TestRepo::new("ita-glob");
+        commit_empty(&repo.dir, "base");
+        // `:!x` is exclude-pathspec magic: without literal pathspecs it marks
+        // every OTHER untracked file intent-to-add.
+        std::fs::write(repo.dir.join(":!x.txt"), "magic\n").unwrap();
+        std::fs::write(repo.dir.join("other.txt"), "other\n").unwrap();
+        let loc = repo.loc();
+        CliGit.intent_to_add(&loc, ":!x.txt").unwrap();
+        let st = repo.out(&["status", "--porcelain"]);
+        assert!(st.lines().any(|l| l == "?? other.txt"), "{st}");
+    }
+
+    #[test]
+    fn unstage_all_works_on_an_unborn_branch() {
+        let repo = TestRepo::new("unstage-unborn");
+        std::fs::write(repo.dir.join("n.txt"), "new\n").unwrap();
+        repo.out(&["add", "n.txt"]);
+        CliGit.unstage_all(&repo.loc()).unwrap();
+        assert_eq!(repo.out(&["status", "--porcelain"]).trim(), "?? n.txt");
     }
 
     #[test]

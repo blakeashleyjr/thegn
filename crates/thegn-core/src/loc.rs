@@ -80,7 +80,9 @@ impl LocReport {
     /// The chip's compact number: "1.6M", "163.9k", or "42".
     pub fn compact_total(&self) -> String {
         let n = self.total_code as u64;
-        if n >= 1_000_000 {
+        // `{:.1}` rounds, so from 999_950 the `k` form would print "1000.0k":
+        // promote to `M` wherever the rounded `k` value reaches 1000.
+        if n >= 999_950 {
             format!("{:.1}M", n as f64 / 1_000_000.0)
         } else if n >= 1_000 {
             format!("{:.1}k", n as f64 / 1_000.0)
@@ -172,6 +174,14 @@ mod tests {
         assert_eq!(LocReport::total_only(1_000).compact_total(), "1.0k");
         assert_eq!(LocReport::total_only(163_881).compact_total(), "163.9k");
         assert_eq!(LocReport::total_only(1_600_000).compact_total(), "1.6M");
+    }
+
+    /// Rounding at the k/M seam must never print a four-digit "1000.0k".
+    #[test]
+    fn compact_total_rounds_up_into_the_next_unit() {
+        assert_eq!(LocReport::total_only(999_949).compact_total(), "999.9k");
+        assert_eq!(LocReport::total_only(999_950).compact_total(), "1.0M");
+        assert_eq!(LocReport::total_only(999_999).compact_total(), "1.0M");
     }
 
     #[test]

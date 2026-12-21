@@ -42,9 +42,10 @@
 //! works hardest to see.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+#[derive(Default)]
 struct Registry {
     /// pane id → worktree path (learned from the session, pruned on pane close).
     pane_wt: HashMap<u32, String>,
@@ -90,6 +91,15 @@ fn cell() -> &'static Mutex<Registry> {
     })
 }
 
+/// Lock a registry, recovering from poison. `publish` refreshes the pane-to-
+/// worktree map in place and recomputes the published hints and agent sets
+/// from the live session, so a panic under the lock leaves no reason to refuse
+/// the registry; refusing instead froze hints and live agents forever
+/// (THE-3301).
+fn lock_registry(m: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Whether a pane's spawn program can be the worktree's working agent for the
 /// output signal. Interactive shells are out (typing echo, manually-started dev
 /// servers); configured tool drawers (yazi/lazygit/…) are out. Wrappers we
@@ -126,7 +136,7 @@ fn is_known_agent_program(
 
 /// The age of the pane's last *unsolicited* output, or `None` when there is no
 /// output, the output is echo (input within the configured gap before it), or
-/// the pane is still inside the spawn grace.
+/// the output stamp falls inside the spawn grace.
 ///
 /// A `Duration`-shaped adapter over [`thegn_core::session_activity::unsolicited_age`],
 /// which is where the rule itself lives — the pane daemon's per-session observer
@@ -177,9 +187,19 @@ pub(crate) fn publish(
     agent_by_wt: &BTreeMap<String, String>,
     cfg: &thegn_core::config::Config,
 ) {
-    let Ok(mut reg) = cell().lock() else {
-        return;
-    };
+    publish_to(cell(), session, panes, agent_by_wt, cfg);
+}
+
+/// `publish` into an explicit registry, so the poison path is testable
+/// without poisoning the process-global cell.
+fn publish_to(
+    registry: &Mutex<Registry>,
+    session: &crate::session::Session,
+    panes: &crate::panes::Panes,
+    agent_by_wt: &BTreeMap<String, String>,
+    cfg: &thegn_core::config::Config,
+) {
+    let mut reg = lock_registry(registry);
     for (gi, _ti, tab) in session.iter_tabs() {
         let Some(path) = session.worktrees.get(gi).map(|g| g.path.as_str()) else {
             continue;
@@ -281,16 +301,13 @@ pub(crate) fn publish(
 /// The last published stamps (`worktree path → unix secs`), for the hydration
 /// thread to pass into `activity::poll_and_save_inputs`.
 pub(crate) fn snapshot() -> BTreeMap<String, f64> {
-    cell()
-        .lock()
-        .map(|reg| reg.hints.clone())
-        .unwrap_or_default()
+    lock_registry(cell()).hints.clone()
 }
 
 /// The freshest unsolicited output stamp from any live Lead pane, for the
 /// hydration thread's Lead indicator.
 pub(crate) fn snapshot_lead_output() -> Option<f64> {
-    cell().lock().unwrap_or_else(|p| p.into_inner()).lead_output
+    lock_registry(cell()).lead_output
 }
 
 /// Worktrees seen running an agent by live probe, for the hydration thread to
@@ -298,19 +315,7 @@ pub(crate) fn snapshot_lead_output() -> Option<f64> {
 /// lives in a worktree the DB calls a plain shell, so "red requires an agent"
 /// would swallow its finished alert.
 pub(crate) fn snapshot_live_agents() -> std::collections::BTreeSet<String> {
-    cell()
-        .lock()
-        .map(|reg| reg.live_agent_wts.clone())
-        .unwrap_or_default()
-}
-
-/// Worktrees that currently own at least one live pane, including panes in
-/// parked workspaces. Used to keep their background glyphs on the busy cadence.
-pub(crate) fn snapshot_live_pane_worktrees() -> std::collections::BTreeSet<String> {
-    cell()
-        .lock()
-        .map(|reg| reg.pane_wt.values().cloned().collect())
-        .unwrap_or_default()
+    lock_registry(cell()).live_agent_wts.clone()
 }
 
 /// The current per-pane agent attribution (`pane id → agent CLI name`), for
@@ -319,10 +324,7 @@ pub(crate) fn snapshot_live_pane_worktrees() -> std::collections::BTreeSet<Strin
 // see the `pane_agent` field note.
 #[allow(dead_code)]
 pub(crate) fn snapshot_pane_agents() -> HashMap<u32, String> {
-    cell()
-        .lock()
-        .map(|reg| reg.pane_agent.clone())
-        .unwrap_or_default()
+    lock_registry(cell()).pane_agent.clone()
 }
 
 #[cfg(test)]
@@ -378,6 +380,15 @@ mod tests {
         assert_eq!(unsolicited_age(None, None, Some(S(60.0)), &acfg()), None);
     }
 
+    #[test]
+    fn delayed_pane_observation_uses_output_time_for_spawn_grace() {
+        // The pane is 5.1s old, but its output stamp was only 4.9s after spawn.
+        assert_eq!(
+            unsolicited_age(Some(S(0.2)), None, Some(S(5.1)), &acfg()),
+            None
+        );
+    }
+
     /// The positive test that makes a hand-started agent count. `bound` is the
     /// worktree's DB agent; `cfg` carries `[[agents]]` + `[activity]`.
     #[test]
@@ -405,6 +416,8 @@ mod tests {
         let cfg = thegn_core::config::Config {
             agents: vec![thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "helper".into(),
                 command: "/opt/bin/my-helper --acp".into(),
                 hints: Vec::new(),
@@ -491,5 +504,42 @@ mod tests {
             reg.pane_agent.clear();
         }
         assert!(snapshot_pane_agents().is_empty());
+    }
+
+    #[test]
+    fn publish_recovers_a_poisoned_registry_instead_of_going_stale() {
+        // THE-3301: a panic under the lock used to make every later publish
+        // return early, freezing hints and live agents forever. A local
+        // registry keeps the process-global cell unpoisoned for other tests.
+        let registry = Mutex::new(Registry {
+            hints: BTreeMap::from([("/wt/stale".to_string(), 1.0)]),
+            live_agent_wts: std::collections::BTreeSet::from(["/wt/stale".to_string()]),
+            lead_output: Some(1.0),
+            ..Registry::default()
+        });
+        let joined = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = registry.lock().unwrap();
+                panic!("poison the registry");
+            })
+            .join()
+        });
+        assert!(joined.is_err());
+        assert!(registry.is_poisoned());
+
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
+        let panes = crate::panes::Panes::new(tx);
+        let session = crate::session::Session::default();
+        let cfg = thegn_core::config::Config::default();
+        publish_to(&registry, &session, &panes, &BTreeMap::new(), &cfg);
+
+        let reg = lock_registry(&registry);
+        assert!(
+            reg.hints.is_empty(),
+            "stale hints survived: {:?}",
+            reg.hints
+        );
+        assert!(reg.live_agent_wts.is_empty());
+        assert_eq!(reg.lead_output, None);
     }
 }

@@ -613,7 +613,8 @@ pub struct AttentionInputs {
 }
 
 /// Score one worktree: evaluate every signal, keep the most urgent
-/// (min by `(tier, sub)`; the winner's timestamp becomes `since`).
+/// (min by `(tier, sub)`, then the oldest timestamp among timestamped peers;
+/// the winner's timestamp becomes `since`).
 pub fn score(inputs: &AttentionInputs) -> AttentionScore {
     use AttentionReason as R;
     use AttentionTier as T;
@@ -627,7 +628,19 @@ pub fn score(inputs: &AttentionInputs) -> AttentionScore {
             since,
             episode,
         };
-        if best.is_none_or(|b| (cand.tier, cand.sub) < (b.tier, b.sub)) {
+        // On an equal `(tier, sub)` the older of two timestamped signals wins,
+        // so `since` is the longest wait, as `sort_key` promises. A timestamp
+        // never displaces an untimestamped peer (or vice versa): that keeps the
+        // first-considered signal, and with it the episode identity acks match.
+        let wins = best.is_none_or(|b| match (cand.tier, cand.sub).cmp(&(b.tier, b.sub)) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => matches!(
+                (cand.since, b.since),
+                (Some(c), Some(o)) if c < o
+            ),
+            std::cmp::Ordering::Greater => false,
+        });
+        if wins {
             best = Some(cand);
         }
     };
@@ -757,10 +770,17 @@ pub fn stable_order(
     prev: &[(String, AttentionTier)],
     fresh: &[(String, AttentionScore)],
 ) -> Vec<String> {
-    let same_membership = prev.len() == fresh.len()
-        && fresh
+    let same_membership = if prev.len() == fresh.len() {
+        let prev_tiers: std::collections::HashSet<(&str, AttentionTier)> = prev
             .iter()
-            .all(|(p, s)| prev.iter().any(|(q, t)| q == p && *t == s.tier));
+            .map(|(path, tier)| (path.as_str(), *tier))
+            .collect();
+        fresh
+            .iter()
+            .all(|(path, score)| prev_tiers.contains(&(path.as_str(), score.tier)))
+    } else {
+        false
+    };
     if same_membership {
         prev.iter().map(|(p, _)| p.clone()).collect()
     } else {
@@ -1256,6 +1276,24 @@ mod tests {
             ..Default::default()
         });
         assert!(old.sort_key() < new.sort_key(), "older waits sort first");
+        // Within one worktree, two equal-(tier, sub) unread notes resolve to
+        // the oldest, whatever their input order (THE-3288).
+        for unread in [
+            vec![
+                note(NotificationKind::AgentAttention, 900),
+                note(NotificationKind::AgentAttention, 100),
+            ],
+            vec![
+                note(NotificationKind::AgentAttention, 100),
+                note(NotificationKind::AgentAttention, 900),
+            ],
+        ] {
+            let s = score(&AttentionInputs {
+                unread,
+                ..Default::default()
+            });
+            assert_eq!(s.since, Some(100), "since is the longest wait");
+        }
         // No timestamp sorts after timestamped peers of the same (tier, sub).
         let no_ts = AttentionScore { since: None, ..old };
         assert!(old.sort_key() < no_ts.sort_key());
@@ -1419,6 +1457,27 @@ mod tests {
         // Empty prev (first hydration): adopt fresh.
         let fresh = vec![("x".to_string(), sc(T::Idle, None))];
         assert_eq!(stable_order(&[], &fresh), vec!["x"]);
+    }
+
+    #[test]
+    fn stable_order_membership_check_is_linear() {
+        let n = 40_000usize;
+        let prefix = "p".repeat(200);
+        let prev: Vec<(String, T)> = (0..n)
+            .map(|i| (format!("{prefix}{i:08}"), T::Idle))
+            .collect();
+        let fresh: Vec<(String, AttentionScore)> = prev
+            .iter()
+            .rev()
+            .map(|(path, tier)| (path.clone(), sc(*tier, None)))
+            .collect();
+        let started = std::time::Instant::now();
+        let order = stable_order(&prev, &fresh);
+        // Quadratic membership would be ~n^2/2 = 800M shared-prefix comparisons.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(order.len(), n);
+        assert_eq!(order[0], prev[0].0);
+        assert_eq!(order[n - 1], prev[n - 1].0);
     }
 
     #[test]

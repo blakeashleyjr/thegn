@@ -49,11 +49,14 @@ pub struct WifiRow {
 pub struct NetWifiPart {
     pub ifaces: Vec<WifiRow>,
     pub truncated: bool,
+    /// Increases after each successful Wi-Fi read and stays with the retained part.
+    pub revision: u64,
 }
 
 impl Part for NetWifiPart {
     fn clear(&mut self) {
         self.ifaces.clear();
         self.truncated = false;
+        self.revision = 0;
     }
 }

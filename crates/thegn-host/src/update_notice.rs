@@ -21,6 +21,10 @@ struct Cache {
     include_prereleases: bool,
     #[serde(default)]
     last_check: Option<CheckResult>,
+    #[serde(default)]
+    stable_check: Option<CheckResult>,
+    #[serde(default)]
+    prerelease_check: Option<CheckResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -58,6 +62,9 @@ struct ReleaseResult {
     prerelease_latest: Option<String>,
     etag: Option<String>,
     check: CheckResult,
+    stable_check: CheckResult,
+    prerelease_check: CheckResult,
+    not_modified: bool,
 }
 
 struct GithubRelease;
@@ -90,7 +97,7 @@ fn fetch_latest_with_etag(
     etag: Option<&str>,
     include_prereleases: bool,
 ) -> Result<ReleaseResult, ()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = thegn_svc::blocking_reqwest_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -118,6 +125,9 @@ fn fetch_latest_with_etag(
                 .map(str::to_owned)
                 .or_else(|| etag.map(str::to_owned)),
             check: CheckResult::ReleaseFound,
+            stable_check: CheckResult::ReleaseFound,
+            prerelease_check: CheckResult::ReleaseFound,
+            not_modified: true,
         });
     }
     if !response.status().is_success() {
@@ -135,7 +145,8 @@ fn fetch_latest_with_etag(
         prerelease: bool,
     }
     let releases: Vec<Release> = response.json().map_err(|_| ())?;
-    let mut malformed_eligible_tag = false;
+    let mut malformed_stable_tag = false;
+    let mut malformed_prerelease_tag = false;
     let versions = releases
         .into_iter()
         .filter(|release| !release.draft)
@@ -144,7 +155,8 @@ fn fetch_latest_with_etag(
             if let Some(version) = parse_version(&tag) {
                 Some((version, tag, release.prerelease))
             } else {
-                malformed_eligible_tag |= include_prereleases || !release.prerelease;
+                malformed_stable_tag |= !release.prerelease;
+                malformed_prerelease_tag = true;
                 None
             }
         })
@@ -165,12 +177,21 @@ fn fetch_latest_with_etag(
     } else {
         stable_latest.clone()
     };
-    let check = if latest.is_some() {
-        CheckResult::ReleaseFound
-    } else if malformed_eligible_tag {
-        CheckResult::RequestError
+    let channel_check = |selected: &Option<String>, malformed: bool| {
+        if selected.is_some() {
+            CheckResult::ReleaseFound
+        } else if malformed {
+            CheckResult::RequestError
+        } else {
+            CheckResult::NoReleaseFound
+        }
+    };
+    let stable_check = channel_check(&stable_latest, malformed_stable_tag);
+    let prerelease_check = channel_check(&prerelease_latest, malformed_prerelease_tag);
+    let check = if include_prereleases {
+        prerelease_check
     } else {
-        CheckResult::NoReleaseFound
+        stable_check
     };
     Ok(ReleaseResult {
         latest,
@@ -178,6 +199,9 @@ fn fetch_latest_with_etag(
         prerelease_latest,
         etag: response_etag,
         check,
+        stable_check,
+        prerelease_check,
+        not_modified: false,
     })
 }
 
@@ -257,23 +281,52 @@ fn latest_version<S: ReleaseSource>(
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
-                    stable_latest: if result.check == CheckResult::NoReleaseFound {
-                        None
-                    } else {
+                    // The release list is shared by both channels: a fetch
+                    // that found nothing for this channel still carries the
+                    // other channel's answer, which must survive the TTL.
+                    stable_latest: if result.not_modified {
                         cached.as_ref().and_then(|c| c.stable_latest.clone())
-                    },
-                    prerelease_latest: if result.check == CheckResult::NoReleaseFound {
-                        None
+                    } else if result.check == CheckResult::NoReleaseFound {
+                        result.stable_latest
                     } else {
+                        result
+                            .stable_latest
+                            .or_else(|| cached.as_ref().and_then(|c| c.stable_latest.clone()))
+                    },
+                    prerelease_latest: if result.not_modified {
                         cached.as_ref().and_then(|c| c.prerelease_latest.clone())
+                    } else if result.check == CheckResult::NoReleaseFound {
+                        result.prerelease_latest
+                    } else {
+                        result
+                            .prerelease_latest
+                            .or_else(|| cached.as_ref().and_then(|c| c.prerelease_latest.clone()))
                     },
                     etag: result.etag,
                     include_prereleases,
-                    last_check: Some(match (result.check, previous.is_some()) {
-                        (CheckResult::ReleaseFound, true) => CheckResult::ReleaseFound,
-                        (CheckResult::ReleaseFound, false) => CheckResult::NoReleaseFound,
-                        (check, _) => check,
-                    }),
+                    last_check: if result.not_modified {
+                        cached
+                            .as_ref()
+                            .map(|c| check_outcome(c, include_prereleases))
+                    } else {
+                        Some(result.check)
+                    },
+                    stable_check: if result.not_modified {
+                        cached
+                            .as_ref()
+                            .map(|c| check_outcome(c, false))
+                            .or(Some(result.stable_check))
+                    } else {
+                        Some(result.stable_check)
+                    },
+                    prerelease_check: if result.not_modified {
+                        cached
+                            .as_ref()
+                            .map(|c| check_outcome(c, true))
+                            .or(Some(result.prerelease_check))
+                    } else {
+                        Some(result.prerelease_check)
+                    },
                 },
             );
             previous
@@ -300,6 +353,8 @@ fn latest_version<S: ReleaseSource>(
                     etag: result.etag,
                     include_prereleases,
                     last_check: Some(result.check),
+                    stable_check: Some(result.stable_check),
+                    prerelease_check: Some(result.prerelease_check),
                 },
             );
             Some(latest)
@@ -318,6 +373,8 @@ fn latest_version<S: ReleaseSource>(
                     etag: cached_etag.clone(),
                     include_prereleases,
                     last_check: Some(result.check),
+                    stable_check: cached.as_ref().and_then(|c| c.stable_check),
+                    prerelease_check: cached.as_ref().and_then(|c| c.prerelease_check),
                 },
             );
             previous
@@ -338,6 +395,16 @@ fn latest_version<S: ReleaseSource>(
                     etag: cached_etag,
                     include_prereleases,
                     last_check: Some(CheckResult::RequestError),
+                    stable_check: if include_prereleases {
+                        cached.as_ref().and_then(|c| c.stable_check)
+                    } else {
+                        Some(CheckResult::RequestError)
+                    },
+                    prerelease_check: if include_prereleases {
+                        Some(CheckResult::RequestError)
+                    } else {
+                        cached.as_ref().and_then(|c| c.prerelease_check)
+                    },
                 },
             );
             previous
@@ -402,7 +469,15 @@ fn selection(cache: &Cache, include_prereleases: bool) -> Option<String> {
             .clone()
             .or_else(|| cache.latest.clone())
     } else {
-        cache.stable_latest.clone().or_else(|| cache.latest.clone())
+        // `latest` is unclassified in legacy caches from prerelease builds.
+        // The explicit channel slots take precedence, and a legacy latest may
+        // only be trusted when a stable build wrote it.
+        cache.stable_latest.clone().or_else(|| {
+            (cache.prerelease_latest.is_none() && !cache.include_prereleases)
+                .then(|| cache.latest.clone())
+                .flatten()
+                .filter(|latest| parse_version(latest).is_some_and(|v| v.3 == u64::MAX))
+        })
     }
 }
 
@@ -470,15 +545,31 @@ pub(crate) fn cached_check_result(enabled: bool) -> Option<&'static str> {
     }
     let cache = read_cache(&cache_path())?;
     let pre = env!("CARGO_PKG_VERSION").contains('-');
-    let policy_result = if selection(&cache, pre).is_some() {
-        CheckResult::ReleaseFound
-    } else {
-        cache.last_check?
-    };
-    Some(match policy_result {
+    Some(check_result(&cache, pre))
+}
+
+fn check_result(cache: &Cache, include_prereleases: bool) -> &'static str {
+    match check_outcome(cache, include_prereleases) {
         CheckResult::ReleaseFound => "release found",
         CheckResult::NoReleaseFound => "no release found",
         CheckResult::RequestError => "request error",
+    }
+}
+
+fn check_outcome(cache: &Cache, include_prereleases: bool) -> CheckResult {
+    let channel_result = if include_prereleases {
+        cache.prerelease_check
+    } else {
+        cache.stable_check
+    };
+    channel_result.unwrap_or_else(|| {
+        if cache.include_prereleases == include_prereleases {
+            cache.last_check.unwrap_or(CheckResult::NoReleaseFound)
+        } else if selection(cache, include_prereleases).is_some() {
+            CheckResult::ReleaseFound
+        } else {
+            CheckResult::NoReleaseFound
+        }
     })
 }
 
@@ -566,8 +657,217 @@ mod tests {
                 prerelease_latest: Some(latest),
                 etag: None,
                 check: CheckResult::ReleaseFound,
+                stable_check: CheckResult::ReleaseFound,
+                prerelease_check: CheckResult::ReleaseFound,
+                not_modified: false,
             })
         }
+    }
+
+    struct Fixed(AtomicUsize, ReleaseResult);
+    impl ReleaseSource for Fixed {
+        fn latest(
+            &self,
+            _etag: Option<&str>,
+            _include_prereleases: bool,
+        ) -> Result<ReleaseResult, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ReleaseResult {
+                latest: self.1.latest.clone(),
+                stable_latest: self.1.stable_latest.clone(),
+                prerelease_latest: self.1.prerelease_latest.clone(),
+                etag: self.1.etag.clone(),
+                check: self.1.check,
+                stable_check: self.1.stable_check,
+                prerelease_check: self.1.prerelease_check,
+                not_modified: self.1.not_modified,
+            })
+        }
+    }
+
+    #[test]
+    fn stable_build_never_selects_a_prerelease_cached_by_a_prerelease_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        write_cache(
+            &path,
+            &Cache {
+                checked_at: 100,
+                latest: Some("0.3.0-rc.1".into()),
+                stable_latest: None,
+                prerelease_latest: Some("0.3.0-rc.1".into()),
+                etag: None,
+                include_prereleases: true,
+                last_check: Some(CheckResult::ReleaseFound),
+                stable_check: None,
+                prerelease_check: None,
+            },
+        );
+        let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
+        assert_eq!(latest_version(&source, &path, 101, false), None);
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            latest_version(&source, &path, 101, true).as_deref(),
+            Some("0.3.0-rc.1")
+        );
+        assert_eq!(
+            check_result(&read_cache(&path).unwrap(), false),
+            "no release found"
+        );
+    }
+
+    #[test]
+    fn stable_cache_does_not_accept_stable_looking_github_prerelease() {
+        struct Local(String);
+        impl ReleaseSource for Local {
+            fn latest(
+                &self,
+                etag: Option<&str>,
+                include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag, include_prereleases)
+            }
+        }
+
+        let (url, server) =
+            serve_once(r#"[{"tag_name":"v0.3.0","draft":false,"prerelease":true}]"#);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        assert_eq!(
+            latest_version(&Local(url), &path, 100, true).as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(
+            latest_version(
+                &Fake(AtomicUsize::new(0), Ok("9.9.9".into())),
+                &path,
+                101,
+                false
+            ),
+            None
+        );
+        assert_eq!(selection(&read_cache(&path).unwrap(), false), None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retained_release_does_not_mask_the_latest_channel_request_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        write_cache(
+            &path,
+            &Cache {
+                checked_at: 100,
+                latest: Some("1.2.3".into()),
+                stable_latest: Some("1.2.3".into()),
+                prerelease_latest: Some("1.2.3".into()),
+                etag: None,
+                include_prereleases: false,
+                last_check: None,
+                stable_check: None,
+                prerelease_check: None,
+            },
+        );
+        let source = Fake(AtomicUsize::new(0), Err(()));
+        assert_eq!(
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64, false).as_deref(),
+            Some("1.2.3")
+        );
+        let cache = read_cache(&path).unwrap();
+        assert_eq!(selection(&cache, false).as_deref(), Some("1.2.3"));
+        assert_eq!(check_result(&cache, false), "request error");
+    }
+
+    #[test]
+    fn not_modified_keeps_malformed_stable_check_outcome_after_ttl_expiry() {
+        struct Local(String);
+        impl ReleaseSource for Local {
+            fn latest(
+                &self,
+                etag: Option<&str>,
+                include_prereleases: bool,
+            ) -> Result<ReleaseResult, ()> {
+                fetch_latest_with_etag(&self.0, Duration::from_secs(5), etag, include_prereleases)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                first.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let body = r#"[
+                {"tag_name":"not-a-version","draft":false,"prerelease":false},
+                {"tag_name":"v0.3.0-rc.1","draft":false,"prerelease":true}
+            ]"#;
+            write!(first, "HTTP/1.1 200 OK\r\nETag: \"unchanged\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            first.write_all(body.as_bytes()).unwrap();
+
+            let (mut second, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                second.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            second
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let source = Local(format!("http://{address}/releases?per_page=10"));
+        assert_eq!(latest_version(&source, &path, 100, false), None);
+        let cache = read_cache(&path).unwrap();
+        assert_eq!(cache.stable_check, Some(CheckResult::RequestError));
+        assert_eq!(cache.prerelease_latest.as_deref(), Some("0.3.0-rc.1"));
+        assert_eq!(
+            latest_version(&source, &path, 100 + CACHE_TTL_SECS as i64, false),
+            None
+        );
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"unchanged\"")
+        );
+        assert_eq!(
+            check_result(&read_cache(&path).unwrap(), false),
+            "request error"
+        );
+    }
+
+    #[test]
+    fn stable_no_release_result_keeps_the_prerelease_selection_for_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let source = Fixed(
+            AtomicUsize::new(0),
+            ReleaseResult {
+                latest: None,
+                stable_latest: None,
+                prerelease_latest: Some("0.3.0-rc.1".into()),
+                etag: None,
+                check: CheckResult::NoReleaseFound,
+                stable_check: CheckResult::NoReleaseFound,
+                prerelease_check: CheckResult::ReleaseFound,
+                not_modified: false,
+            },
+        );
+        assert_eq!(latest_version(&source, &path, 100, false), None);
+        assert_eq!(
+            latest_version(&source, &path, 101, true).as_deref(),
+            Some("0.3.0-rc.1")
+        );
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -628,6 +928,8 @@ mod tests {
                 etag: None,
                 include_prereleases: false,
                 last_check: Some(CheckResult::ReleaseFound),
+                stable_check: None,
+                prerelease_check: None,
             },
         );
         let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
@@ -657,6 +959,8 @@ mod tests {
                 etag: None,
                 include_prereleases: false,
                 last_check: None,
+                stable_check: None,
+                prerelease_check: None,
             },
         );
         let source = Fake(AtomicUsize::new(0), Err(()));
@@ -873,6 +1177,8 @@ mod tests {
                 etag: Some("\"release-123\"".into()),
                 include_prereleases: false,
                 last_check: None,
+                stable_check: None,
+                prerelease_check: None,
             },
         );
 
@@ -1010,6 +1316,8 @@ mod tests {
                 etag: None,
                 include_prereleases: false,
                 last_check: None,
+                stable_check: None,
+                prerelease_check: None,
             },
         );
         let source = Local(url);
@@ -1043,6 +1351,9 @@ mod tests {
                     prerelease_latest: Some("9.8.7".into()),
                     etag: None,
                     check: CheckResult::ReleaseFound,
+                    stable_check: CheckResult::ReleaseFound,
+                    prerelease_check: CheckResult::ReleaseFound,
+                    not_modified: false,
                 })
             }
         }

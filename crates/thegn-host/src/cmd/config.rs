@@ -64,6 +64,7 @@ pub fn run(
         Action::Get { key, json } => get(cfg, &key, json, &path)?,
         Action::Edit => edit(cfg, &path)?,
         Action::Set { key, value } => {
+            let mut confirmation = None;
             thegn_core::config_write::set_key_checked(&path, &key, &value, |prior, written| {
                 // Validate the proposed generation before publishing it. A mistyped
                 // value for a typed field must never make the whole config fall
@@ -74,10 +75,22 @@ pub fn run(
                     })
                     .err();
                 let diagnostics = thegn_core::config_validate::validate_diagnostics(written);
+                let warnings: Vec<String> = diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.severity == thegn_core::config_validate::ValidationSeverity::Warning
+                    })
+                    .map(|d| d.message.clone())
+                    .collect();
+
+                // The fenced writer has already applied custom_cmd::validate_write
+                // structurally. Do not re-admit those errors by their rendered index,
+                // which can change when a retained legacy command moves.
                 let enum_errs: Vec<String> = diagnostics
                     .iter()
                     .filter(|d| {
                         d.severity == thegn_core::config_validate::ValidationSeverity::Error
+                            && !d.message.starts_with("git_commands[")
                     })
                     .map(|d| d.message.clone())
                     .collect();
@@ -111,38 +124,22 @@ pub fn run(
                         new_enum_errs.len(),
                     );
                 }
+                // Keep all output tied to the generation validated under the
+                // writer lock. Reopening the path after the write can observe
+                // a later concurrent `config set` instead.
+                let written_value =
+                    written_value_at(written, &key).unwrap_or_else(|| format!("{value:?}"));
+                confirmation = Some((written_value, enum_errs, warnings));
                 Ok(())
             })
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-            let written = std::fs::read_to_string(&path).unwrap_or_default();
-            let diagnostics = thegn_core::config_validate::validate_diagnostics(&written);
-            let enum_errs: Vec<String> = diagnostics
-                .iter()
-                .filter(|d| d.severity == thegn_core::config_validate::ValidationSeverity::Error)
-                .map(|d| d.message.clone())
-                .collect();
-            for diagnostic in diagnostics
-                .iter()
-                .filter(|d| d.severity == thegn_core::config_validate::ValidationSeverity::Warning)
-            {
-                msg::warn(&format!("{}: {}", path.display(), diagnostic.message));
+            let (written_value, enum_errs, warnings) = confirmation
+                .ok_or_else(|| anyhow::anyhow!("config write did not validate a generation"))?;
+            for warning in warnings {
+                msg::warn(&format!("{}: {warning}", path.display()));
             }
-            // Echo what was actually WRITTEN, not the raw argument: an array
-            // argument is now written as a real TOML array, and debug-quoting it
-            // made the confirmation look like it had been stored as a string.
-            let written_value = written
-                .lines()
-                .rev()
-                .find_map(|l| {
-                    let (k, v) = l.split_once('=')?;
-                    (k.trim() == key.rsplit('.').next().unwrap_or(key.as_str()))
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap_or_else(|| format!("{value:?}"));
             // Never echo a secret back (the value was just typed, but it lands
-            // in scrollback / CI logs). NOTE: the echo above is found by a
-            // reverse line scan on the last key segment, so with two tables
-            // sharing a key name it can show the other table's value.
+            // in scrollback / CI logs).
             outln!(
                 "set {key} = {} in {}",
                 shown_value(&key, &written_value),
@@ -174,6 +171,24 @@ pub fn run(
     Ok(())
 }
 
+/// The value `key` holds in the written config text, rendered as TOML.
+///
+/// Walks the parsed document by the canonical dotted path (the same path
+/// `set` wrote), so a same-named key in another table, or a legacy spelling
+/// normalized on write, cannot make the confirmation echo the wrong value.
+fn written_value_at(written: &str, key: &str) -> Option<String> {
+    let canonical = thegn_core::config_compat::canonical_key(key);
+    let mut doc: toml_edit::DocumentMut = written.parse().ok()?;
+    redact_toml_table(doc.as_table_mut(), &mut Vec::new());
+    let mut item = doc.as_item();
+    for segment in canonical.split('.').filter(|s| !s.is_empty()) {
+        item = item.get(segment)?;
+    }
+    let mut value = item.as_value()?.clone();
+    value.decor_mut().clear();
+    Some(value.to_string())
+}
+
 /// Format a path without opening, canonicalizing or loading its configuration.
 pub(crate) fn print_path(path: &Path) {
     outln!("{}", path.display());
@@ -188,10 +203,43 @@ pub(crate) fn print_schema() {
 }
 
 fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: PathBuf) -> Result<()> {
+    let text = explain_text(cfg, key, repo.as_deref(), json, path)?;
+    outln!("{}", text);
+    Ok(())
+}
+
+/// Resolve and render one setting for a UI surface. The resolver and redaction
+/// path are shared with `config explain`, so popup output cannot expose values
+/// that the CLI masks.
+pub(crate) fn explain_for_ui(cfg: &Config, key: &str, repo: &Path, path: PathBuf) -> String {
+    let repo = repo.to_string_lossy();
+    match explain_text(cfg, key, Some(repo.as_ref()), false, path) {
+        Ok(text) => {
+            let mut text = text;
+            if let Some(note) = reload_note(key) {
+                text.push_str("\nreload: ");
+                text.push_str(note);
+            }
+            text
+        }
+        Err(error) => format!("Unavailable or invalid key `{key}`: {error:#}"),
+    }
+}
+
+fn explain_text(
+    cfg: &Config,
+    key: &str,
+    repo: Option<&str>,
+    json: bool,
+    path: PathBuf,
+) -> Result<String> {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
     let mut origin = config_resolve::explain(&ProcessEnv, &[], Some(path), key)
         .map_err(|error| anyhow::anyhow!("config explain: {error}"))?;
+    if cfg.value_at(&origin.key).is_none() {
+        anyhow::bail!("unknown config key: {key}");
+    }
     // Every value this verb prints (effective, each trace layer, the workspace
     // layer) is redacted by the same policy as `config get`.
     redact_origin(&mut origin);
@@ -201,7 +249,6 @@ fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: Path
     // lied. Default the repo to the cwd's, so running `config explain` inside a
     // repo tells the truth without needing to remember `--repo`.
     let repo_root = repo
-        .clone()
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .and_then(|p| thegn_core::repo::main_worktree(&p));
@@ -231,44 +278,46 @@ fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: Path
             obj["clamped"] = serde_json::json!(events);
             obj["pending"] = serde_json::json!(pending);
         }
-        outln!("{}", serde_json::to_string_pretty(&obj)?);
-        return Ok(());
+        return Ok(serde_json::to_string_pretty(&obj)?);
     }
+    let mut output = String::new();
     match &ws {
         Some((slug, v)) => {
-            outln!("{} = {v}", origin.key);
-            outln!("  set by: project `[project.{slug}]`");
+            output.push_str(&format!("{} = {v}\n", origin.key));
+            output.push_str(&format!("  set by: project `[project.{slug}]`\n"));
         }
         None => {
-            outln!("{} = {}", origin.key, origin.value);
-            outln!("  set by: {}", origin.origin.as_str());
+            output.push_str(&format!("{} = {}\n", origin.key, origin.value));
+            output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
         }
     }
     for (layer, val) in &origin.trace {
-        outln!("    {}: {val}", layer.as_str());
+        output.push_str(&format!("    {}: {val}\n", layer.as_str()));
     }
     if let Some(refusal) = &refused {
-        outln!("  REFUSED {refusal}");
+        output.push_str(&format!("  REFUSED {refusal}\n"));
     }
     if let (Some((slug, v)), Some(root)) = (&ws, &repo_root) {
-        outln!(
-            "    project `[project.{slug}]`: {v}   (for {})",
+        output.push_str(&format!(
+            "    project `[project.{slug}]`: {v}   (for {})\n",
             root.display()
-        );
+        ));
     }
     if let Some(repo) = &repo {
         let (events, pending) = repo_clamp(cfg, repo, key);
         if !events.is_empty() || !pending.is_empty() {
-            outln!("  repo `.thegn.*` clamp ({repo}):");
+            output.push_str(&format!("  repo `.thegn.*` clamp ({repo}):\n"));
             for line in events {
-                outln!("    {line}");
+                output.push_str(&format!("    {line}\n"));
             }
             for p in pending {
-                outln!("    pending: {p}");
+                output.push_str(&format!("    pending: {p}\n"));
             }
+        } else if key.starts_with("sandbox.") {
+            output.push_str("  repo `.thegn.*` clamp: no matching denial or pending request\n");
         }
     }
-    Ok(())
+    Ok(output.trim_end().to_string())
 }
 
 /// The `[workspace.<slug>]` layer's value for `key` in this repo, when it
@@ -573,14 +622,16 @@ fn clamp_notice(key: &str, clamped: &[thegn_core::channel::Feature]) -> Option<S
 }
 
 fn edit(cfg: &Config, path: &Path) -> Result<()> {
+    // The editor launch is a shell string, so a lossy conversion would open a
+    // different (U+FFFD-substituted) file than the one seeded. Refuse first.
+    let path_str = editor_path(path)?;
     if !path.exists() && seed_example(path)? {
         msg::info(&format!("seeded {} from the example", path.display()));
     }
     // The editor seam: `[editor] command` → `[[tools]] editor` → $VISUAL/$EDITOR
     // → vi.
-    let path_str = path.to_string_lossy();
     let req = thegn_core::editor::OpenRequest {
-        path: &path_str,
+        path: path_str,
         line: None,
         col: None,
     };
@@ -599,6 +650,15 @@ fn edit(cfg: &Config, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn editor_path(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        crate::public_refusal(format!(
+            "config path {} is not valid UTF-8; the editor cannot be pointed at it",
+            path.display()
+        ))
+    })
+}
+
 fn seed_example(path: &Path) -> Result<bool> {
     thegn_core::config_write::seed_if_absent(path, EXAMPLE.as_bytes())
 }
@@ -607,20 +667,8 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
     let health = super::config_health::collect(path, repo_context.as_deref());
     super::config_health::render_findings(&health);
 
-    if !health.main_present {
-        outln!("no config file at {} — using defaults (ok)", path.display());
-    } else if health.main_problems == 0 {
-        outln!("{} ok", path.display());
-    }
-    if let Some(profile) = &health.profile_path
-        && health.profile_problems == 0
-    {
-        outln!("{} ok", profile.display());
-    }
-    if let Some(repo) = &health.repo_path
-        && health.repo_problems == 0
-    {
-        outln!("{} ok", repo.display());
+    for line in validate_summary(path, &health) {
+        outln!("{line}");
     }
     if health.problems() == 0 {
         Ok(())
@@ -629,9 +677,93 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// The per-layer status lines `config validate` prints after the findings.
+/// The main-file status is omitted when the file is absent. Startup-only
+/// admission findings remain visible without implying that a layer exists.
+fn validate_summary(path: &Path, health: &super::config_health::ConfigHealth) -> Vec<String> {
+    let mut lines = Vec::new();
+    if health.main_present && health.main_problems == 0 {
+        lines.push(format!("{} ok", path.display()));
+    }
+    if let Some(profile) = &health.profile_path
+        && health.profile_problems == 0
+    {
+        lines.push(format!("{} ok", profile.display()));
+    }
+    if let Some(repo) = &health.repo_path
+        && health.repo_problems == 0
+    {
+        lines.push(format!("{} ok", repo.display()));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_echo_reads_the_written_key_not_a_same_named_key_elsewhere() {
+        // A reverse line scan on the last segment echoed `[b] name` here.
+        let written = "[a]\nname = \"x\" # set\n[b]\nname = \"y\"\n";
+        assert_eq!(
+            written_value_at(written, "a.name").as_deref(),
+            Some("\"x\"")
+        );
+        assert_eq!(
+            written_value_at(written, "b.name").as_deref(),
+            Some("\"y\"")
+        );
+        // A legacy spelling is written under its canonical key.
+        assert_eq!(
+            written_value_at("projects_dir = \"/p\"\n", "workspaces_dir").as_deref(),
+            Some("\"/p\"")
+        );
+        assert_eq!(
+            written_value_at("repo_roots = [\"/a\", \"/b\"]\n", "repo_roots").as_deref(),
+            Some("[\"/a\", \"/b\"]")
+        );
+        assert_eq!(written_value_at("[a]\n", "a.name"), None);
+    }
+
+    #[test]
+    fn set_confirmation_uses_the_validated_generation_after_a_later_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "picker = 'auto'\n").unwrap();
+        let mut confirmed = None;
+        thegn_core::config_write::set_key_checked(&path, "picker", "first", |_, written| {
+            confirmed = written_value_at(written, "picker");
+            Ok(())
+        })
+        .unwrap();
+        thegn_core::config_write::set_key_checked(&path, "picker", "later", |_, _| Ok(())).unwrap();
+        assert_eq!(confirmed.as_deref(), Some("\"first\""));
+        assert_eq!(
+            written_value_at(&std::fs::read_to_string(path).unwrap(), "picker").as_deref(),
+            Some("\"later\"")
+        );
+    }
+
+    #[test]
+    fn validate_does_not_call_a_missing_main_file_ok_when_it_has_problems() {
+        let path = PathBuf::from("/nonexistent/config.toml");
+        let mut health = super::super::config_health::ConfigHealth {
+            main_path: path.clone(),
+            profile_path: None,
+            repo_path: None,
+            main_present: false,
+            findings: Vec::new(),
+            main_problems: 0,
+            profile_problems: 0,
+            repo_problems: 0,
+            warnings: 0,
+        };
+        assert!(validate_summary(&path, &health).is_empty());
+        // e.g. startup refuses an invalid THEGN_* variable: owned by main.
+        health.main_problems = 1;
+        assert!(validate_summary(&path, &health).is_empty());
+    }
 
     #[test]
     fn set_reports_the_reload_class_of_the_key() {
@@ -666,6 +798,43 @@ mod tests {
         std::fs::write(&path, "workspaces_dir = '/legacy'\npicker = 42\n").unwrap();
         let error = validate(&path, Some(dir.path().to_owned())).unwrap_err();
         assert!(error.to_string().contains("1 problem(s)"), "{error}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init in a temp repo, never on the event loop"
+    )]
+    fn validate_refuses_two_readable_repo_overlay_formats_and_names_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("private-config");
+        let _env = thegn_core::testenv::EnvGuard::set(&[(
+            "XDG_CONFIG_HOME",
+            config_dir.to_str().unwrap(),
+        )]);
+        let init = thegn_core::util::git_cmd(dir.path())
+            .args(["init"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {:?}", init.stderr);
+
+        let toml_path = dir.path().join(".thegn.toml");
+        let yaml_path = dir.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nenabled = true\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  enabled: true\n").unwrap();
+        let main_path = dir.path().join("config.toml");
+        // An explicitly selected main config must exist, or startup admission adds
+        // a second problem; this test is about the repo overlays only.
+        std::fs::write(&main_path, "").unwrap();
+
+        let error = validate(&main_path, Some(dir.path().to_owned())).unwrap_err();
+        assert!(error.to_string().contains("1 problem(s)"), "{error}");
+        let health = super::super::config_health::collect(&main_path, Some(dir.path()));
+        assert_eq!(health.repo_problems, 1);
+        assert!(health.findings().any(|finding| {
+            finding.message.contains(&toml_path.display().to_string())
+                && finding.message.contains(&yaml_path.display().to_string())
+        }));
     }
 
     #[test]
@@ -742,6 +911,33 @@ mod tests {
             errors[0].contains("unknown_policy: unknown key"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn config_set_can_keep_a_legacy_custom_command_after_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[git_commands]]\nkey='v'\nargv=['printf', 'ready']\n\n[[git_commands]]\nkey='l'\ncommand='echo {{.SelectedFile}}'\n",
+        )
+        .unwrap();
+
+        run(
+            &Config::default(),
+            Action::Set {
+                key: "git_commands".into(),
+                value: "[{ key = 'l', command = 'echo {{.SelectedFile}}' }]".into(),
+            },
+            path.clone(),
+            Some(dir.path().to_owned()),
+        )
+        .expect("a retained legacy command may move when its valid sibling is removed");
+
+        let written = std::fs::read_to_string(path).unwrap();
+        let parsed: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(parsed["git_commands"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["git_commands"][0]["key"].as_str(), Some("l"));
     }
 
     #[test]
@@ -1017,6 +1213,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
+    #[test]
+    fn ui_config_explain_includes_repository_override() {
+        use thegn_core::config::{MergeQueueOverlay, WorkspaceConfig};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("Widgets");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates a real Git repository for the repository-override explanation"
+        )]
+        let init = util::git_cmd(&repo).arg("init").output().expect("git init");
+        assert!(init.status.success(), "git init failed: {init:?}");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+
+        let slug = thegn_core::config::workspace_slug(&repo);
+        let mut cfg = Config::default();
+        cfg.workspace.insert(
+            slug.clone(),
+            WorkspaceConfig {
+                // A trusted overlay must bind its checkout by absolute path.
+                repo_path: Some(repo.to_string_lossy().into_owned()),
+                merge_queue: MergeQueueOverlay {
+                    gate_command: Some("pnpm test".into()),
+                    ..MergeQueueOverlay::default()
+                },
+                ..WorkspaceConfig::default()
+            },
+        );
+        let shown = explain_for_ui(&cfg, "merge_queue.gate_command", &repo, path);
+        assert!(
+            shown.contains("merge_queue.gate_command = \"pnpm test\""),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("project `[project.{slug}]`")),
+            "{shown}"
+        );
+    }
+
     // ---- secret-leak regression tests (synthetic canaries only) -----------
 
     const CANARIES: &[&str] = &[
@@ -1179,16 +1415,16 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             parsed["model_proxy"]["providers"][0]["api_keys"][0],
             thegn_core::redact::PLACEHOLDER
         );
-        // Struct field order is preserved (test/smoke.sh greps `[observe]`
-        // followed by its first key).
-        let observe: Vec<&str> = toml_out
+        // Struct field order is preserved: a table header is followed by its
+        // first declared key.
+        let apps: Vec<&str> = toml_out
             .lines()
-            .skip_while(|l| *l != "[observe]")
+            .skip_while(|l| *l != "[apps]")
             .take(2)
             .collect();
         assert!(
-            observe.get(1).is_some_and(|l| l.starts_with("enabled = ")),
-            "{observe:?}"
+            apps.get(1).is_some_and(|l| l.starts_with("default_tab = ")),
+            "{apps:?}"
         );
         // The TOML rendering is itself valid TOML.
         toml_out.parse::<toml::Table>().expect("valid toml");
@@ -1224,6 +1460,42 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             let shown = format!("{} {:?}", origin.value, origin.trace);
             assert_clean(&format!("explain {key}"), &shown);
         }
+    }
+
+    #[test]
+    fn ui_config_explain_shows_defaults_and_invalid_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let cfg = Config::default();
+
+        let default = explain_for_ui(&cfg, "theme.accent", dir.path(), path.clone());
+        assert!(default.contains("theme.accent ="), "{default}");
+        assert!(default.contains("set by:"), "{default}");
+        assert!(default.contains("reload:"), "{default}");
+
+        let invalid = explain_for_ui(&cfg, "no_such_section.key", dir.path(), path);
+        assert!(invalid.contains("Unavailable or invalid key"), "{invalid}");
+    }
+
+    #[test]
+    fn ui_config_explain_redacts_the_effective_value_and_layers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[issues.linear]\napi_key = \"UI-EXPLAIN-CANARY-9f3\"\n",
+        )
+        .expect("write config");
+        let shown = explain_for_ui(
+            &Config::default(),
+            "issues.linear.api_key",
+            dir.path(),
+            path,
+        );
+        assert!(!shown.contains("UI-EXPLAIN-CANARY-9f3"), "{shown}");
+        assert!(shown.contains(thegn_core::redact::PLACEHOLDER), "{shown}");
+        assert!(shown.contains("global"), "{shown}");
     }
 
     #[test]

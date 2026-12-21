@@ -66,10 +66,11 @@ local player, without leaving the compositor. Hidden unless
 - Under `backend = "auto"`, MPD is used only when you configured an endpoint
   (`[media.mpd] socket` or `MPD_HOST`); the default `127.0.0.1:6600` is not
   probed. Set `backend = "mpd"` to use it.
-- With MPD, a control whose command the server does not permit for this
-  connection (for example, under a restricted password) is not sent. Shuffle,
-  loop, volume and seek report “This player does not support that control”;
-  play/pause, next and previous report “Media operation failed”.
+- With MPD, a control whose command is missing from the set advertised when
+  the backend connected is not sent, and reports “This player does not support
+  that control”. A control that is sent and then rejected by the server (for
+  example, by a permission ACK on a fresh connection) reports “Media operation
+  failed”.
 - If the native MPRIS route cannot connect or read a player, the playerctl
   command-line backend is used when available. It offers shuffle, repeat and
   volume only when reported by the player, and seek only with a reported track
@@ -107,6 +108,11 @@ arrives, before anything is stored or drawn:
   character, is dropped.
 - A label shows at most 256 characters and ends in `...` when visible text
   was cut. At most 30 combining accent marks are kept after one character.
+  Invisible formatting characters (zero-width, bidi, tag characters) are
+  removed; when that leaves the title and artist empty, the badge shows the
+  player name instead.
+- An MPD tag with bytes that are not valid UTF-8 shows those bytes as `�`
+  instead of failing the whole update.
 - A track, queue or playlist id over 1024 bytes, or one with a control
   character, is rejected rather than shortened; a queue or playlist row
   with such an id is left out.

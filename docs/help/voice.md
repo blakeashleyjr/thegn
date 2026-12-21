@@ -46,7 +46,8 @@ auto-submitted.
 Line breaks and control characters in a transcript are inserted as spaces.
 Whisper annotations such as `[BLANK_AUDIO]`, `[Music]` or `(laughter)` are removed,
 along with one trailing subtitle credit such as `Thanks for watching!`. A bare
-`Thank you.` is kept.
+`Thank you.` is kept. When removing an annotation between word characters,
+voice keeps a space so the words do not run together.
 
 `[voice] replacements` is an ordered list of up to 200 find/replace rules applied
 to every final transcript, whether it came from the command, HTTP, or embedded
@@ -70,10 +71,13 @@ setup verifies the installed model's size and SHA-256, or offers to download it.
 Setup shows download size
 and asks before downloading a missing Whisper model. Use
 `--language auto` for detection, `--model tiny.en` for speed, or `--model small.en`
-for accuracy. Non-English languages use multilingual `tiny`, `base`, or `small`.
-Use `--model-path /path/to/model.bin` for a local GGML model. Downloads finish
-before capture; recordings remain in memory. On first use, Alt v reports setup
-or build requirements if the provider is unavailable.
+for accuracy. Non-English languages use multilingual `tiny`, `base`, or `small`;
+setup refuses a catalogue `.en` model for any language other than `en` or its
+`english` alias, including `auto`. Use `--model-path /path/to/model.bin` for a
+local GGML model; a relative path is saved as an absolute one. A quoted
+`~/...` path is expanded against your home directory when resolved. Downloads
+finish before capture; recordings remain in memory. On first use, Alt v reports
+setup or build requirements if the provider is unavailable.
 
 Native dictation is the default `voice-native` Cargo feature on Linux glibc
 (CPU Whisper, ALSA via cpal; needs `libasound.so.2` at runtime, which the Nix
@@ -97,7 +101,8 @@ recording. Silence and low-level steady noise are skipped before transcription;
 the final embedded pass keeps 200 ms of context around detected speech. Previews
 use their full rolling windows so their offsets remain aligned. Only the final
 full-recording transcript reaches a pane. Stopping closes the device before
-finalization. Cancellation, config replacement, or pane closure during capture
+finalization, and terminal results wait for worker shutdown to be confirmed.
+Cancellation, config replacement, or pane closure during capture
 discards the current preview. A completed final transcript that loses focus is
 held for explicit insertion as described above.
 
@@ -108,6 +113,9 @@ thegn voice setup --kind http --language en --model Systran/faster-whisper-small
   --endpoint http://127.0.0.1:8000/v1/audio/transcriptions \
   --credential env:STT_TOKEN
 ```
+
+Rerunning setup for an HTTP, command or Hex provider without `--model` keeps
+the configured model, and `--endpoint` is validated whatever the `--kind`.
 
 Credentials use the existing secret broker (`env:`, `file:`, `keyring:`). HTTP
 previews send overlapping audio repeatedly and may incur repeated billing; pass
@@ -162,8 +170,10 @@ report build and configuration readiness without opening the microphone.
 `thegn voice model list [--json]`,
 `pull NAME [--yes]`, and `rm NAME` manage pinned artifacts under
 `$XDG_DATA_HOME/thegn/voice/models` (default `~/.local/share/thegn/voice/models`).
-Pull verifies exact size and SHA-256 and installs atomically; Ctrl-C cancels,
-and rerunning retries. An interrupted or corrupt download never replaces an
+Pull verifies exact size and SHA-256 and installs atomically; Ctrl-C cancels
+the download and verification, and rerunning retries. There is no overall
+time limit, so slow links can finish a large model; a connection that sends
+nothing for 60 seconds fails. An interrupted or corrupt download never replaces an
 installed model. Recordings are not retained in the database or on disk; Hex
 uses a private temporary WAV that is removed after transcription.
 Models come from a pinned whisper.cpp revision on Hugging Face; only model pull

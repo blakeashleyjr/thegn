@@ -9,10 +9,9 @@ This slice closes the remaining false-positive for next/previous controls.
 
 The Darwin MediaRemote `get` adapter contract returns now-playing metadata but
 does not report whether the current track supports next or previous. The
-decoder currently marks both controls available for every track, causing the
-media panel to offer actions without evidence. Default both per-track
-capabilities to unavailable until the helper contract supplies explicit
-capability evidence.
+decoder now reports both controls as unavailable until the helper contract
+supplies explicit per-track capability evidence. This keeps the media panel
+from offering actions without evidence.
 
 This change affects only MediaRemote snapshot capability reporting. The
 adapter's existing `next` and `previous` command verbs remain unchanged.
@@ -22,6 +21,6 @@ adapter's existing `next` and `previous` command verbs remain unchanged.
 - Verify the installed helper's versioned output contract on Darwin and add
   explicit per-session next/previous capability fields before enabling either
   control.
-- Add deterministic fake-helper lifecycle coverage for stream startup, EOF,
-  oversized records, and active-session changes; attach native Darwin evidence
-  for the installed adapter's skip behavior.
+- Deterministic fake-helper coverage now exercises stream startup, EOF,
+  oversized records, and snapshots across active-session changes. Native Darwin
+  evidence for installed-adapter skip behavior remains outstanding.

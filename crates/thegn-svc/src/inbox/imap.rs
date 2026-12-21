@@ -238,19 +238,19 @@ impl ImapBackend {
         uids.dedup();
 
         // 5. the newest max_items
-        let take = max_items.min(proto::MAX_UIDS);
+        let take = max_items.min(uids.len());
         let truncated = uids.len() > take;
-        let wanted: Vec<u32> = uids[uids.len() - take.min(uids.len())..].to_vec();
+        let wanted: Vec<u32> = uids[uids.len() - take..].to_vec();
 
-        // 6. UID FETCH (BODY.PEEK)
-        let mut items = Vec::new();
-        if !wanted.is_empty() {
+        // 6. UID FETCH (BODY.PEEK), at most MAX_UIDS UIDs per command, up to
+        // max_items in all. MAX_RESPONSE independently caps reply bytes.
+        let mut by_uid = BTreeMap::new();
+        for chunk in wanted.chunks(proto::MAX_UIDS) {
             let reply = s
-                .command("FETCH", |t| proto::cmd_uid_fetch(t, &wanted))
+                .command("FETCH", |t| proto::cmd_uid_fetch(t, chunk))
                 .await?;
             reply.require_ok("FETCH")?;
-            let wanted: BTreeSet<u32> = wanted.iter().copied().collect();
-            let mut by_uid = BTreeMap::new();
+            let chunk: BTreeSet<u32> = chunk.iter().copied().collect();
             for response in &reply.untagged {
                 let Some(parsed) = proto::fetch(response) else {
                     continue;
@@ -260,7 +260,7 @@ impl ImapBackend {
                     // An unsolicited flag update, not our answer.
                     continue;
                 };
-                if !wanted.contains(&uid) {
+                if !chunk.contains(&uid) {
                     continue;
                 }
                 by_uid.insert(
@@ -268,8 +268,8 @@ impl ImapBackend {
                     self.item(uidvalidity, uid, header, parsed.internal_date),
                 );
             }
-            items = by_uid.into_values().rev().collect();
         }
+        let items: Vec<InboxItem> = by_uid.into_values().rev().collect();
 
         // 7. LOGOUT
         s.logout().await;
@@ -307,7 +307,7 @@ impl ImapBackend {
         } else {
             (
                 "LOGIN",
-                s.command("LOGIN", |t| proto::cmd_login(t, user, password))
+                s.command_parts("LOGIN", |t| proto::cmd_login(t, user, password))
                     .await,
             )
         };
@@ -516,23 +516,48 @@ impl Session {
         name: &'static str,
         build: impl FnOnce(&str) -> Result<Zeroizing<Vec<u8>>, ProtoError>,
     ) -> Result<Reply, InboxError> {
-        self.next_tag += 1;
-        let tag = format!("A{}", self.next_tag);
-        let line = build(&tag).map_err(proto_error)?;
+        self.command_parts(name, |tag| build(tag).map(|line| vec![line]))
+            .await
+    }
+
+    async fn write_part(&mut self, part: &[u8]) -> Result<(), InboxError> {
         self.stream
-            .write_all(&line)
+            .write_all(part)
             .await
             .map_err(|e| InboxError::Network(format!("write: {}", e.kind())))?;
-        drop(line);
         self.stream
             .flush()
             .await
-            .map_err(|e| InboxError::Network(format!("write: {}", e.kind())))?;
+            .map_err(|e| InboxError::Network(format!("write: {}", e.kind())))
+    }
+
+    /// Send one command made of parts and collect its reply. Every part but
+    /// the first follows a synchronizing literal, so it is sent only after the
+    /// server's `+` continuation; a tagged completion instead (the server
+    /// refused the literal) ends the command with what was sent so far.
+    async fn command_parts(
+        &mut self,
+        name: &'static str,
+        build: impl FnOnce(&str) -> Result<Vec<Zeroizing<Vec<u8>>>, ProtoError>,
+    ) -> Result<Reply, InboxError> {
+        self.next_tag += 1;
+        let tag = format!("A{}", self.next_tag);
+        let parts = build(&tag).map_err(proto_error)?;
         let mut budget = self.buf.len();
         let mut untagged = Vec::new();
+        let mut parts = parts.into_iter();
+        if let Some(first) = parts.next() {
+            self.write_part(&first).await?;
+        }
         loop {
             let response = self.read_response(&mut budget).await?;
             match &response.tag {
+                Tag::Continuation if parts.len() > 0 => {
+                    if let Some(part) = parts.next() {
+                        self.write_part(&part).await?;
+                    }
+                    continue;
+                }
                 Tag::Tagged(t) if *t == tag => {
                     let status = proto::status(&response).ok_or_else(|| {
                         InboxError::Parse(format!("{name}: completion without a status"))

@@ -202,11 +202,8 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             },
             Err(error) => (None, Some(format!("inventory read failed: {error:#}"))),
         };
-    let lifetime_left = super::fleet_inspect::lifetime_left_from_ms(
-        info.as_ref().and_then(|i| i.created_at_ms),
-        pc.max_lifetime_secs,
-        now_ms,
-    );
+    let lifetime_left =
+        status_lifetime_left(&provider, &id, info.as_ref(), pc.max_lifetime_secs, now_ms);
     let state = info.as_ref().and_then(|i| i.state.clone());
     let health = match state.as_deref() {
         Some(s) if is_asleep(s) => super::fleet_inspect::unprobed_report(
@@ -271,6 +268,52 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         health,
         ssh: None,
     })
+}
+
+/// When a sprite's lifetime started: the later of the API `created_at` and
+/// the `created_at` of this scope's ledger record for `name`; either alone
+/// when the other is unknown. A record of another scope or provider, or an
+/// unreadable one, is ignored.
+fn sprite_lifetime_start_ms(
+    scope: &thegn_svc::sprites::ledger::OwnerScope,
+    name: &str,
+    api_ms: Option<i64>,
+) -> Option<i64> {
+    let record_ms = thegn_svc::vps::registry::read_checked(name)
+        .ok()
+        .flatten()
+        .filter(|record| {
+            record.provider == thegn_svc::sprites::ledger::LEDGER_PROVIDER
+                && !scope.owner.is_empty()
+                && record.owner == scope.owner
+                && record.account == scope.account
+                && record.created_at > 0
+        })
+        .and_then(|record| record.created_at.checked_mul(1000));
+    match (api_ms, record_ms) {
+        (Some(api), Some(record)) => Some(api.max(record)),
+        (api, record) => api.or(record),
+    }
+}
+
+/// Lifetime shown by status. The resolved placement ID is the provider's
+/// sandbox name and ledger key, even when an API row exposes a separate ID.
+fn status_lifetime_left(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    info: Option<&SandboxInfo>,
+    max_lifetime_secs: u64,
+    now_ms: i64,
+) -> Option<i64> {
+    let api_created_ms = info.and_then(|row| row.created_at_ms);
+    let lifetime_start_ms = match provider {
+        thegn_svc::provider::Provider::Sprites(sprites) => match sprites.scope() {
+            Some(scope) => sprite_lifetime_start_ms(scope, id, api_created_ms),
+            None => api_created_ms,
+        },
+        _ => api_created_ms,
+    };
+    super::fleet_inspect::lifetime_left_from_ms(lifetime_start_ms, max_lifetime_secs, now_ms)
 }
 
 fn ssh_report(env: String, worktree: String, ssh: crate::ssh_probe::SshStatus) -> EnvStatusReport {
@@ -571,6 +614,137 @@ mod tests {
         r.health = super::super::fleet_inspect::unprobed_report("asleep".into(), None);
         assert!(watch_events(&mut prev, &r).is_empty());
         assert!(prev.is_some(), "the last real sample is kept");
+    }
+
+    #[test]
+    fn adopted_sprite_lifetime_counts_from_its_ledger_record() {
+        use thegn_svc::sprites::ledger::{LEDGER_PROVIDER, OwnerScope};
+        use thegn_svc::vps::registry::{self, VpsRecord};
+        let _state = crate::testenv::IsolatedState::new();
+        let scope = OwnerScope {
+            owner: "ctl-status".into(),
+            account: "acct-status".into(),
+        };
+        let write = |name: &str, owner: &str, created_secs: i64| {
+            registry::write(&VpsRecord {
+                name: name.into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: created_secs,
+                intent_id: None,
+                owner: owner.into(),
+                account: "acct-status".into(),
+                worktree: String::new(),
+            })
+            .unwrap();
+        };
+        let api_ms = Some(1_000_000_000_000);
+        // Adopted long after creation: lifetime starts at adoption.
+        write("sx-adopted", "ctl-status", 1_700_000_000);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", api_ms),
+            Some(1_700_000_000_000)
+        );
+        let left = super::super::fleet_inspect::lifetime_left_from_ms(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", api_ms),
+            3600,
+            1_700_000_600_000,
+        );
+        assert_eq!(left, Some(3000));
+        // Another controller's record and no record keep the API time.
+        write("sx-foreign", "ctl-other", 1_700_000_000);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-foreign", api_ms),
+            api_ms
+        );
+        assert_eq!(sprite_lifetime_start_ms(&scope, "sx-none", api_ms), api_ms);
+        // An older record never extends past the API time.
+        write("sx-old", "ctl-status", 900_000_000);
+        assert_eq!(sprite_lifetime_start_ms(&scope, "sx-old", api_ms), api_ms);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", None),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn status_lifetime_uses_resolved_sprite_name_and_ledger_when_inventory_is_missing() {
+        use thegn_svc::sprites::ledger::{LEDGER_PROVIDER, OwnerScope};
+        use thegn_svc::vps::registry::{self, VpsRecord};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let scope = OwnerScope {
+            owner: "ctl-status-report".into(),
+            account: "acct-status-report".into(),
+        };
+        let provider = thegn_svc::provider::Provider::Sprites(
+            thegn_svc::provider::SpritesProvider::new("", "", "").with_scope(scope.clone()),
+        );
+        let write = |name: &str, created_at: i64| {
+            registry::write(&VpsRecord {
+                name: name.into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: name.into(),
+                ip: String::new(),
+                created_at,
+                intent_id: None,
+                owner: scope.owner.clone(),
+                account: scope.account.clone(),
+                worktree: String::new(),
+            })
+            .unwrap();
+        };
+
+        // Sprites inventory puts the actual sprite name in `id` and a
+        // distinct API ID in `name`; status must use the resolved placement ID.
+        write("sx-status-name", 1_700_000_000);
+        let row = SandboxInfo {
+            id: "sx-status-name".into(),
+            name: Some("api-id-differs".into()),
+            state: Some("warm".into()),
+            size: None,
+            region: None,
+            created_at_ms: Some(1_600_000_000_000),
+        };
+        let lifetime = status_lifetime_left(
+            &provider,
+            "sx-status-name",
+            Some(&row),
+            3600,
+            1_700_000_600_000,
+        );
+        let report = super::super::fleet_inspect::unprobed_report("warm".into(), lifetime);
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["lifetime_left_secs"],
+            3000
+        );
+
+        // A complete inventory without this sprite's row still preserves the
+        // ledger based lifetime while the inventory note explains its absence.
+        write("sx-status-gone", 1_700_000_000);
+        let complete_inventory = InventoryReport::Complete(Vec::new());
+        let missing_row = match complete_inventory {
+            InventoryReport::Complete(rows) => find_row(rows, "sx-status-gone"),
+            InventoryReport::Partial { .. } => unreachable!("fixture is complete"),
+        };
+        let missing_row_lifetime = status_lifetime_left(
+            &provider,
+            "sx-status-gone",
+            missing_row.as_ref(),
+            3600,
+            1_700_000_600_000,
+        );
+        let missing_row_report = super::super::fleet_inspect::unprobed_report(
+            "missing inventory row".into(),
+            missing_row_lifetime,
+        );
+        assert_eq!(
+            serde_json::to_value(missing_row_report).unwrap()["lifetime_left_secs"],
+            3000
+        );
     }
 
     #[test]

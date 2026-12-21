@@ -5,12 +5,24 @@
 //! `(backend) [placement]` reading order. Kept in a sibling module (rather than
 //! in the pinned god-file `chrome.rs`) so the tab bar can surface them without
 //! growing `chrome.rs`. The chips reuse `chrome`'s draw primitives; the width
-//! math matches `pin_chips_start`/`strip_chip_spans` (char count), so the tab
-//! boundary the three share can never drift.
+//! math matches `pin_chips_start`/`strip_chip_spans` (display width of the
+//! sanitized text), so the tab boundary the three share can never drift.
 
 use crate::chrome::{FrameModel, S, col, draw_text};
 use crate::compositor::Rect;
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::surface::Surface;
+use unicode_width::UnicodeWidthStr;
+
+/// Terminal columns one chip paints: the display width of the text `draw_text`
+/// actually writes (after render-boundary sanitization), not its char count —
+/// wide (CJK/emoji) and zero-width characters would otherwise skew the cluster
+/// boundary the tab chips stop at.
+fn chip_cols(chip: &str) -> usize {
+    Graphemes::new(crate::chrome_text::chrome_safe_text(chip).as_ref())
+        .map(UnicodeWidthStr::width)
+        .sum()
+}
 
 /// The env-cluster chip labels for the active worktree, in reading order:
 /// `(backend)` first (or `(host!)` for observed host execution), then the terse
@@ -76,7 +88,7 @@ pub(crate) fn env_cluster_width(model: &FrameModel) -> usize {
         return 0;
     }
     // Each chip is joined by a single space, plus a leading gap before the group.
-    let inner: usize = chips.iter().map(|c| c.chars().count()).sum();
+    let inner: usize = chips.iter().map(|c| chip_cols(c)).sum();
     1 + inner + chips.len().saturating_sub(1)
 }
 
@@ -107,15 +119,82 @@ pub(crate) fn draw_env_chips(
         }
         let avail = pins_start.saturating_sub(x);
         draw_text(surface, x, strip.y, chip, dim, bg, avail);
-        x += chip.chars().count();
+        x += chip_cols(chip);
     }
     start
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{env_chips, runtime_sandbox_chips};
+    use super::{chip_cols, draw_env_chips, env_chips, env_cluster_width, runtime_sandbox_chips};
     use crate::chrome::FrameModel;
+    use crate::compositor::Rect;
+    use termwiz::surface::Surface;
+
+    /// THE-3376: a wide (CJK) profile pin and a combining-mark placement kind
+    /// must be measured in display columns, so the cluster's reserved width
+    /// equals what is painted and it ends flush against the pin boundary.
+    #[test]
+    fn env_cluster_width_uses_display_width_for_wide_and_zero_width_chars() {
+        let model = FrameModel {
+            active_sandbox_backend: "bwrap".into(),
+            active_sandbox_profile_pin: Some("沙箱".into()),
+            // `e` + COMBINING ACUTE ACCENT: two chars, one column.
+            active_placement_kind: Some("e\u{301}c2".into()),
+            ..FrameModel::default()
+        };
+        // `(bwrap:沙箱)` = 7 + 4 + 1 = 12 cols; `[éc2]` = 5 cols; gap + space.
+        assert_eq!(env_cluster_width(&model), 1 + 12 + 1 + 5);
+
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 1,
+        };
+        let mut surface = Surface::new(40, 1);
+        let start = draw_env_chips(&mut surface, strip, 40, &model);
+        assert_eq!(start, 40 - env_cluster_width(&model));
+        let cells = &surface.screen_cells()[0];
+        // The leading gap stays blank and the first chip starts right after it.
+        assert_eq!(cells[start + 1].str(), "(");
+        // The cluster ends exactly at the pin boundary: no overlap, no dead cell.
+        assert_eq!(cells[39].str(), "]");
+        assert_eq!(cells[34].str(), " ");
+        assert_eq!(cells[35].str(), "[");
+    }
+
+    /// THE-3376: lam-alef is one column under whole-string width calculation,
+    /// while `draw_text` and the terminal surface paint its letters separately.
+    #[test]
+    fn devcontainer_chip_reservation_matches_painted_lam_alef_width() {
+        let status = "dc:.devcontainer/لا/devcontainer.json [ready]";
+        let model = FrameModel {
+            active_sandbox_backend: "devcontainer".into(),
+            sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
+                active: true,
+                devcontainer_status: Some(status.into()),
+                ..crate::sidebar::SidebarRow::base(
+                    crate::sidebar::RowKind::PipelineWorktree,
+                    3,
+                    "feature",
+                    "repo",
+                )
+            }],
+            ..FrameModel::default()
+        };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 1,
+        };
+        let mut surface = Surface::new(80, 1);
+        let start = draw_env_chips(&mut surface, strip, 80, &model);
+        assert_eq!(start, 80 - env_cluster_width(&model));
+        assert_eq!(surface.screen_cells()[0][79].str(), "]");
+    }
 
     #[test]
     fn repo_devcontainer_status_never_labels_a_host_pane_as_contained() {
@@ -183,5 +262,52 @@ mod tests {
         };
 
         assert_eq!(env_chips(&model), [status]);
+    }
+
+    #[test]
+    fn cluster_width_counts_display_cells_of_wide_chips() {
+        // Regression: the width was a char count while the pin strip and
+        // `draw_text` use display cells, so a wide-glyph chip under-reserved
+        // its columns and the last chip was clipped into the tab chips.
+        let status = "dc:.devcontainer/開発/devcontainer.json [ready]";
+        let model = FrameModel {
+            active_sandbox_backend: "devcontainer".into(),
+            active_placement_kind: Some("ssh".into()),
+            sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
+                active: true,
+                devcontainer_status: Some(status.into()),
+                ..crate::sidebar::SidebarRow::base(
+                    crate::sidebar::RowKind::PipelineWorktree,
+                    3,
+                    "feature",
+                    "repo",
+                )
+            }],
+            ..FrameModel::default()
+        };
+        let cells = crate::seg::cells(status) + "[ssh]".len();
+        assert_eq!(cells, status.chars().count() + 2 + 5);
+        // Leading gap + the two chips + one joining space.
+        assert_eq!(env_cluster_width(&model), 1 + cells + 1);
+
+        let pins_start = 90;
+        let mut surface = Surface::new(100, 1);
+        let cluster_start = draw_env_chips(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 1,
+            },
+            pins_start,
+            &model,
+        );
+        let ssh_start = cluster_start + 1 + chip_cols(status) + 1;
+        let cells = surface.screen_cells();
+        assert!(cells[0][ssh_start - 1].str().trim().is_empty());
+        assert_eq!(cells[0][ssh_start].str(), "[");
+        assert_eq!(cells[0][ssh_start + 1].str(), "s");
     }
 }

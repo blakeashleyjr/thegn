@@ -41,6 +41,9 @@ pub enum Action {
 }
 
 const LIST_CAP: usize = 200;
+/// How many stored `inbox_item` rows `list` scans before its account/unread
+/// filters and the `LIST_CAP` truncation.
+const INBOX_SCAN: usize = 5000;
 const TEST_SHOW: usize = 10;
 const NO_DAEMON: &str =
     "daemon not running: inbox polling needs the daemon with [daemon] headless_producers = true";
@@ -53,6 +56,16 @@ pub(crate) struct ListRow {
     pub message: String,
     pub created_at: i64,
     pub read: bool,
+}
+
+/// The stored `inbox_item` rows `list` filters, newest first. The kind filter
+/// runs in the store, so newer agent or pipeline notifications cannot push
+/// older inbox items out of the scan window.
+fn stored_inbox_items(
+    db: &thegn_core::db::Db,
+) -> Result<Vec<thegn_core::notification::Notification>> {
+    use thegn_core::store::NotificationStore;
+    db.get_inbox_item_notifications(INBOX_SCAN)
 }
 
 /// Inbox rows from notification rows: `inbox_item` kind only, the account
@@ -353,6 +366,21 @@ fn now_ms() -> i64 {
     thegn_core::util::now().saturating_mul(1000)
 }
 
+/// One `thegn inbox test` fetch under the account's whole-operation deadline,
+/// as the daemon producer bounds it: a backend whose own timeouts are per
+/// request (a paginating API) cannot hold the command past `timeout_secs`.
+async fn test_fetch(
+    backend: &dyn thegn_svc::inbox::InboxBackend,
+    account: &InboxAccount,
+) -> Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError> {
+    tokio::time::timeout(
+        crate::daemon::producers::inbox::fetch_timeout(account),
+        backend.fetch("", account.max_items),
+    )
+        .await
+        .unwrap_or(Err(thegn_svc::inbox::InboxError::Timeout))
+}
+
 /// Run one `thegn inbox` verb.
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
     match action {
@@ -361,9 +389,8 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             unread,
             json,
         } => {
-            use thegn_core::store::NotificationStore;
             let all = match thegn_core::db::Db::open_read_only_current()? {
-                Some(db) => db.get_all_notifications(5000)?,
+                Some(db) => stored_inbox_items(&db)?,
                 None => Vec::new(),
             };
             let rows = list_rows(&all, account.as_deref(), unread);
@@ -377,7 +404,10 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    rt.block_on(backend.fetch("", acct.max_items))
+                    rt.block_on(test_fetch(
+                        backend.as_ref(),
+                        acct,
+                    ))
                 }
                 Err(e) => Err(e),
             };
@@ -521,6 +551,20 @@ mod tests {
     }
 
     #[test]
+    fn list_finds_inbox_items_behind_a_flood_of_other_notifications() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        note(&db, "inbox_item", "work", "a1", "[work] Review PR");
+        for i in 0..=INBOX_SCAN {
+            note(&db, "agent_done", "work", &format!("x{i}"), "agent");
+        }
+        let all = stored_inbox_items(&db).unwrap();
+        let rows = list_rows(&all, None, false);
+        assert_eq!(rows.len(), 1, "the older inbox item is still listed");
+        assert_eq!(rows[0].item_id, "a1");
+    }
+
+    #[test]
     fn status_text_from_a_canned_reply() {
         use thegn_core::producer_status::InboxAccountStatus;
         assert_eq!(
@@ -556,5 +600,52 @@ mod tests {
                 && l.contains("error: boom")),
             "{lines:?}"
         );
+    }
+
+    /// A finite slow backend models a request that exceeds the configured limit.
+    struct FiniteSlow;
+    impl thegn_svc::inbox::InboxBackend for FiniteSlow {
+        fn kind(&self) -> &'static str {
+            "todoist"
+        }
+        fn caps(&self) -> thegn_svc::inbox::InboxCaps {
+            thegn_svc::inbox::InboxCaps::default()
+        }
+        fn fetch<'a>(
+            &'a self,
+            _cursor: &'a str,
+            _max_items: usize,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError>,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                Ok(thegn_core::inbox::InboxPage {
+                    items: Vec::new(),
+                    removed: Vec::new(),
+                    cursor: None,
+                    mode: thegn_core::inbox::PageMode::Snapshot,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn inbox_test_fetch_uses_the_selected_accounts_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cfg = cfg_with("work", true);
+        let account = cfg.inbox.accounts.first_mut().unwrap();
+        account.timeout_secs = 1;
+        account.max_items = 7;
+        let account = test_target(&cfg, TestEnv::default(), "work").unwrap();
+        let started = std::time::Instant::now();
+        let result = rt.block_on(test_fetch(&FiniteSlow, account));
+        assert_eq!(result, Err(thegn_svc::inbox::InboxError::Timeout));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1400));
     }
 }

@@ -27,6 +27,260 @@ def read_workflow(name: str) -> dict:
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_publication_broker_and_target_credentials_are_isolated(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        broker = jobs["upload"]
+        self.assertEqual(
+            {"contents": "write", "id-token": "write", "attestations": "write"},
+            broker["permissions"],
+        )
+        broker_text = "\n".join(
+            json.dumps(step, sort_keys=True) for step in broker["steps"]
+        )
+        for credential in (
+            "HOMEBREW_TAP_DEPLOY_KEY",
+            "AUR_DEPLOY_KEY",
+            "RELEASE_LEDGER_TOKEN",
+        ):
+            self.assertNotIn(credential, broker_text)
+
+        publishers = {
+            "publish-homebrew": "HOMEBREW_TAP_DEPLOY_KEY",
+            "publish-aur": "AUR_DEPLOY_KEY",
+        }
+        for job_name, target_credential in publishers.items():
+            job = jobs[job_name]
+            with self.subTest(job=job_name):
+                self.assertEqual("read", job["permissions"]["contents"])
+                self.assertNotIn("id-token", job["permissions"])
+                self.assertEqual("read", job["permissions"]["attestations"])
+                steps_text = "\n".join(
+                    json.dumps(step, sort_keys=True) for step in job["steps"]
+                )
+                other_credential = (
+                    "AUR_DEPLOY_KEY"
+                    if target_credential == "HOMEBREW_TAP_DEPLOY_KEY"
+                    else "HOMEBREW_TAP_DEPLOY_KEY"
+                )
+                self.assertIn(target_credential, steps_text)
+                self.assertNotIn(other_credential, steps_text)
+
+    def test_external_publication_completion_requires_both_targets(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        saga = jobs["publication-saga"]
+        self.assertCountEqual(["publish-homebrew", "publish-aur"], saga["needs"])
+        writer = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Write read-only cross-target saga ledger"
+        )
+        self.assertIn("needs.publish-homebrew.result", str(writer["env"]))
+        self.assertIn("needs.publish-aur.result", str(writer["env"]))
+        reconcile = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Reconcile both registry tips and durable receipts"
+        )
+        self.assertIn("publication-reconcile", reconcile["run"])
+        self.assertIn("$HOMEBREW_REPOSITORY", reconcile["run"])
+        fail_closed = next(
+            step for step in saga["steps"]
+            if step.get("name") == "Fail on incomplete or ambiguous publication state"
+        )
+        self.assertIn('[ "$state" = complete ]', fail_closed["run"])
+        self.assertIn('[ "$reconciled" = complete ]', fail_closed["run"])
+        self.assertIn("inspect the saga ledger and reconcile both targets", fail_closed["run"])
+
+    def test_release_reads_retry_transient_github_failures_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'if ((count <= FAILURES)); then echo "$FAILURE_TEXT" >&2; exit 1; fi\n'
+                'echo "read succeeded"\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            sleeper = bindir / "sleep"
+            sleeper.write_text("#!/usr/bin/env bash\necho \"$1\" >> \"$SLEEP_PATH\"\n", encoding="utf-8")
+            sleeper.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "COUNT_PATH": str(root / "count"),
+                    "SLEEP_PATH": str(root / "sleeps"),
+                    "FAILURES": "2",
+                    "FAILURE_TEXT": "error connecting to api.github.com",
+                }
+            )
+            transient = subprocess.run(
+                ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), "gh", "api", "repos/example/repo"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, transient.returncode, transient.stderr)
+            self.assertEqual("read succeeded\n", transient.stdout)
+            self.assertEqual(["1", "2"], (root / "sleeps").read_text(encoding="utf-8").splitlines())
+
+            (root / "count").unlink()
+            (root / "sleeps").unlink()
+            environment.update({"FAILURES": "5", "FAILURE_TEXT": "HTTP 404: not found"})
+            terminal = subprocess.run(
+                ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), "gh", "api", "repos/example/repo"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, terminal.returncode)
+            self.assertEqual(["1"], (root / "count").read_text(encoding="utf-8").splitlines())
+            self.assertFalse((root / "sleeps").exists())
+
+    def test_release_download_retry_discards_partial_attempt_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'while (($#)); do [[ $1 != --dir ]] || { destination=$2; break; }; shift; done\n'
+                'if ((count == 1)); then touch "$destination/partial"; echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                'echo complete > "$destination/asset.tar.gz"\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            sleeper = bindir / "sleep"
+            sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            sleeper.chmod(0o755)
+            destination = root / "assets"
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "COUNT_PATH": str(root / "count"),
+                }
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / ".github/scripts/download-release-assets.sh"),
+                    "v1.2.3",
+                    str(destination),
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["asset.tar.gz"], sorted(path.name for path in destination.iterdir()))
+
+    def test_release_read_retry_refuses_mutating_commands(self) -> None:
+        commands = (
+            ["gh", "api", "--method", "POST", "repos/example/repo/releases"],
+            ["gh", "api", "repos/example/repo/releases", "--field", "tag_name=v1"],
+            ["gh", "api", "repos/example/repo/releases", "--raw-field", "tag_name=v1"],
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), *command],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn("only accepts idempotent GET", result.stderr)
+
+    def test_release_alpha_retries_the_same_run_and_stops_on_failed_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'if ((count == 1)); then echo "error connecting to api.github.com" >&2; exit 1; fi\n'
+                'if ((count == 2)); then echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                'if [[ "$GH_CASE" == failed ]]; then printf "completed\\tfailure\\n"; else printf "completed\\tsuccess\\n"; fi\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "GH_LOG": str(root / "gh.log"),
+                    "COUNT_PATH": str(root / "count"),
+                    "GH_CASE": "success",
+                    "RELEASE_POLL_INTERVAL": "0",
+                }
+            )
+            success = subprocess.run(
+                ["python3", str(ROOT / "scripts/release-alpha.py"), "watch", "123456"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, success.returncode, success.stderr)
+            calls = (root / "gh.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(3, len(calls))
+            self.assertTrue(all(call.startswith("run view 123456 ") for call in calls))
+
+            (root / "count").unlink()
+            (root / "gh.log").unlink()
+            environment["GH_CASE"] = "failed"
+            failed = subprocess.run(
+                ["python3", str(ROOT / "scripts/release-alpha.py"), "watch", "789"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(1, failed.returncode)
+            self.assertEqual(3, len((root / "gh.log").read_text(encoding="utf-8").splitlines()))
+            self.assertIn("concluded failure", failed.stderr)
+
+    def test_pre_push_gate_reports_failed_test_from_the_full_log(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            environment = os.environ.copy()
+            environment["THEGN_GATE_LOG_DIR"] = str(root / "logs")
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts/pre-push-test-gate.sh"),
+                    "bash",
+                    "-c",
+                    "printf '%s\\n' 'FAIL [  0.100s] thegn_core::tests::full_log_regression'; echo stderr-marker >&2; for i in {1..65}; do echo output-$i; done; exit 7",
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(7, result.returncode)
+            self.assertIn("thegn_core::tests::full_log_regression", result.stderr)
+            logs = list((root / "logs").glob("*.log"))
+            self.assertEqual(1, len(logs))
+            content = logs[0].read_text(encoding="utf-8")
+            self.assertIn("output-65", content)
+            self.assertIn("stderr-marker", content)
+            self.assertIn("thegn_core::tests::full_log_regression", content)
+
     def test_run_blocks_do_not_interpolate_untrusted_or_secret_expressions(self) -> None:
         forbidden = ("${{ github.event.inputs", "${{ inputs.", "${{ secrets.", "${{ steps.")
         for name in ("release.yml", "sandbox-image.yml"):
@@ -48,10 +302,39 @@ class WorkflowPolicyTests(unittest.TestCase):
                 step
                 for step in workflow["jobs"][job_name]["steps"]
                 if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") != "trusted-workflow"
             ]
             self.assertTrue(checkouts, f"{job_name} must check out admitted source")
             for step in checkouts:
                 self.assertEqual(expected, step.get("with", {}).get("ref"))
+
+    def test_build_jobs_stage_retry_helpers_from_trusted_workflow_before_tag_checkout(self) -> None:
+        workflow = read_workflow("release.yml")
+        for job_name in ("build", "upload", "package", "verify-manifest"):
+            steps = workflow["jobs"][job_name]["steps"]
+            trusted_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") == "trusted-workflow"
+            )
+            stage_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("name") == "Stage trusted release retry helper"
+            )
+            source_index = next(
+                index
+                for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("path") != "trusted-workflow"
+            )
+            with self.subTest(job=job_name):
+                self.assertEqual("${{ needs.admit.outputs.workflow_sha }}", steps[trusted_index]["with"]["ref"])
+                self.assertLess(trusted_index, stage_index)
+                self.assertLess(stage_index, source_index)
+                self.assertEqual("${{ needs.admit.outputs.sha }}", steps[source_index]["with"]["ref"])
+                self.assertIn("gh-retry.sh", steps[stage_index]["run"])
 
     def test_external_publication_uses_trusted_workflow_checkout(self) -> None:
         workflow = read_workflow("release.yml")
@@ -64,6 +347,23 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertEqual(1, len(checkouts))
                 self.assertEqual("${{ github.sha }}", checkouts[0].get("with", {}).get("ref"))
+                steps = workflow["jobs"][job_name]["steps"]
+                checkout_index = steps.index(checkouts[0])
+                helper_index = next(
+                    index
+                    for index, step in enumerate(steps)
+                    if "$GITHUB_WORKSPACE/.github/scripts/" in step.get("run", "")
+                )
+                self.assertLess(checkout_index, helper_index)
+                ruleset_indexes = [
+                    index
+                    for index, step in enumerate(steps)
+                    if step.get("name") == "Verify the active publication ledger ruleset"
+                ]
+                if job_name != "aur-srcinfo":
+                    self.assertEqual(1, len(ruleset_indexes))
+                for ruleset_index in ruleset_indexes:
+                    self.assertLess(checkout_index, ruleset_index)
 
     def test_no_workflow_trusts_first_seen_host_keys(self) -> None:
         for path in sorted((ROOT / ".github" / "workflows").rglob("*.yml")):
@@ -112,6 +412,10 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertLess(identity_index, key_index)
                 self.assertEqual("read", job.get("permissions", {}).get("actions"))
+                # GITHUB_TOKEN stays read-only: ledger writes use the dedicated
+                # RELEASE_LEDGER_TOKEN, gated by the verified ledger ruleset.
+                self.assertEqual("read", job.get("permissions", {}).get("contents"))
+                self.assertIn("Verify the active publication ledger ruleset", names[:key_index])
                 self.assertIn(".github/scripts/verify-release-publication-identity.sh", step_script)
                 for required in (
                     "actions/runs/$run_id",
@@ -156,11 +460,37 @@ class WorkflowPolicyTests(unittest.TestCase):
     def test_homebrew_publication_follows_verified_release(self) -> None:
         workflow = read_workflow("release.yml")
         homebrew = workflow["jobs"]["publish-homebrew"]
-        self.assertEqual("publish-release", homebrew["needs"])
         self.assertIn("always()", homebrew["if"])
+        self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
         self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
         self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
-        self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
+        self.assertEqual(["publish-release"], homebrew["needs"])
+        release_branch = homebrew["if"].split("||", 1)[1]
+        self.assertIn("needs.publish-release.result == 'success'", release_branch)
+        self.assertIn("always()", homebrew["if"])
+        cases = (
+            ("publish-release", "success", True),
+            ("publish-release", "failure", False),
+            ("publish-release", "skipped", False),
+            ("publish-external", "skipped", True),
+        )
+        for operation, release_result, expected in cases:
+            with self.subTest(operation=operation, release_result=release_result):
+                allowed = (
+                    operation == "publish-external"
+                    or (operation == "publish-release" and release_result == "success")
+                )
+                self.assertEqual(expected, allowed)
+        publish = next(
+            step for step in homebrew["steps"] if step.get("name") == "Publish Homebrew formula"
+        )
+        self.assertIn("PUBLICATION_OPERATION", publish["env"])
+        self.assertIn("--require-target homebrew", publish["run"])
+        self.assertIn('"${required_targets[@]}"', publish["run"])
+        self.assertEqual(
+            "github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'",
+            workflow["jobs"]["aur-srcinfo"]["if"],
+        )
         dispatch_guard = next(
             step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
         )
@@ -209,6 +539,95 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(0, invalid.returncode)
             self.assertEqual(["edit"], log_path.read_text(encoding="utf-8").splitlines())
 
+    def test_release_publication_edit_recovers_before_and_after_effect(self) -> None:
+        for mode in ("before", "after"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                state_path = root / "state"
+                count_path = root / "count"
+                edit_log = root / "edits"
+                gh = bindir / "gh"
+                gh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "$1 $2" == "release view" ]]; then cat "$STATE_PATH"; exit 0; fi\n'
+                    'if [[ "$1 $2" == "release edit" ]]; then\n'
+                    '  echo edit >> "$EDIT_LOG"\n'
+                    '  count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                    '  count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                    '  if [[ "$EDIT_MODE" == after ]]; then echo false > "$STATE_PATH"; fi\n'
+                    '  if ((count == 1)); then echo "TLS handshake timeout" >&2; exit 1; fi\n'
+                    '  echo false > "$STATE_PATH"; exit 0\n'
+                    'fi\nexit 2\n',
+                    encoding="utf-8",
+                )
+                gh.chmod(0o755)
+                sleeper = bindir / "sleep"
+                sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                sleeper.chmod(0o755)
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                        "TAG": "v1.2.3",
+                        "GITHUB_TOKEN": "fixture",
+                        "STATE_PATH": str(state_path),
+                        "COUNT_PATH": str(count_path),
+                        "EDIT_LOG": str(edit_log),
+                        "EDIT_MODE": mode,
+                    }
+                )
+                state_path.write_text("true\n", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/finalize-release.sh")],
+                    cwd=root,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual("false\n", state_path.read_text(encoding="utf-8"))
+                expected_edits = 1 if mode == "after" else 2
+                self.assertEqual(expected_edits, len(edit_log.read_text(encoding="utf-8").splitlines()))
+
+    def test_external_publication_requires_successful_published_state_before_download(self) -> None:
+        script = (ROOT / ".github/scripts/require-published-release.sh").read_text(encoding="utf-8")
+        for failure_text in ("HTTP 404: not found", "TLS handshake timeout"):
+            with self.subTest(failure_text=failure_text), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                gh = bindir / "gh"
+                gh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'echo "$FAILURE_TEXT" >&2\nexit 1\n',
+                    encoding="utf-8",
+                )
+                gh.chmod(0o755)
+                sleeper = bindir / "sleep"
+                sleeper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                sleeper.chmod(0o755)
+                marker = root / "downloaded"
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                        "FAILURE_TEXT": failure_text,
+                    }
+                )
+                result = subprocess.run(
+                    ["bash", "-c", f"{script} && touch {shlex.quote(str(marker))}", "gate", "v1.2.3"],
+                    cwd=ROOT,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(marker.exists())
+
     def test_homebrew_publisher_does_not_receive_nix_setup_or_pat(self) -> None:
         job = read_workflow("release.yml")["jobs"]["publish-homebrew"]
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
@@ -246,10 +665,13 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("create-gh-release-action", content)
         steps = read_workflow("release.yml")["jobs"]["create-release"]["steps"]
         self.assertTrue(steps, "create-release must have a rehearsal step")
-        self.assertTrue(
-            all("uses" not in step for step in steps),
-            "create-release must not invoke an action that manages releases",
+        actions = [step for step in steps if step.get("uses")]
+        self.assertEqual(1, len(actions), "create-release may only check out its trusted workflow revision")
+        self.assertEqual(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            actions[0]["uses"],
         )
+        self.assertEqual("${{ needs.admit.outputs.workflow_sha }}", actions[0]["with"]["ref"])
 
     def test_create_release_rehearsal(self) -> None:
         if shutil.which("bash") is None or shutil.which("awk") is None:
@@ -304,10 +726,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                             "GH_REPO": "o/r",
                             "GH_TOKEN": "x",
                             "TAG": tag,
+                            "GITHUB_WORKSPACE": str(ROOT),
                         }
                     )
                     result = subprocess.run(
                         ["bash", "-c", script],
+                        cwd=ROOT,
                         env=environment,
                         check=False,
                         capture_output=True,
@@ -328,6 +752,133 @@ class WorkflowPolicyTests(unittest.TestCase):
                             expect_prerelease, "--prerelease" in release_calls[0]
                         )
 
+    def test_release_creation_and_upload_rehearsal_preserves_generation_state(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release broker rehearsal")
+        workflow = read_workflow("release.yml")
+        create_step = next(
+            step
+            for step in workflow["jobs"]["create-release"]["steps"]
+            if step.get("name") == "Create the draft release only if absent"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            state_path = root / "release.json"
+            log_path = root / "mutations.log"
+            stub = bindir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import hashlib, json, os, pathlib, sys\n"
+                "state_path = pathlib.Path(os.environ['STATE_PATH'])\n"
+                "state = json.loads(state_path.read_text())\n"
+                "args = sys.argv[1:]\n"
+                "def save(): state_path.write_text(json.dumps(state))\n"
+                "def mutation(value):\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write(value + '\\n')\n"
+                "if args[0] == 'api' and any('releases?per_page=100' in x for x in args):\n"
+                "    release = state.get('release')\n"
+                "    if release: print(f\"{release['tag']}\\t{str(release['draft']).lower()}\")\n"
+                "elif args[:2] == ['release', 'create']:\n"
+                "    mutation('create ' + ' '.join(args[2:]))\n"
+                "    state['release'] = {'id': 77, 'tag': args[2], 'draft': True, 'notes': '', 'assets': []}\n"
+                "    save()\n"
+                "elif args[:2] == ['release', 'view']:\n"
+                "    release = state['release']\n"
+                "    if '--jq' in args:\n"
+                "        field = args[args.index('--jq') + 1]\n"
+                "        key = {'isDraft': 'draft', 'databaseId': 'id'}.get(field.removeprefix('.'), field.removeprefix('.'))\n"
+                "        print(str(release.get(key, False)).lower() if isinstance(release.get(key), bool) else release[key])\n"
+                "    elif 'assets' in args[args.index('--json') + 1].split(','):\n"
+                "        print(json.dumps({'isDraft': release['draft'], 'assets': release['assets']}))\n"
+                "elif args[0] == 'api' and any(x.endswith('/assets?per_page=100') for x in args):\n"
+                "    print(json.dumps([state['release']['assets']]))\n"
+                "elif args[:2] == ['release', 'upload']:\n"
+                "    names = args[3:]\n"
+                "    mutation('upload ' + ' '.join(pathlib.Path(name).name for name in names))\n"
+                "    release = state['release']\n"
+                "    for name in names:\n"
+                "        path = pathlib.Path(name)\n"
+                "        release['assets'].append({'name': path.name, 'digest': 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()})\n"
+                "    save()\n"
+                "elif args[:2] == ['release', 'delete'] or (args[0] == 'api' and '--method' in args and args[args.index('--method') + 1] == 'DELETE'):\n"
+                "    mutation('forbidden ' + ' '.join(args)); sys.exit(1)\n"
+                "else:\n"
+                "    print('unexpected gh invocation: ' + repr(args), file=sys.stderr); sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+                    "STATE_PATH": str(state_path),
+                    "MUTATION_LOG": str(log_path),
+                    "GH_REPO": "example/project",
+                    "GH_TOKEN": "fixture-token",
+                    "TAG": "v1.2.3",
+                    "RUNNER_TEMP": str(root),
+                    "GITHUB_WORKSPACE": str(ROOT),
+                }
+            )
+
+            def run_create() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", create_step["run"]], cwd=ROOT, env=env,
+                    check=False, capture_output=True, text=True,
+                )
+
+            def run_upload(*paths: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/upload-release-assets.sh"), *(str(path) for path in paths)],
+                    cwd=ROOT, env=env, check=False, capture_output=True, text=True,
+                )
+
+            (root / "thegn-first.tar.gz").write_bytes(b"first generation")
+            (root / "thegn-second.tar.gz").write_bytes(b"second generation")
+            (root / "thegn-v1.2.3-release.json").write_bytes(b"run 100")
+            state_path.write_text("{}", encoding="utf-8")
+            self.assertEqual(0, run_create().returncode)
+            self.assertEqual(0, run_upload(root / "thegn-first.tar.gz", root / "thegn-v1.2.3-release.json").returncode)
+            # Reordered retry sees the already uploaded bytes and adds only the missing asset.
+            self.assertEqual(0, run_upload(root / "thegn-second.tar.gz", root / "thegn-first.tar.gz").returncode)
+            mutations = log_path.read_text(encoding="utf-8").splitlines()
+            upload_mutations = [entry for entry in mutations if entry.startswith("upload ")]
+            self.assertEqual(2, len(upload_mutations))
+            self.assertEqual("upload thegn-second.tar.gz", upload_mutations[-1])
+
+            # A different run cannot append assets when its generation record conflicts.
+            competitor_record = root / "thegn-v1.2.3-release.json"
+            competitor_record.write_bytes(b"run 101")
+            extra_asset = root / "thegn-v1.2.3-new.tar.gz"
+            extra_asset.write_bytes(b"competitor-only")
+            before = log_path.read_text(encoding="utf-8")
+            conflict = run_upload(extra_asset, competitor_record)
+            self.assertNotEqual(0, conflict.returncode)
+            self.assertIn("conflicts with this generation", conflict.stderr)
+            self.assertEqual(before, log_path.read_text(encoding="utf-8"))
+            uploaded_names = {
+                asset["name"] for asset in json.loads(state_path.read_text())["release"]["assets"]
+            }
+            self.assertNotIn(extra_asset.name, uploaded_names)
+
+            # A new dispatch against a published release is read-only and preserves notes/assets.
+            published = {
+                "release": {
+                    "id": 88, "tag": "v1.2.3", "draft": False,
+                    "notes": "owner release notes", "assets": [{"name": "kept.tar.gz", "digest": "sha256:abc"}],
+                }
+            }
+            state_path.write_text(json.dumps(published), encoding="utf-8")
+            before = log_path.read_text(encoding="utf-8")
+            create = run_create()
+            self.assertNotEqual(0, create.returncode)
+            upload = run_upload(root / "thegn-first.tar.gz")
+            self.assertNotEqual(0, upload.returncode)
+            self.assertEqual(before, log_path.read_text(encoding="utf-8"))
+            self.assertEqual(published, json.loads(state_path.read_text()))
+
     def test_break_glass_retirement_is_separate_and_confirmed(self) -> None:
         workflow = read_workflow("retire-release.yml")
         job = workflow["jobs"]["retire-release"]
@@ -344,6 +895,13 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         script_path = ROOT / ".github/scripts/retract-release.sh"
         script = script_path.read_text(encoding="utf-8")
+        self.assertIn("GITHUB_STEP_SUMMARY", script)
+        self.assertIn("Break-glass release retraction", script)
+        self.assertIn("The Git tag was retained.", script)
+        runbook = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
+        self.assertIn("Treat the policy as unqualified until the", runbook)
+        self.assertIn("records the confirmation and date", runbook)
+        self.assertIn("Keep the workflow run URL with that record", runbook)
         self.assertIn(
             'gh api --method DELETE "repos/$repository/releases/$release_id"', script
         )
@@ -373,6 +931,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             environment = os.environ.copy()
+            summary_path = root / "summary.md"
             environment.update(
                 {
                     "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
@@ -380,6 +939,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     "TAG": "v1.2.3",
                     "RELEASE_PATH": str(release_path),
                     "GH_LOG": str(log_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
                 }
             )
             published = {"databaseId": 123, "tagName": "v1.2.3", "isDraft": False}
@@ -401,6 +961,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     )
                     environment["CONFIRMATION"] = confirmation
                     log_path.write_text("", encoding="utf-8")
+                    summary_path.write_text("", encoding="utf-8")
                     result = subprocess.run(
                         ["bash", str(script_path)],
                         env=environment,
@@ -411,6 +972,14 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertEqual(expected_status, result.returncode, result.stderr)
                     operations = log_path.read_text(encoding="utf-8").splitlines()
                     self.assertEqual(expected_deletes, len(operations))
+                    summary = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+                    if expected_deletes:
+                        self.assertIn("Break-glass release retraction", summary)
+                        self.assertIn("v1.2.3", summary)
+                        self.assertIn("release ID `123`", summary)
+                        self.assertIn("The Git tag was retained.", summary)
+                    else:
+                        self.assertEqual("", summary)
                     if operations:
                         self.assertEqual(
                             "api --method DELETE repos/example/project/releases/123",
@@ -422,6 +991,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 environment["CONFIRMATION"] = "RETRACT v1.2.3-é"
                 environment["LC_ALL"] = "en_US.UTF-8"
                 log_path.write_text("", encoding="utf-8")
+                summary_path.write_text("", encoding="utf-8")
                 result = subprocess.run(
                     ["bash", str(script_path)],
                     env=environment,
@@ -431,6 +1001,363 @@ class WorkflowPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertEqual([], log_path.read_text(encoding="utf-8").splitlines())
+                self.assertEqual("", summary_path.read_text(encoding="utf-8"))
+
+    def test_publish_release_download_gate_rejects_incomplete_stale_and_changed_assets(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release publication rehearsal")
+        import tomllib
+
+        workflow = read_workflow("release.yml")
+        job = workflow["jobs"]["publish-release"]
+        step = next(
+            item
+            for item in job["steps"]
+            if item.get("name") == "Download and verify the exact release asset set"
+        )
+        script = step["run"]
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        tag = "v" + workspace["workspace"]["package"]["version"]
+        manifest_config = json.loads(
+            (ROOT / "packaging" / "release.json").read_text(encoding="utf-8")
+        )
+        expected_names = []
+        for target, config in manifest_config["targets"].items():
+            if config["enabled"]:
+                stem = manifest_config["archive"]["stem"].format(tag=tag, target=target)
+                suffix = manifest_config["archive"]["formats"][config["platform"]]
+                checksum_suffix = manifest_config["archive"]["checksum_suffix"]
+                expected_names.extend((f"{stem}.{suffix}", f"{stem}{checksum_suffix}"))
+        expected_names.extend(
+            (
+                f"thegn-{tag}-completions.tar.gz",
+                f"thegn-{tag}-completions.tar.gz.sha256",
+                f"thegn-{tag}-release.json",
+                f"thegn-{tag}-homebrew.rb",
+                f"thegn-{tag}-PKGBUILD",
+                f"thegn-{tag}-deb.nfpm.yaml",
+                f"thegn-{tag}-rpm.nfpm.yaml",
+                "SHA256SUMS",
+                f"thegn-{tag}-THIRD_PARTY_NOTICES.md",
+                f"thegn_{tag[1:]}_amd64.deb",
+                f"thegn-{tag[1:]}-1.x86_64.rpm",
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            assets = {}
+            for name in expected_names:
+                content = f"release fixture: {name}\n".encode()
+                (fixtures / name).write_bytes(content)
+                assets[name] = {
+                    "name": name,
+                    "size": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            manifest_name = f"thegn-{tag}-manifest.json"
+            manifest = {
+                "schema_version": 1,
+                "tag": tag,
+                "commit": "a" * 40,
+                "tag_object": "b" * 40,
+                "workflow_sha": "c" * 40,
+                "run_id": "12345",
+                "assets": [assets[name] for name in sorted(assets)],
+            }
+            manifest_bytes = json.dumps(manifest).encode()
+            (fixtures / manifest_name).write_bytes(manifest_bytes)
+            manifest_asset = {
+                "name": manifest_name,
+                "size": len(manifest_bytes),
+                "sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            }
+            inventory = [assets[name] for name in sorted(assets)] + [manifest_asset]
+            inventory_path = root / "inventory.json"
+            inventory_path.write_text(
+                json.dumps({"isDraft": True, "assets": inventory}), encoding="utf-8"
+            )
+            stub_dir = root / "bin"
+            stub_dir.mkdir()
+            stub = stub_dir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1 $2" == "release view" ]]; then cat "$GH_INVENTORY"; exit 0; fi\n'
+                'if [[ "$1 $2" == "release download" ]]; then\n'
+                '  destination=""; while (($#)); do\n'
+                '    if [[ "$1" == "--dir" ]]; then destination="$2"; shift 2; else shift; fi\n'
+                '  done\n'
+                '  cp "$GH_FIXTURES"/* "$destination/"; exit 0\n'
+                "fi\nexit 2\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                    "RUNNER_TEMP": str(root),
+                    "GITHUB_ENV": str(root / "github-env"),
+                    "GITHUB_TOKEN": "fixture-token",
+                    "TAG": tag,
+                    "GH_INVENTORY": str(inventory_path),
+                    "GH_FIXTURES": str(fixtures),
+                    "GITHUB_WORKSPACE": str(ROOT),
+                }
+            )
+
+            def run_gate() -> subprocess.CompletedProcess[str]:
+                (root / "github-env").write_text("", encoding="utf-8")
+                return subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=ROOT,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            self.assertEqual(0, run_gate().returncode)
+
+            for missing_name in (
+                f"thegn-{tag}-completions.tar.gz",
+                f"thegn-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            ):
+                with self.subTest(missing=missing_name):
+                    (fixtures / missing_name).unlink()
+                    incomplete_inventory = [
+                        item for item in inventory if item["name"] != missing_name
+                    ]
+                    inventory_path.write_text(
+                        json.dumps({"isDraft": True, "assets": incomplete_inventory}),
+                        encoding="utf-8",
+                    )
+                    result = run_gate()
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("release asset files do not exactly match the manifest", result.stderr)
+                    self.assertIn(missing_name, result.stderr)
+                    (fixtures / missing_name).write_bytes(
+                        f"release fixture: {missing_name}\n".encode()
+                    )
+                    inventory_path.write_text(
+                        json.dumps({"isDraft": True, "assets": inventory}),
+                        encoding="utf-8",
+                    )
+
+            stale_name = f"thegn-{tag}-old-x86_64-unknown-linux-gnu.tar.gz"
+            with self.subTest(extra=stale_name):
+                (fixtures / stale_name).write_bytes(b"stale generation")
+                stale_inventory = inventory + [
+                    {
+                        "name": stale_name,
+                        "size": len(b"stale generation"),
+                        "digest": {"sha256": hashlib.sha256(b"stale generation").hexdigest()},
+                    }
+                ]
+                inventory_path.write_text(
+                    json.dumps({"isDraft": True, "assets": stale_inventory}), encoding="utf-8"
+                )
+                result = run_gate()
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(f"{stale_name} is not in the release manifest", result.stderr)
+                (fixtures / stale_name).unlink()
+                inventory_path.write_text(
+                    json.dumps({"isDraft": True, "assets": inventory}), encoding="utf-8"
+                )
+
+            changed_name = expected_names[0]
+            with self.subTest(changed_digest=changed_name):
+                (fixtures / changed_name).write_bytes(b"x" * assets[changed_name]["size"])
+                result = run_gate()
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("does not match the release manifest", result.stderr)
+
+    def test_publish_release_rehearsal_keeps_draft_until_all_checks_pass(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release publication rehearsal")
+        workflow = read_workflow("release.yml")
+        steps = workflow["jobs"]["publish-release"]["steps"]
+        verify_script = next(
+            step["run"] for step in steps
+            if step.get("name") == "Download and verify the exact release asset set"
+        )
+        identity_script = next(
+            step["run"] for step in steps
+            if step.get("name") == "Reverify signed release identity and live tag"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            fixture_dir = root / "assets"
+            fixture_dir.mkdir()
+            state_path = root / "release-state.json"
+            api_run_path = root / "workflow-run.json"
+            verification_path = root / "attestation.json"
+            inventory_path = root / "release.json"
+            mutation_log = root / "mutations.log"
+            tag = "v1.2.3"
+            run_id = "12345"
+            commit = "a" * 40
+            tag_object = "b" * 40
+            workflow_sha = "c" * 40
+            names = (f"thegn-{tag}-x.tar.gz", f"thegn-{tag}-completions.tar.gz")
+
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, shutil, sys\n"
+                "args = sys.argv[1:]\n"
+                "def read(name): return json.loads(pathlib.Path(os.environ[name]).read_text())\n"
+                "state_path = pathlib.Path(os.environ['STATE_PATH'])\n"
+                "state = json.loads(state_path.read_text())\n"
+                "if args[:2] == ['release', 'view']:\n"
+                "    if '--jq' in args: print(str(state['draft']).lower())\n"
+                "    else: print(json.dumps({'isDraft': state['draft'], 'assets': read('INVENTORY_PATH')['assets']}))\n"
+                "elif args[:2] == ['release', 'download']:\n"
+                "    destination = pathlib.Path(args[args.index('--dir') + 1])\n"
+                "    for path in pathlib.Path(os.environ['FIXTURE_DIR']).iterdir(): shutil.copy2(path, destination / path.name)\n"
+                "elif args[:2] == ['release', 'edit']:\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write('publish\\n')\n"
+                "    state['draft'] = False; state_path.write_text(json.dumps(state))\n"
+                "elif args[:2] == ['release', 'delete'] or (args[0] == 'api' and '--method' in args and args[args.index('--method') + 1] in ('DELETE', 'PATCH', 'POST')):\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write('forbidden ' + ' '.join(args) + '\\n')\n"
+                "    sys.exit(1)\n"
+                "elif args[0] == 'api' and 'actions/runs/' in args[-1]: print(pathlib.Path(os.environ['API_RUN_PATH']).read_text())\n"
+                "elif args[:2] == ['attestation', 'verify']:\n"
+                "    if os.environ.get('MISSING_ATTESTATION') == '1': sys.exit(1)\n"
+                "    print(pathlib.Path(os.environ['VERIFICATION_PATH']).read_text())\n"
+                "else: print('unexpected gh invocation: ' + repr(args), file=sys.stderr); sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            git = bindir / "git"
+            git.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[-3:] == ['rev-parse', '--verify', 'HEAD']: print(os.environ['WORKFLOW_SHA'])\n"
+                "elif 'ls-remote' in args:\n"
+                "    print(os.environ['LIVE_TAG_OBJECT'] + '\\trefs/tags/v1.2.3')\n"
+                "    print(os.environ['LIVE_COMMIT'] + '\\trefs/tags/v1.2.3^{}')\n"
+                "else: sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            git.chmod(0o755)
+
+            def prepare(case: str) -> None:
+                Path(environment["GITHUB_ENV"]).write_text("", encoding="utf-8")
+                for child in fixture_dir.iterdir():
+                    child.unlink()
+                contents = {name: ("archive bytes" if name.endswith("x.tar.gz") else "completion bytes").encode() for name in names}
+                manifest_assets = []
+                for name, data in contents.items():
+                    (fixture_dir / name).write_bytes(data)
+                    manifest_assets.append({"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+                manifest = {
+                    "schema_version": 1, "tag": tag, "commit": commit,
+                    "tag_object": tag_object, "workflow_sha": workflow_sha,
+                    "run_id": run_id, "assets": manifest_assets,
+                }
+                manifest_path = fixture_dir / f"thegn-{tag}-manifest.json"
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                manifest_asset = {"name": manifest_path.name, "size": manifest_path.stat().st_size, "digest": "sha256:" + hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
+                inventory = [{"name": name, "size": (fixture_dir / name).stat().st_size} for name in names] + [manifest_asset]
+                if case == "missing_manifest":
+                    inventory.pop()
+                    manifest_path.unlink()
+                elif case == "duplicate_assets":
+                    inventory.append(dict(inventory[0]))
+                elif case == "missing_completion":
+                    inventory = [asset for asset in inventory if asset["name"] != names[1]]
+                    (fixture_dir / names[1]).unlink()
+                elif case == "extra_asset":
+                    extra = f"thegn-{tag}-stale.tar.gz"
+                    (fixture_dir / extra).write_bytes(b"stale")
+                    inventory.append({"name": extra, "size": 5})
+                elif case == "changed_digest":
+                    (fixture_dir / names[0]).write_bytes(b"altered bytes")
+                inventory_path.write_text(json.dumps({"assets": inventory}), encoding="utf-8")
+                state_path.write_text(json.dumps({"draft": True, "notes": "release notes", "assets": inventory}), encoding="utf-8")
+                workflow_run = {
+                    "id": int(run_id), "run_attempt": 1, "status": "completed",
+                    "conclusion": "failure" if case == "failed_matrix" else "success",
+                    "path": ".github/workflows/release.yml",
+                    "head_repository": {"full_name": "example/project"}, "head_sha": commit,
+                }
+                api_run_path.write_text(json.dumps(workflow_run), encoding="utf-8")
+                verification = [{"verificationResult": {
+                    "signature": {"certificate": {
+                        "sourceRepositoryURI": "https://github.com/example/project",
+                        "buildSignerURI": "https://github.com/example/project/.github/workflows/release.yml@refs/tags/v1.2.3",
+                        "sourceRepositoryDigest": commit, "runnerEnvironment": "github-hosted",
+                        "runInvocationURI": f"https://github.com/example/project/actions/runs/{run_id}/attempts/1",
+                    }},
+                    "statement": {"subject": [{"name": manifest_path.name, "digest": {"sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.exists() else "0" * 64}}]},
+                }}]
+                verification_path.write_text(json.dumps(verification), encoding="utf-8")
+                mutation_log.write_text("", encoding="utf-8")
+
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                "STATE_PATH": str(state_path), "API_RUN_PATH": str(api_run_path),
+                "VERIFICATION_PATH": str(verification_path), "INVENTORY_PATH": str(inventory_path),
+                "FIXTURE_DIR": str(fixture_dir), "MUTATION_LOG": str(mutation_log),
+                "GITHUB_ENV": str(root / "github-env"),
+                "GITHUB_WORKSPACE": str(ROOT), "GITHUB_REPOSITORY": "example/project",
+                "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SHA": workflow_sha, "EXPECTED_WORKFLOW_SHA": workflow_sha,
+                "WORKFLOW_SHA": workflow_sha, "LIVE_TAG_OBJECT": tag_object,
+                "LIVE_COMMIT": commit, "RUNNER_TEMP": str(root),
+                "GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token", "TAG": tag,
+            })
+
+            faults = (
+                "missing_manifest", "duplicate_assets", "failed_matrix", "missing_attestation",
+                "missing_completion", "extra_asset", "changed_digest", "moved_tag_object", "moved_commit",
+            )
+            for case in (*faults, "valid"):
+                with self.subTest(case=case):
+                    prepare(case)
+                    environment.pop("MISSING_ATTESTATION", None)
+                    environment["LIVE_TAG_OBJECT"] = "d" * 40 if case == "moved_tag_object" else tag_object
+                    environment["LIVE_COMMIT"] = "e" * 40 if case == "moved_commit" else commit
+                    if case == "missing_attestation":
+                        environment["MISSING_ATTESTATION"] = "1"
+                    download = subprocess.run(["bash", "-c", verify_script], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    if download.returncode == 0:
+                        for setting in Path(environment["GITHUB_ENV"]).read_text(encoding="utf-8").splitlines():
+                            key, value = setting.split("=", 1)
+                            environment[key] = value
+                        identity = subprocess.run(["bash", "-c", identity_script], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    else:
+                        identity = None
+                    if download.returncode == 0 and identity is not None and identity.returncode == 0:
+                        publish = subprocess.run(["bash", str(ROOT / ".github/scripts/finalize-release.sh")], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    else:
+                        publish = None
+                    mutations = mutation_log.read_text(encoding="utf-8").splitlines()
+                    if case == "valid":
+                        self.assertIsNotNone(publish)
+                        self.assertEqual(0, publish.returncode, publish.stderr)
+                        self.assertEqual(["publish"], mutations)
+                        final_state = json.loads(state_path.read_text())
+                        self.assertFalse(final_state["draft"])
+                        self.assertEqual("release notes", final_state["notes"])
+                        self.assertEqual(json.loads(inventory_path.read_text())["assets"], final_state["assets"])
+                    else:
+                        self.assertTrue(
+                            download.returncode != 0 or identity is not None and identity.returncode != 0,
+                            f"{case} unexpectedly passed verification",
+                        )
+                        self.assertEqual([], mutations)
+                        self.assertEqual(
+                            {"draft": True, "notes": "release notes", "assets": json.loads(inventory_path.read_text())["assets"]},
+                            json.loads(state_path.read_text()),
+                        )
 
     def test_package_setup_action_comes_from_admitted_workflow_revision(self) -> None:
         steps = read_workflow("release.yml")["jobs"]["package"]["steps"]
@@ -583,7 +1510,8 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("gh release view", script)
                 self.assertIn("check-asset-sizes", script)
                 self.assertLess(
-                    script.index("check-asset-sizes"), script.index("gh release download")
+                    script.index("check-asset-sizes"),
+                    script.index("download-release-assets.sh"),
                 )
 
     def test_package_provenance_rehearsal(self) -> None:
@@ -843,11 +1771,37 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn("--force-with-lease=", script)
                 self.assertIn("ls-remote", script)
                 self.assertIn("GITHUB_OUTPUT", script)
+                self.assertIn("publication-ledger-intent", script)
+                self.assertIn("publication-ledger-ready", script)
+                self.assertIn("publication-ledger-outcome", script)
+                self.assertIn("--target-repository", script)
+                self.assertIn("--target-ref", script)
+                self.assertIn("--candidate-bundle", script)
+                self.assertIn("prior_old=", script)
+                self.assertIn("candidate_bundle", script)
+                self.assertIn("resuming=true", script)
+                self.assertIn('--force-with-lease="refs/heads/$branch:$approved_old"', script)
+                self.assertIn("diverged from the approved old tip and candidate", script)
+                self.assertLess(
+                    script.index("cat-file blob HEAD:"),
+                    script.index("publication-ledger-intent"),
+                )
+                self.assertIn(
+                    "Verify the active publication ledger ruleset",
+                    "\n".join(item.get("name", "") for item in steps),
+                )
                 self.assertNotRegex(script, r"(?m)^\s*git .*push origin HEAD\s*$")
                 self.assertIn('[ -z "$BRANCH" ]', summary_script)
                 self.assertIn(
                     "before the target was cloned; remote state unknown", summary_script
                 )
+
+    def test_reconciliation_has_an_explicit_documented_cli_invocation(self) -> None:
+        documentation = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
+        self.assertIn("publication-reconcile", documentation)
+        self.assertIn("--homebrew-remote", documentation)
+        self.assertIn("--aur-remote", documentation)
+        self.assertIn("--remote \"$ledger_remote\"", documentation)
 
     def test_external_publication_receipts_are_pinned_credential_free_artifacts(self) -> None:
         jobs = read_workflow("release.yml")["jobs"]
@@ -1058,14 +2012,53 @@ class WorkflowPolicyTests(unittest.TestCase):
             bare: Path,
             *,
             content: str,
+            publication_operation: str = "publish-external",
+            seed_companion: bool = True,
             wrapper_path: Path | None = None,
-        ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+            ledger_path: Path | None = None,
+            push_failure: str | None = None,
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], dict[str, object]]:
             root = parent / f"run-{len(list(parent.glob('run-*')))}"
             publish_root = root / "root"
             (publish_root / "metadata").mkdir(parents=True)
             (publish_root / "keys").mkdir()
             runner_temp = root / "runner"
             (runner_temp / "aur-metadata").mkdir(parents=True)
+            manifest = {
+                "tag_object": "c" * 40,
+                "commit": "d" * 40,
+                "workflow_sha": "e" * 40,
+                "run_id": "12345",
+            }
+            manifest_path = publish_root / "metadata" / "thegn-v1.2.3-manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (runner_temp / "release-workflow-run.json").write_text(
+                '{"run_attempt":1}', encoding="utf-8"
+            )
+            ledger = ledger_path or root / "ledger.git"
+            if not ledger.exists():
+                subprocess.run([real_git, "init", "--bare", str(ledger)], check=True, capture_output=True)
+            companion = "aur" if "homebrew" in url else "homebrew"
+            companion_bundle = root / "companion.bundle"
+            companion_bundle.write_bytes(b"companion candidate")
+            companion_args = [
+                "python3", str(ROOT / "packaging/release.py"), "publication-ledger-intent",
+                "--remote", str(ledger), "--tag", "v1.2.3",
+                "--manifest-sha256", hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                "--tag-object", manifest["tag_object"], "--source-commit", manifest["commit"],
+                "--workflow-sha", manifest["workflow_sha"], "--release-run-id", "12345",
+                "--release-run-attempt", "1", "--repository", "fixture/thegn",
+                "--target", companion, "--old-oid", "a" * 40,
+                "--candidate-oid", ("1" if companion == "aur" else "2") * 40,
+                "--target-repository", ("archlinux/thegn-bin" if companion == "aur" else "o/homebrew-thegn"),
+                "--target-ref", ("refs/heads/master" if companion == "aur" else "refs/heads/main"),
+                "--candidate-bundle", str(companion_bundle),
+            ]
+            # THE-423-S2-S1: an intent binds the approved metadata digests.
+            for blob in (("PKGBUILD", ".SRCINFO") if companion == "aur" else ("Formula/thegn.rb",)):
+                companion_args += ["--approved-blob", f"{blob}={'f' * 64}"]
+            if seed_companion:
+                subprocess.run(companion_args, check=True, capture_output=True, text=True)
             (publish_root / "metadata" / "thegn-v1.2.3-homebrew.rb").write_text(
                 content, encoding="utf-8"
             )
@@ -1075,14 +2068,30 @@ class WorkflowPolicyTests(unittest.TestCase):
             (runner_temp / "aur-metadata" / ".SRCINFO").write_text(
                 f"pkgname = thegn-bin\ncontent = {content}", encoding="utf-8"
             )
+            # The AUR publish job reads its approved digests from this sidecar.
+            subprocess.run(
+                [
+                    "python3", str(ROOT / "packaging/release.py"), "write-aur-metadata-digests",
+                    "--files-dir", str(runner_temp / "aur-metadata"),
+                    "--output", str(runner_temp / "aur-metadata" / "metadata-digests.json"),
+                    "--tag", "v1.2.3", "--repository", "fixture/thegn",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--source-sha", manifest["commit"],
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
             output = root / "github-output"
             output.parent.mkdir(parents=True, exist_ok=True)
             git_config = {
-                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_COUNT": "3",
                 "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf",
                 "GIT_CONFIG_VALUE_0": url,
                 "GIT_CONFIG_KEY_1": "commit.gpgsign",
                 "GIT_CONFIG_VALUE_1": "false",
+                "GIT_CONFIG_KEY_2": f"url.file://{ledger}.insteadOf",
+                "GIT_CONFIG_VALUE_2": "https://x-access-token:fixture-token@github.com/fixture/thegn.git",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "PUBLISH_ROOT": str(publish_root),
@@ -1090,15 +2099,43 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "GITHUB_WORKSPACE": str(ROOT),
                 "GITHUB_OUTPUT": str(output),
                 "TAG": "v1.2.3",
+                "PUBLICATION_OPERATION": publication_operation,
                 "TAP_REPOSITORY": "o/homebrew-thegn",
+                "GITHUB_TOKEN": "fixture-token",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "fixture/thegn",
+                "GITHUB_TOKEN": "fixture-token",
             }
             environment = os.environ.copy()
             environment.update(git_config)
+            if push_failure is not None:
+                failure_wrapper = root / "bin" / "git"
+                failure_wrapper.parent.mkdir(parents=True)
+                failure_wrapper.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, subprocess, sys\n"
+                    "real = os.environ['REAL_GIT']\n"
+                    "args = sys.argv[1:]\n"
+                    "target_ref = 'refs/heads/' + os.environ['TARGET_BRANCH']\n"
+                    "if 'push' in args and any(arg.endswith(target_ref) for arg in args):\n"
+                    "    if os.environ['PUSH_FAILURE'] == 'before':\n"
+                    "        sys.exit(1)\n"
+                    "    result = subprocess.run([real, *args])\n"
+                    "    if os.environ['PUSH_FAILURE'] == 'after' and result.returncode == 0:\n"
+                    "        sys.exit(1)\n"
+                    "    sys.exit(result.returncode)\n"
+                    "os.execv(real, [real, *args])\n",
+                    encoding="utf-8",
+                )
+                failure_wrapper.chmod(0o755)
+                wrapper_path = failure_wrapper
+                environment["PUSH_FAILURE"] = push_failure
             if wrapper_path is not None:
                 environment["PATH"] = f"{wrapper_path.parent}:{environment['PATH']}"
                 environment["REAL_GIT"] = real_git or "git"
                 environment["BARE_REPO"] = str(bare)
                 environment["CONCURRENT_CLONE"] = str(parent / "concurrent")
+                environment["TARGET_BRANCH"] = "main" if "homebrew" in url else "master"
             completed = subprocess.run(
                 ["bash", "-c", script],
                 check=False,
@@ -1113,7 +2150,111 @@ class WorkflowPolicyTests(unittest.TestCase):
                     for line in output.read_text(encoding="utf-8").splitlines()
                     if "=" in line
                 )
-            return completed, values
+            readback = subprocess.run(
+                ["python3", str(ROOT / "packaging/release.py"), "publication-ledger-read",
+                 "--remote", str(ledger), "--tag", "v1.2.3"],
+                check=True, capture_output=True, text=True,
+            )
+            return completed, values, json.loads(readback.stdout)
+
+        def replace_approved_digest(ledger: Path, target: str, work: Path) -> None:
+            clone = work / "ledger-edit"
+            ref = "refs/heads/release-publication-ledger/" + hashlib.sha256(
+                b"v1.2.3"
+            ).hexdigest()
+            subprocess.run(
+                [real_git, "init", str(clone)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "remote", "add", "origin", str(ledger)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "fetch", "origin", ref],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "checkout", "-b", "ledger", "FETCH_HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "config", "user.name", "Fixture"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "config", "user.email", "fixture@example.invalid"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            ledger_file = clone / "ledger.json"
+            value = json.loads(ledger_file.read_text(encoding="utf-8"))
+            for blob in value["targets"][target]["approved_blobs"]:
+                value["targets"][target]["approved_blobs"][blob] = "0" * 64
+            ledger_file.write_text(
+                json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "add", "ledger.json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    real_git,
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-C",
+                    str(clone),
+                    "commit",
+                    "-m",
+                    "corrupt approved digest",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [real_git, "-C", str(clone), "push", "origin", f"HEAD:{ref}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        def seed_aur_intent(ledger: Path, manifest_path: Path, manifest: dict[str, str]) -> None:
+            bundle = ledger.parent / "paired-aur-candidate.bundle"
+            bundle.write_bytes(b"paired AUR candidate")
+            subprocess.run(
+                [
+                    "python3", str(ROOT / "packaging/release.py"), "publication-ledger-intent",
+                    "--remote", str(ledger), "--tag", "v1.2.3",
+                    "--manifest-sha256", hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                    "--tag-object", manifest["tag_object"], "--source-commit", manifest["commit"],
+                    "--workflow-sha", manifest["workflow_sha"], "--release-run-id", "12345",
+                    "--release-run-attempt", "1", "--repository", "fixture/thegn",
+                    "--target", "aur", "--old-oid", "a" * 40,
+                    "--candidate-oid", "1" * 40,
+                    "--target-repository", "archlinux/thegn-bin",
+                    "--target-ref", "refs/heads/master", "--candidate-bundle", str(bundle),
+                    "--approved-blob", f"PKGBUILD={'f' * 64}",
+                    "--approved-blob", f".SRCINFO={'f' * 64}",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
         for job_name, step_name, branch in publishers:
             url = (
@@ -1129,22 +2270,25 @@ class WorkflowPolicyTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as temporary:
                     parent = Path(temporary)
                     bare, initial = make_remote(parent, branch)
-                    changed, changed_values = run_publisher(
+                    changed, changed_values, changed_ledger = run_publisher(
                         parent, step["run"], url, bare, content="changed\n"
                     )
                     self.assertEqual(0, changed.returncode, changed.stderr)
                     self.assertEqual("committed", changed_values.get("outcome"))
+                    own_target = "homebrew" if job_name == "publish-homebrew" else "aur"
+                    self.assertEqual("committed", changed_ledger["targets"][own_target]["outcome"])
                     self.assertEqual(initial, changed_values.get("old"))
                     self.assertEqual(
                         changed_values.get("new"),
                         git("--git-dir", str(bare), "rev-parse", f"refs/heads/{branch}"),
                     )
 
-                    unchanged, unchanged_values = run_publisher(
+                    unchanged, unchanged_values, unchanged_ledger = run_publisher(
                         parent, step["run"], url, bare, content="changed\n"
                     )
                     self.assertEqual(0, unchanged.returncode, unchanged.stderr)
                     self.assertEqual("unchanged", unchanged_values.get("outcome"))
+                    self.assertEqual("unchanged", unchanged_ledger["targets"][own_target]["outcome"])
                     self.assertEqual(
                         changed_values.get("new"),
                         git("--git-dir", str(bare), "rev-parse", f"refs/heads/{branch}"),
@@ -1158,7 +2302,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         "import os, pathlib, subprocess, sys\n"
                         "real = os.environ['REAL_GIT']\n"
                         "args = sys.argv[1:]\n"
-                        "if 'push' in args:\n"
+                        "if 'push' in args and any(arg.endswith(f\":refs/heads/{os.environ['TARGET_BRANCH']}\") for arg in args):\n"
                         "    clone = pathlib.Path(os.environ['CONCURRENT_CLONE'])\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', 'clone', os.environ['BARE_REPO'], str(clone)], check=True)\n"
                         "    subprocess.run([real, '-c', 'commit.gpgsign=false', '-C', str(clone), 'config', 'user.name', 'Maintainer'], check=True)\n"
@@ -1171,7 +2315,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                     wrapper.chmod(0o755)
-                    concurrent, concurrent_values = run_publisher(
+                    concurrent, concurrent_values, concurrent_ledger = run_publisher(
                         parent,
                         step["run"],
                         url,
@@ -1185,8 +2329,177 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertNotEqual(0, concurrent.returncode)
                     self.assertEqual(changed_values.get("new"), concurrent_values.get("old"))
                     self.assertEqual(concurrent_values.get("observed"), remote_tip)
+                    self.assertEqual(
+                        "conflict", concurrent_ledger["targets"][own_target]["outcome"]
+                    )
                     self.assertNotEqual(concurrent_values.get("old"), remote_tip)
                     self.assertNotEqual(concurrent_values.get("new"), remote_tip)
+
+                    for failure_mode in ("before", "after"):
+                        with self.subTest(job=job_name, push_failure=failure_mode):
+                            failure_root = parent / f"push-{failure_mode}"
+                            failure_root.mkdir()
+                            failure_bare, failure_old = make_remote(failure_root, branch)
+                            durable_ledger = failure_root / "ledger.git"
+                            failed, failed_values, failed_ledger = run_publisher(
+                                failure_root,
+                                step["run"],
+                                url,
+                                failure_bare,
+                                content="resumable candidate\n",
+                                ledger_path=durable_ledger,
+                                push_failure=failure_mode,
+                            )
+                            self.assertNotEqual(0, failed.returncode)
+                            approved_candidate = failed_values.get("new")
+                            self.assertTrue(approved_candidate)
+                            failure_target = failed_ledger["targets"][own_target]
+                            self.assertEqual(failure_old, failure_target["old_oid"])
+                            self.assertEqual(approved_candidate, failure_target["candidate_oid"])
+                            expected_after_failure = (
+                                failure_old if failure_mode == "before" else approved_candidate
+                            )
+                            self.assertEqual(
+                                expected_after_failure,
+                                git(
+                                    "--git-dir", str(failure_bare), "rev-parse",
+                                    f"refs/heads/{branch}",
+                                ),
+                            )
+
+                            resumed, resumed_values, resumed_ledger = run_publisher(
+                                failure_root,
+                                step["run"],
+                                url,
+                                failure_bare,
+                                content="resumable candidate\n",
+                                ledger_path=durable_ledger,
+                            )
+                            self.assertEqual(0, resumed.returncode, resumed.stderr)
+                            self.assertEqual(approved_candidate, resumed_values.get("new"))
+                            self.assertEqual(
+                                approved_candidate,
+                                git(
+                                    "--git-dir", str(failure_bare), "rev-parse",
+                                    f"refs/heads/{branch}",
+                                ),
+                            )
+                            self.assertEqual(
+                                "committed",
+                                resumed_ledger["targets"][own_target]["outcome"],
+                            )
+
+                    mismatch_root = parent / "approved-digest-mismatch"
+                    mismatch_root.mkdir()
+                    mismatch_bare, mismatch_old = make_remote(mismatch_root, branch)
+                    mismatch_ledger = mismatch_root / "ledger.git"
+                    mismatch_failed, _, _ = run_publisher(
+                        mismatch_root,
+                        step["run"],
+                        url,
+                        mismatch_bare,
+                        content="mismatched approval candidate\n",
+                        ledger_path=mismatch_ledger,
+                        push_failure="before",
+                    )
+                    self.assertNotEqual(0, mismatch_failed.returncode)
+                    replace_approved_digest(mismatch_ledger, own_target, mismatch_root)
+                    mismatch_retry, _, _ = run_publisher(
+                        mismatch_root,
+                        step["run"],
+                        url,
+                        mismatch_bare,
+                        content="mismatched approval candidate\n",
+                        ledger_path=mismatch_ledger,
+                    )
+                    self.assertNotEqual(0, mismatch_retry.returncode)
+                    self.assertIn(
+                        "stored metadata digest", mismatch_retry.stderr + mismatch_retry.stdout
+                    )
+                    self.assertEqual(
+                        mismatch_old,
+                        git("--git-dir", str(mismatch_bare), "rev-parse", f"refs/heads/{branch}"),
+                    )
+
+        with self.subTest(operation="standalone Homebrew, replay, then paired publication"):
+            with tempfile.TemporaryDirectory() as temporary:
+                parent = Path(temporary)
+                url = "git@github.com:o/homebrew-thegn.git"
+                step = next(
+                    item for item in jobs["publish-homebrew"]["steps"]
+                    if item.get("name") == "Publish Homebrew formula"
+                )
+                bare, initial = make_remote(parent, "main")
+                ledger = parent / "ledger.git"
+                git("init", "--bare", str(ledger))
+
+                changed, changed_values, changed_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-release",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, changed.returncode, changed.stderr)
+                self.assertEqual("committed", changed_values.get("outcome"))
+                self.assertEqual(initial, changed_values.get("old"))
+                self.assertEqual("committed", changed_ledger["targets"]["homebrew"]["outcome"])
+                self.assertIsNone(changed_ledger["targets"]["aur"])
+                published_tip = changed_values.get("new")
+                self.assertEqual(
+                    "formula v1.2.3",
+                    git("--git-dir", str(bare), "show", "refs/heads/main:Formula/thegn.rb"),
+                )
+                self.assertEqual(
+                    published_tip, git("--git-dir", str(bare), "rev-parse", "refs/heads/main")
+                )
+
+                manifest = {
+                    "tag_object": "c" * 40,
+                    "commit": "d" * 40,
+                    "workflow_sha": "e" * 40,
+                    "run_id": "12345",
+                }
+                manifest_path = (
+                    parent / "run-0" / "root" / "metadata" / "thegn-v1.2.3-manifest.json"
+                )
+                replay, replay_values, replay_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-release",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, replay.returncode, replay.stderr)
+                self.assertEqual("committed", replay_values.get("outcome"))
+                self.assertEqual("committed", replay_ledger["targets"]["homebrew"]["outcome"])
+                self.assertEqual(published_tip, replay_values.get("new"))
+                self.assertIsNone(replay_ledger["targets"]["aur"])
+                self.assertEqual(
+                    published_tip, git("--git-dir", str(bare), "rev-parse", "refs/heads/main")
+                )
+
+                seed_aur_intent(ledger, manifest_path, manifest)
+                paired, paired_values, paired_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-external",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, paired.returncode, paired.stderr)
+                self.assertEqual("committed", paired_values.get("outcome"))
+                self.assertIsInstance(paired_ledger["targets"]["homebrew"], dict)
+                self.assertIsInstance(paired_ledger["targets"]["aur"], dict)
 
     def test_sandbox_publication_is_serialized(self) -> None:
         workflow = read_workflow("sandbox-image.yml")
@@ -1762,7 +3075,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         ):
             self.assertIn(expected, provenance)
         download = steps[positions["Download every draft asset"]]["run"]
-        self.assertIn('gh release download "$TAG" --dir "$root/assets"', download)
+        self.assertIn('download-release-assets.sh" "$TAG" "$root/assets"', download)
         self.assertNotIn("--pattern", download)
         generation = steps[positions["Require this workflow's draft generation"]]["run"]
         self.assertIn("release.py verify-generation", generation)
@@ -1870,6 +3183,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         "TAG": "v1.2.3",
                         "GH_FIXTURES": str(fixtures),
                         "GH_FAIL_ATTESTATION": "0",
+                        "GITHUB_WORKSPACE": str(ROOT),
                     }
                 )
                 if job_name == "publish-aur":

@@ -47,7 +47,10 @@ impl HookRunResult {
             // it for internal callers, while notifications stay safe.
             HookRunState::Succeeded => "hook succeeded".to_string(),
             HookRunState::Failed => format!("hook failed (exit {:?})", self.code),
-            HookRunState::TimedOut => "hook timed out".to_string(),
+            HookRunState::TimedOut => {
+                "hook timed out waiting for the hook process to exit (child wait deadline reached)"
+                    .to_string()
+            }
         };
         match &self.log_error {
             Some(error) => format!("{primary}; hook log unavailable: {error}"),
@@ -126,6 +129,11 @@ fn run_with_log_root(
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= timeout => {
                 timed_out = true;
+                thegn_core::msg::warn(&format!(
+                    "hook child wait timed out after {}s (pid {}; spawn completed; pipe drain not started)",
+                    spec.timeout_secs,
+                    child.id()
+                ));
                 group.kill();
                 // Reap the direct child after the group termination request.
                 break child.wait().ok();
@@ -299,6 +307,9 @@ fn read_pipe<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
                         .expect("hook pipe capture mutex poisoned")
                         .push(&chunk[..count]);
                 }
+                // A signal interrupting the read is not EOF: retry rather than
+                // silently dropping the rest of the hook's output.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
@@ -731,41 +742,28 @@ fn log_dir_name(worktree: &str) -> std::io::Result<String> {
 const FAILURE_TAIL_BYTES: usize = 4096;
 
 fn failure_tail(output: &str) -> String {
-    let mut tail = if output.len() > FAILURE_TAIL_BYTES {
-        String::from_utf8_lossy(&output.as_bytes()[output.len() - FAILURE_TAIL_BYTES..])
+    if output.len() <= FAILURE_TAIL_BYTES {
+        return redact_output(output);
+    }
+    // Redact whole lines BEFORE cutting the byte tail: a cut inside a long
+    // line can drop its credential marker (`API_TOKEN=…`) while keeping the
+    // secret value, which a line-wise check on the cut text would then miss.
+    let cut = output.len() - FAILURE_TAIL_BYTES;
+    let line_start = output.as_bytes()[..cut]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let redacted = redact_output(&output[line_start..]);
+    let mut tail = if redacted.len() > FAILURE_TAIL_BYTES {
+        String::from_utf8_lossy(&redacted.as_bytes()[redacted.len() - FAILURE_TAIL_BYTES..])
             .into_owned()
     } else {
-        output.to_string()
+        redacted
     };
-    if let Some(first_newline) = tail.find('\n')
-        && output.len() > FAILURE_TAIL_BYTES
-    {
+    if let Some(first_newline) = tail.find('\n') {
         tail.replace_range(..=first_newline, "…\n");
     }
-    tail.lines()
-        .map(|line| {
-            let upper = line.to_ascii_uppercase();
-            if [
-                "TOKEN",
-                "SECRET",
-                "PASSWORD",
-                "PRIVATE_KEY",
-                "API_KEY",
-                "ACCESS_KEY",
-                "_AUTH",
-                "BEARER ",
-                "CREDENTIAL",
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker))
-            {
-                "[redacted hook output]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    tail
 }
 
 fn write_log(
@@ -1421,6 +1419,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = run_isolated(&spec("sleep 2", 1), &context(), dir.path());
         assert_eq!(result.state, HookRunState::TimedOut);
+        assert_eq!(
+            result.summary(),
+            "hook timed out waiting for the hook process to exit (child wait deadline reached)"
+        );
+    }
+
+    #[test]
+    fn pre_create_timeout_reports_child_wait_after_quick_hook_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = context();
+        context.event = HookEvent::PreCreate;
+        let mut hook = spec("printf body-complete; sleep 2 & wait", 1);
+        hook.on_failure = HookFailure::Block;
+
+        let results = run_all_with_log_root(
+            &[hook],
+            &context,
+            dir.path(),
+            thegn_core::hooks::HookExecutionMode::User,
+            dir.path(),
+        );
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].state, HookRunState::TimedOut);
+        assert!(results[0].stdout.contains("body-complete"));
+        assert_eq!(
+            results[0].summary(),
+            "hook timed out waiting for the hook process to exit (child wait deadline reached)"
+        );
     }
 
     #[test]
@@ -1477,6 +1504,48 @@ mod tests {
         assert!(tail.len() <= FAILURE_TAIL_BYTES + 4);
         assert!(!tail.contains("do-not-show"));
         assert!(tail.contains("redacted hook output"));
+    }
+
+    #[test]
+    fn failure_tail_redacts_a_long_credential_line_cut_before_its_marker() {
+        // One line longer than the tail: the byte cut lands after the marker.
+        let output = format!("API_TOKEN={}", "s".repeat(FAILURE_TAIL_BYTES + 100));
+        let tail = failure_tail(&output);
+        assert!(!tail.contains("sss"), "secret value leaked: {tail:.80}");
+        assert!(tail.contains("redacted hook output"));
+
+        // A long line whose marker sits before the cut, followed by more lines.
+        let output = format!("header\nbearer {}\nafter", "q".repeat(FAILURE_TAIL_BYTES));
+        let tail = failure_tail(&output);
+        assert!(!tail.contains("qqq"), "secret value leaked: {tail:.80}");
+        assert!(tail.ends_with("after"));
+    }
+
+    #[test]
+    fn pipe_reader_retries_an_interrupted_read() {
+        struct Interrupting {
+            calls: usize,
+        }
+        impl Read for Interrupting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => {
+                        buf[..5].copy_from_slice(b"first");
+                        Ok(5)
+                    }
+                    2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    3 => {
+                        buf[..6].copy_from_slice(b"-after");
+                        Ok(6)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let reader = read_pipe(Interrupting { calls: 0 });
+        let text = join_pipe(Some(reader), Instant::now() + Duration::from_secs(10));
+        assert_eq!(text, "first-after");
     }
 
     #[test]

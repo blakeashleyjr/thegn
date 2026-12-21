@@ -12,12 +12,14 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    `## [<version>] — <date>` heading in `CHANGELOG.md`; add the compare/tag
    links at the bottom.
 3. **Land on `main`** (via `thegn land` / the merge queue) and pull.
-4. **Verify the full Nix install:** `just nix-build-full` (or dispatch `ci.yml`,
-   which builds `.#default` on `workflow_dispatch`). The routine gate only
-   builds `.#thegn-nobridge` — the shipped binary without the static-musl
-   provider bridge — because building the bridge doubles the job. `nix profile
-install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
-   so it must be proven before a tag even though no release asset comes from it.
+4. **Verify the x86_64 Nix bridge before tagging.** On an x86_64-linux-capable
+   Nix builder, run `nix build .#packages.x86_64-linux.thegn-musl` (or dispatch
+   `ci.yml`, whose x86_64 job builds this package and `.#default`). This check is
+   required even when `just nix-build-full` passes locally on a different
+   architecture: that build may not evaluate or build the x86_64 bridge.
+   `nix profile install github:blakeashleyjr/thegn` gives users `.#default`,
+   bridge included, so the bridge derivation must be proven before a tag even
+   though no release asset comes from it.
 5. **Rehearse the build locally** before tagging. Every archive must carry the
    resident bridge `thegn-musl`: the workflow's `bridge` job builds it once and
    each target archive includes it; `just release-artifacts` takes it from
@@ -56,12 +58,84 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    just rehearse-packages deb=thegn_<version>_amd64.deb rpm=thegn-<version>-1.x86_64.rpm manifest=thegn-<tag>-manifest.json
    ```
 
-6. **Tag + push.**
+6. **Pass the pre-tag candidate gate.** Dispatch CI
+   for the exact `main` commit you intend to tag, with the opt-in jobs enabled.
+   The Linux job builds the GNU release candidate with the 2.28 glibc floor,
+   then runs `just release-gate` against it. That gate runs release-feature
+   clippy, every shell leg of `just test`, `just smoke`, and the first-run smoke
+   plus its harness test in the release Ubuntu image. The macOS job builds the
+   Darwin release candidate and runs the first-run smoke and harness test under
+   the isolated `nobody` account.
+
+   ```sh
+   gh workflow run ci.yml --ref main -f extras=true
+   gh run list --workflow ci.yml --limit 1
+   gh run watch <run-id> --exit-status
+   gh run view <run-id> --json headSha
+   ```
+
+   Do not tag unless both `release-smoke-linux` and `macos` completed
+   successfully and `headSha` equals the commit being tagged. The release
+   workflow independently checks for a successful `macos` job from a
+   `workflow_dispatch` CI run on its resolved commit before admitting any
+   release operation, so a missing or failed Darwin result also blocks release
+   admission. While `ci.yml` is disabled, a native `cargo build -p thegn-host
+--bin thegn` on a Mac at that commit can stand in: record it with
+   `gh api repos/OWNER/thegn/statuses/<sha> -f state=success -f context=darwin-native-build`. `just smoke` remains
+   the ordinary local and pre-push gate; the container-only release check is
+   run by this pre-tag workflow so ordinary Linux development does not require
+   Docker.
+
+7. **Run the local sandbox red-team matrix before tagging.** The release host
+   matrix requires Linux bwrap with working user namespaces and Docker, plus
+   macOS Docker and Podman. If Colima is installed, its Docker socket is tested
+   as a separate endpoint. Set `TMPDIR` to a writable directory outside `/tmp`
+   because the sandbox gives `/tmp` a private mount. The recipe pulls the
+   digest-pinned fixture image before the offline policy probes, then runs both
+   test targets even if one fails.
+
+   Linux release host:
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   bwrap --unshare-user --ro-bind / / /bin/true
+   docker info
+   just sandbox-redteam
+   ```
+
+   macOS release host (Docker Desktop and Podman must both answer):
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   docker info
+   podman info
+   just sandbox-redteam
+   ```
+
+   When Colima is installed, also select its Docker daemon explicitly. The
+   default Colima socket path is shared with the test by `-H`:
+
+   ```sh
+   colima status
+   docker -H "unix://$HOME/.colima/default/docker.sock" info
+   THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET="unix://$HOME/.colima/default/docker.sock" just sandbox-redteam
+   ```
+
+   `THEGN_REQUIRE_SECURITY_TESTS=1` makes each required runtime prerequisite a
+   failure when unavailable. The recipe requires Docker on Linux and Docker plus
+   Podman on macOS; the Colima pass is required only when its socket is supplied.
+
+8. **Tag + push.**
 
    ```sh
    git tag -a v<version> -m "thegn v<version>"
    git push origin v<version>
+   gh run list --workflow release.yml --branch main --limit 5
+   scripts/release-alpha.py watch <run-id>
    ```
+
+   The checked-in release watcher polls the same run until it completes, retries
+   transient GitHub reads, and stops when the run concludes with a failure.
 
    Release tags must be annotated, SemVer-shaped, and equal
    `v<workspace version>`. The `admit` job runs in the protected
@@ -124,8 +198,15 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    `LICENSE-APACHE`, and `README.md`. Third-party notices travel as a separate
    asset until the archive layout contract is extended.
 
-   windows-msvc is still out: that CI job has never executed. Add a target only
-   once its CI job is green. Check the package job's
+   windows-msvc is still out of the release matrix. Run 45091904082 passed the
+   workspace check but failed to compile the service test target before IPC
+   assertions; the Unix-only callers were gated in `7bfff6e660`. Run
+   the later attempt recorded in `677e917975` passed named-pipe and Job-Object
+   tests but timed out during release linking with the former 40-minute
+   producer budget. The current
+   producer budget is 90 minutes. Add a target only after the complete CI
+   producer-and-consumer gate and interactive Windows validation are green.
+   Check the package job's
    summary for its exact outputs and target/checksum mapping. The
    `verify-manifest` job is the completeness proof: it checks the exact asset
    set, then requires every release asset to match the digest output of its
@@ -161,7 +242,12 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
    The `release-retirement` environment must have required reviewers configured;
    the workflow refuses drafts and removes only the GitHub Release and its
-   assets, retaining the Git tag. Do not use this path for routine retries or
+   assets, retaining the Git tag. Treat the policy as unqualified until the
+   repository owner verifies the required reviewers in repository Settings →
+   Environments → `release-retirement` and records the confirmation and date
+   in the THE-423 handoff. Keep the workflow run URL with that record; its
+   approval event and step summary are the retirement audit evidence. Do not
+   dispatch the path before the owner check, or use it for routine retries or
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
@@ -179,19 +265,22 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    (schema 116 at `main` 5f8110ee1); otherwise the stable binary refuses the
    existing state.
 
-7. **Publish generated external metadata only after the draft is published.**
-   The `publish-release` dispatch above automatically runs the Homebrew
-   publisher after the verified release is published and pushes the formula to
-   `blakeashleyjr/homebrew-thegn` when its protected environment is approved.
-   The AUR remains a separate `publish-external` dispatch; that path also
-   retries Homebrew idempotently so the cross-target receipt saga stays complete.
+9. **Publish AUR metadata only after the draft is published.**
+   The `publish-release` operation automatically verifies and publishes the
+   formula to `blakeashleyjr/homebrew-thegn` in the same workflow run. Approve
+   the `package-publication-homebrew` environment when prompted. It durably
+   records and verifies Homebrew's own intent and outcome; it does not wait for
+   an AUR intent. To publish AUR, run one `publish-external` dispatch; it
+   prepares both Homebrew and AUR intents before either paired publisher can
+   push, and safely resumes the Homebrew generation already recorded by
+   `publish-release`.
    These operations are isolated from `create-release`, so they cannot change
    any release asset. Each publisher refuses to proceed unless the release
    manifest is present, its attestation verifies, it names the requested tag,
    and its formula or `PKGBUILD` entry matches the downloaded file's digest.
-   Approve the `package-publication-homebrew` environment for Homebrew when
-   prompted (and `package-publication-aur` when publishing AUR). Each has a
-   required reviewer and only its matching deploy key.
+   Approve the `package-publication-aur` environment when publishing AUR. Each
+   protected environment has a required reviewer and only its matching deploy
+   key.
 
    The credential-free `aur-srcinfo` job downloads `PKGBUILD` from the
    published release and runs `makepkg --printsrcinfo`, then passes `PKGBUILD`
@@ -204,11 +293,39 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    `git ls-remote`. The per-target job summary reports the committed old and
    new OIDs, an unchanged tip, or a failure and the observed remote state, so a
    Homebrew success and AUR failure are visible separately.
-   Re-dispatching the same tag makes no commit when the repositories already
-   contain identical output.
+   Re-dispatching the same tag resumes an approved candidate only while the
+   target still has its stored old tip. A tip already at the candidate is
+   verified; any other tip is reported as divergent and left untouched.
+   Reconciliation can be invoked independently after a lost push response or
+   receipt:
+
+   ```sh
+   ledger_remote="https://x-access-token:${RELEASE_LEDGER_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+   python3 packaging/release.py publication-reconcile \
+     --remote "$ledger_remote" --tag "v<version>" \
+     --homebrew-remote "git@github.com:<owner>/homebrew-thegn.git" \
+     --aur-remote "ssh://aur@aur.archlinux.org/thegn-bin.git"
+   ```
+
+   The command prints JSON. It exits with status 0 when both targets are
+   complete and status 1 when publication remains partial.
+
+   Run it with read access to both registries and write access to the
+   publication ledger. It verifies exact registry tips and metadata before
+   recording receipts; a pending target remains eligible for a later
+   `publish-external` dispatch.
 
    Publication remains visibly pending until this one-time checklist is done:
-   - The `homebrew-thegn` tap repository exists. Create the AUR package
+   - Configure the `release-publication-ledger/*` ruleset for creation,
+     updates, deletion and non-fast-forward writes. Restrict bypass to the
+     dedicated ledger writer. Configure repository variables
+     `RELEASE_LEDGER_RULESET_ID` and `RELEASE_LEDGER_WRITER_ACTOR_ID`, plus
+     secret `RELEASE_LEDGER_TOKEN` for that writer with repository contents
+     write and administration read access. The publisher stops if the active
+     ruleset does not match this policy. Because the token has repository-wide
+     contents access, protect other source refs so this writer cannot update
+     them.
+   - The public `homebrew-thegn` tap repository exists. Create the AUR package
      repository named `thegn-bin`.
    - Add separate write-enabled deploy keys scoped only to the tap and AUR
      package repositories. They are not artifact-signing keys and have no write
@@ -220,18 +337,19 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    - Create the `release-retirement` environment with required reviewers. Do
      not grant its approval role to routine release automation.
    - Set `HOMEBREW_TAP_REPOSITORY` to `<owner>/homebrew-thegn` in the
-     `package-publication-homebrew` environment, but leave
-     `PACKAGE_PUBLICATION_ENABLED` unset.
+     `package-publication-homebrew` environment.
    - Rehearse both generated outputs locally: install from a disposable local
      tap and run `makepkg --printsrcinfo` plus `makepkg` in a disposable AUR
      checkout.
    - Add the `aur.archlinux.org` host key to `.github/known_hosts` after
      checking it against the fingerprints published on the AUR home page with
      `ssh-keygen -lf`.
-   - Only after the rehearsal passes, set repository variable
-     `PACKAGE_PUBLICATION_ENABLED=true`. Homebrew then runs from
-     `publish-release`; dispatch `publish-external` only when publishing AUR
-     metadata.
+   - Only after the Homebrew rehearsal passes, set repository variable
+     `PACKAGE_PUBLICATION_ENABLED=true`; the next `publish-release` operation
+     will publish the formula and record a Homebrew-only ledger intent and
+     outcome. After AUR rehearsal, `publish-external` records the AUR intent,
+     requires both intents before either paired update, and safely verifies
+     Homebrew against its previously recorded generation.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It
@@ -266,22 +384,22 @@ CHANGELOG entries rather than copying them.
 
 ## Channel
 
-| Channel statement | Details                                                                                                                                                                                                                                                                             |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| This build        | **stable** channel                                                                                                                                                                                                                                                                  |
+| Channel statement | Details                                                                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This build        | **stable** channel                                                                                                                                                                                                                                                         |
 | Experimental      | Remote worktrees, cloud providers, and placement are compiled in but off unless you opt into the dev channel via `.#dev` or `THEGN_CHANNEL=dev`. Plugin app tabs and voice are stable (voice is opt-in; native dictation ships in the Nix package and macOS release only). |
 
 ## Platforms
 
-| Platform or package                           | Support                                                          |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
-| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
-| Windows                                       | Deferred; no binary is provided                                  |
+| Platform or package                           | Support                                                                                  |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                                                |
+| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command)                         |
+| Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install
 
-- Tarball: download the archive for your platform plus `SHA256SUMS`; run `sha256sum -c --ignore-missing SHA256SUMS`; verify provenance with `gh attestation verify thegn-<tag>-<target>.tar.gz --repo blakeashleyjr/thegn`.
+- Tarball: download the platform archive and its matching `.sha256` sidecar into a private staging directory. Require the sidecar entry named exactly `thegn-<tag>-<target>.tar.gz`, verify that archive's digest with `sha256sum` or `shasum -a 256`, then verify provenance with `gh attestation verify` before extraction or installation. Follow the tested commands in [README.md](README.md#prebuilt-binary-no-nix).
 - Nix: `nix profile install github:blakeashleyjr/thegn`.
 
 ## Upgrading and your data
@@ -310,7 +428,18 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
-- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall.
+- [ ] `bash test/install-plan.sh` passes, including the valid-archive corrupt-checksum, mispaired-sidecar, macOS `shasum` fallback, and failed-attestation cases.
+- [ ] The clean-install fixture matrix records good, corrupt, truncated, wrong-architecture, same-version rerun, previous-version upgrade, and rejection-with-existing-install results for Debian, Ubuntu, Fedora, and Alpine; each successful leg also records the PATH hint.
+- [ ] `just lint` passes its ShellCheck gate (`justfile:933`); record that result with each platform rehearsal.
+- [ ] The Mac builder runs the README Apple-silicon tarball commands with `TARGET=aarch64-apple-darwin`, then records first launch, rerun, and upgrade results. Record `brew install blakeashleyjr/thegn/thegn`, `nix run github:blakeashleyjr/thegn`, `nix profile install github:blakeashleyjr/thegn`, and `nix flake install github:blakeashleyjr/thegn` rehearsals with their first-launch and upgrade outcomes.
+- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall. The macOS batteries Finder evidence belongs to [the `add-batteries-included-bundles` change](openspec/changes/add-batteries-included-bundles/tasks.md) and is tracked in [the macOS rehearsal record](docs/release/macos-finder-rehearsal.md); run its smoke check with `bash test/macos/batteries-finder-smoke.sh` on macOS.
+- [ ] Linux batteries rehearsal is recorded from a clean x86_64 Linux VM for
+      `nix run github:blakeashleyjr/thegn/<tag>#batteries` and
+      `./install.sh --batteries`, including a previous-tag upgrade, launch,
+      uninstall, the selected terminal/font/config inputs, and byte-for-byte
+      preservation of a pre-existing Alacritty config. Use
+      `test/clean-batteries-vm.sh <tag> <previous-tag>` from a checkout exactly
+      at `<tag>`; attach its complete output to the release record.
 - [ ] `bash scripts/first-run-net-trace.sh` (or `just net-trace`) ran on the release binary and its summary is attached.
 - [ ] Release notes are written from the template above.
 - [ ] The `release-admission` environment and the `v*` tag ruleset are confirmed.
@@ -319,6 +448,83 @@ See [CHANGELOG.md](CHANGELOG.md).
 A published tag is never moved or deleted: a mistake gets a new tag.
 
 ## Install paths this enables
+
+### Linux batteries clean-VM evidence
+
+The batteries VM rehearsal is a release gate and has not been performed by this
+change. Do not record either Linux batteries path as clean-host verified until
+the smoke script passes on the release pair being published. Use a disposable
+x86_64 Linux VM with Nix flakes enabled (`nix-command` and `flakes`), `gh`,
+`git`, `sha256sum`, `tar`, `python3`, Fontconfig (`fc-cache`, `fc-match`),
+`xvfb-run`, and Xvfb. Install the VM's normal Alacritty build prerequisites
+(Rust/Cargo, CMake, pkg-config, Fontconfig, FreeType, and xkbcommon development
+packages) if no host Alacritty is available. Before isolating HOME, run
+`gh auth login` in the VM and verify `gh auth status`; the account needs access
+to download the draft release assets and verify their attestations. The script
+preserves the ordinary GitHub CLI config path through `GH_CONFIG_DIR` while it
+uses a private HOME for all install effects. Use credentials with read/download
+access for the draft release and attestation verification only; publication or
+asset-write access is not needed.
+
+Run from a clean checkout exactly at the release tag, with the previous tag's
+commit available locally for staging its installer and configuration:
+
+```sh
+git checkout --detach v<version>
+VM_IMAGE=<exact-vm-image-id> test/clean-batteries-vm.sh v<version> v<previous-version>
+```
+
+The script verifies both generation manifests and their attestations, checks the
+GNU archive and checksum sidecar digest and size against each manifest, then
+verifies each archive's provenance against that generation. Nix resolves each
+flake by the verified commit. The standalone path stages `install.sh` and
+`config/` from each verified source commit and invokes
+`install.sh --batteries --verified-binary <archive-binary>`, which must install
+the exact supplied archive bytes without building Thegn. The script launches
+both generations before and after upgrade, records their child versions and
+selected terminal/font/config paths, and compares valid pre-existing Alacritty
+and Fontconfig fixtures byte-for-byte after installation, launch, upgrade, and
+uninstall. It also checks that removal deletes the Nix profile launcher and the
+standalone launchers, battery marker, and owned font files. Its complete output
+records both release generations, the VM image, distro, exact commands, and
+observed components. No clean-VM transcript is recorded yet.
+
+The commands exercised by the script are:
+
+```sh
+nix flake metadata github:blakeashleyjr/thegn/<verified-previous-commit> --json
+nix flake metadata github:blakeashleyjr/thegn/<verified-current-commit> --json
+nix build github:blakeashleyjr/thegn/<verified-previous-commit>#batteries --no-link --print-out-paths
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-previous-commit>#batteries -- --version
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-previous-commit>#batteries
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-current-commit>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+(cd <previous-generation-checkout> && ./install.sh --batteries --verified-binary <previous-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <current-generation-checkout> && ./install.sh --batteries --verified-binary <current-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <staged-release-checkout> && ./install.sh --uninstall "$HOME/.local/bin")
+```
+
+For the upgrade leg, the script first installs the verified previous archive,
+launches it, and then installs the verified current archive through the same
+verified-binary entry point. The Nix path bundles `thegn`, Alacritty,
+Fira Code Nerd Font, and generated Fontconfig state, and creates a writable
+user-local Alacritty config only when absent. The non-Nix path reuses host
+Alacritty or installs pinned Alacritty user-locally, installs Fira Code Nerd
+Font under user data, and creates its user-local Alacritty config only when
+absent; host build dependencies remain delegated. The smoke output, rather
+than this component declaration, is the evidence of what a specific release
+actually launched.
 
 On the supported x86_64 Linux platform, the advertised install paths are Nix,
 source installation, and the x86_64 Linux release archives. Nix and source
@@ -424,8 +630,7 @@ quarantine prompt that the support cost exceeds the certificate's.
 `crates/thegn-host` is `publish = false` and the workspace uses path
 dependencies, so the crates cannot be published to crates.io as-is. Enabling
 `cargo install thegn` / `cargo binstall thegn` is a post-alpha task: it requires
-publishing the workspace's library crates (thegn-core, thegn-svc, the gtui-\*
-family, tg-kit) with real version requirements, then flipping thegn-host to
+publishing the workspace's library crates (thegn-core, thegn-svc, tg-kit) with real version requirements, then flipping thegn-host to
 `publish = true`. The `[package.metadata.binstall]` block in
 `crates/thegn-host/Cargo.toml` is already staged to point at the release assets
 for when that happens.

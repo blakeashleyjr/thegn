@@ -18,7 +18,10 @@ commit needs (objects, the lane's refs, the index) stay writable. A pin target
 that is a symlink or the wrong type, or one that cannot be created, SHALL make
 the shared git dir read-only for that launch. For profile `standard` and above
 the existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json` of a
-local worktree SHALL be bound read-only after the worktree bind.
+local worktree SHALL be bound read-only after the worktree bind. `.vscode/tasks.json`
+qualifies only when its `.vscode` ancestor is an existing real directory; if
+`.vscode` is a symlink, the task file SHALL be omitted from the read-only pins
+even when the symlink target contains it.
 
 #### Scenario: In-sandbox commit works
 
@@ -46,3 +49,9 @@ local worktree SHALL be bound read-only after the worktree bind.
 
 - **WHEN** an `open` profile pane opens a worktree with a `.envrc`
 - **THEN** `.envrc` is not bound read-only
+
+#### Scenario: Symlinked VS Code directory is not pinned
+
+- **WHEN** a `standard` profile pane opens a worktree whose `.vscode` entry is
+  a symlink to a directory containing `tasks.json`
+- **THEN** `.vscode/tasks.json` is omitted from the read-only pins

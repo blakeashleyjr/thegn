@@ -16,7 +16,7 @@
 //!
 //! The OpenAI surface passes lines through byte-for-byte (true passthrough); the
 //! Anthropic surface translates OpenAI chunks into live Anthropic events (see
-//! [`crate::anthropic_stream`]).
+//! `crate::anthropic_stream`).
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
@@ -24,7 +24,9 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use thegn_core::proxy::cost::{ProviderUsage, Usage};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
+
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 /// Tunables for the relay (Go-compatible defaults).
 #[derive(Clone, Copy, Debug)]
@@ -316,9 +318,11 @@ pub trait StreamSink: Send + 'static {
 /// Outcome of peeking an upstream stream before committing.
 pub enum Peek<S: StreamSink> {
     /// Usable output seen; carries the buffered prefix bytes already read, the
-    /// remaining upstream stream, and the sink (with prefix already processed).
+    /// unfinished line, the remaining upstream stream, and the sink (with prefix
+    /// already processed).
     Commit {
         prefix_out: Vec<u8>,
+        partial_line: Vec<u8>,
         rest: ByteStream,
         sink: S,
     },
@@ -354,10 +358,28 @@ pub async fn peek<S: StreamSink>(
             match stream.next().await {
                 Some(Ok(chunk)) => {
                     total += chunk.len();
-                    line_buf.extend_from_slice(&chunk);
-                    // Drain complete lines, feeding the sink and scanning for output.
-                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                    // Append incrementally so an upstream chunk without newlines cannot
+                    // grow the retained line buffer beyond the configured limit.
+                    let mut start = 0;
+                    while start < chunk.len() {
+                        let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                            Some(pos) => start + pos + 1,
+                            None => chunk.len(),
+                        };
+                        if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                            if committed {
+                                line_buf.clear();
+                                stream = Box::pin(futures::stream::empty());
+                                return PeekInner::Commit;
+                            }
+                            return PeekInner::Empty;
+                        }
+                        line_buf.extend_from_slice(&chunk[start..end]);
+                        start = end;
+                        if line_buf.last() != Some(&b'\n') {
+                            break;
+                        }
+                        let line = std::mem::take(&mut line_buf);
                         if sse_chunk_has_output(&line) {
                             committed = true;
                         }
@@ -391,6 +413,7 @@ pub async fn peek<S: StreamSink>(
     match result {
         Ok(PeekInner::Commit) => Peek::Commit {
             prefix_out,
+            partial_line: line_buf,
             rest: stream,
             sink,
         },
@@ -414,11 +437,24 @@ pub struct RelayStats {
     pub tool_proposal_signals: Vec<ToolProposalSignal>,
 }
 
+async fn send_before_deadline(
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    bytes: Bytes,
+    total_deadline: tokio::time::Instant,
+    idle_deadline: tokio::time::Instant,
+) -> bool {
+    matches!(
+        timeout_at(total_deadline.min(idle_deadline), tx.send(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Spawns the relay loop for a committed stream and returns the client [`Body`].
 /// `on_finish` is invoked (off the request path) with the reconciled stats once
 /// the stream completes, for cost/spend/audit finalization.
 pub fn spawn_relay<S, F>(
     prefix_out: Vec<u8>,
+    partial_line: Vec<u8>,
     mut rest: ByteStream,
     mut sink: S,
     cfg: RelayConfig,
@@ -432,19 +468,35 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
 
     tokio::spawn(async move {
-        if !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err() {
-            return; // client gone
-        }
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut last_data = Instant::now();
         let total_deadline = tokio::time::Instant::now() + total;
+        let mut last_data = Instant::now();
+        if !prefix_out.is_empty()
+            && !send_before_deadline(
+                &tx,
+                Bytes::from(prefix_out),
+                total_deadline,
+                last_data + cfg.idle,
+            )
+            .await
+        {
+            drop(tx);
+            on_finish(RelayStats {
+                usage: sink.usage(),
+                finish_reason: sink.finish_reason(),
+                tool_proposal_signals: sink.tool_proposal_signals(),
+            });
+            return;
+        }
+        let mut client_gone = false;
+        let mut line_buf = partial_line;
         let total_sleep = tokio::time::sleep_until(total_deadline);
         tokio::pin!(total_sleep);
         let mut hb = tokio::time::interval(cfg.heartbeat);
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // consume the immediate first tick
+        let mut normal_eof = false;
 
-        loop {
+        'relay: while !client_gone {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
@@ -454,17 +506,55 @@ where
                 next = rest.next() => match next {
                     Some(Ok(chunk)) => {
                         last_data = Instant::now();
-                        line_buf.extend_from_slice(&chunk);
-                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                        let mut start = 0;
+                        while start < chunk.len() {
+                            let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                                Some(pos) => start + pos + 1,
+                                None => chunk.len(),
+                            };
+                            if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                                line_buf.clear();
+                                tracing::warn!("stream SSE line exceeded size limit — terminating");
+                                break 'relay;
+                            }
+                            line_buf.extend_from_slice(&chunk[start..end]);
+                            start = end;
+                            if line_buf.last() != Some(&b'\n') {
+                                break;
+                            }
+                            let line = std::mem::take(&mut line_buf);
                             let out = sink.process(&line);
-                            if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
-                                return;
+                            if !client_gone
+                                && !out.is_empty()
+                                && !send_before_deadline(
+                                    &tx,
+                                    Bytes::from(out),
+                                    total_deadline,
+                                    last_data + cfg.idle,
+                                )
+                                .await
+                            {
+                                // Keep parsing the rest of this buffered chunk so
+                                // usage and finish_reason still reach accounting.
+                                client_gone = true;
                             }
                         }
+                        if tx.is_closed() {
+                            // The biased select polls the upstream first; do not
+                            // keep consuming ready output-free chunks for a gone
+                            // client after parsing the chunk in flight.
+                            client_gone = true;
+                        }
                     }
-                    Some(Err(_)) | None => break,
+                    Some(Err(_)) => break,
+                    None => {
+                        normal_eof = true;
+                        break;
+                    }
                 },
+                _ = tx.closed(), if !client_gone => {
+                    client_gone = true;
+                }
                 _ = hb.tick() => {
                     if last_data.elapsed() >= cfg.idle {
                         // Idle watchdog: upstream went silent — terminate.
@@ -472,23 +562,44 @@ where
                         break;
                     }
                     let frame = sink.heartbeat_frame();
-                    if !frame.is_empty() && tx.send(Bytes::from(frame)).await.is_err() {
-                        return;
+                    if !client_gone
+                        && !frame.is_empty()
+                        && !send_before_deadline(
+                            &tx,
+                            Bytes::from(frame),
+                            total_deadline,
+                            last_data + cfg.idle,
+                        )
+                        .await
+                    {
+                        client_gone = true;
                     }
                 }
             }
         }
 
         // Flush any trailing partial line, then the sink's closing frames.
-        if !line_buf.is_empty() {
+        if normal_eof && !line_buf.is_empty() {
             let out = sink.process(&line_buf);
-            if !out.is_empty() {
-                let _ = tx.send(Bytes::from(out)).await; // best-effort: consumer may be gone
+            if !out.is_empty()
+                && !send_before_deadline(
+                    &tx,
+                    Bytes::from(out),
+                    total_deadline,
+                    last_data + cfg.idle,
+                )
+                .await
+            {
+                tracing::debug!("stream trailing line could not be delivered before deadline");
             }
         }
         let tail = sink.finish();
-        if !tail.is_empty() {
-            let _ = tx.send(Bytes::from(tail)).await; // best-effort: consumer may be gone
+        if normal_eof
+            && !tail.is_empty()
+            && !send_before_deadline(&tx, Bytes::from(tail), total_deadline, last_data + cfg.idle)
+                .await
+        {
+            tracing::debug!("stream closing frames could not be delivered before deadline");
         }
         on_finish(RelayStats {
             usage: sink.usage(),
@@ -550,6 +661,295 @@ impl StreamSink for OpenAiSink {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn blocked_client_send_observes_whichever_stream_deadline_is_first() {
+        for (idle, total) in [
+            (Duration::from_millis(30), Duration::from_secs(1)),
+            (Duration::from_secs(1), Duration::from_millis(30)),
+        ] {
+            let chunks = futures::stream::iter((0..100).map(|_| {
+                Ok::<_, reqwest::Error>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n",
+                ))
+            }));
+            let rest: ByteStream = Box::pin(chunks.chain(futures::stream::pending()));
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            let body = spawn_relay(
+                Vec::new(),
+                Vec::new(),
+                rest,
+                OpenAiSink::default(),
+                RelayConfig {
+                    first_byte: Duration::from_secs(1),
+                    idle,
+                    heartbeat: Duration::from_secs(1),
+                },
+                total,
+                move |_| {
+                    let _ = finished_tx.send(());
+                },
+            );
+            let _body_stays_alive_and_unread = body;
+            tokio::time::timeout(Duration::from_millis(250), finished_rx)
+                .await
+                .expect("deadline should finish the blocked relay")
+                .expect("relay should invoke on_finish");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_still_parses_buffered_usage() {
+        let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\ndata: [DONE]\n".to_vec();
+        let rest: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok::<_, reqwest::Error>(Bytes::from(chunk))
+        }));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                heartbeat: Duration::from_secs(1),
+            },
+            Duration::from_secs(1),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        let stats = tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("relay should finalize after client disconnect")
+            .expect("on_finish should run");
+        assert_eq!(stats.usage.prompt_tokens, 11);
+        assert_eq!(stats.usage.completion_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn dropping_body_wakes_relay_with_upstream_pending() {
+        let rest: ByteStream = Box::pin(futures::stream::pending());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("body closure must wake the relay before its timers")
+            .expect("on_finish should run");
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_stops_after_current_output_free_chunk() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_polls = polls.clone();
+        let chunks = futures::stream::unfold(0usize, move |index| {
+            let stream_polls = stream_polls.clone();
+            async move {
+                stream_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if index < 8 {
+                    Some((
+                        Ok::<_, reqwest::Error>(Bytes::from_static(b": keep-alive\n")),
+                        index + 1,
+                    ))
+                } else {
+                    None
+                }
+            }
+        });
+        let rest: ByteStream = Box::pin(chunks);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            crate::anthropic_stream::AnthropicSink::new("msg", "model", 0),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("relay should finalize after client disconnect")
+            .expect("on_finish should run");
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "relay must stop after the output-free chunk in flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_eof_closing_frames_wait_for_client_capacity_within_deadline() {
+        let chunks = futures::stream::iter((0..64).map(|_| {
+            Ok::<_, reqwest::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n",
+            ))
+        }));
+        let rest: ByteStream = Box::pin(chunks);
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            crate::anthropic_stream::AnthropicSink::new("msg", "model", 0),
+            RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                heartbeat: Duration::from_secs(1),
+            },
+            Duration::from_secs(1),
+            |_| {},
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let output = body
+            .into_data_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| chunk.unwrap())
+            .collect::<Vec<_>>();
+        let output = output
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn oversized_unterminated_sse_line_is_dropped() {
+        let bytes = Bytes::from(vec![b'x'; MAX_SSE_LINE_BYTES + 1]);
+        let rest: ByteStream =
+            Box::pin(futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes)]));
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        let mut data = body.into_data_stream();
+        let mut output = Vec::new();
+        while let Some(chunk) = data.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(output.is_empty());
+    }
+
+    async fn chunked_upstream(chunks: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Read the whole request first: closing a socket with unread bytes
+            // sends a reset that can race the client's read of the last chunks.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in chunks {
+                socket
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(&chunk).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn peek_handoff_preserves_partial_line_for_cap_and_valid_line_checks() {
+        let mut oversized_suffix = vec![b'y'; MAX_SSE_LINE_BYTES - 512];
+        oversized_suffix.push(b'\n');
+        for (suffix, expect_full_line) in [(oversized_suffix, false), (b"\n".to_vec(), true)] {
+            let mut first = if expect_full_line {
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}".to_vec()
+            } else {
+                vec![b'x'; 1024]
+            };
+            first.resize(1024, b' ');
+            let expected_len = first.len() + suffix.len();
+            let url = chunked_upstream(vec![first, suffix]).await;
+            let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
+            let cfg = RelayConfig {
+                first_byte: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                heartbeat: Duration::from_secs(1),
+            };
+            let Peek::Commit {
+                prefix_out,
+                partial_line,
+                rest,
+                sink,
+            } = peek(response, OpenAiSink::default(), cfg).await
+            else {
+                panic!("the 1 KiB peek cap should commit the response");
+            };
+            let body = spawn_relay(
+                prefix_out,
+                partial_line,
+                rest,
+                sink,
+                cfg,
+                Duration::from_secs(2),
+                |_| {},
+            );
+            let output = body
+                .into_data_stream()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|chunk| chunk.unwrap())
+                .collect::<Vec<_>>();
+            let output_len = output.iter().map(Bytes::len).sum::<usize>();
+            if expect_full_line {
+                assert_eq!(output_len, expected_len);
+            } else {
+                assert_eq!(output_len, 0);
+            }
+        }
+    }
+
     async fn stalled_upstream(send_chunk: bool) -> String {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -579,7 +979,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_first_byte_deadline_falls_through() {
         let url = stalled_upstream(false).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
         let outcome = peek(
             response,
             OpenAiSink::default(),
@@ -596,7 +996,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_idle_deadline_ends_committed_stream() {
         let url = stalled_upstream(true).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
         let cfg = RelayConfig {
             first_byte: Duration::from_millis(100),
             idle: Duration::from_millis(35),
@@ -604,6 +1004,7 @@ mod tests {
         };
         let Peek::Commit {
             prefix_out,
+            partial_line,
             rest,
             sink,
         } = peek(response, OpenAiSink::default(), cfg).await
@@ -612,6 +1013,7 @@ mod tests {
         };
         let body = spawn_relay(
             prefix_out,
+            partial_line,
             rest,
             sink,
             cfg,

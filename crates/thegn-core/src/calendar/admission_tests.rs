@@ -86,6 +86,32 @@ fn deletions_share_the_record_budget() {
 }
 
 #[test]
+fn failed_deletion_does_not_consume_a_record() {
+    let pool = AdmissionPool::new(100, 0);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    assert_eq!(
+        meter.admit_deletion(4),
+        Err(AdmissionError::new(AdmissionLimit::GlobalBytes))
+    );
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn failed_materialized_event_does_not_consume_a_record() {
+    let pool = AdmissionPool::new(100, 0);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    assert_eq!(
+        meter.admit_materialized(&event("a")),
+        Err(AdmissionError::new(AdmissionLimit::GlobalBytes))
+    );
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
 fn per_event_bytes_and_children_are_exact() {
     let mut m = AdmissionMeter::isolated(budget(10));
     m.begin_event();
@@ -233,6 +259,42 @@ fn rollback_returns_to_a_checkpoint() {
 }
 
 #[test]
+fn rollback_reopens_a_checkpoint_event_that_was_admitted_after_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    meter.begin_event();
+    meter.charge_event(100, 0).unwrap();
+    let checkpoint = meter.checkpoint();
+
+    meter.admit_event().unwrap();
+    meter.begin_event();
+    meter.rollback(checkpoint);
+
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 100);
+    assert_eq!(pool.in_use(), (0, 100));
+    meter.abandon_event();
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn rollback_releases_page_bytes_when_the_checkpoint_event_was_abandoned() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    meter.begin_event();
+    meter.charge_event(100, 0).unwrap();
+    let checkpoint = meter.checkpoint();
+
+    meter.begin_event();
+    meter.charge_retained(80).unwrap();
+    meter.rollback(checkpoint);
+
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
 fn an_empty_lease_accepts_nothing_but_nothing() {
     let mut l = AdmissionLease::empty();
     l.reserve(0, 0).unwrap();
@@ -278,6 +340,44 @@ fn the_footprint_counts_every_retained_part() {
     );
 }
 
+/// Regression: a decoded (plugin) event's `recurrence_id` zone was not
+/// charged, although the iCalendar parser charges `RECURRENCE-ID` like
+/// `DTSTART`, so an arbitrarily long zone name escaped the per-event budget.
+#[test]
+fn the_footprint_counts_the_recurrence_id_zone() {
+    let base = event("a");
+    let (base_bytes, _) = event_footprint(&base).unwrap();
+    let mut over = event("a");
+    over.recurrence_id = Some(EventTime::Zoned {
+        local: NaiveDate::from_ymd_opt(2026, 9, 1)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap(),
+        zone: TzRef::new("z".repeat(MAX_EVENT_BYTES)),
+    });
+    let (bytes, _) = event_footprint(&over).unwrap();
+    assert!(bytes >= base_bytes + MAX_EVENT_BYTES);
+    let mut m = AdmissionMeter::isolated(budget(10));
+    assert_eq!(
+        m.admit_materialized(&over),
+        Err(AdmissionError::new(AdmissionLimit::EventBytes))
+    );
+}
+
+/// Regression: the byte-overflow advice named 4000, but every budget up to
+/// 4096 still sits on the byte floor, so following it changed nothing.
+#[test]
+fn the_account_bytes_advice_names_where_the_floor_ends() {
+    let floor_end = MIN_ACCOUNT_BYTES / ACCOUNT_BYTES_PER_EVENT;
+    assert_eq!(budget(floor_end).account_bytes(), MIN_ACCOUNT_BYTES);
+    assert!(budget(floor_end + 1).account_bytes() > MIN_ACCOUNT_BYTES);
+    let msg = AdmissionError::new(AdmissionLimit::AccountBytes).to_string();
+    assert!(
+        msg.contains(&format!("above {floor_end} ")),
+        "advice must name the floor's end ({floor_end}): {msg}"
+    );
+}
+
 #[test]
 fn errors_are_value_free_and_distinguish_contention() {
     for limit in [
@@ -320,7 +420,7 @@ fn errors_are_value_free_and_distinguish_contention() {
     assert!(
         AdmissionError::new(AdmissionLimit::AccountBytes)
             .to_string()
-            .contains("above 4000")
+            .contains("above 4096")
     );
 }
 
@@ -329,4 +429,51 @@ fn the_global_pool_is_one_process_wide_instance() {
     let a = AdmissionPool::global();
     let b = AdmissionPool::global();
     assert!(std::sync::Arc::ptr_eq(&a, &b));
+}
+
+#[test]
+fn rollback_keeps_charges_of_an_event_begun_before_the_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    m.charge_event(50, 0).unwrap();
+    m.rollback(cp);
+    assert_eq!(m.retained_bytes(), 100);
+    assert_eq!(pool.in_use(), (0, 100));
+    // The event is still in progress with its pre-checkpoint charge.
+    m.admit_event().unwrap();
+    assert_eq!((m.records(), m.retained_bytes()), (1, 100));
+}
+
+#[test]
+fn rollback_reopens_a_pre_checkpoint_event_admitted_after_it() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    m.charge_event(20, 0).unwrap();
+    m.admit_event().unwrap();
+    m.rollback(cp);
+    assert_eq!((m.records(), m.retained_bytes()), (0, 100));
+    m.abandon_event();
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn rollback_abandons_an_event_begun_after_the_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    // The pre-checkpoint event is replaced (its charge released), then a new
+    // smaller one is charged: the rollback must drop the new one entirely.
+    m.begin_event();
+    m.charge_event(30, 0).unwrap();
+    m.rollback(cp);
+    assert_eq!(m.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
 }

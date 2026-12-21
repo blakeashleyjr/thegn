@@ -81,7 +81,11 @@ fn ref_format(kind: &'static str, s: &str) -> Result<(), OperandError> {
 
 /// A local branch short name.
 pub fn branch_name(s: &str) -> Result<&str, OperandError> {
-    ref_format("branch name", s).map(|()| s)
+    ref_format("branch name", s)?;
+    if s.eq_ignore_ascii_case("HEAD") {
+        return Err(err("branch name", s, "is the reserved name 'HEAD'"));
+    }
+    Ok(s)
 }
 
 /// A tag short name.
@@ -178,6 +182,7 @@ mod tests {
         ] {
             assert!(branch_name(n).is_err(), "{n:?}");
         }
+        assert!(branch_name("HEAD").is_err());
         assert!(
             branch_name(&"a".repeat(crate::identity::MAX_PATH_IDENTITY_NAME_BYTES + 1)).is_err()
         );

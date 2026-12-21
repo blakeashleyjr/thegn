@@ -14,16 +14,22 @@ every git repository that is not dot-named and sits in the parent directory of
 the worktree or of its main checkout. The worktree, its main checkout and its
 git common dir SHALL stay visible. bwrap and local podman/docker SHALL mask a
 hidden directory with an empty tmpfs and a hidden file with a read-only
-`/dev/null` bind wherever a bind exposes it; systemd SHALL make it
-inaccessible unless that would hide the worktree or a mount. A hidden path at
-or above an explicit sandbox mount destination SHALL NOT be masked. `standard`
-SHALL NOT bind the link targets of `~/.ssh` identity keys. The `sealed`
-profiles are unchanged. On macOS, it SHALL also hide existing
-`~/Library/Keychains`, Cookies, Safari, Mail, Messages, Calendars, AddressBook,
-browser profile, Safari container, password-manager, GitHub CLI and Docker
-support paths. It SHALL hide existing 1Password group containers whose names
-end in `.com.1password`, scanning at most 4096 directory entries and skipping
-symlinks. These additional paths SHALL NOT be hidden on Linux.
+`/dev/null` bind wherever a bind exposes it; systemd SHALL make an expressible
+hidden path inaccessible unless that would hide the worktree or a mount. A
+hidden path at or above an explicit sandbox mount destination SHALL NOT be
+masked. The `standard` profile SHALL NOT bind the link targets of `~/.ssh`
+identity keys. The `sealed` profiles are unchanged. On macOS, it SHALL also
+hide existing `~/Library/Keychains`, Cookies, Safari, Mail, Messages,
+Calendars, AddressBook, browser profile, Safari container, password-manager,
+GitHub CLI and Docker support paths. It SHALL hide existing 1Password group
+containers whose names end in `.com.1password`, scanning at most 4096
+directory entries and skipping symlinks. These additional paths SHALL NOT be
+hidden on Linux.
+
+The resolver SHALL preserve hidden host paths as native paths without lossy
+text conversion. If a hidden path contains non-UTF-8 bytes that backend
+arguments cannot represent losslessly, the sandbox launch SHALL be refused
+rather than leave that path visible.
 
 #### Scenario: macOS Library credentials are hidden
 
@@ -50,6 +56,13 @@ symlinks. These additional paths SHALL NOT be hidden on Linux.
   beside other repositories
 - **THEN** those repositories and the other worktrees beside this one appear
   empty, while this worktree and the main checkout's git dir stay usable
+
+#### Scenario: Non-UTF-8 hidden paths are not exposed
+
+- **WHEN** a sibling repository or a hidden path under a non-UTF-8 home has a
+  name that is not valid UTF-8
+- **THEN** the resolver preserves its native path and masks it, or refuses the
+  launch if the backend cannot express that path losslessly
 
 #### Scenario: An explicit mount wins
 

@@ -47,6 +47,24 @@ pub struct OomKill {
     pub process: String,
     /// `anon-rss` at kill time, KiB, when the line carried it.
     pub rss_kib: Option<u64>,
+    /// The killed pid: it tells identical kills of one command apart when
+    /// the old and new kernel-log windows are aligned. `None` in samples
+    /// stored before it was recorded.
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+impl OomKill {
+    /// Whether two log entries are the same kill. A missing pid (an older
+    /// stored sample) matches any pid, so upgrading does not re-report kills.
+    fn same_kill(&self, other: &Self) -> bool {
+        self.process == other.process
+            && self.rss_kib == other.rss_kib
+            && match (self.pid, other.pid) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
 }
 
 /// One mounted filesystem from `df -Pk`.
@@ -162,11 +180,11 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                     .map(|v| v as u64);
             }
             "loadavg" => {
-                let v: Vec<f64> = rest
+                let values: Option<Vec<f64>> = rest
                     .split_whitespace()
-                    .filter_map(|x| x.parse().ok())
+                    .map(|x| x.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0))
                     .collect();
-                s.load = (v.len() == 3).then(|| [v[0], v[1], v[2]]);
+                s.load = values.and_then(|v| (v.len() == 3).then(|| [v[0], v[1], v[2]]));
             }
             "cpus" => s.cpus = rest.parse().ok(),
             "MemTotal:" => s.mem_total_kib = kib_field(rest),
@@ -233,6 +251,10 @@ fn kib_field(rest: &str) -> Option<u64> {
 pub fn parse_oom_line(line: &str) -> Option<OomKill> {
     let at = line.find("Killed process ")?;
     let rest = &line[at..];
+    let pid = rest["Killed process ".len()..]
+        .split_whitespace()
+        .next()
+        .and_then(|p| p.parse().ok());
     let open = rest.find('(')?;
     let close = open + rest[open..].find(')')?;
     let process: String = rest[open + 1..close]
@@ -250,7 +272,11 @@ pub fn parse_oom_line(line: &str) -> Option<OomKill> {
             .collect();
         digits.parse().ok()
     });
-    Some(OomKill { process, rss_kib })
+    Some(OomKill {
+        process,
+        rss_kib,
+        pid,
+    })
 }
 
 /// Why a sandbox restarted, as far as two samples can tell.
@@ -342,7 +368,12 @@ pub fn classify(prev: Option<&HealthSample>, cur: &HealthSample) -> Vec<HealthEv
 fn common_prefix_tail(seen: &[OomKill], cur: &[OomKill]) -> usize {
     (0..=seen.len().min(cur.len()))
         .rev()
-        .find(|&n| seen[seen.len() - n..] == cur[..n])
+        .find(|&n| {
+            seen[seen.len() - n..]
+                .iter()
+                .zip(&cur[..n])
+                .all(|(a, b)| a.same_kill(b))
+        })
         .unwrap_or(0)
 }
 
@@ -495,13 +526,13 @@ pub fn short_duration(secs: u64) -> String {
     }
 }
 
-/// Samples kept per sandbox for the Observe sparklines.
+/// Samples kept per sandbox for health sparklines.
 pub const HISTORY_LEN: usize = 60;
 
 /// The newest health facts for one sandbox, as the surfaces read them: the
 /// latest sample, a bounded history for sparklines, the current warning line
 /// and the provider's lifetime left. Slice B's sampler fills it (through
-/// [`HealthCache::record`]); the sidebar, fleet popup and Observe tab only read.
+/// [`HealthCache::record`]); the sidebar and fleet popup only read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HealthReading {
     /// The latest sample; `None` when no probe has succeeded yet.
@@ -724,7 +755,8 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
             s.oom_kills,
             vec![OomKill {
                 process: "rustc".into(),
-                rss_kib: Some(3_612_672)
+                rss_kib: Some(3_612_672),
+                pid: Some(4242),
             }]
         );
     }
@@ -735,6 +767,22 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         assert_eq!(s, HealthSample::default());
         assert!(parse_probe("sh: not found\n").is_err());
         assert!(parse_probe("").is_err());
+    }
+
+    #[test]
+    fn non_finite_or_negative_load_is_refused() {
+        // `f64::from_str` accepts `NaN`, `inf` and signs; a load average is
+        // never any of those, so the whole triple is dropped like other
+        // malformed facts (psi already filters non-finite values).
+        for line in [
+            "loadavg NaN 0.5 0.25",
+            "loadavg inf 0.5 0.25",
+            "loadavg -1 0.5 0.25",
+            "loadavg NaN 0.5 0.25 0.125",
+        ] {
+            let s = parse_probe(&format!("thegn-health v1\n{line}\n")).unwrap();
+            assert_eq!(s.load, None, "{line}");
+        }
     }
 
     #[test]
@@ -803,17 +851,19 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         let cases = [
             (
                 "Killed process 1 (cc1plus) anon-rss:10kB",
-                Some(("cc1plus", Some(10))),
+                Some(("cc1plus", Some(10), Some(1))),
             ),
-            ("Killed process 1 (ld)", Some(("ld", None))),
+            ("Killed process 77 (ld)", Some(("ld", None, Some(77)))),
+            ("Killed process x (ld)", Some(("ld", None, None))),
             ("Killed process 1 ()", None),
             ("Out of memory: no process", None),
         ];
         for (line, want) in cases {
             let got = parse_oom_line(line);
-            let want = want.map(|(p, r)| OomKill {
+            let want = want.map(|(p, r, pid)| OomKill {
                 process: p.into(),
                 rss_kib: r,
+                pid,
             });
             assert_eq!(got, want, "{line}");
         }
@@ -830,6 +880,7 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
                 .map(|p| OomKill {
                     process: (*p).into(),
                     rss_kib: None,
+                    pid: None,
                 })
                 .collect(),
             ..HealthSample::default()
@@ -879,6 +930,39 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
                 .collect();
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    /// THE-3531: a full window of identical `rustc` kills plus one more kill
+    /// is still news; the pid tells the entries apart.
+    #[test]
+    fn identical_kills_in_a_full_window_still_report_the_new_one() {
+        let probe = |pids: std::ops::RangeInclusive<u32>| {
+            let mut text = String::from("thegn-health v1\nboot_id a\n");
+            for pid in pids {
+                text.push_str(&format!(
+                    "oom [ {pid}.0] Out of memory: Killed process {pid} (rustc)\n"
+                ));
+            }
+            parse_probe(&text).unwrap()
+        };
+        let prev = probe(1..=5);
+        let cur = probe(1..=6);
+        assert_eq!(cur.oom_kills.len(), MAX_OOM_LINES);
+        let events = classify(Some(&prev), &cur);
+        assert_eq!(
+            events,
+            vec![HealthEvent::OomKilled {
+                kills: vec![cur.oom_kills[4].clone()]
+            }]
+        );
+        assert!(classify(Some(&cur), &cur).is_empty(), "no repeat");
+        // A sample stored before pids were recorded aligns as before.
+        let mut old = cur.clone();
+        old.oom_kills.iter_mut().for_each(|k| k.pid = None);
+        assert!(classify(Some(&old), &cur).is_empty(), "upgrade is quiet");
+        let json = r#"{"process":"rustc","rss_kib":null}"#;
+        let k: OomKill = serde_json::from_str(json).unwrap();
+        assert_eq!(k.pid, None);
     }
 
     #[test]

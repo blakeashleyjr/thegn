@@ -22,8 +22,10 @@ pub enum Decision {
     Refuse(Refusal),
 }
 
-/// Refuse loopback, unspecified, link-local, private, unique-local, and
-/// carrier-grade NAT destinations. Every resolved address must pass, so a
+/// Refuse loopback, unspecified (all of 0.0.0.0/8), link-local, private,
+/// unique-local, and carrier-grade NAT destinations, including an IPv4 one
+/// embedded in an IPv4-mapped, IPv4-compatible or NAT64 (64:ff9b::/96) IPv6
+/// address. Every resolved address must pass, so a
 /// mixed public/private DNS answer cannot bypass the boundary. This explicit
 /// denylist does not prove that an allowed address is globally routable.
 pub fn decide(_host: &str, resolved_addrs: &[IpAddr], port: u16) -> Decision {
@@ -44,7 +46,7 @@ fn is_public(addr: IpAddr) -> bool {
         IpAddr::V4(ip) => {
             let [a, b, _, _] = ip.octets();
             !(ip.is_loopback()
-                || ip.is_unspecified()
+                || a == 0
                 || ip.is_link_local()
                 || ip.is_private()
                 || (a == 100 && (64..=127).contains(&b)))
@@ -54,6 +56,16 @@ fn is_public(addr: IpAddr) -> bool {
                 return is_public(IpAddr::V4(mapped));
             }
             let segments = ip.segments();
+            // An IPv4 address embedded in the NAT64 well-known prefix
+            // (64:ff9b::/96, RFC 6052) or the deprecated IPv4-compatible
+            // form (::/96) is judged as that IPv4 address: on a NAT64 or
+            // tunnelled host `64:ff9b::10.0.0.1` reaches 10.0.0.1.
+            let embeds_v4 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || (segments[..6] == [0; 6] && !ip.is_loopback() && !ip.is_unspecified());
+            if embeds_v4 {
+                let [.., a, b, c, d] = ip.octets();
+                return is_public(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+            }
             !(ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unique_local()
@@ -102,6 +114,36 @@ mod tests {
         assert_eq!(
             decide("example.test", &[], 443),
             Decision::Refuse(Refusal::NoAddresses)
+        );
+    }
+
+    #[test]
+    fn refuses_private_ipv4_embedded_in_ipv6_and_this_network() {
+        for addr in [
+            // NAT64 well-known prefix carrying a non-public IPv4 address.
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.64.0.1",
+            // Deprecated IPv4-compatible form.
+            "::10.0.0.1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            // 0.0.0.0/8, not just 0.0.0.0.
+            "0.1.2.3",
+            "::ffff:0.0.0.1",
+        ] {
+            assert_eq!(
+                decide("example.test", &[ip(addr)], 443),
+                Decision::Refuse(Refusal::NonPublicAddress),
+                "{addr}"
+            );
+        }
+        // A public IPv4 address behind NAT64 is still allowed.
+        assert_eq!(
+            decide("example.test", &[ip("64:ff9b::8.8.8.8")], 443),
+            Decision::Allow
         );
     }
 

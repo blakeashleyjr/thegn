@@ -1,14 +1,19 @@
 //! Provider conformance suite (WS08-P1-08): one `suite` entry point run over
 //! today's `RemoteProvider` and its optional traits, against the sprites fake
-//! server, the Vercel `FakeApi`, and Fly and VPS fakes. The cases are
-//! `create_records_before_request`, `destroy_missing_is_ok`,
+//! server, the Vercel `FakeApi`, Fly and VPS fakes, and the machine0 fake. The
+//! cases are
+//! `create_records_before_request`, `conformance_delete_missing_is_ok`,
 //! `destroy_unrecorded_refused`, `inventory_contains_created`,
 //! `run_captures_exit_and_output`, `exec_without_exit_fails`,
 //! `stopped_run_is_retried_once`, `reads_never_resume`,
 //! `inventory_partial_keeps_created`, `unfinished_listing_is_never_complete`,
 //! `create_respects_cap`, `egress_never_widens`, `stop_resume_round_trip`,
-//! `destroy_keeps_record_until_gone`, `destroy_is_idempotent`, and
-//! `probe_report_shape`. WS08-P1-08 extends this file rather than replacing it:
+//! `destroy_keeps_record_until_gone`, `destroy_is_idempotent`,
+//! `conformance_create_refusal_leaves_no_inventory`,
+//! `conformance_create_partial_leaves_no_inventory`,
+//! `conformance_list_paginates_all`,
+//! `conformance_auth_expired_surfaces_typed_error`, and `probe_report_shape`.
+//! WS08-P1-08 extends this file rather than replacing it:
 //! add cases to `suite`, keep the names stable.
 //!
 //! A case is *skipped* (never failed) only when the [`Fixture`] says the op is
@@ -32,6 +37,21 @@ pub type HoldSwitch = Box<dyn Fn(&str, bool) + Send + Sync>;
 
 /// Arms (`true`) or disarms (`false`) a fake-wide behaviour.
 pub type Switch = Box<dyn Fn(bool) + Send + Sync>;
+
+/// Arms a definite create refusal before the fake creates a resource.
+pub type CreateRefusal = Switch;
+
+/// Arms a create failure after the fake has materialized the resource.
+pub type PartialCreate = Switch;
+
+/// Proves that an armed create fault was observed by the fake.
+pub type FaultProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Arms a missing-delete response and reports whether the fake served it.
+pub type MissingDelete = Box<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// Arms a two-page list and returns its expected IDs, plus the number of pages fetched.
+pub type PaginatedList = Box<dyn Fn(bool) -> (Vec<String>, usize) + Send + Sync>;
 
 /// Makes the fake refuse the next `n` one-shot runs as "the session stopped"
 /// (refused in the response head: nothing started); `0` disarms.
@@ -86,6 +106,22 @@ pub struct Fixture {
     pub unfinished_listing: Option<Switch>,
     /// Backs `egress_never_widens`; `None` skips it.
     pub egress_allows_all: Option<EgressProbe>,
+    /// Arms a definite create refusal; `None` skips the case.
+    pub create_refusal: Option<CreateRefusal>,
+    /// True only after the fake returned its injected create refusal.
+    pub create_refusal_fired: Option<FaultProbe>,
+    /// Arms a partial create; `None` skips the case.
+    pub partial_create: Option<PartialCreate>,
+    /// True only after the fake materialized a resource and returned its injected error.
+    pub partial_create_fired: Option<FaultProbe>,
+    /// Whether the fake still has the resource after an injected partial create.
+    pub partial_create_materialized: Option<FaultProbe>,
+    /// Backs an explicit missing-delete response for the configured provider path.
+    pub missing_delete: Option<MissingDelete>,
+    /// Arms a paginated fake listing; `None` skips the case.
+    pub paginated_list: Option<PaginatedList>,
+    /// Arms an HTTP 401 from lifecycle calls; `None` skips the typed-error case.
+    pub expired_auth: Option<Switch>,
 }
 
 /// The outcome of one suite run, case by case.
@@ -112,6 +148,17 @@ impl Report {
 
 fn ensure(cond: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if cond { Ok(()) } else { Err(why()) }
+}
+
+fn complete_inventory_rows(
+    inventory: InventoryReport,
+) -> Result<Vec<crate::provider::SandboxInfo>, String> {
+    match inventory {
+        InventoryReport::Complete(rows) => Ok(rows),
+        InventoryReport::Partial { reason, .. } => {
+            Err(format!("inventory is partial; absence is not established: {reason}"))
+        }
+    }
 }
 
 fn conformance_argv() -> [String; 3] {
@@ -152,14 +199,19 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
 
     case(
         &mut report,
-        "destroy_missing_is_ok",
-        Some(async {
+        "conformance_delete_missing_is_ok",
+        fx.missing_delete.as_ref().map(|arm| async move {
             // Whether a DELETE goes out is the provider's business: a sandbox
             // this host recorded is deleted 404-tolerantly, an unrecorded one
             // is only probed. The contract is that teardown is idempotent.
-            p.destroy(&fx.missing)
-                .await
-                .map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))
+            arm(true);
+            let first = p.destroy(&fx.missing).await;
+            let second = p.destroy(&fx.missing).await;
+            let observed = arm(false);
+            first
+                .map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))?;
+            second.map_err(|e| format!("repeated missing destroy failed: {e:#}"))?;
+            ensure(observed, || "the fake did not serve its missing-delete response".into())
         }),
     )
     .await;
@@ -192,6 +244,136 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
             ensure(ids.iter().any(|row| row.id == fx.created), || {
                 format!("inventory lacks {}: {ids:?}", fx.created)
             })
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_create_refusal_leaves_no_inventory",
+        fx.create_refusal.as_ref().map(|arm| async move {
+            p.destroy(&fx.created)
+                .await
+                .map_err(|e| format!("prepare refused create: {e:#}"))?;
+            let check = async {
+                arm(true);
+                let result = p.create().await;
+                arm(false);
+                ensure(fx.create_refusal_fired.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not fire its create refusal".into()
+                })?;
+                ensure(result.is_err(), || "a refused create succeeded".into())?;
+                let inventory = p
+                    .inventory()
+                    .await
+                    .map_err(|e| format!("inventory after refused create failed: {e:#}"))?;
+                let rows = complete_inventory_rows(inventory)?;
+                ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                    format!("refused create left {} in inventory: {rows:?}", fx.created)
+                })
+            }
+            .await;
+            let restore = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("clear fixture before restore: {e:#}"))?;
+                p.create()
+                    .await
+                    .map_err(|e| format!("restore fixture: {e:#}"))?;
+                Ok(())
+            }
+            .await;
+            check.and(restore)
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_create_partial_leaves_no_inventory",
+        fx.partial_create.as_ref().map(|arm| async move {
+            let check = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("prepare partial create: {e:#}"))?;
+                arm(true);
+                let result = p.create().await;
+                arm(false);
+                ensure(fx.partial_create_fired.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not fire its partial-create fault".into()
+                })?;
+                ensure(fx.partial_create_materialized.as_ref().is_some_and(|probe| probe()), || {
+                    "the fake did not materialize the resource before failing".into()
+                })?;
+                ensure(result.is_err(), || "a partial create succeeded".into())?;
+                let inventory = p
+                    .inventory()
+                    .await
+                    .map_err(|e| format!("inventory after partial create failed: {e:#}"))?;
+                let rows = complete_inventory_rows(inventory)?;
+                ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                    format!("partial create left {} in inventory: {rows:?}", fx.created)
+                })
+            }
+            .await;
+            let cleanup = p
+                .destroy(&fx.created)
+                .await
+                .map_err(|e| format!("cleanup partial create: {e:#}"));
+            let restore = async {
+                p.destroy(&fx.created)
+                    .await
+                    .map_err(|e| format!("clear fixture before restore: {e:#}"))?;
+                p.create()
+                    .await
+                    .map_err(|e| format!("restore fixture: {e:#}"))?;
+                Ok(())
+            }
+            .await;
+            check.and(cleanup).and(restore)
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_list_paginates_all",
+        fx.paginated_list.as_ref().map(|arm| async move {
+            let (expected, pages_before) = arm(true);
+            let result = p.list().await;
+            let (_, pages_after) = arm(false);
+            let ids = result.map_err(|e| format!("paginated list failed: {e:#}"))?;
+            ensure(
+                !expected.is_empty() && expected.iter().all(|id| ids.contains(id)),
+                || format!("paginated list returned {ids:?}, expected {expected:?}"),
+            )?;
+            ensure(pages_after >= pages_before + 2, || {
+                format!(
+                    "paginated listing fetched {pages_after} pages; expected two distinct pages"
+                )
+            })
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_auth_expired_surfaces_typed_error",
+        fx.expired_auth.as_ref().map(|arm| async move {
+            arm(true);
+            let result = p.inventory().await;
+            arm(false);
+            match result {
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                        .is_some() =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(format!("auth expiry was not typed: {error:#}")),
+                Ok(inventory) => Err(format!("expired auth returned {inventory:?}")),
+            }
         }),
     )
     .await;

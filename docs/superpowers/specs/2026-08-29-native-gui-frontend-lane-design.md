@@ -31,6 +31,9 @@ several of its substrate assumptions predated work now on this branch.
 | Layout and chrome         | The daemon registry is flat and the compositor keeps its pane tree, tabs, sidebar, panels, overlays, focus, keymap, hit targets, and chrome layout client-side.                                                                                                                                                                  | There is no server-side layout/chrome model for a native-widget frontend. Candidate 2 can begin as a cell renderer; semantic chrome must wait for a serializable view model.                                                  |
 | Enforcement               | GUI toolkits are not currently banned by `deny.toml` or assigned by the crate-boundary owner table.                                                                                                                                                                                                                              | THE-40 changes neither gate. A future frontend implementation must introduce its client crate and substrate ownership together in a separate reviewed change.                                                                 |
 
+The "Concurrent clients" row describes the state before THE-3213, which made
+observer attach read-scoped and refuses an observer's input and resize.
+
 The relevant implementation evidence is in
 `thegn_core::capability`, `thegn_core::control_wire`, the control routes and
 typed client under `thegn-svc`, and the daemon session actor under
@@ -60,6 +63,8 @@ Already available:
   WebSocket pump does not reject later input or resize messages from an
   observer. An observer must not be presented as read-only under this contract;
   `sessions.snapshot` plus `events.subscribe` is the available read-scoped view.
+  (Fixed by THE-3213: an observer attach now needs only read scope and the
+  pump refuses its input and resize.)
 - A bounded daemon subscriber recovers from lag with a fresh snapshot instead
   of blocking the PTY.
 - Input, resize, detach, snapshot, and kill are separate catalog capabilities.

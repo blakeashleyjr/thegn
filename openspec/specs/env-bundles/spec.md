@@ -16,6 +16,12 @@ A bundle SHALL be a named declarative unit (`[bundle.<name>]`) of env vars, acco
 - **THEN** the worktree bundle's keys override while unset keys fall through to
   the workspace bundle rather than discarding it
 
+#### Scenario: A workspace binding without a workspace is refused
+
+- **WHEN** a workspace-scope binding is set or cleared with no workspace slug
+- **THEN** the call returns an error and no binding is written under an empty
+  workspace scope
+
 ### Requirement: A single compose seam resolves env for every pane
 
 Pane environment SHALL be resolved by one core `compose()` seam returning env overrides, blocked keys, and mounts, and it MUST be applied to every pane spawn — shells as well as agents — so a shell in a bound worktree sees that bundle's identity rather than the launching shell's.
@@ -26,14 +32,45 @@ Pane environment SHALL be resolved by one core `compose()` seam returning env ov
 - **THEN** it sees the work git identity / account, not the launching shell's
   credentials
 
+### Requirement: Bundle-provided HOME and credential directories are created owner-only
+
+Before a pane launch, every non-managed directory an active bundle requires to
+exist — including its explicit synthetic `home`, account credential home, and
+config-dir redirection — SHALL be created with owner-only permissions (mode
+`0700` on Unix) rather than inheriting the host process umask, so the bundle
+HOME and credential files written into it do not start world-readable. A
+managed bundle HOME SHALL instead be prepared through the versioned-identity
+no-follow check, which refuses a symlink or non-directory at the namespace,
+bundle, or HOME entry and leaves legacy trees untouched. Failure to create or
+prepare any such directory SHALL refuse the launch with a visible notice.
+
+#### Scenario: Missing explicit bundle HOME is owner-only under a permissive umask
+
+- **WHEN** a local pane launches with an active bundle whose explicit `home`
+  directory does not exist while the process umask is permissive
+- **THEN** the created HOME directory has mode `0700` before the pane starts
+
+#### Scenario: A symlinked managed bundle HOME is refused
+
+- **WHEN** an entry in a managed bundle HOME path is a symlink or non-directory
+- **THEN** launch preparation fails and the pane is refused instead of
+  following the link
+
 ### Requirement: Opt-in .env is allowlisted, low-precedence, and filtered
 
-A worktree `.env` SHALL load only when explicitly opted in and allowlisted by content hash, MUST load at low precedence (never overriding bundle-set values), and MUST drop credential-like keys (`*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`) by default.
+A worktree `.env` SHALL load only when explicitly opted in and allowlisted by content hash (SHA-256 of the file content, stable across toolchains; an allowlist value recorded by an older build in another format MUST read as not allowed), MUST load at low precedence (never overriding bundle-set values), and MUST drop credential-like keys (`*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`) by default.
 
 #### Scenario: .env cannot inject a secret or override creds
 
 - **WHEN** an allowlisted `.env` defines `FOO` and `SECRET_KEY`
 - **THEN** `FOO` fills only an unset gap and `SECRET_KEY` is filtered out
+
+#### Scenario: A .env that is not a bounded regular file is skipped
+
+- **WHEN** the worktree `.env` is a FIFO, a device, a final symlink, or larger
+  than 1 MiB
+- **THEN** it is not read, contributes no keys, and opening a FIFO does not
+  block the launch
 
 ### Requirement: Secrets resolve at launch and are never persisted
 
@@ -60,6 +97,13 @@ everywhere.
 - **THEN** the bundle is skipped, the denial is recorded, and its env is not
   applied
 
+#### Scenario: An ambiguous foreign managed HOME does not block launch
+
+- **WHEN** a foreign worktree composes a globally bound zone-owned bundle whose
+  `home = "managed"` has an ambiguous legacy slug HOME
+- **THEN** the bundle is skipped and denied without an admission failure, a
+  permitted bundle still folds, and the legacy HOME is preserved
+
 #### Scenario: A member composes its own zone's bundle
 
 - **WHEN** a worktree in zone `clientA` composes a bundle owned by `clientA`
@@ -67,8 +111,9 @@ everywhere.
 
 #### Scenario: extends reachability is covered
 
-- **WHEN** a visible bundle `extends` a foreign zone-owned bundle
-- **THEN** the visible bundle folds but the foreign parent is denied
+- **WHEN** a bundle `extends` a bundle owned by a different credential zone
+- **THEN** admission rejects the active bundle graph before resolving secrets
+  or preparing homes
 
 #### Scenario: A global bundle stays usable inside a zone
 
@@ -86,3 +131,47 @@ signature could not be recorded.
 
 - **WHEN** dotfiles have been published but their signature cannot be written
 - **THEN** materialization returns an error and the pane launch is refused
+
+#### Scenario: Switching dotfile mode replaces a published directory
+
+- **WHEN** a bundle that published a directory entry in `template` mode is
+  switched to `symlink` mode (or a source directory becomes a file)
+- **THEN** the old directory is moved aside and replaced, not refused on every
+  later launch
+
+#### Scenario: Template dotfiles pick up nested edits
+
+- **WHEN** a file below a top-level template entry is edited, even within the
+  same second as the last materialization
+- **THEN** the next materialization re-copies the template; an unchanged tree
+  is still a no-op
+
+### Requirement: Managed bundle homes use versioned identities
+
+A managed bundle HOME path SHALL include a readable display prefix and a
+collision-resistant identity derived from the exact bundle name, owning zone,
+effective inherited bundle and referenced identity generation. A change to
+the bundle's zone or effective policy generation SHALL select a different HOME
+path. Versioned homes SHALL
+live beneath a reserved namespace that cannot be a legacy slug HOME. A legacy
+slug tree found at the candidate legacy identity SHALL be preserved and SHALL
+require explicit ownership resolution before a managed HOME can be prepared.
+Bundle names and their normalized aliases, references, and inheritance cycles
+SHALL be validated before any resolver or filesystem effect.
+
+#### Scenario: Bundle HOME changes with its zone
+
+- **WHEN** a bundle's owning zone changes
+- **THEN** its managed HOME resolves to a different versioned identity path
+
+#### Scenario: A version-shaped legacy tree is preserved
+
+- **WHEN** an existing legacy HOME occupies the candidate bundle's old slug
+- **THEN** thegn refuses to claim it and leaves all contents untouched
+
+#### Scenario: Invalid bundle graph has no launch effects
+
+- **WHEN** the active bundle graph contains an unknown parent, normalized alias,
+  cycle, reserved name, or cross-zone inheritance edge
+- **THEN** composition fails before running a secret resolver or preparing a
+  managed HOME

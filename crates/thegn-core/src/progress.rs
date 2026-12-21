@@ -76,12 +76,20 @@ pub fn emit(ev: SandboxPhase) {
 #[must_use = "the sink is uninstalled when the guard drops"]
 pub fn scoped(sink: Sink) -> ScopeGuard {
     let prev = SINK.with(|s| s.borrow_mut().replace(sink));
-    ScopeGuard { prev }
+    ScopeGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// Uninstalls the scoped sink on drop, restoring the previously installed one.
+///
+/// Deliberately `!Send`: the sink lives in a thread-local, so dropping the
+/// guard on another thread would restore the previous sink there and leave the
+/// scoped sink installed forever on the original thread.
 pub struct ScopeGuard {
     prev: Option<Sink>,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ScopeGuard {
@@ -120,6 +128,32 @@ mod tests {
             *seen.lock().unwrap(),
             vec![SandboxPhase::Resolve, SandboxPhase::PhaseDone]
         );
+    }
+
+    /// Autoref probe: `is_send()` resolves to the `Send` impl only when `T: Send`.
+    struct SendProbe<T>(std::marker::PhantomData<T>);
+    trait ProbeSend {
+        fn is_send(&self) -> bool {
+            true
+        }
+    }
+    impl<T: Send> ProbeSend for SendProbe<T> {}
+    trait ProbeNotSend {
+        fn is_send(&self) -> bool {
+            false
+        }
+    }
+    impl<T> ProbeNotSend for &SendProbe<T> {}
+
+    #[test]
+    fn scope_guard_is_not_send() {
+        // The sink is thread-local: a guard dropped on another thread would
+        // restore the previous sink there and strand the scoped one here.
+        let probe = &SendProbe::<ScopeGuard>(std::marker::PhantomData);
+        assert!(!probe.is_send(), "ScopeGuard must be !Send");
+        // Sanity: the probe does detect a Send type.
+        let control = &SendProbe::<Sink>(std::marker::PhantomData);
+        assert!(control.is_send());
     }
 
     #[test]

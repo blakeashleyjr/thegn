@@ -30,6 +30,18 @@ count is already known to be zero MUST NOT show a loading placeholder.
 - **WHEN** the stash list is empty and the known stash count is zero
 - **THEN** the view says `no stashes` instead of `loading stashes`
 
+### Requirement: VELOCITY labels its count window
+
+The VELOCITY headline SHALL identify the number of calendar weeks included in
+its commit count. Its strip SHALL plot the newest 12 weeks from that fetched
+window.
+
+#### Scenario: Commits fall outside the plotted tail
+
+- **WHEN** the fetched window has commits only in weeks older than the newest 12
+- **THEN** the headline shows the wider window's count and labels that window,
+  while the strip shows the newest 12 weeks
+
 ### Requirement: Copy selected commit details to the system clipboard
 
 In the Git commits view, `y` SHALL copy the selected commit SHA values to the
@@ -43,15 +55,176 @@ the internal cherry-pick clipboard.
 - **WHEN** the user presses `Y` with one or more commits selected
 - **THEN** their subjects are copied to the system clipboard in display order
 
+### Requirement: Page older commits from a pinned history tip
+
+The Git Commits view SHALL load history in bounded pages. Each older page
+SHALL be read from the starting tip and appended in order without duplicate
+commits. A page result SHALL be discarded when its worktree, selected ref,
+starting tip, or append position no longer matches the current list.
+
+#### Scenario: Load older commits
+
+- **WHEN** the user requests older commits from a history with more than 80
+  entries
+- **THEN** the next bounded page appears after the current rows without
+  duplicates
+
+#### Scenario: Ref changes while an older page is loading
+
+- **WHEN** the selected ref changes before an older page returns
+- **THEN** the page from the previous ref is discarded
+
+### Requirement: Commit author metadata can be amended independently
+
+The Git commits view SHALL let a user change the author identity and author
+timestamp independently for HEAD or an eligible older commit. The rewrite SHALL
+target the selected commit by its exact object id and preserve its message, tree,
+and unrelated staged changes. Invalid identity or timestamp input MUST fail
+before repository mutation.
+
+#### Scenario: Update metadata on an older commit with a duplicate subject
+
+- **WHEN** the user edits author metadata for one of two commits with the same subject
+- **THEN** the selected commit's author metadata changes while its message and tree are preserved,
+  and later commits are replayed
+- **AND** staged changes remain staged and outside the rewritten commit
+
+#### Scenario: Reject a malformed author timestamp
+
+- **WHEN** the user submits an invalid author timestamp
+- **THEN** the rewrite is rejected before the commit or worktree changes
+
 ### Requirement: Tabbed panel with switchable sections
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
+
+For cursor-windowed section lists, row navigation SHALL advance through the
+complete actionable list, and rendering SHALL keep the selected item in view.
+The selected item may move beyond the currently visible rows as the user
+navigates.
 
 #### Scenario: Switch panel tab
 
 - **WHEN** the user switches the panel tab
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
+
+### Requirement: Ambient Pipeline section with lane-scoped expansions
+
+The Work tab SHALL include a `pipeline` section that renders the dispatch
+roster through the shared `monitor_pipeline::ordered_rows` model and uses the
+sidebar's lane identity. Normal width SHALL show lane and stage counts with a
+waiting-human cue; Half width SHALL list lanes with their active row, age, and
+stage; Full width SHALL show lane rows, worktrees, artifact pointers, verdicts,
+and composed My Work, merge queue, CI, and tasks sections. The section SHALL
+remain a read-only view and SHALL NOT start, advance, stop, enforce
+concurrency, or time out pipeline rows.
+
+Selecting a lane SHALL scope available worktree-linked rows to that lane, and
+clearing the selection SHALL restore the repository view. Selection SHALL be
+reconciled against the latest fresh roster, while a failed sample SHALL retain
+the last-known selection and rows. A closed Pipeline section SHALL add no
+sampling demand; while open, it SHALL share the board's fenced sampler and
+cadence. Roster changes SHALL use the existing full chrome recomposition path.
+This accepts that cost because roster changes occur at agent or human pace,
+while preserving the existing render-decision work shape for unchanged samples.
+The one-open-section accordion invariant SHALL remain unchanged.
+Configured task runs do not carry a lane or worktree identity, so the lane-
+scoped tasks body SHALL state that no task run is linked to the selected lane
+rather than showing unrelated repository-wide run state.
+
+#### Scenario: Read the pipeline without opening an overlay
+
+- **WHEN** the Pipeline section is open and the board overlay is closed
+- **THEN** the panel shows its width-specific lane view and samples through the
+  existing roster fence
+
+#### Scenario: Select and clear a lane
+
+- **WHEN** the operator selects a lane in the Pipeline section
+- **THEN** Full width composes the available work sections using that lane's
+  worktree scope
+- **AND** selecting it again or choosing clear scope restores repo-scoped rows
+
+#### Scenario: Selected lane vanishes from a fresh roster
+
+- **WHEN** a fresh roster removes the selected lane
+- **THEN** the selection is cleared and the Pipeline section safely renders the
+  remaining lanes
+
+#### Scenario: Roster sample fails
+
+- **WHEN** a roster sample fails while a lane is selected
+- **THEN** the last-known rows and selection remain visible with stale status
+
+### Requirement: Telemetry marks unavailable CPU readings
+
+The Telemetry section SHALL render an unavailable CPU percentage as `—` in
+Half and Full views, rather than presenting it as a measured zero.
+
+#### Scenario: Memory arrives before CPU
+
+- **WHEN** memory statistics are present and the CPU percentage is unavailable
+- **THEN** Half and Full telemetry views show `—` for CPU
+
+### Requirement: Panel summaries and list windows preserve actionable state
+
+Change summaries SHALL identify binary-only changes as `bin` instead of
+reporting zero added and deleted lines. When panel height limits an overflowing
+list, the selected actionable row SHALL remain visible whenever a body row is
+available, and spare rows SHALL identify hidden rows above or below; an
+expandable accordion overflow indicator SHALL retain its expand hit target.
+The Full-width Files detail and stash regions SHALL stay within their allocated
+row budgets; the Files detail SHALL keep its `enter to stage lines` hint visible
+when a file is selected. Commit file summaries SHALL display decoded Git-quoted
+paths.
+
+#### Scenario: Binary-only change summary
+
+- **WHEN** a change contains binary content and has no text line counts
+- **THEN** its summary shows `bin` and does not show `+0` or `−0`
+
+#### Scenario: Selected row remains visible in a one-row window
+
+- **WHEN** an overflowing panel list has one body row and the cursor selects a
+  row outside the initially visible range
+- **THEN** that selected row remains visible within the panel height limit
+
+#### Scenario: Accordion overflow is above the selected final row
+
+- **WHEN** an overflowing accordion list has a spare body row and its final
+  item is selected
+- **THEN** the spare row identifies hidden rows above and carries the expand
+  action
+
+#### Scenario: Full-width Files detail fits its region
+
+- **WHEN** the selected file has more hunk rows than the Full-width detail region can show
+- **THEN** the detail shows only rows that fit and keeps `enter to stage lines` visible
+
+#### Scenario: Commit path requires Git quoting
+
+- **WHEN** a changed path contains characters Git quotes in its patch output
+- **THEN** the commit file summary displays the decoded path
+
+### Requirement: Sandbox state stays visible at every panel width
+
+The Sandbox section SHALL show the active worktree's pinned isolation profile
+and any startup orphan-container cleanup notice at Normal, Half, and Full
+widths.
+
+#### Scenario: Widen the Sandbox section
+
+- **WHEN** the Sandbox section has a pinned profile and a startup orphan cleanup
+  notice, and the panel is Full width
+- **THEN** it shows both pieces of state alongside the container and timeline
+  view
+
+#### Scenario: Navigate beyond the visible rows of a long list
+
+- **WHEN** the selected item in a long section list is below the currently
+  visible rows
+- **THEN** `j` and `k` can advance to that item and the panel renders it in view
 
 ### Requirement: Plain terminal contexts omit Git noise
 
@@ -75,6 +248,58 @@ repositories.
 - **WHEN** a Git read fails for a cwd with Git metadata
 - **THEN** the affected panel data remains marked unavailable
 
+### Requirement: Worktree branch observations distinguish unborn HEADs
+
+Local Git-backed branch reads SHALL report no branch for an unborn HEAD, matching
+the CLI backend. Cheap hydration observations SHALL preserve that absence rather
+than presenting the symbolic unborn target as a checked-out branch. Branch-list
+cache writes SHALL be rejected when a ref invalidation occurred after the fetch
+began, and bounded HEAD-read caches SHALL retain live entries when they reach
+capacity. When a fixed-order scan exceeds cache capacity, new misses SHALL NOT
+evict live observations that the scan has not reached yet, so a repeated scan
+reuses entries within their TTL.
+
+#### Scenario: Hydrate a repository before its first commit
+
+- **WHEN** a registered worktree has an unborn HEAD
+- **THEN** its branch observation is unavailable or unborn, never the symbolic
+  target as a verified branch
+
+#### Scenario: A ref moves during a branch-list fetch
+
+- **WHEN** ref invalidation occurs after a branch-list fetch starts and before
+  it completes
+- **THEN** the stale fetch result does not repopulate the shared branch cache
+
+### Requirement: Rollback discard is selection-aware and bound to its worktree
+
+The rollback modal SHALL list the active worktree's non-conflicted changes,
+discard marked rows on Enter, and use the cursor row when nothing is marked.
+It SHALL identify rows that will be deleted, including staged-new files whose
+display status is projected to `M`. Confirmation SHALL be rejected if the
+active worktree changed after the modal opened or if the terminal is below the
+minimum size at which the modal is rendered.
+
+#### Scenario: Confirm with no marks
+
+- **WHEN** the user opens rollback and presses Enter without marking a row
+- **THEN** the cursor row is discarded and the modal's selection and delete counts include it
+
+#### Scenario: Staged-new file has later edits
+
+- **WHEN** a staged-new file is edited again and appears with porcelain status `AM`
+- **THEN** rollback keeps the display glyph `M` and warns that discarding deletes the file
+
+#### Scenario: Worktree changes while rollback is open
+
+- **WHEN** a sidebar action activates another worktree before the user confirms
+- **THEN** rollback discards no files and asks the user to reopen it for the active worktree
+
+#### Scenario: Terminal shrinks below the modal minimum
+
+- **WHEN** the terminal is resized below its minimum dimensions while rollback is open
+- **THEN** pressing Enter does not enqueue a discard
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel
@@ -84,6 +309,17 @@ has no substantive content or the Help tab is active.
 
 - **WHEN** the panel shows a real section and the terminal has spare rows
 - **THEN** key-reference blocks do not occupy those rows
+
+### Requirement: Panel section jump keys match available sections
+
+The panel keys reference SHALL list only section-jump chords that are valid for
+the active tab. It SHALL omit the jump row when the active tab has no sections
+and show `1` when it has exactly one section.
+
+#### Scenario: Active tab has no or one section
+
+- **WHEN** the user opens the panel keys reference on a tab with zero or one section
+- **THEN** no jump row appears for zero sections and the row shows `1` for one section
 
 ### Requirement: Issues aggregate across multiple trackers
 
@@ -109,19 +345,39 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 - **WHEN** the user presses `↵` on an issue row
 - **THEN** the panel shows the issue's cached fields at once, fetches the full issue off-loop, and shows its comments when the fetch lands, or says the fetch failed and keeps the cached fields
 
+#### Scenario: Blocked issues are marked in every list width
+
+- **WHEN** an issue has one or more blockers
+- **THEN** Normal, Half, and Full list rows show `⊘` in red
+
 ### Requirement: Cross-repo "My Work" surface
 
-The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications); selecting a row MUST jump to its linked worktree, or offer to create one from the issue when none is linked.
+The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications). Enter MUST jump to a linked worktree; when none is linked, it MUST open the in-app PR view for a same-repo PR, otherwise open the browser when the row has a URL. Pressing `b` on an issue row MUST branch from that issue when a local checkout is available.
+When branch names provide issue evidence, the complete issue key SHALL be
+bounded by the start or `/` or `-` on the left and by the end or `/` or `-` on
+the right.
 
 #### Scenario: Row links to an existing worktree
 
 - **WHEN** the user selects a My Work row whose issue is linked to a worktree
 - **THEN** the session switches to that worktree
 
-#### Scenario: Row has no worktree yet
+#### Scenario: Enter opens an unlinked row
 
-- **WHEN** the selected row's issue has no linked worktree
-- **THEN** the panel offers to create a worktree from the issue
+- **WHEN** the selected row has no linked worktree
+- **THEN** Enter opens the in-app PR view for a same-repo PR, otherwise opens
+  the browser when the row has a URL
+
+#### Scenario: `b` branches an issue row
+
+- **WHEN** the selected row is an issue and a local checkout is available
+- **THEN** pressing `b` branches from that issue
+
+#### Scenario: Branch issue evidence respects key boundaries
+
+- **WHEN** a branch contains a longer key before a later complete issue key,
+  or contains the key only inside another segment's text
+- **THEN** the complete key matches while the embedded key does not
 
 ### Requirement: Panel data hydrates off the event loop
 
@@ -131,11 +387,46 @@ invariant. Git hunk and submodule preview jobs SHALL share a small global
 concurrency bound, coalesce repeated submodule scans to one active and one
 pending request per worktree generation, and discard results whose worktree,
 generation, operation, or path ownership is no longer current.
+Panel hunk, submodule preview, and submodule scan reads for a provider-backed
+worktree SHALL use that worktree's registered bridge authority and exact
+provider workdir. They SHALL carry typed outcomes and a shared cancellation
+signal; a canceled provider read SHALL complete only after the bridge confirms
+process-tree cleanup. Providers without the acknowledged cancellable bridge
+read SHALL report unavailable, and SSH command-prefix reads SHALL remain
+unavailable.
 
 #### Scenario: Background refresh
 
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
+
+#### Scenario: Read panel Git data in a provider worktree
+
+- **WHEN** a provider worktree has a connected bridge that supports acknowledged cancellable reads
+- **THEN** hunk, submodule preview, and submodule scan commands run through that authority at its recorded workdir
+- **AND** cancellation does not complete until the bridge acknowledges process cleanup
+
+### Requirement: Rollback confirms current change state
+
+The rollback window SHALL mark untracked files and index-added files with
+subsequent worktree edits as deletions. When an accepted panel hydration changes
+a listed file's stage or deletion behavior, the rollback window SHALL remove
+that stale row and its selection before confirm. A selection with no surviving
+rows SHALL produce no confirmation payload. The window SHALL remain bound to
+the worktree where it opened and SHALL not confirm after the active worktree
+changes. Refresh reconciliation SHALL preserve row identity by path and stage.
+
+#### Scenario: Added then modified file is marked for deletion
+
+- **WHEN** a file is staged as new and then edited before opening rollback
+- **THEN** the rollback window marks it `(delete)` even though its displayed
+  status is `M`
+
+#### Scenario: File changes stage while rollback is open
+
+- **WHEN** a listed file's stage changes while the rollback window is open
+- **THEN** the stale row is removed from the window and cannot be discarded by
+  confirming that old selection
 
 ### Requirement: Content tabs with in-panel preview and auto-expand
 
@@ -146,6 +437,14 @@ The panel SHALL expose content tabs (e.g. DIFF, FILES, PR, CHECKS, TESTS) and re
 - **WHEN** the user opens a file from the FILES tab
 - **THEN** it renders in the panel via in-process highlighting, without spawning a
   pager subprocess
+
+#### Scenario: Diff file boundaries and prefixless blank context
+
+- **WHEN** a multi-file unified diff has a prefixless blank context line at the
+  end of one hunk
+- **THEN** the line remains an aligned blank row with both side line numbers
+  advanced, only added and removed lines count as edits, and the next file's
+  headers remain unhighlighted metadata
 
 #### Scenario: Auto-expand on drill
 
@@ -165,6 +464,17 @@ reply to a review thread, re-run failed checks, and post an inline review
 comment anchored to a diff line. Opening the PR in the browser MUST remain
 available (`o`) as an escape hatch.
 
+#### Scenario: Open PRs from the home checkout
+
+- **WHEN** the user views Open PRs from a home checkout and a PR branch has an
+  available linked worktree in that repository
+- **THEN** the PR row shows the linked marker (`◈`) and Enter or `w` jumps to
+  that worktree
+- **WHEN** no matching linked checkout is available, including when its
+  registry row records a deleted checkout
+- **THEN** the row has no linked marker, Enter opens the read-only PR view, and
+  `w` can create a worktree from the home checkout
+
 The Files tab MUST render each expanded file's review threads inline at their
 exact rendered new-side anchor lines. Unresolved threads MUST render by default;
 resolved threads MUST be available through a view-local toggle. Missing,
@@ -176,10 +486,13 @@ handoff. Files and panel review summaries MUST expose unresolved counts.
 All GitHub writes MUST run off the event loop and, on completion, MUST trigger a
 PR refresh that re-hydrates the panel cache and re-fetches the open view's data
 so newly-posted comments/reviews become visible. The view's diff, conversation,
-and complete identity-bearing review snapshot MUST load off the loop. Partial or
-transient refresh failure MUST preserve the last matching complete snapshot and
-render an honest stale/loading/unsupported status rather than crashing or
-replacing known feedback with an authoritative empty result.
+and complete identity-bearing review snapshot MUST load off the loop. A total
+refresh failure that supplies no new conversation or diff MUST preserve the last
+matching complete snapshot and render an honest stale/loading/unsupported status.
+When a partial delivery supplies a newly fetched conversation or diff but no
+matching complete review snapshot (including when the fetch has no matching
+cache entry), the view MUST discard its previous snapshot so Files and handoff
+cannot present feedback that no longer matches the visible data.
 
 #### Scenario: Enter opens the PR view
 
@@ -190,6 +503,11 @@ replacing known feedback with an authoritative empty result.
 
 - **WHEN** the user opens the composer in the PR view, types a body, and submits
 - **THEN** the comment is posted via the forge seam off the loop, and after it lands the view re-fetches so the new comment appears
+
+#### Scenario: Composer preserves pasted lines and keeps the active line visible
+
+- **WHEN** the user pastes line breaks into the composer and continues typing in a draft taller than the composer viewport
+- **THEN** the line breaks survive submission, and the active line and caret remain visible
 
 #### Scenario: Inline line comment
 
@@ -211,10 +529,15 @@ replacing known feedback with an authoritative empty result.
 - **WHEN** the resolved toggle is off
 - **THEN** resolved thread bodies are hidden, and enabling the toggle renders them marked as resolved
 
-#### Scenario: A refresh fails after a complete snapshot
+#### Scenario: A total refresh failure preserves a matching snapshot
 
-- **WHEN** a transient refresh returns only part of the review data or fails
-- **THEN** the last identity-matching complete snapshot remains visible with an honest status
+- **WHEN** a refresh fails without supplying a new conversation or diff after a complete matching snapshot loaded
+- **THEN** the matching snapshot remains visible with an honest status
+
+#### Scenario: Partial refresh has no matching cached review
+
+- **WHEN** the conversation fetch succeeds, the diff fetch fails, and no matching complete review snapshot is available
+- **THEN** the newly fetched conversation may remain visible, the prior review snapshot is cleared, and handoff reports `review feedback is still loading`
 
 #### Scenario: Browser escape hatch preserved
 
@@ -234,6 +557,11 @@ MUST NOT render as a zero-line edit.
 - **WHEN** the new gitlink object is unavailable locally
 - **THEN** the panel shows old and new pointers and no network operation occurs
 
+#### Scenario: Submodule paths with spaces remain intact
+
+- **WHEN** recursive submodule status reports a path containing spaces
+- **THEN** the panel retains the full path while ignoring optional describe metadata
+
 ### Requirement: Panel staging treats gitlinks atomically
 
 The staging UI SHALL offer whole-entry stage/unstage/restore for a submodule
@@ -243,6 +571,39 @@ and MUST NOT offer or submit a partial line patch.
 
 - **WHEN** the user stages a submodule row
 - **THEN** the recorded gitlink is staged atomically
+
+### Requirement: Compact test failures retain typed source locations
+
+The compact Tests snapshot SHALL retain a failing test's optional typed source
+location separately from its display text. Enter SHALL open only a captured
+source location; failure messages SHALL remain display text.
+
+#### Scenario: A failure message resembles a file location
+
+- **WHEN** a location-less failure message ends in `:3` and the user presses Enter
+- **THEN** the editor is not opened from that message
+
+#### Scenario: A source path ends in whitespace
+
+- **WHEN** the selected failure has a captured source path ending in whitespace
+- **THEN** Enter opens that exact path at its captured line
+
+### Requirement: Staging rows preserve meaningful whitespace
+
+Staging and custom-patch rows SHALL make tabs and literal carriage returns
+visible so whitespace-only edits remain distinguishable. Ordinary CRLF
+carriage returns SHALL stay hidden in the display, and rendered indicators
+MUST NOT alter the raw patch text used for apply.
+
+#### Scenario: A recipe tab changes to spaces
+
+- **WHEN** a staged diff replaces a leading tab with spaces
+- **THEN** the tab is shown with a visible marker and the spaces remain spaces
+
+#### Scenario: An unterminated line contains a carriage return
+
+- **WHEN** a diff row ending in a literal carriage return is followed by a no-newline marker
+- **THEN** the row shows a visible carriage-return marker while ordinary CRLF rows omit it
 
 ### Requirement: Full-screen diffs separate local changes from PR-head feedback
 
@@ -263,11 +624,27 @@ lines. Missing, stale, loading, and unsupported snapshots SHALL be labeled.
 - **WHEN** local uncommitted lines differ from the PR head
 - **THEN** Worktree mode remains feedback-free and PR comments appear only in the separately labeled PR-review source
 
+### Requirement: Compare the working tree with the selected branch
+
+The Branches section SHALL let the user open the full-screen read-only diff
+viewer against the selected branch ref. The comparison SHALL include tracked
+staged and unstaged changes and SHALL leave the index unchanged.
+
+#### Scenario: Compare against a selected ref with staged and unstaged changes
+
+- **WHEN** the user selects a branch and opens its working-tree comparison
+- **THEN** the diff is based on that branch ref and includes both staged and
+  unstaged tracked changes
+- **AND** the index remains unchanged
+
 ### Requirement: Review feedback can be handed to the active worktree's agent
 
 From a selected review-thread row in the PR view, `p` SHALL format that thread
 and `P` SHALL format all unresolved feedback with PR identity, location, diff
-hunks, and comments. A recognized live agent pane in the active worktree SHALL
+hunks, and comments only when a complete matching review snapshot is available.
+When no such snapshot is available, `p` and `P` SHALL report `review feedback is
+still loading` and MUST NOT open a confirmation prompt or dispatch a handoff. A
+recognized live agent pane in the active worktree SHALL
 receive one bounded sanitized bracketed paste without a trailing newline, move
 focus to that pane, and wait for human submission. The action SHALL NOT target a
 focused arbitrary pane or another worktree.
@@ -277,7 +654,12 @@ confirmation and dispatch the same selected or all-unresolved feedback through
 the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
-and embedded bracketed-paste terminators neutralized.
+and embedded 7-bit or 8-bit bracketed-paste terminators neutralized.
+Review metadata such as paths SHALL use the shared single-line terminal text
+policy; ordinary line breaks in framed comment and diff bodies SHALL remain
+readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both
+aggregate and per-field clipping with a truncation marker, and close any open
+data frames before that marker.
 
 #### Scenario: Selected thread is pasted to a live agent
 
@@ -298,6 +680,19 @@ and embedded bracketed-paste terminators neutralized.
 
 - **WHEN** a comment contains terminal controls or an embedded bracketed-paste terminator
 - **THEN** the controls are stripped and the marker is neutralized before one non-submitting paste is written
+
+#### Scenario: Review feedback is clipped safely
+
+- **WHEN** a comment field or the aggregate handoff exceeds its bound, including
+  with multibyte UTF-8 text
+- **THEN** the handoff stays within 32 KiB, ends with a truncation marker, and
+  keeps every emitted data frame balanced
+
+#### Scenario: Review metadata contains a line break
+
+- **WHEN** a review path contains a newline
+- **THEN** the path remains on its metadata line while ordinary body newlines
+  remain inside their framed body
 
 ### Requirement: The panel separator drag grabs a two-column band
 
@@ -338,3 +733,25 @@ width and persisting nothing; Esc never half-applies.
 - **WHEN** the user presses `Esc` after dragging the separator to a new width
 - **THEN** the panel returns to the width it had at the press and nothing is
   persisted
+
+### Requirement: Filtered Changes hits follow the emitting renderer
+
+With a live Files filter, the accordion SHALL emit source indices for file hits,
+and the Git frame SHALL emit filtered display indices. Click dispatch SHALL
+resolve the source row and display cursor from the active renderer before
+changing layout. The semantic footer SHALL use the total Changes row count as
+its hit index, and entity hits SHALL continue sequentially after the footer.
+Submodule checks and file actions SHALL use source identity; cursor tint and
+scrolling SHALL use display identity.
+
+#### Scenario: Click a filtered Git frame row after an earlier source row
+
+- **WHEN** the Git frame shows filtered source rows `[1, 2]` and the user clicks
+  display row `1`
+- **THEN** activation targets source row `2` and stores cursor display row `1`
+
+#### Scenario: Click the semantic footer in a filtered merge
+
+- **WHEN** a filtered Changes view includes local and incoming rows and the user
+  clicks the semantic footer
+- **THEN** the footer hit remains distinct from every file and entity hit

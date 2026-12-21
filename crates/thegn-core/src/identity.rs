@@ -62,6 +62,14 @@ pub fn validate_path_identity_name<'a>(
     if name.contains('\\') || (!hierarchical && name.contains('/')) {
         return Err(invalid("must be a single path component"));
     }
+    // `.` names the parent directory itself and an empty component (`a//b`,
+    // a trailing `/`) collapses when joined: neither names a distinct path.
+    if name
+        .split('/')
+        .any(|component| component.is_empty() || component == ".")
+    {
+        return Err(invalid("must not contain '.' or empty path components"));
+    }
     Ok(name)
 }
 
@@ -722,6 +730,22 @@ mod tests {
                 validate_path_identity_name(&name, "test", false).is_err(),
                 "accepted control byte {control}"
             );
+        }
+    }
+
+    #[test]
+    fn path_identity_name_rejects_dot_and_empty_components() {
+        for hierarchical in [false, true] {
+            assert!(validate_path_identity_name(".", "test", hierarchical).is_err());
+        }
+        for name in ["feature/.", "./feature", "a/./b", "a//b", "feature/"] {
+            assert!(
+                validate_path_identity_name(name, "branch", true).is_err(),
+                "accepted {name:?}"
+            );
+        }
+        for name in [".hidden", "v1.2", "feature/.x", "a.b/c"] {
+            assert_eq!(validate_path_identity_name(name, "branch", true), Ok(name));
         }
     }
 

@@ -40,10 +40,12 @@ pub fn app(state: SharedState) -> Router {
 
 /// Extracts the virtual key from `Authorization: Bearer <key>` or `x-api-key`.
 fn virtual_key(headers: &HeaderMap) -> Option<String> {
+    // The auth scheme is case-insensitive (RFC 9110 §11.1).
     if let Some(v) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(rest) = v.strip_prefix("Bearer ")
+        && let Some((scheme, rest)) = v.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
     {
         return Some(rest.trim().to_string());
     }
@@ -53,17 +55,41 @@ fn virtual_key(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn model_of(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
+#[cfg(test)]
+mod request_parse_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        PARSES.with(|parses| parses.replace(0))
+    }
+}
+
+fn parse_json(body: &[u8]) -> Value {
+    #[cfg(test)]
+    request_parse_probe::record();
+    serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)
+}
+
+fn model_of(parsed: &Value) -> String {
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(String::from)
         .unwrap_or_default()
 }
 
-fn wants_stream(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("stream").and_then(Value::as_bool))
+fn wants_stream(parsed: &Value) -> bool {
+    parsed
+        .get("stream")
+        .and_then(Value::as_bool)
         .unwrap_or(false)
 }
 
@@ -73,14 +99,15 @@ fn resolve_route<'a>(
     state: &'a SharedState,
     model: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    parsed: &Value,
+    body_len: usize,
+    streaming: bool,
 ) -> Option<&'a Route> {
     if state.config.is_auto(model) {
-        let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let features = RequestFeatures {
-            est_tokens: transform::estimated_request_tokens(body.len()),
-            has_tools: transform::request_has_tools(&parsed),
-            streaming: wants_stream(body),
+            est_tokens: transform::estimated_request_tokens(body_len),
+            has_tools: transform::request_has_tools(parsed),
+            streaming,
             mode_hint: headers
                 .get("x-thegn-mode")
                 .and_then(|v| v.to_str().ok())
@@ -128,17 +155,26 @@ async fn chat_completions(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
-    let model = model_of(&body);
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let parsed = parse_json(&body);
+    let model = model_of(&parsed);
+    let streaming = wants_stream(&parsed);
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed,
+        body.len(),
+        streaming,
+    ) else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         match route_streaming(
             state.clone(),
             identity,
             Surface::OpenAi,
-            &route,
+            route,
             &model,
             &body,
             downgrade,
@@ -149,7 +185,7 @@ async fn chat_completions(
             StreamOutcome::Failed => error_json(503, "all backends failed", "proxy_error"),
         }
     } else {
-        let r = route_nonstreaming(&state, &identity, "openai", &route, &body, downgrade).await;
+        let r = route_nonstreaming(&state, &identity, "openai", route, &body, downgrade).await;
         json_response(r.status, r.body)
     }
 }
@@ -167,6 +203,8 @@ async fn anthropic_messages(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
+    let parsed_raw = parse_json(&body);
+    let streaming = wants_stream(&parsed_raw);
     let mut openai_req = match translate::anthropic_to_openai(&body) {
         Ok(v) => v,
         Err(e) => return anthropic_error(400, &format!("invalid request: {e}")),
@@ -176,18 +214,25 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed_raw,
+        body.len(),
+        streaming,
+    ) else {
         return anthropic_error(400, "no route for model");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         openai_req["stream"] = json!(true);
         let openai_body = serde_json::to_vec(&openai_req).unwrap_or_default();
         return match route_streaming(
             state.clone(),
             identity,
             Surface::Anthropic,
-            &route,
+            route,
             &model,
             &openai_body,
             downgrade,
@@ -204,7 +249,7 @@ async fn anthropic_messages(
         &state,
         &identity,
         "anthropic",
-        &route,
+        route,
         &openai_body,
         downgrade,
     )
@@ -304,24 +349,32 @@ async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
         now.saturating_sub(state.started_ms).max(0) / 1000
     )
     .expect("writing to String cannot fail");
-    out.push_str(
+    // Each family's samples follow its own HELP/TYPE header; the exposition
+    // format does not allow interleaving two families.
+    let mut exhausted = String::from(
         "# HELP model_proxy_backend_exhausted Backend is cooling down.\n# TYPE model_proxy_backend_exhausted gauge\n",
+    );
+    let mut next_probe = String::from(
+        "# HELP model_proxy_backend_next_probe_seconds Seconds until a cooling backend is probed again.\n# TYPE model_proxy_backend_next_probe_seconds gauge\n",
     );
     for (ident, _reason, next_probe_ms, healthy) in state.health.status(now) {
         if !healthy {
+            let ident = crate::metrics::escape_label(&ident);
             writeln!(
-                out,
+                exhausted,
                 "model_proxy_backend_exhausted{{backend=\"{ident}\"}} 1"
             )
             .expect("writing to String cannot fail");
             writeln!(
-                out,
+                next_probe,
                 "model_proxy_backend_next_probe_seconds{{backend=\"{ident}\"}} {}",
                 (next_probe_ms - now).max(0) / 1000
             )
             .expect("writing to String cannot fail");
         }
     }
+    out.push_str(&exhausted);
+    out.push_str(&next_probe);
     (
         [(
             header::CONTENT_TYPE,
@@ -339,10 +392,26 @@ async fn resolved(State(state): State<SharedState>) -> Response {
 }
 
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
-/// quota itself). Loopback-only in practice; feeds usage-aware lane ordering.
-async fn push_usage(State(state): State<SharedState>, body: Bytes) -> Response {
+/// quota itself); feeds usage-aware lane ordering. The push replaces the whole
+/// snapshot, so it requires the same signed virtual key as the model endpoints:
+/// reaching the listener alone must not let a process skew lane ordering.
+async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(reason) = resolve_identity(virtual_key(&headers).as_deref()).rejected {
+        return error_json(401, &reason, "authentication_error");
+    }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
+            if push
+                .providers
+                .values()
+                .any(|used| !used.is_finite() || !(0.0..=100.0).contains(used))
+            {
+                return error_json(
+                    400,
+                    "invalid usage snapshot: provider percentages must be between 0 and 100",
+                    "invalid_request",
+                );
+            }
             state.set_usage_snapshot(push.providers);
             json_response(200, br#"{"status":"ok"}"#.to_vec())
         }
@@ -364,13 +433,19 @@ struct StatsQuery {
 async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) -> Response {
     let now = now_ms();
     let since_ms = now.saturating_sub(q.since_secs.unwrap_or(86_400).max(0).saturating_mul(1000));
-    let (rows, budgets) = match state.db.lock() {
-        Ok(g) => (
-            g.model_proxy_requests_since(since_ms, 10_000)
-                .unwrap_or_default(),
-            g.model_proxy_budget_states().unwrap_or_default(),
-        ),
-        Err(_) => (Vec::new(), Vec::new()),
+    let loaded = match state.db.lock() {
+        Ok(g) => g
+            .model_proxy_requests_since(since_ms, 10_000)
+            .and_then(|rows| g.model_proxy_budget_states().map(|b| (rows, b))),
+        Err(_) => Err(anyhow::anyhow!("db lock poisoned")),
+    };
+    // A failed read must not masquerade as "no spend": report it.
+    let (rows, budgets) = match loaded {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(target: "thegn::proxy", error = %e, "/stats read failed");
+            return error_json(500, "stats unavailable", "proxy_error");
+        }
     };
     let rollup = thegn_core::proxy::stats::rollup(&rows);
     let health: Vec<Value> = state
@@ -395,6 +470,7 @@ async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::Builder;
@@ -406,8 +482,145 @@ mod tests {
     use thegn_core::proxy::attribution::{self, AttributionScope};
     use thegn_core::store::ModelProxyStore;
 
+    #[tokio::test]
+    async fn healthz_does_not_return_upstream_error_payloads() {
+        let config = crate::model::ProxyConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            routes: Vec::new(),
+            relay: Default::default(),
+            aliases: Default::default(),
+            last_resort: false,
+            usage_aware: false,
+            auto_tiers: Vec::new(),
+            price_table: Default::default(),
+            budget: Default::default(),
+        };
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let state = crate::state::AppState::new(config, db, 0);
+        let client = state.client.clone();
+        let (_, reason) = thegn_core::proxy::classify::classify_response(
+            401,
+            br#"{"error":"Bearer private-fixture"}"#,
+        );
+        state
+            .health
+            .mark_exhausted("fixture", "model", &reason, None, 0);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let body = client
+            .get(format!("http://{address}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        server.abort();
+        assert!(!body.contains("private-fixture"));
+        assert!(body.contains("HTTP 401 (auth)"));
+    }
+
     const SCOPE: &str = "worktree:/test/worktree";
     const WORKSPACE: &str = "workspace:/test";
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "bearer abc".parse().unwrap());
+        assert_eq!(virtual_key(&h).as_deref(), Some("abc"));
+        h.insert(header::AUTHORIZATION, "BEARER abc".parse().unwrap());
+        assert_eq!(virtual_key(&h).as_deref(), Some("abc"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_escapes_counter_and_cooldown_labels() {
+        let state = crate::state::AppState::new(
+            crate::config::build(&ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            Arc::new(Mutex::new(Db::open_memory().unwrap())),
+            crate::shared::now_ms(),
+        );
+        let backend = "provider\"quoted\\name\nnext";
+        let now = crate::shared::now_ms();
+        state.metrics.inc_backend_attempt(backend, "network_error");
+        state.health.mark_exhausted(
+            backend,
+            "model",
+            "auth",
+            Some(now.saturating_add(60_000)),
+            now,
+        );
+
+        let response = metrics(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
+        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        assert!(body.contains(&format!(
+            "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
+        )));
+        assert!(body.contains(&format!(
+            "model_proxy_backend_exhausted{{backend=\"{escaped_gauge_ident}\"}} 1"
+        )));
+        assert!(body.contains(&format!(
+            "model_proxy_backend_next_probe_seconds{{backend=\"{escaped_gauge_ident}\"}}"
+        )));
+    }
+
+    #[tokio::test]
+    async fn stats_reports_a_poisoned_db_instead_of_empty_rollup() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let d2 = db.clone();
+        std::thread::spawn(move || {
+            let _g = d2.lock().unwrap();
+            panic!("poison");
+        })
+        .join()
+        .unwrap_err();
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(config, db, crate::shared::now_ms());
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stats_reports_accounting_query_failure_with_healthy_db_lock() {
+        let dir = Builder::new()
+            .prefix("thegn-proxy-stats-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("stats.db");
+        let db = Db::open_at(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE model_proxy_requests;")
+            .unwrap();
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state =
+            crate::state::AppState::new(config, Arc::new(Mutex::new(db)), crate::shared::now_ms());
+
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum RefusalSetup {
@@ -578,7 +791,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let client = reqwest::Client::new();
+        let client = thegn_svc::reqwest_client();
         let mut request = client
             .post(format!("http://{address}{endpoint}"))
             .header("content-type", "application/json");
@@ -634,5 +847,184 @@ mod tests {
             assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
         }
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn routing_reads_each_request_body_once() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let (upstream, _accepted, upstream_task) = mock_upstream().await;
+        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            super::request_parse_probe::take();
+            let status = request_status(
+                &upstream,
+                endpoint,
+                Some(valid.clone()),
+                RefusalSetup::None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}");
+            assert_eq!(
+                super::request_parse_probe::take(),
+                1,
+                "{endpoint} should parse the request body once"
+            );
+        }
+        upstream_task.abort();
+    }
+
+    fn bare_state() -> SharedState {
+        let raw = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let config = crate::config::build(&raw).unwrap();
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        crate::budget::install_test_attribution_secret();
+        crate::state::AppState::new(config, db, crate::shared::now_ms())
+    }
+
+    #[tokio::test]
+    async fn usage_push_requires_a_valid_virtual_key() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let state = bare_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = state.clone();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(served)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let push = |key: Option<String>, percent: f32| {
+            let mut request = client
+                .post(format!("http://{address}/usage"))
+                .json(&json!({"providers": {"anthropic": percent}}));
+            if let Some(key) = key {
+                request = request.bearer_auth(key);
+            }
+            request.send()
+        };
+
+        let wrong_secret = test_key(b"another-test-secret", crate::shared::now_ms() + 60_000);
+        for key in [None, Some(wrong_secret), Some(edited_payload_key())] {
+            let response = push(key, 99.0).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(state.provider_used_percent("anthropic"), None);
+        }
+
+        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(valid), 42.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn usage_push_rejects_out_of_range_values_without_replacing_snapshot() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let state = bare_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = state.clone();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(served)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let push = |percent: f32| {
+            client
+                .post(format!("http://{address}/usage"))
+                .bearer_auth(test_key(
+                    TEST_ATTRIBUTION_SECRET,
+                    crate::shared::now_ms() + 60_000,
+                ))
+                .json(&json!({"providers": {"anthropic": percent}}))
+                .send()
+        };
+
+        let response = push(42.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for invalid in [-1.0_f32, 101.0_f32] {
+            let response = push(invalid).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        }
+        let overflow = client
+            .post(format!("http://{address}/usage"))
+            .bearer_auth(test_key(
+                TEST_ATTRIBUTION_SECRET,
+                crate::shared::now_ms() + 60_000,
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"providers":{"anthropic":1e39}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for accepted in [0.0_f32, 100.0_f32] {
+            let response = push(accepted).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{accepted}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(accepted));
+        }
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn every_metric_family_has_help_and_type_before_its_samples() {
+        let state = bare_state();
+        let now = crate::shared::now_ms();
+        for backend in ["build-host-1/a", "build-host-1/b"] {
+            state.health.mark_exhausted(
+                backend,
+                "m",
+                "HTTP 429 (rate limit)",
+                Some(now + 60_000),
+                now,
+            );
+        }
+        let response = metrics(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("model_proxy_backend_next_probe_seconds{"));
+
+        let mut helped = std::collections::HashSet::new();
+        let mut typed = std::collections::HashSet::new();
+        let mut finished = std::collections::HashSet::new();
+        let mut current: Option<String> = None;
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                helped.insert(rest.split(' ').next().unwrap().to_string());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                typed.insert(rest.split(' ').next().unwrap().to_string());
+                continue;
+            }
+            let family = line.split(['{', ' ']).next().unwrap().to_string();
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|suffix| {
+                    family
+                        .strip_suffix(suffix)
+                        .filter(|base| typed.contains(*base))
+                        .map(str::to_string)
+                })
+                .unwrap_or(family);
+            assert!(helped.contains(&family), "no HELP before {line:?}");
+            assert!(typed.contains(&family), "no TYPE before {line:?}");
+            if current.as_deref() != Some(family.as_str()) {
+                assert!(
+                    finished.insert(family.clone()),
+                    "{family} samples are interleaved"
+                );
+                current = Some(family);
+            }
+        }
     }
 }

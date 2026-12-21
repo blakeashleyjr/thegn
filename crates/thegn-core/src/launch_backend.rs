@@ -22,7 +22,8 @@ pub fn launch_request(
     choice_is_explicit: bool,
 ) -> LaunchRequest {
     let mut sb = sb;
-    let mut explicit_backend = Backend::from_config(sb.backend).filter(|b| *b != Backend::None);
+    let mut explicit_backend =
+        Backend::from_config(sb.backend).filter(|b| *b != Backend::None && !b.is_reserved());
     // A fresh/explicit choice always wins over config; a non-explicit DB value
     // only overrides when config is "auto" (an explicit `backend = "bwrap"` must
     // beat a stale entry). An explicit choice may be "host"/"none" — keep those.
@@ -34,10 +35,11 @@ pub fn launch_request(
     if placement.is_local()
         && let Some(saved) = backend_choice.map(str::trim)
         && !saved.is_empty()
-        && (choice_is_explicit || (config_is_auto && saved != "auto"))
+        && (choice_is_explicit || (config_is_auto && saved_pick_is_override(Some(saved))))
         && let Ok(b) = SandboxBackend::from_str_validated(saved)
     {
-        explicit_backend = Backend::from_config(b).filter(|b| *b != Backend::None);
+        explicit_backend = Backend::from_config(b)
+            .filter(|backend| *backend != Backend::None && !backend.is_reserved());
         sb.backend = b;
         from_pick = true;
     }
@@ -80,7 +82,8 @@ pub fn launch_request(
 pub fn saved_pick_is_override(saved: Option<&str>) -> bool {
     saved
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty() && s != "auto")
+        .and_then(|s| SandboxBackend::from_str_validated(s).ok())
+        .is_some_and(|backend| backend != SandboxBackend::Auto)
 }
 
 /// Expand the configured backend chain into the exact candidates launch walks.
@@ -93,7 +96,9 @@ pub fn candidates(sb: &SandboxConfig) -> Vec<SandboxConfig> {
         host.backend = SandboxBackend::None;
         return vec![host];
     }
-    if sb.backend != SandboxBackend::Auto {
+    if sb.backend != SandboxBackend::Auto
+        && !Backend::from_config(sb.backend).is_some_and(Backend::is_reserved)
+    {
         return vec![sb.clone()];
     }
     let mut out = Vec::new();
@@ -110,6 +115,38 @@ pub fn candidates(sb: &SandboxConfig) -> Vec<SandboxConfig> {
         out.push(c);
     }
     out
+}
+
+/// Put a previously proven backend first when it is already present in an
+/// automatic chain. The remaining candidates retain their configured order,
+/// including the implicit host tail. This is only an ordering hint: callers
+/// must still resolve, admit, and prove every launch through the normal path.
+pub fn candidates_with_hint(sb: &SandboxConfig, hinted: Option<Backend>) -> Vec<SandboxConfig> {
+    let mut candidates = candidates(sb);
+    if !sb.enabled || sb.backend != SandboxBackend::Auto {
+        return candidates;
+    }
+    let Some(hinted) = hinted.filter(|backend| *backend != Backend::None && !backend.is_reserved())
+    else {
+        return candidates;
+    };
+    // A configured host/none entry terminates automatic resolution. Candidates
+    // after it are not eligible for launch and therefore cannot be promoted.
+    let eligible_end = candidates
+        .iter()
+        .position(|candidate| candidate.backend == SandboxBackend::None)
+        .unwrap_or(candidates.len());
+    let Some(index) = candidates[..eligible_end]
+        .iter()
+        .position(|candidate| Backend::from_config(candidate.backend) == Some(hinted))
+    else {
+        return candidates;
+    };
+    if index > 0 {
+        let candidate = candidates.remove(index);
+        candidates.insert(0, candidate);
+    }
+    candidates
 }
 
 /// Whether an enabled `auto` sandbox's configured `backend_chain` explicitly
@@ -359,6 +396,98 @@ mod tests {
     }
 
     #[test]
+    fn candidate_hint_hits_then_retains_full_fallback_chain() {
+        let mut sb = sandbox(SandboxBackend::Auto);
+        sb.backend_chain = vec![PODMAN_PICK.into(), "docker".into(), "bwrap".into()];
+
+        let hinted_failure = candidates_with_hint(&sb, Some(Backend::Bwrap));
+        assert_eq!(
+            hinted_failure
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![
+                SandboxBackend::Bwrap,
+                SandboxBackend::Podman,
+                SandboxBackend::Docker,
+                SandboxBackend::None,
+            ]
+        );
+
+        // A failure of the first (hinted) attempt leaves the exact original
+        // walk behind it, so the resolver can continue without reconstructing
+        // or truncating the configured chain.
+        let mut original = candidates(&sb);
+        original.remove(2);
+        assert_eq!(
+            hinted_failure[1..]
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            original
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn candidate_hint_does_not_cross_host_stop() {
+        let mut sb = sandbox(SandboxBackend::Auto);
+        sb.backend_chain = vec!["host".into(), "bwrap".into()];
+
+        assert_eq!(
+            candidates_with_hint(&sb, Some(Backend::Bwrap))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::None, SandboxBackend::Bwrap]
+        );
+    }
+
+    #[test]
+    fn candidate_hint_does_not_override_explicit_backend_or_add_candidates() {
+        let mut explicit = sandbox(SandboxBackend::Docker);
+        explicit.backend_chain = vec![PODMAN_PICK.into(), "bwrap".into()];
+        assert_eq!(
+            candidates_with_hint(&explicit, Some(Backend::Bwrap))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Docker]
+        );
+
+        let mut automatic = sandbox(SandboxBackend::Auto);
+        automatic.backend_chain = vec![PODMAN_PICK.into()];
+        assert_eq!(
+            candidates_with_hint(&automatic, Some(Backend::Docker))
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Podman, SandboxBackend::None]
+        );
+    }
+
+    #[test]
+    fn reserved_sandbox_backend_keeps_diagnostic_value_and_uses_chain() {
+        let config: crate::config::Config = toml::from_str(
+            "[sandbox]\nbackend = \"smol\"\nbackend_chain = [\"bwrap\", \"none\"]\n",
+        )
+        .unwrap();
+        let request = launch_request(config.sandbox, &Placement::Local, None, false);
+
+        assert_eq!(request.sandbox.backend, SandboxBackend::Smol);
+        assert_eq!(request.explicit, None);
+        assert_eq!(
+            candidates(&request.sandbox)
+                .iter()
+                .map(|candidate| candidate.backend)
+                .collect::<Vec<_>>(),
+            vec![SandboxBackend::Bwrap, SandboxBackend::None]
+        );
+    }
+
+    #[test]
     fn launch_request_applies_only_local_picks_and_drops_host_toolchains() {
         let local = launch_request(
             sandbox(SandboxBackend::Auto),
@@ -396,6 +525,15 @@ mod tests {
         );
         assert_eq!(auto_pick.sandbox.backend, SandboxBackend::Auto);
         assert!(!auto_pick.from_pick);
+
+        let uppercase_auto = launch_request(
+            sandbox(SandboxBackend::Bwrap),
+            &Placement::Local,
+            Some("AUTO"),
+            saved_pick_is_override(Some("AUTO")),
+        );
+        assert_eq!(uppercase_auto.sandbox.backend, SandboxBackend::Bwrap);
+        assert!(!uppercase_auto.from_pick);
     }
 
     #[test]
@@ -403,8 +541,11 @@ mod tests {
         for saved in [None, Some(""), Some("  "), Some("auto")] {
             assert!(!saved_pick_is_override(saved));
         }
-        for saved in [Some("bwrap"), Some(" none "), Some(" AUTO ")] {
+        for saved in [Some("bwrap"), Some(" none ")] {
             assert!(saved_pick_is_override(saved));
+        }
+        for saved in [Some("AUTO"), Some(" Auto "), Some("unknown")] {
+            assert!(!saved_pick_is_override(saved));
         }
     }
 

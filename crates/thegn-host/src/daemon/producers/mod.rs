@@ -188,12 +188,22 @@ fn wanted_kinds(cfg: &Config) -> BTreeSet<ProducerKind> {
             None
         }
     };
-    let rules = rules(cfg, db.as_ref());
+    armed_kinds_for(cfg, db.as_ref())
+}
+
+/// Blocking: the kinds the daemon arms for `cfg` and the state `db`. The one
+/// source of arming inputs, shared with `thegn doctor` so its report matches
+/// what the daemon runs (per-repo `[autopilot]`, every push sink).
+pub(crate) fn armed_kinds_for(
+    cfg: &Config,
+    db: Option<&thegn_core::db::Db>,
+) -> BTreeSet<ProducerKind> {
+    let rules = rules(cfg, db);
     let inputs = ArmInputs {
         daemon_enabled: cfg.daemon.enabled,
         headless: cfg.daemon.headless_producers,
         rules: &rules,
-        autopilot_any: db.as_ref().is_some_and(|db| autopilot_any(cfg, db)),
+        autopilot_any: db.is_some_and(|db| autopilot_any(cfg, db)),
         pr_queue_enabled: cfg.pr_queue.enabled,
         github_mentions: cfg.notifications.github_mentions,
         push_configured: cfg.notifications.push.is_configured(),
@@ -380,11 +390,17 @@ fn take_over_if_dead(
     Ok(taken)
 }
 
-/// Release every lease this daemon holds (graceful shutdown). Blocking; a
-/// no-op unless the owner was installed.
+/// Release every producer lease held by this process (graceful shutdown).
+/// Blocking; matching holder pids make this safe before owner installation.
 pub(crate) fn release_all() {
-    if INSTALLED.get().is_none() {
-        return;
+    // A PR queue pass (the tick's or a `pr_queue.refresh`'s) may be acting at
+    // the forge: let it end, within a bound, before the lease that licenses it
+    // is released.
+    if !queues::wait_for_passes_idle(std::time::Duration::from_secs(10)) {
+        tracing::warn!(
+            target: "thegn::producers",
+            "a PR queue pass was still running at shutdown; releasing its lease anyway"
+        );
     }
     let pid = i64::from(std::process::id());
     let _ops = lock(&LEASE_OPS);
@@ -622,6 +638,7 @@ mod tests {
 
     #[test]
     fn the_uninstalled_owner_arms_nothing() {
+        let _state = crate::testenv::IsolatedState::new();
         rearm();
         assert!(!armed_any());
         assert!(status().iter().all(|(_, armed)| !armed));
@@ -910,6 +927,37 @@ mod tests {
         );
         assert_eq!(result, Pass::Paused);
         assert!(db.producer_lease(ProducerKind::PrQueue).unwrap().is_some());
+    }
+
+    #[test]
+    fn shutdown_during_a_tick_prevents_its_final_lease_renewal() {
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = Arc::new(Config::default());
+        let pid = i64::from(std::process::id());
+        let stop = CancellationToken::new();
+        let pass_stop = stop.clone();
+        let result = pass(
+            ProducerKind::Tracker,
+            pid,
+            60,
+            &cfg,
+            || !stop.is_cancelled(),
+            move |_| {
+                pass_stop.cancel();
+                std::thread::sleep(Duration::from_millis(20));
+                TickOutcome::Done { work: 1 }
+            },
+        );
+        assert_eq!(result, Pass::Ran(TickOutcome::Done { work: 1 }));
+        let db = thegn_core::db::Db::open().expect("isolated db");
+        let lease = db
+            .producer_lease(ProducerKind::Tracker)
+            .expect("lease query")
+            .expect("initial lease acquired");
+        assert!(
+            lease.expires_at_ms < now_ms() + ttl_ms(60) - 10,
+            "shutdown during the tick must skip its final renewal"
+        );
     }
 
     #[test]

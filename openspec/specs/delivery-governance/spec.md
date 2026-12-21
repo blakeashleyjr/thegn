@@ -44,6 +44,12 @@ reconciliation window.
 - **WHEN** a delivered-awaiting-archive entry is more than seven days old
 - **THEN** the offline gate fails and names the overdue change and reconciliation window
 
+#### Scenario: Nested task checkboxes are included in delivery completion
+
+- **WHEN** the delivery ledger contains a checkbox indented with ASCII spaces or tabs
+- **THEN** the checkbox counts as a task, and any unticked nested task prevents delivery completion
+- **AND** the Rust and Python parsers apply the same leading-whitespace rule
+
 ### Requirement: Live status is derived instead of copied into prose
 
 Validation pass counts, plugin API versions and supported runtime extension

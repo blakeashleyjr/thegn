@@ -4,8 +4,8 @@
 //!
 //! Threading contract: `spawn_issue_cache_refresh` runs its network + DB work
 //! on `sched::spawn_bg` and pulses the waker once at the end;
-//! `populate_tracker` runs on the hydration thread and reads only the DB
-//! cache (no network).
+//! `populate_tracker` runs on the hydration thread, reads the DB cache and
+//! repo issue overlay, and checks the live plugin registry (no network).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -328,7 +328,7 @@ pub(crate) enum RefreshSite {
     Daemon,
 }
 
-/// What one [`refresh_repo`] pass did.
+/// What one `refresh_repo` pass did.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -404,7 +404,7 @@ pub(crate) struct ProviderListResult {
 }
 
 /// Per-tick memo of list results, keyed by account name + provider + a digest
-/// of the account's config entry + the filter (see [`list_memo_key`]). The
+/// of the account's config entry + the filter (see `list_memo_key`). The
 /// daemon tick shares one across every repo it refreshes, so N repos sharing a
 /// tracker account make one list call per tick instead of N. Errors are
 /// memoized too: one failing account is not retried once per repo.
@@ -524,7 +524,7 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
 /// loop so the hydration pass re-reads the cache (`populate_tracker`), and
-/// returns [`RefreshSummary::YIELDED`].
+/// returns `RefreshSummary::YIELDED`.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -538,7 +538,7 @@ pub(crate) fn refresh_repo(
     refresh_repo_inner(cwd, app_cfg, waker, site, None, &ListMemo::default())
 }
 
-/// [`refresh_repo`] sharing a caller-owned [`ListMemo`]: the daemon tick
+/// `refresh_repo` sharing a caller-owned `ListMemo`: the daemon tick
 /// passes one memo for every repo it refreshes, so an account shared by N
 /// repos is listed once per tick. The cache diff and emit stay per repo.
 pub(crate) fn refresh_repo_memo(
@@ -581,12 +581,13 @@ fn refresh_repo_inner(
         return summary;
     }
     let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
+    let cfg = app_cfg.repo_issues(Some(&repo_root));
     // Only the background producer yields; an explicit refresh (report set) runs as before.
     let yield_to_daemon = site == RefreshSite::Ui
         && report.is_none()
         && crate::producer_yield::daemon_owns(thegn_core::producer_lease::ProducerKind::Tracker);
     let plugin_accounts: std::collections::HashSet<String> =
-        crate::plugin_providers::issue_backends()
+        crate::plugin_providers::issue_backends_for_scope(&cfg)
             .into_iter()
             .map(|(account, _)| account)
             .collect();
@@ -604,7 +605,6 @@ fn refresh_repo_inner(
             return RefreshSummary::YIELDED;
         }
     }
-    let cfg = app_cfg.repo_issues(Some(&repo_root));
     let accounts = cfg.active_accounts();
     if accounts.is_empty() && plugin_accounts.is_empty() {
         if let Some(report) = report {
@@ -655,7 +655,7 @@ fn refresh_repo_inner(
         scoped.accounts_restricted = true;
         let mut router = IssueRouter::from_config_at(&scoped, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &cfg);
         if !router.is_configured() {
             return Some(Vec::new());
         }
@@ -704,6 +704,7 @@ fn refresh_repo_inner(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let linked_refs = db.linked_issue_refs(&repo_key).unwrap_or_default();
     let mut changed = false;
     let shared = shared_issue_ids(&per_provider);
     for (account, ProviderListResult { provider, outcome }) in per_provider {
@@ -809,7 +810,7 @@ fn refresh_repo_inner(
         // Overdue is re-derived (not diffed) each refresh; the store-side
         // emit-once (`put_notification_once`) keeps it to one row per
         // (issue, due date).
-        for (source_ref, msg) in overdue_notifications(&issues, &linked, thegn_core::util::now()) {
+        for (source_ref, msg) in overdue_notifications_now(&issues, &linked_refs) {
             let msg = account_qualified(msg, &source_ref, &shared, &account);
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
             if matches!(
@@ -957,7 +958,7 @@ pub(crate) fn send_tracker_toast(
     }
 }
 
-fn prepare_tracker_toast_message(message: &str) -> String {
+pub(crate) fn prepare_tracker_toast_message(message: &str) -> String {
     truncate_report_text(&sanitize_and_redact(message), MAX_REPORT_MESSAGE_CHARS)
 }
 
@@ -1030,13 +1031,21 @@ pub(crate) fn tracker_diff_notifications(
 /// due date) — moving the date re-arms, a rerun with the same date doesn't.
 pub(crate) fn overdue_notifications(
     issues: &[thegn_core::issue::Issue],
-    linked: &std::collections::HashSet<String>,
+    linked: &[(String, Option<thegn_core::issue::IssueRef>)],
     now_ms: i64,
 ) -> Vec<(String, String)> {
     use thegn_core::issue::IssueStatus;
     issues
         .iter()
-        .filter(|i| linked.contains(&i.id))
+        .filter(|issue| {
+            linked.iter().any(|(id, issue_ref)| {
+                id == &issue.id
+                    && issue_ref.as_ref().is_none_or(|issue_ref| {
+                        issue.account.as_deref() == Some(issue_ref.account.as_str())
+                            && issue.provider == issue_ref.provider
+                    })
+            })
+        })
         .filter(|i| !matches!(i.status, IssueStatus::Done | IssueStatus::Cancelled))
         .filter_map(|i| {
             let due = i.due_at_ms?;
@@ -1052,6 +1061,17 @@ pub(crate) fn overdue_notifications(
             ))
         })
         .collect()
+}
+
+/// `overdue_notifications` against the wall clock. `due_at_ms` is epoch
+/// milliseconds, so the clock must be too: comparing it against epoch
+/// *seconds* made every real due date look a thousand-fold in the future and
+/// overdue notices never fired.
+fn overdue_notifications_now(
+    issues: &[thegn_core::issue::Issue],
+    linked: &[(String, Option<thegn_core::issue::IssueRef>)],
+) -> Vec<(String, String)> {
+    overdue_notifications(issues, linked, thegn_core::util::now_ms())
 }
 
 pub(crate) fn shared_issue_ids(
@@ -1090,8 +1110,9 @@ pub(crate) fn move_on_merge_failure_message(id: &str, error: &str) -> String {
     )
 }
 
-/// Load the tracker caches into the panel model (hydration-thread side, DB
-/// only — the background refresh keeps the cache warm). Loads every cached
+/// Load tracker caches and configuration into the panel model on the hydration
+/// thread. Cache rows come from the DB; the repo overlay and live plugin
+/// registry determine whether the panel is configured. Loads every cached
 /// provider for this repo and concatenates, so multiple trackers (e.g.
 /// Linear + Jira) aggregate into one list.
 pub(crate) fn populate_tracker(
@@ -1101,22 +1122,71 @@ pub(crate) fn populate_tracker(
     app_cfg: &thegn_core::config::Config,
     panel: &mut crate::panel::PanelData,
 ) {
-    let cached = db.get_all_issue_cache(repo_key);
+    let issues_cfg = app_cfg.repo_issues(Some(std::path::Path::new(repo_key)));
+    let allowed_accounts: std::collections::HashSet<String> = issues_cfg
+        .active_accounts()
+        .into_iter()
+        .map(|account| account.name)
+        .chain(issues_cfg.account_scope_names.iter().cloned())
+        .collect();
+    let cached = db.get_all_issue_cache_with_accounts(repo_key);
+    // Failures are recorded (and cleared) under the refreshing worktree's own
+    // path, not the shared repo cache key, so read them back the same way: a
+    // linked worktree's failed refresh must not read as "loading…" forever.
     let load = tracker_load(
         cached.as_ref().map(|rows| rows.len()).map_err(|_| ()),
         tracker_failures()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(repo_key)
+            .get(cwd.to_string_lossy().as_ref())
             .map(String::as_str),
     );
     panel.tracker_load = load;
     if let Ok(cached) = cached {
-        for (_provider, json) in cached {
+        for (provider, cache_account, json) in cached {
             if let Some(mut entry) = IssueCacheEntry::parse(&json) {
                 entry
                     .issues
                     .retain(|issue| thegn_svc::issue::validate_issue_identity(issue).is_ok());
+                if issues_cfg.accounts_restricted {
+                    let provider_names = provider_scope_names(&provider);
+                    let fallback_account = entry
+                        .partial
+                        .as_ref()
+                        .map(|partial| partial.account.as_str())
+                        .filter(|account| !account.is_empty())
+                        .or_else(|| {
+                            entry
+                                .issues
+                                .iter()
+                                .find_map(|issue| issue.account.as_deref())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if cache_account.is_empty() {
+                                provider_names.first().cloned().unwrap_or_default()
+                            } else {
+                                cache_account.clone()
+                            }
+                        });
+                    entry.issues.retain(|issue| {
+                        let account = issue.account.as_deref().unwrap_or(&fallback_account);
+                        allowed_accounts.contains(account)
+                            || allowed_accounts.contains(&cache_account)
+                            || provider_names
+                                .iter()
+                                .any(|name| allowed_accounts.contains(name))
+                    });
+                    if entry.partial.as_ref().is_some_and(|partial| {
+                        !allowed_accounts.contains(&partial.account)
+                            && !allowed_accounts.contains(&cache_account)
+                            && !provider_names
+                                .iter()
+                                .any(|name| allowed_accounts.contains(name))
+                    }) {
+                        entry.partial = None;
+                    }
+                }
                 panel.tracker_issues.append(&mut entry.issues);
                 if let Some(partial) = entry.partial {
                     panel.tracker_partial.push(partial);
@@ -1131,10 +1201,33 @@ pub(crate) fn populate_tracker(
     if let Ok(links) = db.issue_links_for_repo(repo_key, &cwd.to_string_lossy()) {
         panel.tracker_link_metadata = links;
     }
-    // Pure config check (no secrets, no network): is any issue account active
-    // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
-    // panel say "off" (unconfigured) vs "clear" (empty) honestly.
-    panel.issues_configured = !app_cfg.issues.active_accounts().is_empty();
+    // Config check (no secrets or network): honor this repo's overlay, account
+    // scope and provider contributions so the panel distinguishes "off" from
+    // "clear".
+    panel.issues_configured = issues_configured(
+        &issues_cfg,
+        !crate::plugin_providers::issue_backends_for_scope(&issues_cfg).is_empty(),
+    );
+}
+
+fn issues_configured(
+    issues_cfg: &thegn_core::config::IssuesConfig,
+    has_plugin_provider: bool,
+) -> bool {
+    has_plugin_provider
+        || !issues_cfg.active_accounts().is_empty()
+        || !issues_cfg.account_scope_names.is_empty()
+}
+
+fn provider_scope_names(provider: &str) -> Vec<String> {
+    match provider.strip_prefix("plugin:") {
+        Some(plugin) => vec![
+            provider.to_owned(),
+            plugin.to_owned(),
+            format!("plugin-{plugin}"),
+        ],
+        None => vec![provider.to_owned()],
+    }
 }
 
 #[cfg(test)]
@@ -1142,11 +1235,53 @@ mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
         format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
-        overdue_notifications, partial_cache_entry, populate_tracker,
+        overdue_notifications, overdue_notifications_now, partial_cache_entry, populate_tracker,
         prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
     use super::{RefreshSite, RefreshSummary, should_fetch};
+
+    #[test]
+    fn repo_overlay_restricting_all_accounts_marks_issues_unconfigured() {
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n").unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &crate::repo_issues::test_support::two_account_config(),
+            &mut panel,
+        );
+        assert!(!panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
+    }
+
+    #[test]
+    fn plugin_only_issue_provider_marks_issues_configured() {
+        let _registry_guard = crate::plugin_providers::test_support::lock_registry();
+        crate::plugin_providers::test_support::clear_registry();
+        crate::plugin_providers::test_support::register_provider();
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut panel = crate::panel::PanelData::default();
+        let repo_key = repo.path().to_string_lossy().into_owned();
+        populate_tracker(
+            &db,
+            &repo_key,
+            repo.path(),
+            &thegn_core::config::Config::default(),
+            &mut panel,
+        );
+        assert!(panel.issues_configured);
+        crate::plugin_providers::test_support::clear_registry();
+    }
 
     #[test]
     #[expect(
@@ -1301,6 +1436,26 @@ mod tests {
                 list_memo_key(&gh, &f("o/a"), Path::new("/repo/a")),
                 list_memo_key(&gh, &f("o/b"), Path::new("/repo/b"))
             );
+        }
+
+        #[test]
+        fn repo_scope_does_not_split_linear_jira_or_kaneo_keys() {
+            let f = |r: &str| IssueFilter {
+                repo: Some(r.into()),
+                ..IssueFilter::default()
+            };
+            for provider in [
+                IssueProviderKind::Linear,
+                IssueProviderKind::Jira,
+                IssueProviderKind::Kaneo,
+            ] {
+                let account = account(provider.as_str(), provider);
+                assert_eq!(
+                    list_memo_key(&account, &f("o/a"), Path::new("/repo/a")),
+                    list_memo_key(&account, &f("o/b"), Path::new("/repo/b")),
+                    "tracker list results are account scoped, not repo scoped"
+                );
+            }
         }
 
         fn keyed(
@@ -1556,12 +1711,23 @@ mod tests {
     fn two_accounts_overdue_rows_stay_distinct() {
         use thegn_core::issue::Issue;
 
-        let linked = std::collections::HashSet::from(["linear:ENG-1".to_owned()]);
-        let shared = linked.clone();
+        let linked = ["work", "home"]
+            .map(|account| {
+                (
+                    "linear:ENG-1".to_owned(),
+                    Some(
+                        thegn_core::issue::IssueRef::new("linear", account, "linear:ENG-1")
+                            .unwrap(),
+                    ),
+                )
+            })
+            .to_vec();
+        let shared = std::collections::HashSet::from(["linear:ENG-1".to_owned()]);
         let messages = ["work", "home"].map(|account| {
             let issues = [Issue {
                 id: "linear:ENG-1".into(),
                 number: "ENG-1".into(),
+                provider: "linear".into(),
                 account: Some(account.into()),
                 due_at_ms: Some(0),
                 ..Default::default()
@@ -1574,6 +1740,31 @@ mod tests {
         });
 
         assert_ne!(messages[0], messages[1]);
+    }
+
+    #[test]
+    fn overdue_matches_the_linked_account_and_keeps_legacy_links() {
+        use thegn_core::issue::{Issue, IssueRef};
+
+        let linked = vec![(
+            "linear:ENG-9".to_owned(),
+            Some(IssueRef::new("linear", "work", "linear:ENG-9").unwrap()),
+        )];
+        let issues = ["work", "home"].map(|account| Issue {
+            id: "linear:ENG-9".into(),
+            number: "ENG-9".into(),
+            provider: "linear".into(),
+            account: Some(account.into()),
+            due_at_ms: Some(0),
+            ..Default::default()
+        });
+
+        let overdue = overdue_notifications(&issues, &linked, 1);
+        assert_eq!(overdue.len(), 1);
+        assert_eq!(overdue[0].0, "linear:ENG-9");
+
+        let legacy = vec![("linear:ENG-9".to_owned(), None)];
+        assert_eq!(overdue_notifications(&issues, &legacy, 1).len(), 2);
     }
 
     #[test]
@@ -1686,6 +1877,77 @@ mod tests {
     }
 
     #[test]
+    fn repo_account_scope_filters_preexisting_issue_cache_rows() {
+        use thegn_core::store::CacheStore;
+
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[issues]\naccounts = [\"plugin-demo\"]\n",
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let entry = |provider: &str, cache_account: &str, route_account: &str, id: &str| {
+            thegn_core::issue::IssueCacheEntry {
+                issues: vec![thegn_core::issue::Issue {
+                    id: format!("{provider}:{id}"),
+                    number: id.into(),
+                    provider: provider.into(),
+                    url: "https://example.invalid/issue".into(),
+                    account: Some(route_account.into()),
+                    ..Default::default()
+                }],
+                partial: Some(thegn_core::issue::IssueCachePartial {
+                    account: cache_account.into(),
+                    reason: "page cap".into(),
+                    checked_at_ms: 7,
+                    showing_last_good: Some(false),
+                }),
+            }
+        };
+        for (provider, cache_account, route_account, id) in [
+            ("plugin:demo", "Demo account", "plugin-demo", "DEMO-1"),
+            ("plugin:other", "Other account", "plugin-other", "OTHER-1"),
+        ] {
+            db.put_issue_cache(
+                &repo.path().to_string_lossy(),
+                provider,
+                cache_account,
+                &entry(provider, cache_account, route_account, id)
+                    .to_json()
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let app_cfg = thegn_core::config::Config::default();
+        let mut panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            &repo.path().to_string_lossy(),
+            repo.path(),
+            &app_cfg,
+            &mut panel,
+        );
+        assert_eq!(panel.tracker_issues.len(), 1);
+        assert_eq!(panel.tracker_issues[0].id, "plugin:demo:DEMO-1");
+        assert_eq!(panel.tracker_partial.len(), 1);
+        assert_eq!(panel.tracker_partial[0].account, "Demo account");
+
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n").unwrap();
+        let mut empty_panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            &repo.path().to_string_lossy(),
+            repo.path(),
+            &app_cfg,
+            &mut empty_panel,
+        );
+        assert!(empty_panel.tracker_issues.is_empty());
+        assert!(empty_panel.tracker_partial.is_empty());
+    }
+
+    #[test]
     fn shared_issue_cache_populates_every_worktree_in_the_repo() {
         use std::path::Path;
         use thegn_core::store::CacheStore;
@@ -1751,6 +2013,56 @@ mod tests {
             tracker_load(Ok(0), Some(&message)),
             DocLoad::Failed("could not open issue cache".into())
         );
+    }
+
+    #[test]
+    fn linked_worktree_tracker_failure_reaches_its_panel() {
+        use crate::panel::gitui::DocLoad;
+        use std::path::Path;
+
+        // The refresh records failures under the worktree it ran in, while
+        // the panel reads the repo-wide cache key; a linked worktree's empty
+        // cache must still surface the error, not "loading…".
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let worktree = Path::new("/repo-linked-failure-test/worktree-a");
+        record_tracker_failure(worktree, "tracker token rejected", None);
+        let mut panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            "/repo-linked-failure-test/root",
+            worktree,
+            &thegn_core::config::Config::default(),
+            &mut panel,
+        );
+        tracker_failures()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&worktree.to_string_lossy().into_owned());
+        assert_eq!(
+            panel.tracker_load,
+            DocLoad::Failed("tracker token rejected".into())
+        );
+    }
+
+    #[test]
+    fn overdue_check_uses_the_millisecond_clock() {
+        use thegn_core::issue::Issue;
+
+        // Due one hour ago, in epoch milliseconds like every provider writes.
+        let issues = [Issue {
+            id: "linear:ENG-9".into(),
+            number: "ENG-9".into(),
+            due_at_ms: Some(thegn_core::util::now_ms() - 3_600_000),
+            ..Default::default()
+        }];
+        let linked = [("linear:ENG-9".to_owned(), None)];
+        let rows = overdue_notifications_now(&issues, &linked);
+        assert_eq!(
+            rows.len(),
+            1,
+            "an issue past due must be reported: {rows:?}"
+        );
+        assert_eq!(rows[0].0, "linear:ENG-9");
     }
 
     #[test]

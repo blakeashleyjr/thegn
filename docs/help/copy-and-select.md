@@ -25,14 +25,14 @@ Getting text out of a pane, and finding it in the first place.
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `Ctrl-Alt-c` / `Ctrl-Shift-c` | the current selection, or the whole visible pane if nothing is selected |
 
-Drag with the mouse to select; the drag itself copies on release. In a normal
-pane at the live tail, starting a host-side drag pins the viewport one line into
-scrollback, so streaming output does not move the text under the pointer when
-history is available. Starting from an already-scrolled view preserves that
-view. A plain click returns to the live tail if the click introduced the pin.
-Use `PageDown` or `Shift-PageDown` to scroll toward the live tail. Full-screen
-programs use the alternate screen and have no scrollback; use `Alt-r` replay to
-inspect their recorded output.
+Drag with the mouse to select; the drag itself copies on release. A pane press
+never moves the viewport. Once a press becomes a drag, the pane's visible cells
+freeze until release, so streaming output and full-screen redraws cannot change
+the text being selected. PTY output continues in the background, and the live
+pane appears again after release. Dragging past the top or bottom edge ends the
+freeze and resumes live autoscroll. A quick press and release within one cell
+per direction focuses the pane without selecting or copying. Use `PageDown` or
+`Shift-PageDown` to scroll toward the live tail.
 
 If there is no selection, the copy key takes the pane's **visible screen** —
 including what you have scrolled back to, not just the live tail.
@@ -88,15 +88,38 @@ the retained window. `e` exports the retained history as a `.cast` file under
 the recordings directory; when history is partial, the toast and cast marker
 identify it as partial.
 
+In the native GUI, replay and cast export also use the selected pane's retained
+scrollback and current screen. Export writes that pane-only cast with owner-only
+permissions; whole-session recording remains a separate action.
+
 ## Registers
 
 Yanks land in named registers, vim-style. `"` is the default and `+` is
 the system clipboard. Registers live in memory only by default, so yanked
 text is never written to disk and does not survive a restart. To keep them
 across restarts, set `[clipboard] persist_registers = true`; the text is then
-stored in the state database (`"+` is never stored). **Paste from register** (palette, or bind
+stored in the state database (`"+` is never stored). The native GUI client
+instead keeps its registers in `client-prefs.json` (per profile), so a yank
+survives a restart there. **Paste from register** (palette, or bind
 `paste-register`) prompts for the register character and pastes it into the
 focused pane.
+
+In the native GUI client both register actions open a filterable list.
+**Paste from register** lists every register that holds text, each with a
+preview, then the system clipboard (`+`); **Copy selection to register** lists
+every register name, so an old one is overwritten knowingly. `↵` applies the
+highlighted entry and `Esc` leaves everything as it was. The client keeps its
+registers in its own settings file (`client-prefs.json`), not in the state database.
+
+**Paste safety.** When the program in the pane has turned on bracketed paste
+(shells and editors usually do), thegn wraps the paste in the bracket markers
+and removes every escape and other control character except tab, newline and
+carriage return from the text first, so a pasted payload cannot close the
+bracket and have the rest run as typed input. Newlines inside the bracket are
+left alone, so the program decides whether they run. When the program has not
+turned bracketed paste on, thegn cannot make a paste safe: the text reaches it
+as ordinary keystrokes, newlines included. Review text you copy from an
+untrusted page before pasting it into such a program.
 
 ## Paste an image
 
@@ -111,7 +134,8 @@ generated-name PNG:
   `0600` file), and its absolute path is pasted;
 - a **remote** pane (ssh / provider worktree) has the bytes streamed over the
   worktree's existing ssh control channel into a confined drop dir in your own
-  account (`[clipboard] remote_dir`), and the **remote** path is pasted.
+  account (`[clipboard] remote_dir`), and the **remote** absolute path is
+  pasted (a relative `remote_dir` is taken from the remote worktree directory).
 
 The register paste `"` `+` does the same when the clipboard holds no text —
 text always wins. Old drops are swept on the next paste (`[clipboard]

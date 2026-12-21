@@ -1,6 +1,6 @@
 //! Per-process sampling for the monitor's Processes tab.
 //!
-//! Kept apart from [`crate::sample::StatsSampler`] on purpose, in two ways.
+//! Kept apart from `StatsSampler` on purpose, in two ways.
 //!
 //! **A separate `System` instance.** The main sampler's narrow
 //! `refresh_processes_specifics(ProcessesToUpdate::Some(&pids))` path is
@@ -17,9 +17,10 @@
 //! half-second spacing it is noise rather than data.
 //!
 //! If a *targeted* refresh is ever needed here, it must route through
-//! [`dedup_pids`]. Hand-rolling a second PID-list builder is exactly how that
+//! `dedup_pids`. Hand-rolling a second PID-list builder is exactly how that
 //! abort comes back.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use std::{fs::File, io::Read};
 
@@ -68,8 +69,9 @@ pub struct ProcSample {
     /// carry secrets that have no business in a UI list.
     pub name: String,
     /// Per-core sum, unclamped — the same convention as `self_cpu_pct`, so a
-    /// busy multi-threaded process reads above 100%.
-    pub cpu_pct: f32,
+    /// busy multi-threaded process reads above 100%. `None` means unprimed or
+    /// unavailable for this pass, while `Some(0.0)` is a measured zero.
+    pub cpu_pct: Option<f32>,
     pub rss_bytes: u64,
     pub run_secs: u64,
     pub owner: ProcOwner,
@@ -176,7 +178,7 @@ pub(crate) fn dedup_pids(mut v: Vec<Pid>) -> Vec<Pid> {
 pub struct ProcSampler {
     sys: System,
     /// Reused between passes so the common case allocates nothing: only the
-    /// ≤2·[`TOP_N`] survivors get a `ProcSample` (and its `String`) built.
+    /// ≤2·`TOP_N` survivors get a `ProcSample` (and its `String`) built.
     scratch: Vec<(Pid, f32, u64)>,
     start_path: String,
     start_buf: Vec<u8>,
@@ -290,6 +292,29 @@ impl ProcSampler {
         );
         let total = self.scratch.len();
 
+        // Build owner totals from the complete sysinfo map before selecting
+        // the bounded display rows. Portable platforms do not have the native
+        // `/proc` summary, but still have the parent links needed for rollups.
+        let readings = self
+            .scratch
+            .iter()
+            .map(|(pid, cpu, rss)| {
+                let process = self.sys.process(*pid);
+                (
+                    pid.as_u32(),
+                    process.and_then(|p| p.parent()).map(Pid::as_u32),
+                    self.primed.then_some(*cpu),
+                    *rss,
+                )
+            })
+            .collect::<Vec<_>>();
+        let summary = Self::portable_summary(
+            &readings,
+            self.self_pid,
+            self.daemon_pid,
+            &self.pane_pids,
+        );
+
         // Pass 2: keep the union of the two top-N sets, so the UI can re-sort
         // without waiting for a fresh sample under a new key.
         let keep = self.rows.max(TOP_N).min(total);
@@ -316,7 +341,7 @@ impl ProcSampler {
                     start_time: p.start_time(),
                     start_ticks,
                     name: name.chars().take(32).collect(),
-                    cpu_pct: p.cpu_usage(),
+                    cpu_pct: self.primed.then(|| p.cpu_usage()),
                     rss_bytes: p.memory(),
                     run_secs: p.run_time(),
                     owner: self.owner_of(pid),
@@ -333,7 +358,84 @@ impl ProcSampler {
             total,
             primed,
             enabled: true,
-            summary: None,
+            summary: Some(summary),
+        }
+    }
+
+    fn owner_for_parent_map(
+        pid: u32,
+        parents: &std::collections::HashMap<u32, Option<u32>>,
+        self_pid: u32,
+        daemon_pid: Option<u32>,
+        pane_pids: &[(u32, u32)],
+    ) -> ProcOwner {
+        let mut current = pid;
+        for _ in 0..MAX_ANCESTRY {
+            if current == self_pid {
+                return ProcOwner::ThegnSelf;
+            }
+            if Some(current) == daemon_pid {
+                return ProcOwner::ThegnDaemon;
+            }
+            if let Some((_, pane)) = pane_pids.iter().find(|(root, _)| *root == current) {
+                return ProcOwner::Pane(*pane);
+            }
+            match parents.get(&current).copied().flatten() {
+                Some(parent) if parent != current => current = parent,
+                _ => break,
+            }
+        }
+        ProcOwner::Other
+    }
+
+    fn portable_summary(
+        readings: &[(u32, Option<u32>, Option<f32>, u64)],
+        self_pid: u32,
+        daemon_pid: Option<u32>,
+        pane_pids: &[(u32, u32)],
+    ) -> ProcSummary {
+        let parents = readings
+            .iter()
+            .map(|(pid, ppid, _, _)| (*pid, *ppid))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut owners = ProcOwnerSummary::default();
+        owners.ui.rss_bytes = Some(0);
+        owners.daemon.rss_bytes = Some(0);
+        owners.panes.rss_bytes = Some(0);
+        owners.other.rss_bytes = Some(0);
+        let mut pane_totals = BTreeMap::<u32, ProcOwnerTotals>::new();
+        for (pid, _, cpu, rss) in readings {
+            let owner = Self::owner_for_parent_map(*pid, &parents, self_pid, daemon_pid, pane_pids);
+            match owner {
+                ProcOwner::ThegnSelf => fold_portable_total(&mut owners.ui, *cpu, *rss),
+                ProcOwner::ThegnDaemon => fold_portable_total(&mut owners.daemon, *cpu, *rss),
+                ProcOwner::Pane(id) => {
+                    let totals = pane_totals.entry(id).or_insert_with(|| ProcOwnerTotals {
+                        rss_bytes: Some(0),
+                        ..ProcOwnerTotals::default()
+                    });
+                    fold_portable_total(totals, *cpu, *rss);
+                }
+                ProcOwner::Other => fold_portable_total(&mut owners.other, *cpu, *rss),
+            }
+        }
+        for totals in pane_totals.values() {
+            owners.panes.count += totals.count;
+            if let Some(cpu) = totals.cpu_pct {
+                owners.panes.cpu_pct = Some(owners.panes.cpu_pct.unwrap_or(0.0) + cpu);
+            }
+            if let Some(rss) = totals.rss_bytes {
+                owners.panes.rss_bytes =
+                    Some(owners.panes.rss_bytes.unwrap_or(0).saturating_add(rss));
+            } else {
+                owners.panes.rss_bytes = None;
+            }
+        }
+        ProcSummary {
+            tasks: readings.len(),
+            owners,
+            pane_totals: pane_totals.into_iter().collect(),
+            ..ProcSummary::default()
         }
     }
 
@@ -370,6 +472,16 @@ impl ProcSampler {
             }
         }
         ProcOwner::Other
+    }
+}
+
+fn fold_portable_total(totals: &mut ProcOwnerTotals, cpu: Option<f32>, rss: u64) {
+    totals.count += 1;
+    if let Some(cpu) = cpu {
+        totals.cpu_pct = Some(totals.cpu_pct.unwrap_or(0.0) + f64::from(cpu));
+    }
+    if let Some(total) = &mut totals.rss_bytes {
+        *total = total.saturating_add(rss);
     }
 }
 
@@ -522,6 +634,33 @@ mod tests {
         assert_eq!(s.owner_of(Pid::from_u32(777)), ProcOwner::Pane(3));
         // An unrelated pid with no parent chain is simply Other, not a panic.
         assert_eq!(s.owner_of(Pid::from_u32(999_999)), ProcOwner::Other);
+    }
+
+    #[test]
+    fn portable_summary_rolls_up_complete_process_trees() {
+        let readings = [
+            (10, Some(1), Some(1.0), 100),
+            (11, Some(10), Some(2.0), 200),
+            (12, Some(11), Some(3.0), 300),
+            (20, Some(1), Some(4.0), 400),
+            (30, Some(1), Some(5.0), 500),
+            (40, Some(1), Some(6.0), 600),
+        ];
+        let summary = ProcSampler::portable_summary(&readings, 20, Some(30), &[(10, 7)]);
+
+        assert_eq!(summary.tasks, readings.len());
+        assert_eq!(summary.owners.ui.count, 1);
+        assert_eq!(summary.owners.ui.rss_bytes, Some(400));
+        assert_eq!(summary.owners.daemon.cpu_pct, Some(5.0));
+        assert_eq!(summary.owners.other.count, 1);
+        assert_eq!(summary.owners.other.rss_bytes, Some(600));
+        assert_eq!(summary.owners.panes.count, 3);
+        assert_eq!(summary.owners.panes.cpu_pct, Some(6.0));
+        assert_eq!(summary.owners.panes.rss_bytes, Some(600));
+        assert_eq!(summary.pane_totals.len(), 1);
+        assert_eq!(summary.pane_totals[0].0, 7);
+        assert_eq!(summary.pane_totals[0].1.cpu_pct, Some(6.0));
+        assert_eq!(summary.pane_totals[0].1.rss_bytes, Some(600));
     }
 
     #[test]

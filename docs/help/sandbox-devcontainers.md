@@ -46,12 +46,20 @@ A repo JSON file is untrusted, just like any other cloned executable content.
 thegn records trust-on-first-use approval separately for its image, build,
 compose, mounts, ports, lifecycle, and features categories. An unapproved
 category stays pending and is not applied; the worktree still opens. Editing a
-request changes its canonical form and requires approval again.
+request changes its canonical form and requires approval again. The features
+approval covers each feature's options and `overrideFeatureInstallOrder`, so
+changing either asks again.
 
 Literal `containerEnv` and `remoteEnv` values do not prompt, but host-variable
 substitution is clamped: `${localEnv:NAME}` is available only when `NAME` is in
-the effective `[sandbox] env_passthrough` list. A blocked name becomes empty
-and is reported without exposing its value.
+the effective `[sandbox] env_passthrough` list. A blocked name uses its default
+(or becomes empty when no default is present) and is reported without exposing
+its value. `${localEnv:NAME:default}` and
+`${containerEnv:NAME:default}` use the text after the first `:` following the
+name when `NAME` is unset or blocked (a set but empty value stays empty); the
+allowlist always checks the bare `NAME`. On the native path, explicitly
+declared `containerEnv` values are available for substitution. Values supplied
+only by the image are unavailable.
 
 Under a named profile (`--profile <name>`), ambient credentials are denied
 by default for sandboxes, devcontainer `${localEnv:}` substitutions and
@@ -80,11 +88,14 @@ always refuses them and names the reason. Bind mounts that resolve to a
 container-engine socket, or contain one in an ancestor directory, are also
 privilege requests: they are omitted from the generic mounts approval and
 reported as `refused: engine-socket`. Binds of thegn's control or state
-directories are refused the same way. Recognized fields that thegn does not
+directories, or of anything inside them, are refused the same way. A bind
+whose source or target contains `:` is skipped with a warning. Recognized fields that thegn does not
 apply — such as `hostRequirements`, port attributes, `waitFor`,
 `workspaceMount`, `overrideCommand`, `secrets`, remote-user/UID settings, and
 compose overrides — are reported as reserved. Unknown top-level keys are also
-reported and not applied; editor-only `customizations` is ignored silently.
+reported and not applied; editor-only `customizations` and the descriptive
+`name` and `$schema` keys are ignored silently and do not block the CLI
+provider.
 This is the supported subset for this thegn version, not a promise to mirror
 every current or future containers.dev field.
 
@@ -96,14 +107,19 @@ Volumes configured under `[sandbox] volumes` are not owner-bound.
 Supported native OCI behavior includes image, Dockerfile build, compose
 service, mounts, forwarded ports, container/process environment, lifecycle
 hooks, and in-container feature installs. `overrideFeatureInstallOrder` is
-honored; fetched `installsAfter`/`dependsOn` metadata ordering, generated
-Dockerfile feature layers, and `devcontainer.metadata` image-label merging are
-reserved.
+honored. A feature given a plain string, such as
+`"ghcr.io/devcontainers/features/go:1": "1.21"`, installs with that string as
+its `version` option. Fetched `installsAfter`/`dependsOn` metadata ordering,
+generated Dockerfile feature layers, and `devcontainer.metadata` image-label
+merging are reserved.
 
 The image thegn builds for a devcontainer `build` is tagged from the build
 declaration and Dockerfile contents, so changing the Dockerfile rebuilds it on
 the next launch. If the Dockerfile cannot be read for hashing, thegn warns and
 uses the declaration alone for the tag.
+
+Build argument keys must be non-empty and cannot contain `=`. Invalid keys are
+skipped with a warning; valid build arguments continue to apply.
 
 The image tag also covers files in the build `context`: their relative paths,
 contents and symlink targets, but not file permission bits. A top-level `.git`
@@ -126,10 +142,12 @@ pane shell — thegn has no distinct attach event, so per-pane is its explicit
 per-start/attach analogue.
 
 For a local, fully approved config containing only safely applied fields, an
-installed `devcontainer` CLI may be **CLI-ready**. If that bounded provider
+installed `devcontainer` CLI may be **CLI-ready**. If the bounded provider
 probe is unavailable/degraded, the config is not safe to pass through raw, or
-`devcontainer up` fails, thegn uses its existing native OCI path for the
-supported approved subset. A non-OCI backend cannot honor an
+the CLI is confirmed not to have started, thegn uses its existing native OCI
+path for the supported approved subset. If a started `devcontainer up` exits
+nonzero or has another uncertain outcome, the launch is held and stops without
+OCI fallback. A non-OCI backend cannot honor an
 image/build/compose source; doctor reports that degradation instead of
 silently claiming the container shape was used. While falling back between
 backends, a backend whose launch probe failed is remembered for the same

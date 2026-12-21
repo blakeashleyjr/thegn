@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::outln;
+use thegn_core::util::sh_quote;
 
 pub(crate) fn gate_error_context(
     phase: Option<integrate::GatePhase>,
@@ -54,6 +55,23 @@ fn dropped_branch_tip(
         Ok(_) | Err(thegn_core::git_run::GitOutcome::Exit { code: Some(1), .. }) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The `Resume:` line for an ordered fold that deferred `from`. `--into` is
+/// repeated only when the run itself used it: adding it to a plain ordered
+/// fold would turn the resumed landing on the configured target into a stack
+/// fold with `on_landed` lifecycle handling switched off.
+fn resume_hint(order: &str, used_into: bool, push_mode: bool, target: &str, from: &str) -> String {
+    let into = if used_into && !push_mode {
+        format!(" --into {}", sh_quote(target))
+    } else {
+        String::new()
+    };
+    format!(
+        "Resume: thegn integrate --order {}{into} --from {}",
+        sh_quote(order),
+        sh_quote(from)
+    )
 }
 
 pub(crate) fn integration_outcome(
@@ -130,9 +148,20 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     // its host). In `route_to_host` mode the fold still runs in the target repo's
     // object store, so a remote target must be folded on its own host.
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-    if !push_mode {
-        let db = Db::open().context("remote-target guard database unavailable")?;
-        if let Some(msg) = crate::merge_ops::remote_target_guard(&db, &repo_root)? {
+    let require_enqueue = resolved.require_enqueue && !args.all && args.order.is_none();
+    {
+        let db = Db::open().map_err(|error| {
+            if require_enqueue {
+                error.context(crate::PublicRefusal(
+                    "Merge queue database could not be read during preparation; integration held."
+                        .into(),
+                ))
+            } else {
+                error.context("remote-target guard database unavailable")
+            }
+        })?;
+        let guard = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)?;
+        if let Some(msg) = guard {
             outln!("{msg}");
             return Ok(());
         }
@@ -228,11 +257,21 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
 
     // `--all` is the explicit, per-run opt out of the queue: fold every eligible
     // branch, the pre-`require_enqueue` behavior, without editing config.
-    let require_enqueue = mq.require_enqueue && !args.all;
+    let require_enqueue = mq.require_enqueue && !args.all && args.order.is_none();
     if require_enqueue && args.order.is_none() {
-        let enqueued = Db::open()
-            .map(|db| integrate::enqueued_worktrees(&db, &target))
-            .unwrap_or_default();
+        let db = Db::open().map_err(|error| {
+            error.context(crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ))
+        })?;
+        let enqueued = integrate::enqueued_worktrees(&db, &target)
+            .map_err(|error| {
+                error.context(crate::PublicRefusal(
+                    "Merge queue database could not be read during preparation; integration held."
+                        .into(),
+                ))
+            })?;
         let held = integrate::hold_unenqueued(&mut cands, &enqueued);
         if !held.is_empty() {
             outln!(
@@ -350,19 +389,20 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
             .map(|branch| branch.name.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let into = if !push_mode {
-            format!(" --into {target}")
-        } else {
-            Default::default()
-        };
         let order = if order.is_empty() {
             ordered
         } else {
             order.join(",")
         };
         outln!(
-            "Resume: thegn integrate --order {order}{into} --from {}",
-            deferred.branch
+            "{}",
+            resume_hint(
+                &order,
+                args.into.is_some(),
+                push_mode,
+                &target,
+                &deferred.branch
+            )
         );
     }
     match &report.gate {
@@ -638,6 +678,27 @@ mod truth_surface_tests {
         let error = cas_report.request_result().unwrap_err().to_string();
         assert!(error.contains("CAS retry budget exhausted"));
         assert!(!error.contains('('), "{error}");
+    }
+
+    #[test]
+    fn resume_hint_repeats_into_only_when_the_run_used_it() {
+        assert_eq!(
+            resume_hint("a,b", false, false, "main", "b"),
+            "Resume: thegn integrate --order a,b --from b",
+            "a plain ordered fold must resume as a landing on the configured target"
+        );
+        assert_eq!(
+            resume_hint("a,b", true, false, "stack", "b"),
+            "Resume: thegn integrate --order a,b --into stack --from b"
+        );
+        assert_eq!(
+            resume_hint("a,b", true, true, "main", "b"),
+            "Resume: thegn integrate --order a,b --from b"
+        );
+        assert_eq!(
+            resume_hint("a, b", true, false, "stack; echo unsafe", "feature branch"),
+            "Resume: thegn integrate --order 'a, b' --into 'stack; echo unsafe' --from 'feature branch'"
+        );
     }
 
     #[test]

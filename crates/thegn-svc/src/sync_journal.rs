@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const JOURNAL_VERSION: u32 = 1;
+pub const SSH_STAGING_VERSION: u32 = 1;
 
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
+/// Advisory lock serialising every journal write (and the read-modify-write in
+/// [`set_state_at`]) across thegn processes.
+const JOURNAL_LOCK: &str = ".journal.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -37,6 +41,42 @@ pub struct SyncJournalEntry {
     pub updated_at_ms: i64,
 }
 
+/// Classification retained for an owned SSH staging attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshRetryClass {
+    Retryable,
+    Fatal,
+}
+
+/// Durable identity and retry policy for an SSH worktree staging transfer.
+/// This is stored separately from provider pull-back records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshStagingEntry {
+    pub version: u32,
+    pub transfer_kind: SshTransferKind,
+    pub worktree: String,
+    pub target: String,
+    pub staging_identity: String,
+    pub retry_class: SshRetryClass,
+    pub updated_at_ms: i64,
+}
+
+/// Transfer kind discriminator for versioned SSH journal records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshTransferKind {
+    SshStaging,
+}
+
+/// Every readable journal entry plus the file names of entries that could not
+/// be read (malformed, oversized, unsupported or not regular files).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncJournalView {
+    pub entries: Vec<SyncJournalEntry>,
+    pub unreadable: Vec<String>,
+}
+
 /// The canonical journal location: `$XDG_STATE_HOME/thegn/provider-sync`.
 pub fn dir() -> PathBuf {
     thegn_core::util::xdg_state_home().join("thegn/provider-sync")
@@ -47,15 +87,200 @@ pub fn entry_path(directory: &Path, worktree: &str) -> PathBuf {
     directory.join(file_name(worktree))
 }
 
+/// Publish one SSH staging record without replacing a provider journal entry.
+pub fn record_ssh_staging_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let bytes = serde_json::to_vec_pretty(entry).context("serialize SSH staging journal")?;
+    root.write_owner_only_atomic(&ssh_file_name(&entry.worktree, &entry.target), &bytes)
+        .context("publish SSH staging journal entry")?;
+    Ok(())
+}
+
+/// Publish an initial staging record only when it does not replace another
+/// attempt that already owns this target.
+pub fn claim_ssh_staging_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    if let Some(current) = load_ssh_staging_in(&root, &name, &entry.worktree, &entry.target)?
+        && current.staging_identity != entry.staging_identity
+    {
+        return Ok(());
+    }
+    write_ssh_staging_locked(&root, entry, &name)
+}
+
+/// Replace a staging owner after its remote destination claim succeeds.
+pub fn record_ssh_staging_after_claim_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    write_ssh_staging_locked(&root, entry, &name)
+}
+
+/// Update retry classification only while this attempt still owns the target.
+pub fn update_ssh_staging_owned_at(directory: &Path, entry: &SshStagingEntry) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    let Some(current) = load_ssh_staging_in(&root, &name, &entry.worktree, &entry.target)? else {
+        return Ok(false);
+    };
+    if current.staging_identity != entry.staging_identity {
+        return Ok(false);
+    }
+    write_ssh_staging_locked(&root, entry, &name)?;
+    Ok(true)
+}
+
+fn write_ssh_staging_locked(
+    root: &thegn_core::fsperm::PrivateDir,
+    entry: &SshStagingEntry,
+    name: &str,
+) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(entry).context("serialize SSH staging journal")?;
+    root.write_owner_only_atomic(name, &bytes)
+        .context("publish SSH staging journal entry")?;
+    Ok(())
+}
+
+/// Load one SSH staging record; provider records remain accessible via `load_at`.
+pub fn load_ssh_staging_at(
+    directory: &Path,
+    worktree: &str,
+    target: &str,
+) -> Result<Option<SshStagingEntry>> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(None);
+    };
+    let name = ssh_file_name(worktree, target);
+    let file = match root.open_regular_nofollow(&name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open SSH staging journal {name}"));
+        }
+    };
+    load_ssh_staging_file(file, &name, worktree, target).map(Some)
+}
+
+fn load_ssh_staging_in(
+    root: &thegn_core::fsperm::PrivateDir,
+    name: &str,
+    worktree: &str,
+    target: &str,
+) -> Result<Option<SshStagingEntry>> {
+    let file = match root.open_regular_nofollow(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open SSH staging journal {name}"));
+        }
+    };
+    load_ssh_staging_file(file, name, worktree, target).map(Some)
+}
+
+fn load_ssh_staging_file(
+    file: std::fs::File,
+    name: &str,
+    worktree: &str,
+    target: &str,
+) -> Result<SshStagingEntry> {
+    let mut bytes = Vec::new();
+    file.take((MAX_ENTRY_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read SSH staging journal entry {name}"))?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_ENTRY_BYTES,
+        "SSH staging journal entry {name} is oversized"
+    );
+    let entry: SshStagingEntry = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse SSH staging journal entry {name}"))?;
+    anyhow::ensure!(
+        entry.version == SSH_STAGING_VERSION,
+        "SSH staging journal entry {name} has unsupported version {}",
+        entry.version
+    );
+    anyhow::ensure!(
+        entry.worktree == worktree,
+        "SSH staging journal entry names another worktree"
+    );
+    anyhow::ensure!(
+        entry.target == target,
+        "SSH staging journal entry names another target"
+    );
+    anyhow::ensure!(
+        entry.transfer_kind == SshTransferKind::SshStaging,
+        "SSH staging journal entry has an unsupported transfer kind"
+    );
+    Ok(entry)
+}
+
+/// Remove one SSH staging record. Removing an absent root or record is successful.
+pub fn remove_ssh_staging_at(directory: &Path, worktree: &str, target: &str) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    root.remove_file(&ssh_file_name(worktree, target))
+        .context("remove SSH staging journal entry")
+}
+
+/// Remove a staging record only while the supplied attempt still owns it.
+pub fn remove_ssh_staging_owned_at(
+    directory: &Path,
+    worktree: &str,
+    target: &str,
+    staging_identity: &str,
+) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(worktree, target);
+    let Some(current) = load_ssh_staging_in(&root, &name, worktree, target)? else {
+        return Ok(false);
+    };
+    if current.staging_identity != staging_identity {
+        return Ok(false);
+    }
+    root.remove_file(&name)
+        .context("remove SSH staging journal entry")
+}
+
 /// Publish one journal entry atomically beneath an owner-only journal root.
 pub fn record_at(directory: &Path, entry: &SyncJournalEntry) -> Result<()> {
     let root = open_root(directory, true)?.ok_or_else(|| {
         anyhow::anyhow!("provider sync journal root was not opened after creation")
     })?;
+    let _lock = lock_journal(&root)?;
+    write_locked(&root, entry)
+}
+
+/// Publish one entry. The caller holds the journal lock.
+fn write_locked(root: &thegn_core::fsperm::PrivateDir, entry: &SyncJournalEntry) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(entry).context("serialize provider sync journal")?;
     root.write_owner_only_atomic(&file_name(&entry.worktree), &bytes)
         .context("publish provider sync journal entry")?;
     Ok(())
+}
+
+/// Take the journal's exclusive advisory lock (released when the file drops).
+fn lock_journal(root: &thegn_core::fsperm::PrivateDir) -> Result<std::fs::File> {
+    let lock = root
+        .open_or_create_regular_nofollow(JOURNAL_LOCK)
+        .context("open the provider sync journal lock")?;
+    lock.lock().context("take the provider sync journal lock")?;
+    Ok(lock)
 }
 
 /// Load one entry. Only an absent root or absent entry is reported as `None`;
@@ -64,6 +289,13 @@ pub fn load_at(directory: &Path, worktree: &str) -> Result<Option<SyncJournalEnt
     let Some(root) = open_root(directory, false)? else {
         return Ok(None);
     };
+    load_in(&root, worktree)
+}
+
+fn load_in(
+    root: &thegn_core::fsperm::PrivateDir,
+    worktree: &str,
+) -> Result<Option<SyncJournalEntry>> {
     let name = file_name(worktree);
     let mut file = match root.open_regular_nofollow(&name) {
         Ok(file) => file,
@@ -76,13 +308,28 @@ pub fn load_at(directory: &Path, worktree: &str) -> Result<Option<SyncJournalEnt
     Ok(Some(validate_entry(entry, worktree)?))
 }
 
-/// Update only the state and update timestamp of an existing entry.
+/// Update only the state and update timestamp of an existing entry. The read
+/// and the write happen under the journal lock, so a concurrent [`record_at`]
+/// (a new upload baseline) is never overwritten with the entry read before it.
 pub fn set_state_at(directory: &Path, worktree: &str, state: SyncState, now_ms: i64) -> Result<()> {
-    let mut entry = load_at(directory, worktree)?
-        .ok_or_else(|| anyhow::anyhow!("provider sync journal entry is absent"))?;
+    set_state_with(directory, worktree, state, now_ms, || {})
+}
+
+fn set_state_with(
+    directory: &Path,
+    worktree: &str,
+    state: SyncState,
+    now_ms: i64,
+    after_read: impl FnOnce(),
+) -> Result<()> {
+    let absent = || anyhow::anyhow!("provider sync journal entry is absent");
+    let root = open_root(directory, false)?.ok_or_else(absent)?;
+    let _lock = lock_journal(&root)?;
+    let mut entry = load_in(&root, worktree)?.ok_or_else(absent)?;
+    after_read();
     entry.state = state;
     entry.updated_at_ms = now_ms;
-    record_at(directory, &entry)
+    write_locked(&root, &entry)
 }
 
 /// Remove one entry. Removing an absent root or entry is successful and returns
@@ -91,41 +338,64 @@ pub fn remove_at(directory: &Path, worktree: &str) -> Result<bool> {
     let Some(root) = open_root(directory, false)? else {
         return Ok(false);
     };
+    let _lock = lock_journal(&root)?;
     root.remove_file(&file_name(worktree))
         .context("remove provider sync journal entry")
 }
 
-/// Load every journal entry, refusing an unexpectedly large store.
-pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
+/// Load every readable journal entry and name the unreadable ones, refusing an
+/// unexpectedly large store. Only a root or directory traversal failure (or
+/// too many entries) fails the whole listing.
+pub fn list_at(directory: &Path) -> Result<SyncJournalView> {
+    list_with_after_enumeration(directory, || {})
+}
+
+fn list_with_after_enumeration(
+    directory: &Path,
+    after_enumeration: impl FnOnce(),
+) -> Result<SyncJournalView> {
     let Some(root) = open_root(directory, false)? else {
-        return Ok(Vec::new());
+        return Ok(SyncJournalView::default());
     };
-    let all_names = root.file_names().context("list provider sync journal")?;
-    anyhow::ensure!(
-        all_names.len() <= MAX_ENTRIES,
-        "provider sync journal contains more than {MAX_ENTRIES} entries"
-    );
-    let mut names = all_names
+    let mut names = root
+        .file_names()
+        .context("list provider sync journal")?
         .into_iter()
         .filter_map(|name| {
             let name = name.to_str()?;
+            if name.starts_with("ssh-") {
+                return None;
+            }
             Path::new(name)
                 .extension()
                 .is_some_and(|extension| extension == "json")
                 .then_some(name.to_owned())
         })
         .collect::<Vec<_>>();
+    anyhow::ensure!(
+        names.len() <= MAX_ENTRIES,
+        "provider sync journal contains more than {MAX_ENTRIES} entries"
+    );
     names.sort_unstable();
+    after_enumeration();
 
-    names
-        .into_iter()
-        .map(|name| {
-            let mut file = root
-                .open_regular_nofollow(&name)
-                .with_context(|| format!("open provider sync journal entry {name}"))?;
-            read_entry(&mut file, &name)
-        })
-        .collect()
+    let mut view = SyncJournalView::default();
+    for name in names {
+        let mut file = match root.open_regular_nofollow(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                view.unreadable.push(name);
+                continue;
+            }
+        };
+        let entry = read_entry(&mut file, &name);
+        match entry {
+            Ok(entry) if file_name(&entry.worktree) == name => view.entries.push(entry),
+            Ok(_) | Err(_) => view.unreadable.push(name),
+        }
+    }
+    Ok(view)
 }
 
 pub fn baseline_to_hex(baseline: &crate::provider::SyncBaseline) -> BTreeMap<String, String> {
@@ -147,6 +417,11 @@ pub fn baseline_from_hex(
 fn file_name(worktree: &str) -> String {
     let digest = Sha256::digest(worktree.as_bytes());
     format!("{}.json", encode_hex(&digest[..16]))
+}
+
+fn ssh_file_name(worktree: &str, target: &str) -> String {
+    let digest = Sha256::digest([worktree.as_bytes(), b"\0", target.as_bytes()].concat());
+    format!("ssh-{}.json", encode_hex(&digest[..16]))
 }
 
 fn open_root(directory: &Path, create: bool) -> Result<Option<thegn_core::fsperm::PrivateDir>> {
@@ -274,6 +549,54 @@ mod tests {
     }
 
     #[test]
+    fn sync_journal_reads_a_pre_change_provider_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = "/worktrees/legacy";
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        write_raw(
+            temp.path(),
+            worktree,
+            br#"{"version":1,"worktree":"/worktrees/legacy","env_name":"env-a","provider":"sprites","sandbox":"sandbox-a","workdir":"/workspace","baseline":{"src/lib.rs":"0000000000000000000000000000000000000000000000000000000000000000"},"state":{"state":"uploaded"},"uploaded_at_ms":100,"updated_at_ms":100}"#,
+        );
+
+        let loaded = load_at(temp.path(), worktree).unwrap().unwrap();
+        assert_eq!(loaded, entry(worktree));
+    }
+
+    #[test]
+    fn ssh_staging_records_round_trip_without_replacing_provider_records() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let provider = entry("/worktrees/a");
+        record_at(temp.path(), &provider).unwrap();
+
+        for retry_class in [SshRetryClass::Retryable, SshRetryClass::Fatal] {
+            let ssh = SshStagingEntry {
+                version: SSH_STAGING_VERSION,
+                transfer_kind: SshTransferKind::SshStaging,
+                worktree: provider.worktree.clone(),
+                target: "ssh:build-host-1|sandbox-a".to_owned(),
+                staging_identity: "sha256-attempt-identity".to_owned(),
+                retry_class,
+                updated_at_ms: 200,
+            };
+            record_ssh_staging_at(temp.path(), &ssh).unwrap();
+
+            assert_eq!(
+                load_ssh_staging_at(temp.path(), &provider.worktree, &ssh.target).unwrap(),
+                Some(ssh)
+            );
+            assert_eq!(
+                load_at(temp.path(), &provider.worktree).unwrap(),
+                Some(provider.clone())
+            );
+        }
+
+        assert_eq!(list_at(temp.path()).unwrap().entries, vec![provider]);
+    }
+
+    #[test]
     fn sync_journal_files_are_owner_only() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let temp = tempfile::tempdir().unwrap();
@@ -342,6 +665,44 @@ mod tests {
     }
 
     #[test]
+    fn sync_journal_list_keeps_valid_entries_and_reports_mismatched_files() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let healthy = entry("/worktrees/healthy");
+        let mut failed = entry("/worktrees/failed");
+        failed.state = SyncState::Failed {
+            reason: "offline".to_owned(),
+        };
+        record_at(temp.path(), &healthy).unwrap();
+        record_at(temp.path(), &failed).unwrap();
+        // The file for /worktrees/b holds /worktrees/a's entry: load_at,
+        // set_state_at and remove_at for /worktrees/a never reach it.
+        write_raw(
+            temp.path(),
+            "/worktrees/b",
+            &serde_json::to_vec(&entry("/worktrees/a")).unwrap(),
+        );
+
+        let listing = list_at(temp.path()).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        assert!(listing.entries.contains(&healthy));
+        assert!(listing.entries.contains(&failed));
+        let listed_failed = listing
+            .entries
+            .iter()
+            .find(|entry| entry.worktree == failed.worktree)
+            .unwrap();
+        assert!(matches!(&listed_failed.state, SyncState::Failed { .. }));
+        assert_eq!(listing.unreadable, vec![file_name("/worktrees/b")]);
+        assert_eq!(
+            load_at(temp.path(), &failed.worktree).unwrap(),
+            Some(failed)
+        );
+        assert!(entry_path(temp.path(), "/worktrees/b").is_file());
+    }
+
+    #[test]
     fn sync_journal_set_state_updates_only_state_and_time() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let temp = tempfile::tempdir().unwrap();
@@ -405,6 +766,130 @@ mod tests {
         }
 
         assert!(list_at(temp.path()).is_err());
+    }
+
+    #[test]
+    fn sync_journal_set_state_keeps_a_baseline_recorded_while_it_runs() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let original = entry("/worktrees/a");
+        record_at(temp.path(), &original).unwrap();
+        let mut newer = original.clone();
+        newer.baseline = BTreeMap::from([("src/new.rs".to_owned(), "11".repeat(32))]);
+        newer.uploaded_at_ms = 150;
+        newer.updated_at_ms = 150;
+
+        let directory = temp.path().to_path_buf();
+        let root = thegn_core::fsperm::open_private_dir(temp.path()).unwrap();
+        let lock_probe = root.open_regular_nofollow(JOURNAL_LOCK).unwrap();
+        let mut writer = None;
+        let mut journal_lock_held_during_update = false;
+        set_state_with(
+            temp.path(),
+            &original.worktree,
+            SyncState::Pulling,
+            200,
+            || {
+                // Another process publishes a new upload between our read and write.
+                let published = newer.clone();
+                writer = Some(std::thread::spawn(move || {
+                    record_at(&directory, &published).unwrap();
+                }));
+                journal_lock_held_during_update = match lock_probe.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) => true,
+                    Ok(()) => {
+                        lock_probe.unlock().unwrap();
+                        false
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => false,
+                };
+            },
+        )
+        .unwrap();
+        writer.unwrap().join().unwrap();
+
+        assert!(
+            journal_lock_held_during_update,
+            "record_at must wait for the journal lock held by set_state_at"
+        );
+
+        let stored = load_at(temp.path(), &original.worktree).unwrap().unwrap();
+        assert_eq!(stored, newer, "the newer upload baseline must survive");
+    }
+
+    #[test]
+    fn sync_journal_list_names_unreadable_entries_and_keeps_readable_ones() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let good = entry("/worktrees/good");
+        record_at(temp.path(), &good).unwrap();
+        write_raw(temp.path(), "/worktrees/corrupt", b"{");
+        let mut unsupported = entry("/worktrees/unsupported");
+        unsupported.version = JOURNAL_VERSION + 1;
+        write_raw(
+            temp.path(),
+            &unsupported.worktree,
+            &serde_json::to_vec(&unsupported).unwrap(),
+        );
+        write_raw(
+            temp.path(),
+            "/worktrees/mismatched",
+            &serde_json::to_vec(&entry("/worktrees/other")).unwrap(),
+        );
+
+        let view = list_at(temp.path()).unwrap();
+
+        assert_eq!(view.entries, vec![good]);
+        let mut expected = vec![
+            file_name("/worktrees/corrupt"),
+            file_name("/worktrees/unsupported"),
+            file_name("/worktrees/mismatched"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(view.unreadable, expected);
+    }
+
+    #[test]
+    fn sync_journal_list_skips_entry_removed_after_enumeration() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = entry("/worktrees/removed");
+        record_at(temp.path(), &entry).unwrap();
+        let path = entry_path(temp.path(), &entry.worktree);
+
+        let view = list_with_after_enumeration(temp.path(), || {
+            std::fs::remove_file(path).unwrap();
+        })
+        .unwrap();
+
+        assert!(view.entries.is_empty());
+        assert!(view.unreadable.is_empty());
+    }
+
+    #[test]
+    fn sync_journal_list_cap_counts_only_entry_files() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let root = thegn_core::fsperm::open_private_dir(temp.path()).unwrap();
+        for index in 0..MAX_ENTRIES {
+            let mut current = entry(&format!("/worktrees/{index}"));
+            current.baseline.clear();
+            root.write_owner_only_atomic(
+                &file_name(&current.worktree),
+                &serde_json::to_vec(&current).unwrap(),
+            )
+            .unwrap();
+        }
+        // Leftovers from interrupted atomic writes and the lock file are not entries.
+        root.write_owner_only_atomic(".leftover.tmp", b"partial")
+            .unwrap();
+        root.write_owner_only_atomic(JOURNAL_LOCK, b"").unwrap();
+
+        let view = list_at(temp.path()).unwrap();
+
+        assert_eq!(view.entries.len(), MAX_ENTRIES);
+        assert!(view.unreadable.is_empty());
     }
 
     #[test]

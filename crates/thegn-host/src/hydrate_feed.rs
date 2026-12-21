@@ -43,6 +43,7 @@ pub(crate) fn committed_notification_epoch() -> u64 {
 /// first match is the newest.
 ///
 /// [`get_all_notifications`]: thegn_core::store::NotificationStore::get_all_notifications
+#[cfg(test)]
 pub(crate) fn last_logged_error_count(notifs: &[Notification]) -> Option<usize> {
     notifs
         .iter()
@@ -79,7 +80,10 @@ pub(crate) fn maybe_emit_log_error(
         }
         return;
     }
-    if surface && Some(error_count) > last_logged_error_count(notifs) {
+    if surface
+        && let Some(last) = last_notified_error_count(db)
+        && Some(error_count) > last
+    {
         let msg = format!(
             "{} error{} in thegn.log",
             error_count,
@@ -87,6 +91,20 @@ pub(crate) fn maybe_emit_log_error(
         );
         let _ = crate::automation_events::emit(db, "log_error", "log:thegn", &msg, ""); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
+}
+
+/// The count last notified, queried by source without an inbox/history limit.
+/// The outer `None` means the lookup failed, so growth cannot be proven and
+/// nothing is emitted.
+fn last_notified_error_count(db: &Db) -> Option<Option<usize>> {
+    db.get_latest_notification_by_source("log:thegn")
+        .ok()
+        .map(|latest| {
+            latest
+                .as_ref()
+                .and_then(|n| n.message.split_whitespace().next())
+                .and_then(|token| token.parse::<usize>().ok())
+        })
 }
 
 /// The `log:thegn` notification ids to mark read when the live log carries no
@@ -113,6 +131,7 @@ pub(crate) fn populate_notifications(
     db: &Db,
     repo_root: &std::path::Path,
     app_cfg: &thegn_core::config::Config,
+    scope: &crate::panel::scope::PanelScope,
     panel: &mut crate::panel::PanelData,
 ) {
     panel.notifications_epoch = committed_notification_epoch();
@@ -126,66 +145,71 @@ pub(crate) fn populate_notifications(
     // Scope BEFORE capping: with the cap applied first, a noisy sibling repo
     // (50+ rows in the window) pushed this repo's rows out entirely — the
     // ⚑/✉ chips read 0 while the ✋ chip and the sidebar badge still counted.
-    if let Ok(mut notifications) = db.get_inbox_notifications(FETCH_CAP) {
-        use thegn_core::notification::Priority;
-        if !crate::panel::scope::system_all() {
-            let repo_paths = crate::hydrate::repo_worktree_paths(db, repo_root);
-            // The scope rule (and why it is fail-open) lives in
-            // `thegn_core::notification_scope`; "clear all" projects the same
-            // function, so the two cannot drift apart again (THE-68).
-            let all_known: std::collections::HashSet<String> = db
-                .worktrees()
-                .map(|wts| {
-                    thegn_core::notification_scope::registry_known_paths(
-                        wts.iter()
-                            .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+    match db.get_inbox_notifications(FETCH_CAP) {
+        Ok(mut notifications) => {
+            use thegn_core::notification::Priority;
+            if !scope.system_all {
+                let repo_paths = crate::hydrate::repo_worktree_paths(db, repo_root);
+                // The scope rule (and why it is fail-open) lives in
+                // `thegn_core::notification_scope`; "clear all" projects the same
+                // function, so the two cannot drift apart again (THE-68).
+                let all_known: std::collections::HashSet<String> = db
+                    .worktrees()
+                    .map(|wts| {
+                        thegn_core::notification_scope::registry_known_paths(
+                            wts.iter()
+                                .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+                        )
+                    })
+                    .unwrap_or_default();
+                notifications.retain(|n| {
+                    thegn_core::notification_scope::shows_in_repo_inbox(
+                        &n.worktree_path,
+                        &repo_paths,
+                        &all_known,
                     )
-                })
-                .unwrap_or_default();
-            notifications.retain(|n| {
-                thegn_core::notification_scope::shows_in_repo_inbox(
-                    &n.worktree_path,
-                    &repo_paths,
-                    &all_known,
-                )
-            });
-        }
-        // Counts are over the whole scoped set; only the list is capped.
-        let unread = notifications.iter().filter(|n| !n.read);
-        let (mut alert, mut counted) = (0usize, 0usize);
-        for n in unread {
-            match app_cfg.notifications.priority_of(n.kind) {
-                Priority::Alert => {
-                    alert += 1;
-                    counted += 1;
-                }
-                Priority::Notice => counted += 1,
-                Priority::Info => {}
+                });
             }
+            // Counts are over the whole scoped set; only the list is capped.
+            let unread = notifications.iter().filter(|n| !n.read);
+            let (mut alert, mut counted) = (0usize, 0usize);
+            for n in unread {
+                match app_cfg.notifications.priority_of(n.kind) {
+                    Priority::Alert => {
+                        alert += 1;
+                        counted += 1;
+                    }
+                    Priority::Notice => counted += 1,
+                    Priority::Info => {}
+                }
+            }
+            panel.alert_notifications = alert;
+            panel.unread_notifications = counted;
+            panel.notification_priority = thegn_core::notification::NotificationKind::ALL
+                .iter()
+                .map(|k| (k.as_str(), app_cfg.notifications.priority_of(*k)))
+                .collect();
+            let (notifications, hidden_read) = cap_inbox(notifications, INBOX_READ_ROWS);
+            panel.notifications_hidden_read = hidden_read;
+            panel.approval_descriptions = notifications
+                .iter()
+                .filter(|n| crate::panel::sections::notifications::is_approval(n))
+                .filter_map(|n| {
+                    let (issue, stage, sha) =
+                        thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
+                    let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
+                    let text = thegn_core::pipeline_report::display_clip(
+                        &thegn_core::pipeline_report::display_cell(&text),
+                        160,
+                    );
+                    Some((n.source_ref.clone(), text))
+                })
+                .collect();
+            panel.notifications = notifications;
         }
-        panel.alert_notifications = alert;
-        panel.unread_notifications = counted;
-        panel.notification_priority = thegn_core::notification::NotificationKind::ALL
-            .iter()
-            .map(|k| (k.as_str(), app_cfg.notifications.priority_of(*k)))
-            .collect();
-        let (notifications, hidden_read) = cap_inbox(notifications, INBOX_READ_ROWS);
-        panel.notifications_hidden_read = hidden_read;
-        panel.approval_descriptions = notifications
-            .iter()
-            .filter(|n| crate::panel::sections::notifications::is_approval(n))
-            .filter_map(|n| {
-                let (issue, stage, sha) =
-                    thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
-                let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
-                let text = thegn_core::pipeline_report::display_clip(
-                    &thegn_core::pipeline_report::display_cell(&text),
-                    160,
-                );
-                Some((n.source_ref.clone(), text))
-            })
-            .collect();
-        panel.notifications = notifications;
+        Err(error) => {
+            tracing::warn!(%error, "notification inbox query failed during hydration");
+        }
     }
 }
 
@@ -298,7 +322,13 @@ mod tests {
 
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
 
         assert_eq!(
             panel.notifications.iter().filter(|row| !row.read).count(),
@@ -324,11 +354,120 @@ mod tests {
 
         let mut panel = crate::panel::PanelData::default();
         let config = thegn_core::config::Config::default();
-        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
 
         assert_eq!(
             panel.inbox_errors,
             [("work".into(), "authentication failed".into())]
+        );
+    }
+
+    fn log_rows(db: &Db) -> usize {
+        db.get_all_notifications(usize::MAX)
+            .unwrap()
+            .iter()
+            .filter(|n| n.source_ref == "log:thegn")
+            .count()
+    }
+
+    #[test]
+    fn a_read_log_row_past_the_inbox_cap_is_not_re_emitted() {
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        db.mark_notification_read(id).unwrap();
+        // More than `INBOX_READ_ROWS` newer read rows push it out of the inbox.
+        for index in 0..55 {
+            let id = db
+                .put_notification("assigned", &format!("R-{index}"), "read", "")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
+        assert!(
+            !panel
+                .notifications
+                .iter()
+                .any(|n| n.source_ref == "log:thegn"),
+            "precondition: the read log row fell out of the capped inbox"
+        );
+
+        // The same three errors: nothing new, nothing emitted.
+        maybe_emit_log_error(&db, &panel.notifications, 3, true);
+        assert_eq!(
+            log_rows(&db),
+            1,
+            "an unchanged count must not re-light the badge"
+        );
+
+        // Genuine growth still notifies.
+        maybe_emit_log_error(&db, &panel.notifications, 4, true);
+        assert_eq!(log_rows(&db), 2);
+    }
+
+    #[test]
+    fn latest_log_count_wins_over_an_older_unread_count() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("log_error", "log:thegn", "2 errors in thegn.log", "")
+            .unwrap();
+        let latest = db
+            .put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        db.mark_notification_read(latest).unwrap();
+        // The latest source row is also beyond the inbox's 50 read-row window.
+        for index in 0..55 {
+            let id = db
+                .put_notification("assigned", &format!("newer-{index}"), "read", "")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
+        assert!(panel.notifications.iter().any(|n| {
+            n.source_ref == "log:thegn" && n.message.starts_with("2 errors") && !n.read
+        }));
+        maybe_emit_log_error(&db, &panel.notifications, 3, true);
+        assert_eq!(log_rows(&db), 2, "the newer 3-error row is authoritative");
+    }
+
+    #[test]
+    fn latest_log_count_lookup_is_not_limited_by_newer_notifications() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("log_error", "log:thegn", "3 errors in thegn.log", "")
+            .unwrap();
+        for index in 0..2_005 {
+            db.put_notification("assigned", &format!("newer-{index}"), "read", "")
+                .unwrap();
+        }
+
+        maybe_emit_log_error(&db, &[], 3, true);
+        assert_eq!(
+            log_rows(&db),
+            1,
+            "an unchanged count stays suppressed past 2,000 rows"
         );
     }
 

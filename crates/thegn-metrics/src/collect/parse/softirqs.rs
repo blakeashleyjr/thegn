@@ -16,13 +16,15 @@ pub const TYPES: [&[u8]; 10] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoftirqTable {
     pub cpu_count: usize,
+    pub truncated: bool,
     pub cpu_ids: [u16; MAX_CPUS],
-    pub counts: [[u32; MAX_CPUS]; 10],
+    pub counts: [[u64; MAX_CPUS]; 10],
 }
 impl Default for SoftirqTable {
     fn default() -> Self {
         Self {
             cpu_count: 0,
+            truncated: false,
             cpu_ids: [0; MAX_CPUS],
             counts: [[0; MAX_CPUS]; 10],
         }
@@ -31,20 +33,29 @@ impl Default for SoftirqTable {
 
 pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
     out.cpu_count = 0;
+    out.truncated = false;
     out.counts.iter_mut().for_each(|row| row.fill(0));
     let mut lines = bytes.split(|byte| *byte == b'\n');
     let Some(header) = lines.next() else {
         return false;
     };
+    // Every header column is counted so rows from machines with more than
+    // `MAX_CPUS` CPUs still validate; only the leading in-model columns are
+    // stored, matching the truncation in `/proc/stat` and `/proc/interrupts`.
+    let mut columns = 0_usize;
     for field in fields(header) {
-        if let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64)
-            && id < MAX_CPUS as u64
-            && out.cpu_count < MAX_CPUS
-        {
+        let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64) else {
+            continue;
+        };
+        if id < MAX_CPUS as u64 && out.cpu_count == columns && out.cpu_count < MAX_CPUS {
             out.cpu_ids[out.cpu_count] = id as u16;
             out.cpu_count += 1;
+        } else {
+            out.truncated = true;
         }
+        columns += 1;
     }
+    out.truncated |= columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }
@@ -58,16 +69,18 @@ pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
         };
         let mut count = 0;
         for value in fields(&line[colon + 1..]) {
-            let Some(value) = parse_u64(value).and_then(|v| u32::try_from(v).ok()) else {
+            let Some(value) = parse_u64(value) else {
                 return false;
             };
-            if count >= out.cpu_count || count >= MAX_CPUS {
+            if count >= columns {
                 return false;
             }
-            out.counts[row][count] = value;
+            if count < out.cpu_count {
+                out.counts[row][count] = value;
+            }
             count += 1;
         }
-        if count != out.cpu_count {
+        if count != columns {
             return false;
         }
     }
@@ -101,5 +114,44 @@ mod tests {
         assert_eq!(table.counts[1][0], 15_461_207);
         assert_eq!(table.counts[3][23], 895_249);
         assert!(!parse(b" CPU0 CPU1\n TIMER: 1\n", &mut table));
+        assert!(!parse(b" CPU0 CPU1\n TIMER: 1 2 3\n", &mut table));
+    }
+
+    #[test]
+    fn keeps_in_model_columns_on_machines_with_more_than_max_cpus() {
+        let cpus = super::MAX_CPUS + 88;
+        let mut text = String::new();
+        for cpu in 0..cpus {
+            text.push_str(&format!(" CPU{cpu}"));
+        }
+        text.push_str("\n TIMER:");
+        for cpu in 0..cpus {
+            text.push_str(&format!(" {}", cpu + 1));
+        }
+        text.push('\n');
+        let mut table = SoftirqTable::default();
+        assert!(parse(text.as_bytes(), &mut table));
+        assert_eq!(table.cpu_count, super::MAX_CPUS);
+        assert_eq!(table.cpu_ids[super::MAX_CPUS - 1], 511);
+        assert_eq!(table.counts[1][0], 1);
+        assert_eq!(table.counts[1][super::MAX_CPUS - 1], 512);
+    }
+
+    #[test]
+    fn sparse_high_cpu_id_marks_capture_truncated() {
+        let mut table = SoftirqTable::default();
+        assert!(parse(b" CPU0 CPU512\nTIMER: 10 100\n", &mut table));
+        assert_eq!(table.cpu_count, 1);
+        assert_eq!(table.cpu_ids[0], 0);
+        assert!(table.truncated);
+        assert_eq!(table.counts[1][0], 10);
+    }
+
+    #[test]
+    fn accepts_counts_above_u32() {
+        let mut table = SoftirqTable::default();
+        assert!(parse(b" CPU0 CPU1\nTIMER: 4294967296 2\n", &mut table));
+        assert_eq!(u128::from(table.counts[1][0]), 4_294_967_296);
+        assert_eq!(u128::from(table.counts[1][1]), 2);
     }
 }

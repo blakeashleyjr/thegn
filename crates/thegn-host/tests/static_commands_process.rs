@@ -227,6 +227,219 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
 }
 
 #[test]
+fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
+    let mut fixture = Fixture::new();
+    for args in [
+        &["session", "fork", "s1", "--cwd", "src"][..],
+        &["session", "fork", "s1", "--cwd", "src", "--fork-worktree"][..],
+    ] {
+        let output = fixture.run(args, None, false);
+        assert!(!output.status.success(), "unexpected success: {args:?}");
+        assert!(
+            output.stderr.contains("--cwd must be an absolute path"),
+            "expected the pre-connect public refusal for {args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            !output.stderr.contains("no daemon") && !output.stderr.contains("could not complete"),
+            "the CLI reached daemon connection or hid the refusal for {args:?}: {}",
+            output.stderr
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes a Git fixture and probes bwrap"
+)]
+fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() {
+    let mut fixture = Fixture::new();
+    let init = thegn_core::util::git_cmd(&fixture.path("cwd"))
+        .args(["init", "--quiet"])
+        .status()
+        .expect("initialize handoff worktree");
+    assert!(init.success(), "git init failed: {init}");
+
+    let state_home = fixture.path("handoff-state");
+    let mut provision = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    provision.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    provision.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let provisioned = fixture.run_command(provision);
+    assert!(
+        provisioned.status.success(),
+        "handoff provision failed: {}",
+        provisioned.stderr
+    );
+
+    let Some(bwrap) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|path| path.is_file())
+    }) else {
+        return;
+    };
+    let probe = std::process::Command::new(&bwrap)
+        .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+        .status()
+        .expect("probe private read-only bwrap fixture");
+    if !thegn_core::testenv::require_or_skip("working user-namespace bwrap", probe.success()) {
+        return;
+    }
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    command.env("THEGN_SANDBOX", "1");
+    command.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let args = command
+        .get_args()
+        .map(std::ffi::OsStr::to_owned)
+        .collect::<Vec<_>>();
+    let envs = command
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect::<Vec<_>>();
+    let cwd = command
+        .get_current_dir()
+        .expect("fixture command cwd")
+        .to_owned();
+    let mut sandbox = std::process::Command::new(bwrap);
+    sandbox
+        .env_clear()
+        .args([
+            "--unshare-user",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            // A fresh /dev: the read-only bind of the host /dev is nodev inside
+            // the user namespace, so /dev/null (stdio of every child, Git
+            // included) would refuse to open.
+            "--dev",
+            "/dev",
+            "--chdir",
+        ])
+        .arg(cwd)
+        // Keep every fixture directory the CLI may write (app, runtime, cache,
+        // TMPDIR, state) writable, and make only the handoff mount read-only,
+        // so the failure under test is the handoff path and nothing earlier.
+        .arg("--bind")
+        .arg(fixture.path(""))
+        .arg(fixture.path(""))
+        .arg("--ro-bind")
+        .arg(&state_home)
+        .arg(&state_home)
+        .arg("--")
+        .arg(fixture.binary())
+        .args(args);
+    for (key, value) in envs {
+        if let Some(value) = value {
+            sandbox.env(key, value);
+        } else {
+            sandbox.env_remove(key);
+        }
+    }
+    let handoff = fixture.run_command(sandbox);
+    assert!(
+        !handoff.status.success(),
+        "read-only handoff mount succeeded"
+    );
+    assert!(
+        handoff.stderr.contains("issue handoff path is unavailable")
+            && handoff.stderr.contains("writable handoff mount"),
+        "missing sandbox recovery guidance: {}",
+        handoff.stderr
+    );
+
+    let private_state = fixture.path("private-path-sentinel");
+    let db_path = private_state.join("thegn/thegn.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    fs::write(&db_path, b"not a SQLite database").unwrap();
+    let mut storage_command = fixture.command(&fixture.binary(), &["env", "show"], None, false);
+    storage_command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    storage_command.env("XDG_STATE_HOME", &private_state);
+    let storage = fixture.run_command(storage_command);
+    assert!(
+        !storage.status.success(),
+        "corrupt state database succeeded"
+    );
+    assert!(
+        !storage.stderr.contains("sandbox restriction")
+            && !storage.stderr.contains("writable handoff mount")
+            && storage
+                .stderr
+                .contains("Check the command options and current daemon state"),
+        "unrelated storage failure was mislabeled: {}",
+        storage.stderr
+    );
+    assert!(
+        !storage.stderr.contains("private-path-sentinel")
+            && !storage
+                .stderr
+                .contains(&private_state.to_string_lossy().to_string()),
+        "startup warning exposed private storage details: {}",
+        storage.stderr
+    );
+}
+
+#[test]
+fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("config").join("mcp-write.toml");
+    fs::write(&config, "[mcp.serve]\nscopes = [\"read\", \"write\"]\n").unwrap();
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["mcp", "serve", "--scopes", "write"],
+        Some(&config),
+        false,
+    );
+    let private_endpoint = "127.0.0.1:1";
+    command.env("THEGN_CONTROL_ADDR", private_endpoint);
+    command.env("THEGN_CONTROL_TOKEN", "fixture-private-token");
+    command.env("THEGN_SANDBOX", "1");
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notify_push\",\"arguments\":{\"title\":\"fixture\"}}}\n"
+    );
+    let output = fixture.run_command_with_stdin(command, input.as_bytes());
+    assert!(
+        output.status.success(),
+        "MCP process failed: {}",
+        output.stderr
+    );
+    let responses = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let response = responses.iter().find(|value| value["id"] == 2).unwrap();
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["error"]["code"], -32003);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.contains("sandbox cannot reach the daemon notification endpoint")
+                    && message.contains("allowed host")
+                    && message.contains("thegn daemon")
+                    && !message.contains(private_endpoint)
+                    && !message.contains("fixture-private-token")
+            }),
+        "missing MCP recovery guidance: {response}"
+    );
+}
+
+#[test]
 fn static_output_ignores_missing_malformed_config_and_invalid_overrides() {
     for malformed in [false, true] {
         let mut fixture = Fixture::new();
@@ -276,6 +489,65 @@ fn static_output_precedes_legacy_migration_and_both_profile_selectors() {
         }
         fixture.close();
     }
+}
+
+#[test]
+fn config_set_redacts_signed_calendar_url_in_array_confirmation() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("calendar.toml");
+    let sentinel = "SIGNED_SUBSCRIPTION_SENTINEL";
+    let value = format!(
+        r#"[{{ name = "work", provider = "ics_url", url = "https://example.test/feed?sig={sentinel}" }}]"#
+    );
+    let output = fixture.run(
+        &["config", "set", "calendar.accounts", &value],
+        Some(&config),
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "config set failed: {}",
+        output.stderr
+    );
+    assert!(config.exists(), "config set did not write the file");
+    assert!(
+        !output.stdout.contains(sentinel),
+        "confirmation leaked the signed URL: {}",
+        output.stdout
+    );
+    fixture.close();
+}
+
+#[test]
+fn config_validate_omits_absent_main_layer_and_reports_admission_refusal() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("missing-config.toml");
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["config", "validate"],
+        Some(&config),
+        false,
+    );
+    command.env("THEGN_SANDBOX_ENABLED", "not-a-bool");
+    let output = fixture.run_command(command);
+    assert!(
+        !output.status.success(),
+        "invalid environment value was accepted"
+    );
+    assert!(
+        output
+            .stderr
+            .contains("startup would refuse this configuration"),
+        "missing admission diagnostic: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stdout.contains("no config file") && !output.stderr.contains("no config file"),
+        "absent main layer was summarized: stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
+    fixture.close();
 }
 
 #[test]
@@ -374,6 +646,528 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     );
     assert!(!fixture.path("config/superzej").exists());
     assert!(fixture.path("app/profiles/fixture-profile/state").is_dir());
+    fixture.close();
+}
+
+#[test]
+fn logs_tail_run_prints_daemon_record_when_only_daemon_log_exists() {
+    let mut fixture = Fixture::new();
+    let log_dir = fixture.path("state/thegn/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("thegn-daemon.log"),
+        b"2026-12-12T10:00:00  INFO  thegn::daemon  run=d-only  daemon up\n",
+    )
+    .unwrap();
+
+    let output = fixture.run(&["logs", "tail", "--run", "d-only"], None, false);
+    success(&output);
+    assert!(output.stdout.contains("daemon up"), "{}", output.stdout);
+    fixture.close();
+}
+
+#[test]
+
+fn config_get_exposes_omitted_placement_preferences_with_and_without_preset() {
+    let mut fixture = Fixture::new();
+    let default_config = fixture.path("placement-default.toml");
+    fs::write(&default_config, "").unwrap();
+    let preset_config = fixture.path("placement-preset.toml");
+    fs::write(&preset_config, "[placement]\npreset = \"isolated\"\n").unwrap();
+
+    for (config, expected) in [
+        (&default_config, ["auto", "bin-pack", "queue"]),
+        (&preset_config, ["dedicated", "spread", "error"]),
+    ] {
+        for (key, value) in [
+            ("placement.mode", expected[0]),
+            ("placement.pack_strategy", expected[1]),
+            ("placement.on_exhaustion", expected[2]),
+        ] {
+            let plain = fixture.run(&["config", "get", key], Some(config), false);
+            success(&plain);
+            assert_eq!(plain.stdout.trim(), value, "plain config get for {key}");
+
+            let json = fixture.run(&["config", "get", key, "--json"], Some(config), false);
+            success(&json);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json.stdout).unwrap(),
+                serde_json::json!(value),
+                "JSON config get for {key}"
+            );
+        }
+    }
+    fixture.close();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes an isolated Git fixture"
+)]
+fn wt_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("repo");
+    fs::create_dir(&repo).unwrap();
+    let init = thegn_core::util::git_cmd(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(repo.join("README"), "fixture\n").unwrap();
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "add",
+            "README",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git add failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let config = fixture.path("wt.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    let git_path = thegn_core::util::which_path("git").expect("git on test PATH");
+    let git_dir = Path::new(&git_path).parent().unwrap();
+    let mut create = fixture.command(
+        &fixture.binary(),
+        &["wt", "new", "schema-probe", "--repo"],
+        Some(&config),
+        false,
+    );
+    create.arg(&repo).env("PATH", git_dir);
+    let created = fixture.run_command(create);
+    success(&created);
+    let checkout = Path::new(created.stdout.trim());
+    assert!(
+        checkout.join(".git").exists(),
+        "wt new must create a live checkout"
+    );
+
+    let mut list = fixture.command(
+        &fixture.binary(),
+        &["wt", "list", "--json"],
+        Some(&config),
+        false,
+    );
+    list.env("PATH", git_dir);
+    let output = fixture.run_command(list);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["path"] == checkout.to_string_lossy().as_ref())
+        .expect("new checkout must appear in wt list --json")
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        row.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "workspace",
+            "repo",
+            "path",
+            "branch",
+            "agent",
+            "dirty",
+            "ahead",
+            "behind",
+            "created_at",
+            "exists",
+            "folder_gone",
+        ]
+    );
+    for key in ["workspace", "repo", "path", "branch", "agent"] {
+        assert!(row[key].is_string(), "{key} must be a string");
+    }
+    for key in ["dirty", "ahead", "behind", "created_at"] {
+        assert!(row[key].is_i64(), "{key} must be an integer");
+    }
+    assert!(row["created_at"].as_i64().unwrap() > 0);
+    assert!(row["exists"].is_boolean());
+    assert!(row["folder_gone"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn env_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("envs.toml");
+    fs::write(&config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+
+    let output = fixture.run(&["env", "list", "--json"], Some(&config), false);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["backend", "data", "default", "name", "placement"]);
+    assert!(row["name"].is_string());
+    assert!(row["placement"].is_string());
+    assert!(row["data"].is_string());
+    assert!(row["backend"].is_null() || row["backend"].is_string());
+    assert!(row["default"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn doctor_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+    let output = fixture.run(&["doctor", "--json"], Some(&config), false);
+    success(&output);
+    let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    let report = report.as_object().unwrap();
+
+    let mut keys: Vec<_> = report.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agents",
+            "batteries",
+            "builders",
+            "calendar_diagnostics",
+            "channel",
+            "codex_cloud_exec",
+            "compiler_cache",
+            "completions",
+            "config",
+            "config_health",
+            "control_surface_coverage",
+            "core_deps",
+            "detected",
+            "devcontainer",
+            "env",
+            "execution_placement",
+            "harnesses",
+            "headless_agent_handoff",
+            "host_execution",
+            "identification",
+            "instance",
+            "keyboard",
+            "lead_readiness",
+            "lifecycle_hooks",
+            "local_control",
+            "lsp",
+            "managed_tools",
+            "mcp_serve",
+            "mcp_servers",
+            "merge_gate_quarantines",
+            "merge_guard",
+            "mobile_access",
+            "model_proxy",
+            "monitor_collectors",
+            "network",
+            "network_path",
+            "path_setting_warnings",
+            "plugins",
+            "preview_renderers",
+            "probe",
+            "provider_cache",
+            "providers",
+            "reaper_holds",
+            "remote_control",
+            "remote_live",
+            "remote_sandbox",
+            "replay",
+            "resident_bridge",
+            "resolved",
+            "resolved_with_probe",
+            "runtime_exposure",
+            "sandbox",
+            "share_teardowns",
+            "skills",
+            "sound",
+            "source_control",
+            "ssh_persistence",
+            "stage_worker",
+            "system_metrics",
+            "toolchain",
+            "update",
+            "update_check",
+            "usage_gauge",
+            "vercel",
+            "voice",
+            "warm_pool",
+            "worker_readiness",
+            "workers",
+            "worktree_identity",
+            "worktree_registry_cleanup",
+            "worktree_sandbox_pins",
+        ]
+    );
+
+    for key in [
+        "agents",
+        "completions",
+        "harnesses",
+        "managed_tools",
+        "mcp_servers",
+        "merge_gate_quarantines",
+        "path_setting_warnings",
+        "plugins",
+        "providers",
+        "reaper_holds",
+        "remote_live",
+        "worktree_sandbox_pins",
+    ] {
+        assert!(report[key].is_array(), "{key} must be an array");
+    }
+    assert!(report["host_execution"].is_array());
+    for key in [
+        "batteries",
+        "calendar_diagnostics",
+        "channel",
+        "codex_cloud_exec",
+        "compiler_cache",
+        "config",
+        "config_health",
+        "control_surface_coverage",
+        "core_deps",
+        "detected",
+        "devcontainer",
+        "env",
+        "headless_agent_handoff",
+        "identification",
+        "instance",
+        "keyboard",
+        "lead_readiness",
+        "lifecycle_hooks",
+        "local_control",
+        "lsp",
+        "mcp_serve",
+        "merge_guard",
+        "mobile_access",
+        "model_proxy",
+        "monitor_collectors",
+        "network",
+        "network_path",
+        "preview_renderers",
+        "provider_cache",
+        "remote_control",
+        "remote_sandbox",
+        "replay",
+        "resolved",
+        "resolved_with_probe",
+        "resident_bridge",
+        "runtime_exposure",
+        "sandbox",
+        "share_teardowns",
+        "skills",
+        "sound",
+        "source_control",
+        "stage_worker",
+        "system_metrics",
+        "toolchain",
+        "update_check",
+        "usage_gauge",
+        "vercel",
+        "voice",
+        "warm_pool",
+        "workers",
+        "worktree_identity",
+    ] {
+        assert!(report[key].is_object(), "{key} must be an object");
+    }
+    // One row per SSH host, SSH env and remote sandbox placement.
+    assert!(
+        report["ssh_persistence"].is_array(),
+        "ssh_persistence must be an array"
+    );
+    assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["codex_cloud_exec"]["supported"].is_boolean());
+    assert!(
+        report["codex_cloud_exec"]["reason"].is_null()
+            || report["codex_cloud_exec"]["reason"].is_string()
+    );
+    assert!(
+        report["codex_cloud_exec"]["version"].is_null()
+            || report["codex_cloud_exec"]["version"].is_string()
+    );
+    assert!(report["probe"].is_null() || report["probe"].is_object());
+    assert!(report["replay"]["enabled"].is_boolean());
+    assert!(report["replay"]["max_bytes_per_pane"].is_number());
+    assert!(report["replay"]["max_duration_secs"].is_number());
+    assert!(report["replay"]["persist"].is_boolean());
+    for caps in [
+        &report["detected"],
+        &report["resolved"],
+        &report["resolved_with_probe"],
+    ] {
+        for key in ["color", "glyphs"] {
+            assert!(caps[key].is_string(), "{key} must be a string");
+        }
+        assert!(
+            caps["undercurl"].is_boolean(),
+            "undercurl must be a boolean"
+        );
+    }
+    assert!(report["agents"].as_array().unwrap().iter().all(|row| {
+        row["name"].is_string()
+            && (row["error"].is_string()
+                || (row["harness"].is_string()
+                    && (row["model"].is_string() || row["model"].is_null())
+                    && row["env_keys"].is_array()
+                    && row["permissions"].is_array()))
+    }));
+    fixture.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_text_and_json_share_codex_cloud_exec_decision() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor-cloud.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    for (case, help, expected_supported) in [
+        ("supported", "--cloud\n--json\n", true),
+        ("missing-cloud", "--json\n", false),
+        ("missing-json", "--cloud\n", false),
+    ] {
+        let path = fixture.path(case);
+        fs::create_dir(&path).unwrap();
+        let codex = path.join("codex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) printf '%s\\n' 'codex-cli 0.176.1' ;;\n  'exec resume --help') printf '%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            help
+        );
+        fs::write(&codex, script).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut text_command =
+            fixture.command(&fixture.binary(), &["doctor"], Some(&config), false);
+        text_command.env("PATH", &path);
+        let text = fixture.run_command(text_command);
+        success(&text);
+        let cloud_section = text
+            .stdout
+            .split("Codex Cloud exec resume\n")
+            .nth(1)
+            .and_then(|section| section.lines().next())
+            .expect("doctor text Codex Cloud section");
+        let text_status = cloud_section
+            .strip_prefix("  support       ")
+            .expect("doctor text Codex Cloud support row");
+        assert_eq!(
+            text_status.starts_with("available"),
+            expected_supported,
+            "text support decision for {case}"
+        );
+
+        let mut json_command = fixture.command(
+            &fixture.binary(),
+            &["doctor", "--json"],
+            Some(&config),
+            false,
+        );
+        json_command.env("PATH", &path);
+        let json = fixture.run_command(json_command);
+        success(&json);
+        let report: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        let probe = &report["codex_cloud_exec"];
+        assert_eq!(probe["supported"], expected_supported);
+        if expected_supported {
+            assert!(text_status.starts_with("available (Codex 0.176.1)"));
+            assert!(probe["reason"].is_null());
+        } else {
+            let text_reason = text_status
+                .strip_prefix("unavailable — ")
+                .expect("unavailable text reason");
+            assert_eq!(probe["reason"].as_str(), Some(text_reason));
+        }
+    }
+    fixture.close();
+}
+
+#[test]
+fn json_has_no_ansi_or_color() {
+    let mut fixture = Fixture::new();
+    let env_config = fixture.path("envs.toml");
+    fs::write(
+        &env_config,
+        "[update]\ncheck = false\n\n[env.dev]\nplacement = \"local\"\n",
+    )
+    .unwrap();
+
+    for (args, config) in [
+        (&["wt", "list", "--json"][..], None),
+        (&["env", "list", "--json"][..], Some(env_config.as_path())),
+        (&["doctor", "--json"][..], Some(env_config.as_path())),
+    ] {
+        let output = fixture.run(args, config, false);
+        success(&output);
+        assert!(
+            !output.stdout.contains('\u{1b}') && !output.stderr.contains('\u{1b}'),
+            "JSON command {args:?} emitted an ANSI escape"
+        );
+    }
+    fixture.close();
+}
+
+#[test]
+fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
+    let mut fixture = Fixture::new();
+    let root = fixture.path("cwd/search-root");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("matches.txt");
+    fs::write(&file, "foo\nfoo\n").unwrap();
+    let config = fixture.path("search.toml");
+    fs::write(&config, "[search]\nmax_results = 1\n").unwrap();
+
+    let root_arg = root.to_string_lossy().into_owned();
+    let output = fixture.run(
+        &[
+            "search",
+            "foo",
+            "--replace",
+            "bar",
+            "--apply",
+            "--max",
+            "1",
+            "--path",
+            &root_arg,
+        ],
+        Some(&config),
+        false,
+    );
+    assert!(!output.status.success());
+    assert!(output.stderr.contains("capped at 1"), "{}", output.stderr);
+    assert!(output.stderr.contains("--max 0"), "{}", output.stderr);
+    assert_eq!(fs::read_to_string(file).unwrap(), "foo\nfoo\n");
     fixture.close();
 }
 

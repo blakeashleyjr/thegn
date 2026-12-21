@@ -49,6 +49,20 @@ the keymap. Built-in tiles keep their existing input ownership.
 - **WHEN** the user binds Quit to `Ctrl x Ctrl c` and focuses a plugin app
 - **THEN** that sequence quits, and `Ctrl q` is delivered to the app
 
+#### Scenario: A host app action is pressed outside the center
+
+- **WHEN** a plugin app is active and the user presses a configured host chord
+  while focus is on a masthead, statusbar, or editing panel filter, or while
+  an inline Files preview is open
+- **THEN** the host action is dispatched instead of being consumed by that zone
+
+#### Scenario: Request recovery keeps its selection tied to the displayed record
+
+- **WHEN** the user moves Down repeatedly at the end of the request inspector
+- **THEN** moving Up selects the preceding record
+- **AND** Ctrl+Delete discards the record currently displayed, if it still
+  exists, even when a late acknowledgment changes the live list before redraw
+
 ### Requirement: Plugin focus requests are causal
 
 A plugin MAY ask to be focused only by echoing a focus ticket the host issued

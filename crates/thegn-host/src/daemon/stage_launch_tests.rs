@@ -207,6 +207,62 @@ fn stage_launch_registry_reports_still_opening() {
 }
 
 #[test]
+fn stage_launch_registry_never_evicts_a_finished_entry_inside_its_ttl() {
+    // THE-3428: a full registry used to evict the oldest Opened entry, so a
+    // client retrying that lost launch was admitted Fresh and opened a
+    // second worker.
+    let mut registry = LaunchRegistry::default();
+    for index in 0..super::MAX_TOMBSTONES {
+        let id = format!("{index}");
+        assert!(matches!(
+            registry.begin(&id, None, None, fingerprint(0), index as i64),
+            LaunchAdmit::Fresh
+        ));
+        registry.commit(&id, &info(&format!("session-{index}")));
+    }
+    assert!(matches!(
+        registry.begin("burst", None, None, fingerprint(0), 100),
+        LaunchAdmit::Refused(_)
+    ));
+    assert!(matches!(
+        registry.begin("0", None, None, fingerprint(0), 101),
+        LaunchAdmit::Replay(ref replay) if replay.id == "session-0"
+    ));
+}
+
+#[test]
+fn automatic_advance_can_retry_after_registry_capacity_refusal() {
+    let mut registry = LaunchRegistry::default();
+    for index in 0..super::MAX_TOMBSTONES {
+        let id = format!("{index}");
+        assert!(matches!(
+            registry.begin(&id, None, None, fingerprint(0), index as i64),
+            LaunchAdmit::Fresh
+        ));
+        registry.commit(&id, &info(&format!("session-{index}")));
+    }
+
+    // The executor reserves capacity before it writes a child dispatch row.
+    let child_launch = "automatic-child-launch";
+    assert!(!registry.reserve(child_launch, 100));
+    assert!(!registry.entries.contains_key(child_launch));
+
+    // Once the full registry's oldest replay record expires, the same parent
+    // can retry its advance using the reserved launch identity exactly once.
+    let retry_at = super::TOMBSTONE_TTL_MS + 1;
+    assert!(registry.reserve(child_launch, retry_at));
+    assert!(matches!(
+        registry.begin(child_launch, None, None, fingerprint(1), retry_at),
+        LaunchAdmit::Fresh
+    ));
+    registry.commit(child_launch, &info("child-session"));
+    assert!(matches!(
+        registry.begin(child_launch, None, None, fingerprint(1), retry_at + 1),
+        LaunchAdmit::Replay(ref replay) if replay.id == "child-session"
+    ));
+}
+
+#[test]
 fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
     let mut registry = LaunchRegistry::default();
     for index in 0..super::MAX_TOMBSTONES {
@@ -226,13 +282,24 @@ fn stage_launch_registry_is_bounded_and_never_evicts_opening() {
         LaunchAdmit::Refused(_)
     ));
 
+    // A finished entry inside its TTL is not evicted either; it frees once
+    // it ages out.
     registry.refuse("0");
     assert!(matches!(
         registry.begin("replacement", None, None, fingerprint(0), 101),
+        LaunchAdmit::Refused(_)
+    ));
+    assert!(registry.entries.contains_key("0"));
+    let aged = super::TOMBSTONE_TTL_MS + 1;
+    assert!(matches!(
+        registry.begin("replacement", None, None, fingerprint(0), aged),
         LaunchAdmit::Fresh
     ));
     assert!(!registry.entries.contains_key("0"));
-    assert!(registry.entries.contains_key("1"));
+    assert!(
+        registry.entries.contains_key("1"),
+        "Opening is never dropped"
+    );
     assert_eq!(registry.entries.len(), super::MAX_TOMBSTONES);
 }
 

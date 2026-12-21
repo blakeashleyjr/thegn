@@ -6,6 +6,70 @@ TBD - created by archiving change add-placement-engine. Update Purpose after arc
 
 ## Requirements
 
+### Requirement: Placement lifecycle commands are bounded
+
+thegn SHALL run configured provider bring-up and teardown commands and
+Kubernetes apply/run/wait/delete commands with a finite deadline and null
+stdin. A timeout SHALL fail the lifecycle operation with an error naming the
+command that timed out. Kubernetes bring-up SHALL continue to check readiness
+when apply/run exits with an ordinary already-exists error.
+
+#### Scenario: A stalled Kubernetes bring-up reports the command that stalled
+
+- **WHEN** `kubectl apply` or `kubectl run` exceeds the placement lifecycle
+  deadline
+- **THEN** bring-up fails with that command named and does not start a second
+  readiness wait
+
+#### Scenario: An existing Kubernetes pod is still checked for readiness
+
+- **WHEN** `kubectl apply` or `kubectl run` reports that the pod already
+  exists
+- **THEN** bring-up proceeds to the bounded readiness check
+
+#### Scenario: A lifecycle command cannot wait for terminal input
+
+- **WHEN** a provider lifecycle command or Kubernetes credential plugin tries
+  to read from stdin
+- **THEN** it receives EOF rather than waiting on the interactive terminal
+
+#### Scenario: A successful lifecycle command may leave a detached helper
+
+- **WHEN** the lifecycle leader exits successfully after starting a background
+  helper with redirected standard streams
+- **THEN** the helper remains running, while a command that exceeds its
+  deadline still has its process group terminated
+
+### Requirement: Selected worktree placement inspection is read-only and selection-bound
+
+thegn SHALL expose a fresh broker dry-run and the latest recorded placement
+decision for the exact selected worktree through a read-only control route and
+the native GUI. The GUI SHALL show the worktree identity, chosen placement,
+and every eligible or excluded candidate reason. It SHALL distinguish the
+fresh plan, the last recorded decision, and unavailable data. Replies for a
+worktree that is no longer selected MUST be discarded. Inspection MUST NOT
+reserve capacity or append a placement event.
+
+#### Scenario: Fresh plan and recorded decision are distinct
+
+- **WHEN** a selected worktree has an available planner and a recorded event
+- **THEN** the GUI labels and renders the fresh dry-run separately from the
+  latest persisted decision and its candidate reasons
+
+#### Scenario: Planner disabled and history empty
+
+- **WHEN** the placement engine is disabled and no decision exists for the
+  selected worktree
+- **THEN** the GUI reports that the fresh plan is unavailable and that no
+  decision has been recorded
+
+#### Scenario: Selection changes before the reply
+
+- **WHEN** the user selects another worktree while placement inspection is in
+  flight
+- **THEN** the reply for the former selection does not open or replace the
+  current inspection
+
 ### Requirement: Placement decisions are pure, deterministic, and explainable
 
 thegn SHALL compute every placement decision (dedicated / packed /
@@ -48,6 +112,9 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
+Memory floors and optional memory ceilings MUST be persisted exactly; values
+outside SQLite's signed integer range MUST be rejected before the ledger is
+modified, including for forced pinned reservations.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -55,6 +122,29 @@ whose driver dies MUST be swept after a TTL.
   concurrently
 - **THEN** exactly one reservation succeeds and the other walks its ranked
   alternates (or provisions/queues per policy)
+
+For the in-memory capacity check, each scaled ceiling is calculated as
+`spec × overcommit_pct / 100` with integer division. The result is exact when
+representable as `u64` and saturates at `u64::MAX` when the scaled value is
+larger. The sum of reserved floors and the requested floor is checked per
+axis; a sum above `u64::MAX` is ineligible. These arithmetic guarantees
+describe the in-memory check. The SQLite reservation statement is a separate
+numeric boundary and is not covered by this in-memory guarantee.
+
+#### Scenario: Saturated SQLite ceiling permits a representable request
+
+- **WHEN** a host spec or computed ceiling exceeds SQLite's signed integer
+  range and is persisted as a saturated ceiling of `i64::MAX`
+- **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
+  a normal request whose floor fits, while refusing memory floors that exceed
+  the representable range
+
+#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+
+- **WHEN** a reservation or forced pin requests a memory floor or optional
+  ceiling greater than `i64::MAX`
+- **THEN** the request is rejected without inserting or replacing a tenancy
+  row, and existing reserved totals remain intact
 
 ### Requirement: Hosts with unknown specs never pack
 
@@ -69,6 +159,19 @@ overcommit ceiling computed from an unknown base is meaningless.
 - **THEN** packing skips it with reason `UnknownSpec` while a dedicated
   request may still choose it
 
+### Requirement: Dedicated placements prefer the smallest ready empty host
+
+When several empty hosts are eligible for a dedicated placement, thegn SHALL
+prefer Ready hosts, then the smallest declared spec by CPU and memory ascending.
+Hosts with unknown specs SHALL follow known specs, and host ID SHALL break
+remaining ties. The auto-mode empty-host fallback SHALL use the same order.
+
+#### Scenario: A dedicated placement chooses the smallest declared host
+
+- **WHEN** ready empty hosts with 4-core and 16-core specs are eligible
+- **THEN** the 4-core host is selected and the 16-core host is the first
+  alternate
+
 ### Requirement: Autoscale creates Managed hosts through ordered template lanes with fail-back
 
 thegn SHALL, when no eligible host exists and autoscale is enabled and
@@ -77,12 +180,73 @@ of the ordered template list; a create failure SHALL cool that lane down and
 subsequent requests SHALL try the next lane, with the cooled lane
 automatically eligible again when its cooldown expires. Budget/count ceilings
 (`max_hosts`, per-template `max`) MUST be enforced at decision time.
+The controller-wide `max_hosts` ceiling MUST also be enforced by a durable
+admission that counts registered Managed hosts and unresolved fixed-cost meter
+rows in one serialized operation before any provider create request. Metering
+MUST begin with that admission and remain live across restart or ambiguous
+create/destroy outcomes until remote deletion is confirmed.
+The controller ceiling MUST compose with the provider's independent
+per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
+the provider ceiling. An explicit provider refusal before submission retires
+the controller admission, while an ambiguous create result retains it.
 
 #### Scenario: Lane failure fails over and fails back
 
 - **WHEN** the first template lane's create call fails
 - **THEN** the lane is cooled down, the next request provisions from the
   second lane, and after the cooldown expires the first lane is tried again
+
+#### Scenario: Failed registration leaves no host definition behind
+
+- **WHEN** a lane's create succeeds but recording the new host's capacity
+  fails
+- **THEN** the lane is cooled down, the host definition persisted for it is
+  removed again, and when the orphan reaper later destroys the unregistered
+  instance it also removes any host definition of that name, so no engine
+  host pointing at a destroyed instance stays in the host catalog
+
+### Requirement: Queued worktree hints follow observed capacity changes
+
+thegn SHALL hint a queued worktree to retry only after this process observes
+an actual capacity change since that worktree was queued, such as releasing a
+live tenancy, clearing an existing lane failure marker, or scaling down a
+managed host. Missing or already released tenancies and absent markers SHALL
+not produce a retry hint. A queued worktree SHALL be removed from the retry
+queue after successful placement or deletion.
+
+#### Scenario: Unchanged capacity does not prompt a retry
+
+- **WHEN** a worktree is queued and a release finds no live tenancy or a lane
+  clear finds no marker
+- **THEN** no retry hint is emitted for that worktree
+
+#### Scenario: An observed capacity change prompts queued worktrees once
+
+- **WHEN** a live tenancy is released or an existing lane marker is cleared
+  after worktrees were queued
+- **THEN** those queued worktrees receive a retry hint once, while worktrees
+  that already placed successfully or were deleted receive none
+
+### Requirement: Unreadable scale-down state is reported
+
+When the database cannot be opened or host capacity cannot be read during a
+scale-down tick, thegn SHALL emit a rate-limited warning containing the error
+and report that idle engine hosts remain running and billing.
+
+#### Scenario: Scale-down state cannot be read
+
+- **WHEN** opening the database or reading host capacity fails during a
+  scale-down tick
+- **THEN** a warning includes the failure and says idle engine hosts keep
+  running and billing, with repeated warnings suppressed during the quiet
+  interval
+
+#### Scenario: Admission survives interruption
+
+- **WHEN** a process is cancelled or restarted after managed-host admission
+  and before its create outcome is known
+- **THEN** the fixed-cost meter remains counted against `max_hosts` until
+  confirmed cleanup stops it
 
 ### Requirement: Only Managed hosts are ever destroyed
 
@@ -95,6 +259,26 @@ Independent host has no destroy capability by construction.
 - **WHEN** scale-down evaluates a pool containing an idle Independent host
   and an idle Managed host past the idle threshold
 - **THEN** only the Managed host is destroyed
+
+### Requirement: Autoscale revalidates managed host ownership before destroy
+
+thegn SHALL compare the current capacity ownership row with the row used to
+plan scale-down immediately before invoking the provider destroy operation. A
+missing, unreadable, or changed row MUST cancel that planned destroy and keep
+the host running for a later pass.
+The plan SHALL also bind the provider account and exact immutable resource
+generation. Immediately before mutation, the provider broker SHALL revalidate
+that identity and that the host remains drained; capacity, host and meter
+retirement SHALL be conditional on the same generation. Cost and capacity
+diagnostics SHALL show the credential-free owner, canonical account,
+generation and whether ownership is owned, legacy or quarantined.
+
+#### Scenario: A replaced capacity row cancels stale scale-down
+
+- **WHEN** the capacity row for a planned victim changes or disappears before
+  the provider mutation
+- **THEN** autoscale reports that the host was kept and does not invoke
+  destroy
 
 ### Requirement: The engine is inert when disabled and bypassed by pins
 
@@ -114,6 +298,45 @@ recording the pinned tenancy so capacity accounting stays truthful.
 - **WHEN** the engine is enabled and an env pins `host = "gpu-box"`
 - **THEN** the sandbox lands on `gpu-box` without consulting the broker and a
   `pinned` tenancy row records its resource floor there
+
+### Requirement: Explicit local environments bypass host placement
+
+When placement is enabled, the broker SHALL apply only when no named
+environment configuration is resolved. An environment configured with
+`placement = "local"` and no explicit `host` pin SHALL stay on the local host
+and SHALL NOT acquire a broker placement or tenancy. A host with a persisted
+failure at the `Connect` step, or a transport failure discovered during
+candidate selection, SHALL be ineligible for new broker placements, including
+when the persisted failure is marked retryable. Querying a failed host SHALL
+not mutate tenancy accounting. A failed-host reservation may be released
+before replacement only when the observed reservation is still current; an
+active tenancy SHALL remain accounted until teardown or migration is
+confirmed.
+
+#### Scenario: Explicit local environment stays local
+
+- **WHEN** an enabled placement engine opens a workspace resolved to an
+  environment configured with `placement = "local"` and no explicit `host`
+  pin
+- **THEN** the environment bypasses the broker and runs locally
+
+#### Scenario: Failed host connection is excluded
+
+- **WHEN** a host has a persisted retryable failure at the `Connect` step
+- **THEN** the broker does not choose that host, including for a worktree with
+  a live tenancy there, and may choose another eligible host
+
+#### Scenario: Selection transport failure excludes a host
+
+- **WHEN** candidate selection fails to establish its SSH transport and no
+  failure checkpoint exists yet
+- **THEN** the host is ineligible for packed and dedicated placements
+
+#### Scenario: Failed host query preserves active accounting
+
+- **WHEN** a read-only placement query finds an active tenancy on a host with
+  a failed connection
+- **THEN** the query leaves the tenancy active and does not choose a replacement
 
 ### Requirement: Every host's resources are visible in one place — declared, reserved, and measured
 
@@ -161,6 +384,15 @@ whose worktree no longer matches the selected detail MUST be ignored.
 - **WHEN** a plan for worktree A arrives after the user selected worktree B
 - **THEN** the UI keeps B's detail and discards A's result
 
+#### Scenario: An unresolvable host pin is an error, not an empty plan
+
+- **WHEN** the worktree's environment pins `host = "x"` and that pin resolves
+  to no host binding (no usable `[host.x]` and no inline placement to fall
+  back to)
+- **THEN** `thegn placement plan` and the placement plan detail report an
+  error naming the environment and the pinned host instead of a `pinned`
+  decision with an empty chosen host
+
 ### Requirement: Warm-pool spares occupy capacity for their whole life
 
 thegn SHALL reserve tenancy for a pool spare when it is minted, rebind the
@@ -174,6 +406,15 @@ never be double-counted across the claim transition.
 - **THEN** the host's reserved totals are unchanged by the claim (the row is
   rebound, not re-added)
 
+#### Scenario: Destroy retains ownership until absence and cleanup commit
+
+- **WHEN** a pool spare is selected for destruction
+- **THEN** its ledger row and tenancy remain until the authenticated provider
+  confirms the resource is absent and the matching ledger generation and
+  tenancy release commit together
+- **AND** a failed destroy or a replaced ledger generation leaves the newer
+  ownership record untouched for retry
+
 ### Requirement: Fleet inventory defaults to actionable rows
 
 `thegn fleet list` SHALL use the same Sprites usage pricing source as
@@ -181,12 +422,59 @@ never be double-counted across the claim transition.
 price a Sprites sandbox from its per-sprite usage when no explicit price
 override exists. By default, `fleet list` SHALL hide down records and report
 their count; `fleet list --all` SHALL show them.
+Human fleet tables MUST neutralize terminal controls and bidi or invisible
+formatting characters in provider-controlled labels before measuring or
+clipping cells. Sprites cost output SHALL label a configured, valid
+`[placement.price]` rate as priced even while recent usage is pending and the
+per-sprite USD value is unavailable.
+
+### Requirement: Metered provider usage gates capped creates
+
+Before reserving local capacity or sending a create request, Sprites and
+Vercel create admission SHALL include their available metered usage when
+checking a configured `[placement.fleet_budget.<provider>] max_hourly` ceiling.
+An unavailable, incomplete, or explicitly unreported usage result SHALL remain
+unknown and SHALL refuse a new create while that ceiling is enabled; it SHALL
+NOT be treated as zero spend. The refusal SHALL name the configured ceiling.
+
+#### Scenario: Reported usage over the ceiling blocks a new environment
+
+- **WHEN** provider usage is reported above its configured `max_hourly` and
+  local instance capacity remains
+- **THEN** create is refused before a ledger intent or provider request is
+  made, and the error names the ceiling
+
+#### Scenario: Unreported usage remains unknown
+
+- **WHEN** the provider returns an explicitly unreported usage fixture while
+  a usage ceiling is configured
+- **THEN** admission refuses because usage cannot be verified rather than
+  admitting the create as zero spend
 
 #### Scenario: Warm Sprites sandbox has a usage-based cost
 
 - **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
 - **THEN** it reports the cost using the published Sprites CPU and memory
   rates, matching the pricing source used by the fleet cost report
+
+#### Scenario: Adopted sprite's lifetime counts from adoption in env status
+
+- **WHEN** `env status` reads a Sprites sandbox whose ledger record under this
+  host's scope is newer than its API `created_at` (an adopted sprite)
+- **THEN** the time left before `max_lifetime_secs` counts from the later of
+  the two, as `env reap` and the lifetime reaper age it
+
+#### Scenario: Partial Sprites usage window is a lower bound
+
+- **WHEN** the Sprites usage API marks any of the account usage windows
+  (today, month to date, recent) as `partial`
+- **THEN** the account-usage spend is still priced from the readings, but the
+  masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
+  "sprites usage: partial window: lower bound" total, `thegn fleet cost`
+  appends "partial usage window (lower bound)" to its sprites line, and the
+  JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
+  partial hourly lower bound down to cents and keeps a zero-valued partial
+  reading visible, even when the fleet has no rows
 
 #### Scenario: Fleet list hides down records by default
 
@@ -197,6 +485,90 @@ their count; `fleet list --all` SHALL show them.
 
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
+
+#### Scenario: The Fleet popup accounts for missing rows beyond its table cap
+
+- **WHEN** the Fleet popup has more missing recorded environments than fit in
+  its visible table
+- **THEN** it shows the capped rows and a `+N more` line for every omitted row
+
+### Requirement: Sprites fleet budgets use complete recent account usage
+
+thegn SHALL include Sprites account usage in the fleet cost report and the
+`[placement.fleet_budget.sprites]` provisioning gate when no usable
+`[placement.price]` override prices the Sprites rows. The report SHALL show
+today and month-to-date usage totals and derive its hourly estimate from the
+recent usage window. Provisioning SHALL compare only that recent-window burn
+with `max_hourly`; the recent window MUST be complete before admitting a new
+sprite. Failures in the day or month-to-date reporting reads MUST NOT prevent
+admission when the recent window and fleet inventory are complete. A usable
+configured Sprites price takes precedence over usage pricing and does not
+require a usage read for admission. Existing listed sprites MUST remain
+reusable without a usage read or budget refusal.
+
+#### Scenario: Recent Sprites usage reaches the provisioning cap
+
+- **WHEN** complete recent account usage puts the estimated Sprites burn at or
+  above `max_hourly`
+- **THEN** provisioning refuses a new sprite
+
+#### Scenario: Reporting windows fail while recent usage is complete
+
+- **WHEN** the day or month-to-date usage read fails but the recent usage
+  window and fleet inventory are complete
+- **THEN** the report retains available usage totals and provisioning evaluates
+  the recent-window estimate
+
+#### Scenario: Recent Sprites usage is incomplete
+
+- **WHEN** the usage API marks the recent window partial
+- **THEN** the report does not use that window as a complete hourly estimate
+  and provisioning refuses a new sprite
+
+#### Scenario: Configured Sprites price and existing sprite
+
+- **WHEN** a usable `[placement.price] sprites` rate is configured, or the
+  requested sprite is already listed
+- **THEN** provisioning does not read account usage and does not refuse based
+  on usage-derived burn
+
+#### Scenario: Two envs alias one Sprites account
+
+- **WHEN** two Sprites envs resolve different secret references to the same
+  token at the same API authority
+- **THEN** the account usage contributes once to the fleet estimate
+
+### Requirement: Vercel fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for Vercel sessions
+in `failed` or `aborted`, and those sessions SHALL NOT prevent admission under
+`[placement.fleet_budget.vercel].max_hourly` on their own. A Vercel session in
+`stopping` SHALL continue to count as hourly compute burn and SHALL count
+toward that admission limit, matching Vercel's billing policy.
+
+#### Scenario: Ended Vercel sessions do not block fleet admission
+
+- **WHEN** the fleet has only priced Vercel sessions in `failed` or `aborted`
+  and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping Vercel sessions count toward fleet admission
+
+- **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
+  configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
+### Requirement: Partial fleet reads do not imply an idle fleet
+
+The fleet badge SHALL keep its active polling cadence after a read that reports
+unreadable environments. Only a complete read with no running rows MAY use the
+long idle cadence.
+
+#### Scenario: A provider read fails while the fleet may still be running
+
+- **WHEN** the fleet snapshot contains unreadable environments and no rows
+- **THEN** the next fleet poll remains on the active cadence
 
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
@@ -222,6 +594,14 @@ proceed on a Ready host).
   placement decision
 - **THEN** the host is ineligible for packing that round while remaining
   eligible for a dedicated placement if Ready
+
+#### Scenario: Out-of-range probe counts cannot wrap
+
+- **WHEN** a headroom probe reports `NPROC` above the supported `u32` range
+- **THEN** the probe is rejected as invalid rather than interpreted as a
+  smaller CPU count
+- **WHEN** `LOAD1_MILLI` or `CONTAINERS` exceeds the supported `u32` range
+- **THEN** that count saturates at `u32::MAX` rather than wrapping
 
 ### Requirement: Trust classes gate co-tenancy, with independent hosts one notch down unless attested
 
@@ -295,6 +675,10 @@ pattern: a payment failure parks the provider until the ledger clears it
 failure cools down with capped escalation — and every marker fails back
 automatically on expiry, in original preference order. A spilled worktree is
 sticky: fail-back affects new placements only.
+When a provider error includes both a process exit status and an HTTP status,
+health classification SHALL ignore three-digit values in the process exit
+code range (100–255) and use the provider response status; an explicit HTTP
+status supplied by the caller remains authoritative.
 
 #### Scenario: Budget-dead provider is skipped, then fails back
 
@@ -311,6 +695,12 @@ sticky: fail-back affects new placements only.
 - **THEN** the spare remains claimable (a start, not a create) while new
   creates on that provider wait out the cooldown
 
+#### Scenario: Process exit status does not hide a quota response
+
+- **WHEN** a provider error reports process exit status 127 before HTTP status
+  429 and the caller has no separate HTTP status
+- **THEN** the provider is marked quota-cooled rather than create-failed
+
 ### Requirement: Compute spend is capped by its own ledger with fixed and metered categories
 
 thegn SHALL track placement cost in a compute ledger separate from the
@@ -321,23 +711,112 @@ recorded future work pending provider usage APIs). Budget verdicts MUST gate onl
 spend — a cap breach refuses or defers paid creates while packed placement
 onto already-paid hosts keeps serving.
 
+The `placement budget --set-limit` CLI SHALL accept only finite, non-negative
+USD amounts. An explicitly supplied zero clears the cap; a nonzero amount that
+underflows to zero is rejected. The CLI SHALL reject simultaneous `--kill` and
+`--unkill` flags so one invocation cannot both enable and release the
+kill-switch.
+
+A zone's `budget.limit_compute_cost` is optional. When present, it MUST be a
+finite, non-negative amount in USD; zero means uncapped. Config validation and
+checked host config admission MUST reject negative or non-finite values and
+name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
+
+The background placement sync and `placement budget` CLI MUST apply the same
+config reconciliation: positive global and zone caps are written, while
+non-positive global caps, configured zones without a positive cap, and capped
+zones removed from config are cleared. Config is authoritative for `global`
+and `zone:` scopes at each sync. A CLI `--set-limit` write can override those
+scopes until the next config sync, when the configured cap is restored.
+Provider and worktree ledger scopes are not changed by config reconciliation.
+
+#### Scenario: Config sync clears removed compute caps
+
+- **WHEN** the global cap becomes non-positive, a configured zone loses its
+  cap, or a capped zone is removed from config
+- **THEN** the next background placement sync or budget CLI sync clears the
+  corresponding ledger cap while preserving spend, reset time, and
+  kill-switch state
+
+#### Scenario: Config takes precedence after a CLI cap override
+
+- **WHEN** `placement budget --set-limit` changes the global or a zone cap
+- **THEN** that value remains effective until the next config sync, which
+  restores the configured cap (or clears it when the config has no positive
+  cap)
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
 - **THEN** autoscale and spillover creates are refused (or queued per
   `on_exhaustion`) while new sandboxes still pack onto existing hosts
 
+#### Scenario: An unreadable ledger fails closed
+
+- **WHEN** reading a compute budget row errors (database busy past its
+  timeout, missing or corrupt table)
+- **THEN** paid creates are refused (or queued per `on_exhaustion`) exactly as
+  on a cap breach, never allowed as if no budget existed, and the operator sees
+  the failing scope and underlying database error in the refusal or queue
+  diagnostic
+
 #### Scenario: Accrual is idempotent across gaps
 
 - **WHEN** thegn is closed for a week while a managed host lives
 - **THEN** the next accrual tick adds exactly the gap's cost, once
 
+#### Scenario: Budget CLI refuses a scope nothing charges
+
+- **WHEN** `thegn placement budget --scope zone:typo --set-limit 10` (or
+  `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
+  or a configured provider
+- **THEN** the command fails without writing a cap, unless `--force` is given
+
+#### Scenario: Invalid zone compute caps are refused during config admission
+
+- **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
+- **THEN** config validation and checked host config admission reject it with
+  `zone.<name>.budget.limit_compute_cost` in the diagnostic
+
+#### Scenario: Relative placement target resolves to its Git worktree root
+
+- **WHEN** `placement plan` or `placement explain` receives an explicit relative
+  `--worktree` from a subdirectory inside a local Git worktree
+- **THEN** it uses the owning worktree root for environment pins and decision
+  traces, while an explicit remote path remains unchanged
+
+#### Scenario: First charge starts a monthly window
+
+- **WHEN** a scope has a cap but no spend window and its first charge arrives
+- **THEN** the charge is retained and the window resets one month after that charge
+
+#### Scenario: Expired cap allows a fresh paid placement before another charge
+
+- **WHEN** a scope's monthly reset has elapsed while its stored spend is over
+  the cap and no live meter can add another charge
+- **THEN** paid placement is eligible, and the budget display reports zero spend
+  for the new window while retaining the prior total until the next charge
+
+#### Scenario: Legacy spend without a reset is recovered on upgrade
+
+- **WHEN** an upgraded installation has spend but `reset_ms = 0`
+- **THEN** the first paid-lane check or budget display assigns a reset one
+  month from recovery, preserves the stored spend and kill-switch, and keeps
+  an over-cap scope ineligible until that reset
+
+#### Scenario: Budget changes reject ambiguous or invalid values
+
+- **WHEN** an operator sets a negative, non-finite, or underflowing nonzero cap,
+  or supplies both `--kill` and `--unkill`
+- **THEN** the CLI rejects the invocation without clearing the cap or changing
+  the kill-switch
+
 ### Requirement: Presets set preferences, never constraints
 
-thegn SHALL expand a named placement preset into only the preference keys
-still at their built-in defaults — an explicitly-set key always wins — and a
-preset MUST be structurally unable to touch constraint keys; every expansion
-still flows through the zone floor and mode clamp.
+thegn SHALL expand a named placement preset into only omitted preference keys
+— an explicitly-set key always wins, including when set to its built-in
+default. A preset MUST be structurally unable to touch constraint keys; every
+expansion still flows through the zone floor and mode clamp.
 
 #### Scenario: Explicit key beats the preset
 
@@ -345,6 +824,31 @@ still flows through the zone floor and mode clamp.
   `pack_strategy = "spread"`
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
+
+### Requirement: Unknown mode floors are refused or fail closed
+
+thegn SHALL reject an unknown placement-mode constraint floor
+(`[placement] strictest_allowed_mode`, `[zone.<name>] placement_floor`) at
+configuration admission, before normal deserialization. Tolerant internal loads
+that bypass admission SHALL warn and map the unknown value to `dedicated`, the
+strictest class. They MUST NOT map it to `auto`, which means "no floor".
+
+#### Scenario: Production admission refuses a typo in the floor
+
+- **WHEN** admitted config sets `strictest_allowed_mode = "dedicate"`
+- **THEN** config admission refuses the value before placement can run
+
+#### Scenario: A tolerant load fails closed on an unknown floor
+
+- **WHEN** a tolerant deserialization sets `strictest_allowed_mode = "dedicate"`
+- **THEN** it warns and maps the floor to `dedicated`, so a packed request is
+  clamped to the strictest class
+
+#### Scenario: Explicit built-in default beats the preset
+
+- **WHEN** config sets `preset = "isolated"` and `mode = "auto"`
+- **THEN** the effective mode is auto, while the preset supplies spread packing
+  and error on exhaustion
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 
@@ -381,3 +885,79 @@ least-trusted layer.
   with `overcommit = 16.0` and its own spillover list
 - **THEN** none of it reaches the resolved config (the overlay schema has no
   placement table) and the worktree still opens
+
+### Requirement: Pinned SSH job runners enforce builder resource floors
+
+When an SSH placement is selected for a pinned build or test job, thegn SHALL
+stage and verify the pinned source commit on the configured builder. After the
+job is admitted to the builder queue and before launching its recipe, thegn
+SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
+below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
+The job receipt SHALL report the recipe's observed exit status.
+Before sending the launch request, the SSH runner SHALL persist the attempt ID,
+runner and builder binding, recipe, pinned source digest, and remote job ID.
+When launch, poll, or stop acknowledgement is lost, the receipt SHALL carry
+that attempt ID and the attempt SHALL remain pending with its remote status
+files retained. The runner SHALL finalize a known exit, cancellation, timeout,
+or refusal durably before retryable cleanup.
+While terminal proof is unavailable, the attempt SHALL remain pending and its
+remote status files SHALL be retained for recovery.
+
+#### Scenario: Builder is below or cannot report an enabled floor
+
+- **WHEN** an admitted SSH job's builder reports a resource value below its
+  configured floor, or omits that measurement
+- **THEN** thegn refuses to launch the recipe and reports the refusal
+
+#### Scenario: Pinned source changes before dispatch
+
+- **WHEN** the local worktree no longer matches the submitted source digest
+- **THEN** thegn refuses before contacting the SSH builder
+
+#### Scenario: Recipe exits unsuccessfully
+
+- **WHEN** the recipe exits with a nonzero status on the builder
+- **THEN** the SSH job receipt includes that observed status
+
+#### Scenario: Launch acknowledgement is lost
+
+- **WHEN** the builder starts the recipe but the launch reply is lost
+- **THEN** the receipt identifies the persisted attempt, which stays pending
+  with its original remote job ID and status files available for recovery
+- **AND** because SSH jobs do not reattach, the runner stops the recipe and
+  releases the queue slot only when that stop is confirmed
+
+#### Scenario: Stop acknowledgement is lost
+
+- **WHEN** cancellation or the deadline stops a recipe but the stop reply is
+  lost
+- **THEN** the runner reports a terminal outcome only after polling or another
+  acknowledgement proves the process has exited; otherwise the attempt stays
+  pending and its remote status files remain available
+
+#### Scenario: Known exit is recorded before cleanup
+
+- **WHEN** the runner observes the recipe's exit status
+- **THEN** it persists that status before cleanup, and retrying cleanup is safe
+
+### Requirement: SSH job state is private and an unconfirmed job retains capacity
+
+SSH selected jobs SHALL use the effective host binding, with a defined named
+host taking precedence over inline SSH settings. The local staged Git repository
+and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
+untracked Git repositories while preserving timestamps for unchanged tracked
+files. Thegn SHALL release an admitted queue slot only after the recipe exits or
+the remote process group is confirmed stopped. SSH recipes inherit the builder's
+login environment and home, and SSH jobs do not reattach after thegn restarts.
+
+#### Scenario: A named SSH host conflicts with inline settings
+
+- **WHEN** an SSH placement names a usable `[host.<name>]` whose target differs
+  from the inline SSH target
+- **THEN** dispatch and `job route` use the named host's target and jump host
+
+#### Scenario: A launched process cannot be confirmed stopped
+
+- **WHEN** thegn loses contact with a launched SSH job or its stop command fails
+- **THEN** the runner retains the builder queue slot and reports an indeterminate
+  result

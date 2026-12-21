@@ -11,15 +11,25 @@
 //! accepted compatibility decision proving the operation has no success path;
 //! THE-103 is that decision for the former browser-driving stub.
 
-use thegn_core::control_wire::FeedFilter;
+use thegn_core::control_wire::{
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
+};
+use thegn_core::worker_api::{
+    WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
+    WorkerSpawnRequest, WorkerTranscriptRequest,
+};
+use thegn_core::view::{
+    PanelView, PipelineRowView, PipelineView, SessionsView, ShareViewItem, SharesView, StatusView,
+    ViewCommand, ViewReply, WorktreesView,
+};
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
 use thegn_svc::control::http::{
-    AgentSessionsQuery, AttachQuery, CalendarIngestBody, CalendarQuery, CommentBody, CommitBody,
-    DetachBody, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
-    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, ResizeBody,
-    SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
+    AgentSessionsQuery, AttachQuery, CalendarQuery, CommentBody, CommitBody, DetachBody,
+    DevicePolicySummary, DispatchStatusBody, DispatchesQuery, EventsQuery, InputBody, IssueBody,
+    IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, PairReply, PrQueueQuery,
+    ResizeBody, SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
 
 fn wire_schema() -> serde_json::Value {
@@ -35,6 +45,11 @@ fn wire_schema() -> serde_json::Value {
         )*};
     }
     add!(
+        ActionRouteKind,
+        ActionRegistryEntry,
+        ActionsListReply,
+        ActionInvokeReq,
+        ActionInvokeReply,
         WorktreeInfo,
         SkillInfo,
         SkillsList,
@@ -43,6 +58,7 @@ fn wire_schema() -> serde_json::Value {
         SessionSearchHit,
         SessionSearchReply,
         OpenSpec,
+        SessionProgram,
         ForkSpec,
         AttachKind,
         PreviewFetchRequest,
@@ -54,8 +70,40 @@ fn wire_schema() -> serde_json::Value {
         RecordStatus,
         GitFileStatus,
         PrStatusRow,
+        PrQueueChecks,
+        PrQueueListRow,
+        PrQueueListReply,
+        PrQueueAddReq,
+        PrQueueAddReply,
+        PrQueueRefreshReq,
+        PrQueueRefreshReply,
+        InfoQuery,
+        InfoReply,
+        PlacementInspectQuery,
+        PlacementInspectReply,
+        PlacementCandidate,
+        PlacementDecisionTrace,
+        PlacementPlan,
+        LaunchCatalogEntry,
+        LaunchCatalogReply,
+        LaunchOpenReq,
+        LaunchOpenReply,
         CiRunsReply,
         CiLogsReply,
+        CiControlCaps,
+        CiRerunReq,
+        CiRerunReply,
+        CiCancelReq,
+        CiCancelReply,
+        CiTriggerReq,
+        CiTriggerReply,
+        SearchQueryReq,
+        SearchResultRow,
+        SearchQueryReply,
+        SearchReplaceReq,
+        SearchReplaceReply,
+        SearchApplyFile,
+        CiRerunScope,
         PushedNote,
         AutomationOrigin,
         AutomationRuleInfo,
@@ -72,11 +120,70 @@ fn wire_schema() -> serde_json::Value {
         ZoneAssignReq,
         ZoneAssignReply,
         DispatchPutReq,
+        GitSyncOp,
+        GitSyncReq,
+        GitSyncReply,
+        GitDiffQuery,
+        GitDiffAgainst,
+        GitDiffReply,
+        GitDiffFile,
+        GitDiffFileBody,
+        GitDiffHunk,
+        GitDiffLine,
+        GitDiffLineKind,
+        GitUnstageReq,
+        GitUnstageReply,
+        GitDiscardFile,
+        GitDiscardReq,
+        GitDiscardSkipped,
+        GitDiscardReply,
+        GitStageTarget,
+        GitStageHunk,
+        GitStageLinesReq,
+        GitStageLinesReply,
+        BindingKind,
+        BindingsQuery,
+        BindingsReply,
+        AccountBindings,
+        AccountChoice,
+        NamedBindings,
+        BindingSetReq,
+        WorkspaceInfo,
+        WorkspaceAddReq,
+        WorkspaceRemoveReq,
+        WorkspaceRemoveReply,
+        WorktreeRemoveReq,
+        WorktreeRemoveReply,
+        WorktreeRenameReq,
+        SidebarReorderReq,
+        PoolTargetReq,
+        PoolTargetReply,
+        NotifyMarkReadReq,
+        NotifyMarkAllReadReq,
         SessionRecord,
         ErrorBody,
         FeedFilter,
+        SessionModel,
+        LayoutDelta,
+        FocusChanged,
+        ApplyLayoutRequest,
+        LayoutApplyReply,
         LayoutSnapshot,
         LayoutUpdate,
+        ViewCommand,
+        ViewReply,
+        SessionsView,
+        WorktreesView,
+        PanelView,
+        StatusView,
+        CalendarView,
+        CalendarClockZone,
+        CalendarEventWhen,
+        CalendarDayView,
+        PipelineRowView,
+        PipelineView,
+        ShareViewItem,
+        SharesView,
     );
     // HTTP-only request DTOs. These exist solely as axum extractor types in
     // `control::http`, so they never reached the published contract even
@@ -84,6 +191,8 @@ fn wire_schema() -> serde_json::Value {
     // below fails if a new one is added without landing here.
     add!(
         PairBody,
+        PairReply,
+        DevicePolicySummary,
         IssueBody,
         InputBody,
         ResizeBody,
@@ -100,14 +209,24 @@ fn wire_schema() -> serde_json::Value {
         StageBody,
         CommitBody,
         MergeBody,
+        PrQueueQuery,
         CalendarQuery,
-        CalendarIngestBody,
         AgentSessionsQuery,
         EventsQuery,
         AttachQuery,
         SessionSearchQuery,
         PluginsStatusReply,
         PluginStatusRow,
+    );
+    // Cloud-worker request bodies (THE-2878). The handlers take a JSON object
+    // and the daemon parses it into these, so they are the shape to send.
+    add!(
+        WorkerSpawnRequest,
+        WorkerIdRequest,
+        WorkerListRequest,
+        WorkerTranscriptRequest,
+        WorkerSendRequest,
+        WorkerApproveRequest,
     );
     let routes: Vec<serde_json::Value> = routes::API_CALLS
         .iter()
@@ -165,6 +284,19 @@ fn removed_browser_drive_is_absent_from_generated_contract_inputs() {
     let proto = include_str!("../proto/thegn/control/v1/control.proto");
     assert!(!proto.contains("DriveBrowser"));
     assert!(!proto.contains("DriveBrowserRequest"));
+}
+
+#[test]
+fn retired_calendar_ingest_is_absent_from_generated_contract_inputs() {
+    let schema = wire_schema();
+    let routes = schema.get("routes").unwrap().as_array().unwrap();
+    assert!(!routes.iter().any(|route| {
+        route.get("cap").and_then(serde_json::Value::as_str) == Some("calendar.ingest")
+    }));
+    assert!(!schema.to_string().contains("calendar.ingest"));
+
+    let proto = include_str!("../proto/thegn/control/v1/control.proto");
+    assert!(!proto.contains("CalendarIngest"));
 }
 
 /// Every DTO an HTTP handler accepts must appear in the published contract.

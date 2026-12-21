@@ -49,7 +49,7 @@ const FUTURE_SLACK_SECS: f64 = 1.0;
 
 /// The age of the last **unsolicited** output, or `None` when there is no
 /// output, the output is echo (input within the configured gap before it), or
-/// the pane/session is still inside the spawn grace.
+/// the output stamp falls inside the spawn grace.
 ///
 /// Lifted out of the host's output-hint publisher so both observers share one
 /// rule — and so the `[activity] spawn_grace_secs` / `unsolicited_gap_secs`
@@ -62,7 +62,8 @@ pub fn unsolicited_age(
     cfg: &ActivityConfig,
 ) -> Option<f64> {
     let out = out_age?;
-    if age_since_start.is_none_or(|a| a < cfg.spawn_grace()) {
+    let output_age_at_start = age_since_start? - out;
+    if output_age_at_start < cfg.spawn_grace() {
         return None;
     }
     // Timestamp form "output later than input + gap", in age space: the input
@@ -226,16 +227,25 @@ impl SessionActivity {
         };
 
         // Output that is fresh now stops being fresh at a knowable instant.
+        let busy_now = self.output_busy(now, cfg);
         if let Some(stamp) = self.last_output_at
-            && self.output_busy(now, cfg)
+            && busy_now
         {
             consider(stamp + cfg.output_hint_ttl() + FUTURE_SLACK_SECS);
         }
         // A quiet streak under `active` will arm the finished state.
-        if self.marks.state == "active"
-            && let Some(quiet) = self.marks.quiet_since
-        {
-            consider(quiet + cfg.quiet_grace());
+        if self.marks.state == "active" {
+            match self.marks.quiet_since {
+                Some(quiet) => consider(quiet + cfg.quiet_grace()),
+                // The last observation was busy but the signal is gone now
+                // without an observation in between (a keystroke or resize
+                // re-classified the output as solicited, or the stale deadline
+                // was overtaken by another wake). The quiet streak has not been
+                // opened yet, so observe now; arming nothing here would leave
+                // the session `active` until its next byte.
+                None if !busy_now => consider(now),
+                None => {}
+            }
         }
         // A busy streak under a red dot will clear it once sustained.
         if matches!(self.marks.state.as_str(), "waiting" | "read")
@@ -375,6 +385,15 @@ mod tests {
     }
 
     #[test]
+    fn delayed_observation_uses_output_time_for_spawn_grace() {
+        let c = cfg(); // spawn grace 5.0
+        let mut a = SessionActivity::new(T0);
+        a.note_output(T0 + 4.9);
+        assert_eq!(a.observe(obs(T0 + 5.1), &c), ActivityKind::None);
+        assert!(!a.ever_busy());
+    }
+
+    #[test]
     fn a_busy_blip_restarts_the_quiet_streak() {
         let c = cfg();
         let mut a = started();
@@ -428,6 +447,32 @@ mod tests {
         assert_eq!(a.observe(obs(t + d), &c), ActivityKind::Active);
     }
 
+    /// Regression: a keystroke (or a resize's solicited stamp) landing after the
+    /// last output, with no output following it, makes that output read as
+    /// solicited. `next_tick` used to see "not busy, no quiet streak" and arm
+    /// nothing, so the daemon never observed again and the session stayed
+    /// `active` until its next byte.
+    #[test]
+    fn input_after_output_still_arms_the_settling_timer() {
+        let c = cfg();
+        let mut a = started();
+        a.note_output(T0);
+        assert_eq!(a.observe(obs(T0), &c), ActivityKind::Active);
+        // The daemon's Stdin / Resize branches stamp input and recompute the
+        // deadline without folding an observation.
+        a.note_input(T0 + 2.0);
+        let d = a
+            .next_tick(&c, T0 + 2.0)
+            .expect("an active session whose busy signal vanished must tick");
+        let t1 = T0 + 2.0 + d;
+        a.observe(obs(t1), &c);
+        assert!(a.marks().quiet_since.is_some(), "the quiet streak opens");
+        let d2 = a.next_tick(&c, t1).expect("the quiet streak must tick");
+        let t2 = t1 + d2;
+        assert_eq!(a.observe(obs(t2), &c), ActivityKind::Waiting);
+        assert_eq!(a.next_tick(&c, t2), None);
+    }
+
     #[test]
     fn cpu_busy_is_honoured_even_with_no_output() {
         let c = cfg();
@@ -474,6 +519,8 @@ mod tests {
         assert_eq!(unsolicited_age(None, None, Some(100.0), &c), None);
         // Inside the spawn grace.
         assert_eq!(unsolicited_age(Some(0.5), None, Some(1.0), &c), None);
+        // First observed after grace, but the output itself landed inside it.
+        assert_eq!(unsolicited_age(Some(0.2), None, Some(5.1), &c), None);
         // No session age known yet.
         assert_eq!(unsolicited_age(Some(0.5), None, None, &c), None);
         // Echo: input 0.5s older than the output, inside the 1.0s gap.
@@ -496,7 +543,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            unsolicited_age(Some(1.0), Some(1.0001), Some(0.0), &c),
+            unsolicited_age(Some(1.0), Some(1.0001), Some(1.0), &c),
             Some(1.0),
             "a zero gap must not swallow output"
         );
@@ -506,5 +553,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unsolicited_age(Some(1.0), None, Some(30.0), &strict), None);
+    }
+
+    #[test]
+    fn spawn_grace_is_measured_when_output_arrives() {
+        let c = ActivityConfig::default();
+        // The startup banner arrived at pane age 1s, then was observed at 5s.
+        assert_eq!(unsolicited_age(Some(4.0), None, Some(5.0), &c), None);
+        // New output arriving after the five-second grace is accepted.
+        assert_eq!(unsolicited_age(Some(1.0), None, Some(7.0), &c), Some(1.0));
+
+        let zero_grace = ActivityConfig {
+            spawn_grace_secs: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsolicited_age(Some(0.5), None, Some(1.0), &zero_grace),
+            Some(0.5)
+        );
     }
 }

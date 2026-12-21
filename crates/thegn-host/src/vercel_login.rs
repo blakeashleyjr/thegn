@@ -51,8 +51,13 @@ fn agent_home(
     let (var, default_dir) = agent_home_source(agent)?;
     let nonempty = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty());
     if let Some(key) = login_home_key(agent)
-        && let Some(dir) = login_homes.get(key).and_then(|v| nonempty(v))
+        && let Some(configured) = login_homes.get(key)
     {
+        let Some(dir) = nonempty(configured) else {
+            return Some(Err(format!(
+                "login_homes.{key} must not be blank (the live host login is not used in its place)"
+            )));
+        };
         let dir = PathBuf::from(thegn_core::util::expand_tilde_in(&dir, home));
         return Some(if dir.is_dir() {
             Ok(dir)
@@ -272,6 +277,22 @@ mod tests {
         assert!(payloads.is_empty());
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert!(skipped[0].contains("login_homes.claude"), "{skipped:?}");
+        assert!(!skipped[0].contains("LIVE-SECRET"), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_blank_login_home_skips_the_agent_instead_of_the_live_login() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let home = state.root().to_path_buf();
+        write(&home.join(".codex/auth.json"), b"LIVE-SECRET");
+        let homes: BTreeMap<String, String> = [("codex".to_string(), " ".to_string())]
+            .into_iter()
+            .collect();
+        let (payloads, skipped) =
+            read_host_logins_in(&agents(&["codex"]), &homes, &|_| None, &home);
+        assert!(payloads.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("login_homes.codex"), "{skipped:?}");
         assert!(!skipped[0].contains("LIVE-SECRET"), "{skipped:?}");
     }
 

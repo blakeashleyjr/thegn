@@ -24,13 +24,13 @@ pub(super) fn row_count(ctx: &SectionCtx) -> usize {
 
 fn all_rows(ctx: &SectionCtx) -> Vec<PanelRow> {
     let s = &ctx.model.stats;
-    if s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none() {
-        return vec![PanelRow::plain(Line::segs(vec![seg(
+    let no_local_stats = s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none();
+    let mut rows = if no_local_stats {
+        vec![PanelRow::plain(Line::segs(vec![seg(
             g(),
             "sampling system stats…",
-        )]))];
-    }
-    let mut rows = if ctx.full() {
+        )]))]
+    } else if ctx.full() {
         full(ctx)
     } else if ctx.deep() {
         half(ctx)
@@ -283,9 +283,12 @@ fn half(ctx: &SectionCtx) -> Vec<PanelRow> {
     let mut rows: Vec<PanelRow> = Vec::new();
     let gw = ctx.cols.saturating_sub(8).clamp(12, 64);
 
+    let cpu_label = s
+        .cpu_pct
+        .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
     rows.push(PanelRow::plain(Line::split(
         vec![seg(g2(), "CPU").bold()],
-        vec![seg(d(), format!("{}%", s.cpu_pct.unwrap_or(0))).bold()],
+        vec![seg(d(), cpu_label).bold()],
     )));
     for row in viz::braille_graph(&h.cpu_series(gw * 2), gw, 3) {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -342,14 +345,16 @@ fn full(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     // CPU: headline + 5-row braille area (top teal, mid accent, low ghost).
     let cores = &s.cpu_cores;
-    let cur = s.cpu_pct.unwrap_or(0);
+    let cpu_label = s
+        .cpu_pct
+        .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
     let mut head = vec![seg(g2(), "CPU").bold()];
     if !cores.is_empty() {
         head.push(seg(g3(), format!(" · {} cores", cores.len())));
     }
     rows.push(PanelRow::plain(Line::split(
         head,
-        vec![seg(d(), format!("{cur}%")).bold()],
+        vec![seg(d(), cpu_label).bold()],
     )));
     let axis = ["100", "", " 50", "", "  0"];
     for (i, row) in viz::braille_graph(&h.cpu_series(gw * 2), gw, 5)
@@ -593,9 +598,10 @@ fn disk_rows(ctx: &SectionCtx, meter_w: usize) -> Vec<PanelRow> {
             hue(Hue::Teal)
         };
         let used_pct = 100u8.saturating_sub(disk.free_pct);
+        let mount = display_cell(&disk.mount);
         let mut l = vec![
             sp(1),
-            seg(d(), format!("{} ", trunc_pad(&disk.mount, 10))),
+            seg(d(), format!("{} ", trunc_pad(&mount, 10))),
             seg(t(), format!("{:>3}% ", used_pct)),
         ];
         l.extend(bar_segs(used_pct as f32 / 100.0, meter_w, tone));
@@ -705,6 +711,26 @@ mod tests {
         (model, ui)
     }
 
+    #[test]
+    fn half_and_full_views_do_not_render_missing_cpu_as_zero() {
+        let (mut model, mut ui) = fixture(0);
+        model.stats.cpu_pct = None;
+        model.stats.mem_gib = Some((4.0, 8.0));
+
+        for (width, cols) in [(PanelWidth::Half, 75), (PanelWidth::Full, 150)] {
+            ui.width = width;
+            let rendered = text(&content(&SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 30,
+            }));
+            assert!(rendered.contains("CPU—"), "{rendered}");
+            assert!(!rendered.contains("CPU0%"), "{rendered}");
+        }
+    }
+
     fn text(rows: &[PanelRow]) -> String {
         rows.iter()
             .map(|row| match &row.line {
@@ -751,6 +777,7 @@ mod tests {
         ]
         .into();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -769,9 +796,40 @@ mod tests {
     }
 
     #[test]
+    fn disk_mount_column_is_aligned_after_sanitizing_controls() {
+        let (mut model, ui) = fixture(0);
+        model.stats.disks = vec![thegn_metrics::DiskInfo {
+            name: "device-a".into(),
+            mount: "/mnt/a\nb".into(),
+            free_pct: 50,
+            read_bps: 0,
+            write_bps: 0,
+            kind: thegn_metrics::DiskKind::Ssd,
+            extra_mounts: 0,
+        }]
+        .into();
+        let rows = disk_rows(
+            &SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 30,
+            },
+            10,
+        );
+        let Line::Split { l, .. } = &rows[1].line else {
+            panic!("expected split disk row: {:?}", rows[1].line);
+        };
+        assert!(l[1].text.contains('�'), "sanitized mount: {:?}", l[1].text);
+        assert_eq!(UnicodeWidthStr::width(l[1].text.as_str()), 11);
+    }
+
+    #[test]
     fn telemetry_scroll_drops_the_first_three_rows() {
         let (model, ui) = fixture(0);
         let all = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -779,6 +837,7 @@ mod tests {
         });
         let scrolled_ui = PanelUi { scroll: 3, ..ui };
         let scrolled = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &scrolled_ui,
             cols: 80,
@@ -800,6 +859,7 @@ mod tests {
             .expect("Telemetry is scrollable");
         assert!(extent.owns_nav);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -827,6 +887,7 @@ mod tests {
         });
         model.stats.disks = disks.into();
         let rendered = text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -881,6 +942,7 @@ mod tests {
         let (model, mut ui) = fixture(0);
         ui.docs.loop_perf.push(&snap);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -993,5 +1055,58 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("CPU"), "no fabricated sample: {all}");
+    }
+
+    #[test]
+    fn missing_local_stats_still_show_loop_and_remote_warning() {
+        use thegn_core::remote_health::HealthSample;
+
+        let key = "/test/worktree-without-local-stats";
+        let cache = thegn_core::remote_health::global();
+        cache.record(
+            key,
+            HealthSample::default(),
+            1,
+            Some("sandbox restarted".into()),
+            None,
+        );
+        let mut model = FrameModel::default();
+        model.worktree = "test/worktree".into();
+        model.sidebar_db_worktrees = vec![crate::sidebar::DbWorktree {
+            slug: "test".into(),
+            branch: "worktree".into(),
+            folder_gone: false,
+            repo_path: "/test".into(),
+            tab_name: model.worktree.clone(),
+            path: key.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        }];
+        let ui = PanelUi {
+            open: Section::Telemetry,
+            width: PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 30,
+        });
+        let rendered = text(&rows);
+        cache.remove(key);
+
+        assert!(rendered.contains("sampling system stats"), "{rendered}");
+        assert!(rendered.contains("LOOP"), "{rendered}");
+        assert!(
+            rendered.contains("REMOTE") && rendered.contains("warn"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("sandbox restarted"), "{rendered}");
     }
 }

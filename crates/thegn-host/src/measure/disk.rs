@@ -111,12 +111,15 @@ fn should_walk(cached_at: i64, last_walk: i64, now: i64, quiet: bool, changed: b
     cached_at <= 0 || changed || !quiet || now.saturating_sub(last_walk) >= FORCE_WALK_AFTER_SECS
 }
 
-fn last_walk_at(path: &std::path::Path, cached_at: i64) -> i64 {
+fn last_walk_at(path: &std::path::Path) -> i64 {
     let mut last_walk = LAST_WALK
         .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *last_walk.entry(path.to_path_buf()).or_insert(cached_at)
+    // `fetched_at` also advances when a quiet row is re-stamped for scheduler
+    // freshness. After a restart there is no real-walk timestamp in memory, so
+    // force one walk instead of treating that scheduler stamp as a measurement.
+    *last_walk.entry(path.to_path_buf()).or_insert(0)
 }
 
 fn forget_last_walk(path: &std::path::Path) {
@@ -232,19 +235,14 @@ pub(crate) fn spawn_scan(
     waker: Option<TerminalWaker>,
 ) {
     let fp = disk_fingerprint(&cfg, &policy);
+    let gate_revision = super::DISK_GATE.revision();
     // Watcher signals measure the active worktree; startup/switch kicks cover
     // cold rows, and the ten-minute pump is the quiet backoff.
-    let trigger = if super::DISK_GATE.take_kick() {
-        RoundTrigger::Kick
-    } else if CHANGE_SIGNAL.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        RoundTrigger::Watch
-    } else {
-        RoundTrigger::Pump
-    };
+    let trigger = take_trigger(super::DISK_GATE.take_kick(), &CHANGE_SIGNAL);
     if !super::DISK_GATE.admit(thegn_core::util::now(), fp, trigger) {
         return;
     }
-    crate::sched::report_replaceable(super::DISK_LANE.submit(Box::new(move || {
+    let job = Box::new(move || {
         let Some(_round) = super::begin(&INFLIGHT, "disk") else {
             return;
         };
@@ -257,7 +255,7 @@ pub(crate) fn spawn_scan(
         let arm = |next: Option<i64>, ttl: u64| {
             if trigger != RoundTrigger::Kick {
                 let fallback = now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
-                super::DISK_GATE.arm(next.or(Some(fallback)), fp);
+                super::DISK_GATE.arm(next.or(Some(fallback)), fp, gate_revision);
             }
         };
 
@@ -289,7 +287,10 @@ pub(crate) fn spawn_scan(
 
         let stamps = db.all_worktree_disk_stamps().unwrap_or_default();
         let active = super::active_key(active.as_deref());
-        let targets = super::targets(&db, &stamps, active.as_deref());
+        let Ok(targets) = super::targets(&db, &stamps, active.as_deref()) else {
+            tracing::warn!(target: LOG, scan = "disk", "worktree registry read failed; skipping round");
+            return;
+        };
         // TWO budgets, because this lane has two costs. `max_scan_per_round`
         // bounds the `du` below — the expensive thing. The examine cap bounds
         // how many rows the round may *look at*, which after the lazy gate is
@@ -364,8 +365,8 @@ pub(crate) fn spawn_scan(
             // sentinels can miss a deep edit and a size must not be allowed to
             // drift indefinitely. Past the ceiling we always walk.
             let cached_at = stamps.get(path_s.as_str()).copied().unwrap_or(0);
-            let last_walk = last_walk_at(path, cached_at);
-            let quiet = thegn_core::disk::likely_unchanged_since(path, cached_at)
+            let last_walk = last_walk_at(path);
+            let quiet = thegn_core::disk::likely_unchanged_since(path, last_walk)
                 && cached_all.contains_key(path_s.as_str());
             let changed = trigger == RoundTrigger::Watch;
             let walk = if active.as_deref() == Some(path_s.as_str()) {
@@ -382,17 +383,11 @@ pub(crate) fn spawn_scan(
             }
             let usage = thegn_core::disk::measure_worktree(path);
             remember_walk(path, thegn_core::util::now());
-            // A repo root's `du` already includes any worktree checked out
-            // beneath it (`worktree_mode = "in_repo"` puts them at
-            // `<root>/.worktrees/<slug>`), so subtract the children we have
-            // already measured or the same bytes get counted twice.
-            //
-            // Re-read per target rather than once per round: the planner orders
-            // by staleness, not by nesting, so a child measured earlier in THIS
-            // round must already be visible when its parent is folded. (A child
-            // not yet measured at all simply isn't subtracted — the root reads
-            // high for one round and self-corrects on the next.) An indexed
-            // scan of a table this small is free next to the `du` above.
+            // A repo root's `du` includes worktrees checked out beneath it, so
+            // cache its own bytes net of the registered children already
+            // measured. `grand_total` adds all these net rows back together.
+            // Re-read per target so a child measured earlier in this round is
+            // included; a not-yet-measured child self-corrects on a later scan.
             let known = cached_sizes(&db);
             let known: Vec<(&std::path::Path, u64)> =
                 known.iter().map(|(p, b)| (p.as_path(), *b)).collect();
@@ -465,7 +460,51 @@ pub(crate) fn spawn_scan(
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    })));
+    });
+    let admission = submit_with_trigger(trigger, &CHANGE_SIGNAL, || super::DISK_LANE.submit(job));
+    crate::sched::report_replaceable(admission);
+}
+
+/// A refused submission drops the round, but the trigger was already consumed
+/// from its one-shot latch. Put it back so the next submission carries it:
+/// otherwise a watcher signal arriving while a `du` is running and another
+/// round is queued is lost, and the active size stays stale until the
+/// ten-minute backstop; a lost kick likewise drops a new worktree's first walk.
+fn take_trigger(kicked: bool, change_signal: &std::sync::atomic::AtomicBool) -> RoundTrigger {
+    if kicked {
+        RoundTrigger::Kick
+    } else if change_signal.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        RoundTrigger::Watch
+    } else {
+        RoundTrigger::Pump
+    }
+}
+
+fn submit_with_trigger(
+    trigger: RoundTrigger,
+    change_signal: &std::sync::atomic::AtomicBool,
+    submit: impl FnOnce() -> crate::sched::Admission,
+) -> crate::sched::Admission {
+    let admission = submit();
+    restore_unadmitted_trigger(trigger, admission, change_signal);
+    admission
+}
+
+fn restore_unadmitted_trigger(
+    trigger: RoundTrigger,
+    admission: crate::sched::Admission,
+    change_signal: &std::sync::atomic::AtomicBool,
+) {
+    if admission == crate::sched::Admission::Admitted {
+        return;
+    }
+    match trigger {
+        RoundTrigger::Watch => {
+            change_signal.store(true, std::sync::atomic::Ordering::Release);
+        }
+        RoundTrigger::Kick => super::DISK_GATE.kick(),
+        RoundTrigger::Pump => {}
+    }
 }
 
 /// Every cached total, as owned paths for [`thegn_core::disk::net_root_bytes`].
@@ -485,7 +524,10 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_worktree_disk() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Ok(live) = super::live_paths(db) else {
+        return 0;
+    };
+    prune_memos(&live);
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -494,6 +536,44 @@ fn sweep_orphans(db: &Db) -> usize {
         let _ = db.delete_worktree_disk(path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     gone.len()
+}
+
+fn retain_live_memos(
+    live: &[String],
+    last_walk: &mut std::collections::HashMap<std::path::PathBuf, i64>,
+    generation: &mut GenerationMemo,
+    active_generation: &mut std::collections::HashMap<String, i64>,
+) {
+    let live_set: std::collections::HashSet<&str> = live.iter().map(String::as_str).collect();
+    last_walk.retain(|path, _| path.to_str().is_some_and(|path| live_set.contains(path)));
+    active_generation.retain(|path, _| live_set.contains(path.as_str()));
+    generation.retain(|profile, _| {
+        live.iter().any(|path| {
+            let target = std::path::Path::new(path).join("target");
+            profile == &target.join("debug") || profile == &target.join("release")
+        })
+    });
+}
+
+fn prune_memos(live: &[String]) {
+    let mut last_walk = LAST_WALK
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut generation = GENERATION_MEMO
+        .get_or_init(|| Mutex::new(GenerationMemo::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut active_generation = ACTIVE_GENERATION_AT
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_live_memos(
+        live,
+        &mut last_walk,
+        &mut generation,
+        &mut active_generation,
+    );
 }
 
 /// Idle / low-disk `target/` reclaim, run at the tail of a size-scan round.
@@ -689,7 +769,7 @@ fn profile_output_bytes(profile: &std::path::Path) -> std::io::Result<u64> {
 /// lock is held from before inventory through the final unlink so Cargo cannot
 /// begin a profile build midway through pruning. The same window then removes
 /// orphan artifacts: `deps/`, `incremental/` and `build/` entries whose unit
-/// hash names no live fingerprint (see [`orphan_inventory`]).
+/// hash names no live fingerprint (see `orphan_inventory`).
 fn reap_generation_footprints(
     fresh: &[(String, thegn_core::disk::DiskUsage)],
     min_age_days: u32,
@@ -925,7 +1005,7 @@ fn reap_generation_footprints(
 /// that no live fingerprint carries. Names without such a suffix are ignored.
 /// Any symlink directly under one of the three roots aborts the whole scan
 /// (the caller then removes nothing), and every candidate is measured with
-/// [`measure_safe_tree`], which also refuses symlinks and out-of-profile paths.
+/// `measure_safe_tree`, which also refuses symlinks and out-of-profile paths.
 fn orphan_inventory(
     profile: &std::path::Path,
     live: &std::collections::HashSet<&str>,
@@ -1410,9 +1490,200 @@ fn branch_of(db: &Db, path: &str) -> String {
 }
 
 #[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// Regression: an unreadable worktree registry used to read as an empty
+    /// live set, so the orphan sweep deleted every cached size on a transient
+    /// DB error. An unreadable registry must reap nothing.
+    #[test]
+    fn orphan_sweep_reaps_nothing_when_the_registry_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("disk.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        // Make the registry read fail on the live handle.
+        let sql = rusqlite::Connection::open(&db_path).unwrap();
+        sql.execute_batch("ALTER TABLE worktrees RENAME TO worktrees_unreadable;")
+            .unwrap();
+        drop(sql);
+        // The first read after a schema change fails at step time, which
+        // `worktrees()` swallows into an empty list (a separate finding);
+        // the next prepare reports the error this sweep must honour.
+        let _ = db.worktrees();
+        assert!(
+            db.worktrees().is_err(),
+            "fixture must break the registry read"
+        );
+
+        assert_eq!(sweep_orphans(&db), 0);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"), "{cached:?}");
+        assert!(cached.contains_key("/wt/gone"), "{cached:?}");
+    }
+
+    #[test]
+    fn orphan_sweep_preserves_rows_when_registry_iteration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("disk-row-error.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        drop(db);
+
+        let sql = rusqlite::Connection::open(&db_path).unwrap();
+        sql.execute("UPDATE workspaces SET repo_path=NULL", [])
+            .unwrap();
+        drop(sql);
+
+        let db = Db::open_at(&db_path).unwrap();
+        assert_eq!(sweep_orphans(&db), 0);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"), "{cached:?}");
+        assert!(cached.contains_key("/wt/gone"), "{cached:?}");
+    }
+
+    /// Regression: the production submission path restores a refused watch to
+    /// its isolated latch, and the next dispatch consumes that Watch trigger.
+    #[test]
+    fn refused_submission_carries_watch_into_the_next_dispatch() {
+        use crate::sched::Admission;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let latch = AtomicBool::new(true);
+        let refused = submit_with_trigger(RoundTrigger::Watch, &latch, || Admission::Saturated);
+        assert_eq!(refused, Admission::Saturated);
+        let next_trigger = take_trigger(false, &latch);
+        let mut submitted_trigger = None;
+        assert_eq!(
+            submit_with_trigger(next_trigger, &latch, || {
+                submitted_trigger = Some(next_trigger);
+                Admission::Admitted
+            }),
+            Admission::Admitted
+        );
+        assert_eq!(submitted_trigger, Some(RoundTrigger::Watch));
+        assert_eq!(take_trigger(false, &latch), RoundTrigger::Pump);
+
+        let pump_latch = AtomicBool::new(false);
+        assert_eq!(
+            submit_with_trigger(RoundTrigger::Pump, &pump_latch, || Admission::Saturated),
+            Admission::Saturated
+        );
+        assert!(!pump_latch.load(Ordering::Acquire), "a pump carries none");
+
+        let _ = super::super::DISK_GATE.take_kick();
+        let kick_latch = AtomicBool::new(false);
+        assert_eq!(
+            submit_with_trigger(RoundTrigger::Kick, &kick_latch, || Admission::Unavailable),
+            Admission::Unavailable
+        );
+        let next_kick = super::super::DISK_GATE.take_kick();
+        assert!(next_kick, "a refused kick is re-armed");
+        let next_trigger = take_trigger(next_kick, &kick_latch);
+        let mut submitted_trigger = None;
+        assert_eq!(
+            submit_with_trigger(next_trigger, &kick_latch, || {
+                submitted_trigger = Some(next_trigger);
+                Admission::Admitted
+            }),
+            Admission::Admitted
+        );
+        assert_eq!(submitted_trigger, Some(RoundTrigger::Kick));
+    }
+
+    #[test]
+    fn orphan_sweep_still_reaps_rows_that_left_a_readable_registry() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        assert_eq!(sweep_orphans(&db), 1);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"));
+        assert!(!cached.contains_key("/wt/gone"));
+    }
+}
+
+#[cfg(test)]
 mod generation_tests {
     use super::*;
     use std::fs;
+    use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+
+    #[test]
+    fn disk_memos_drop_removed_worktree_paths() {
+        let live = vec!["/wt/live".to_string()];
+        let mut last_walk: std::collections::HashMap<std::path::PathBuf, i64> = [
+            (std::path::PathBuf::from("/wt/live"), 10),
+            (std::path::PathBuf::from("/wt/gone"), 20),
+        ]
+        .into_iter()
+        .collect();
+        let mut generation: GenerationMemo = [
+            (
+                std::path::PathBuf::from("/wt/live/target/debug"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/live/target/release"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/live/target/nested"),
+                (1, 2, None),
+            ),
+            (
+                std::path::PathBuf::from("/wt/gone/target/debug"),
+                (1, 2, None),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut active_generation: std::collections::HashMap<String, i64> =
+            [("/wt/live".to_string(), 10), ("/wt/gone".to_string(), 20)]
+                .into_iter()
+                .collect();
+
+        retain_live_memos(
+            &live,
+            &mut last_walk,
+            &mut generation,
+            &mut active_generation,
+        );
+
+        assert_eq!(last_walk.len(), 1);
+        assert!(last_walk.contains_key(std::path::Path::new("/wt/live")));
+        assert_eq!(generation.len(), 2);
+        assert!(generation.contains_key(std::path::Path::new("/wt/live/target/debug")));
+        assert!(generation.contains_key(std::path::Path::new("/wt/live/target/release")));
+        assert!(!generation.contains_key(std::path::Path::new("/wt/live/target/nested")));
+        assert_eq!(active_generation.len(), 1);
+        assert!(active_generation.contains_key("/wt/live"));
+    }
+
+    #[test]
+    fn disk_orphan_sweep_preserves_cache_when_registry_iteration_fails() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/live", "/repo", "/wt/live", "live", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/live", 123, 45).unwrap();
+        db.conn_for_test()
+            .execute(
+                "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/live'",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(sweep_orphans(&db), 0);
+        assert!(db.all_worktree_disk().unwrap().contains_key("/wt/live"));
+    }
 
     #[test]
     fn disk_walk_is_idle_until_change_or_ten_minute_backoff() {
@@ -1721,6 +1992,29 @@ mod generation_tests {
             true,
         ));
         assert!(active_should_walk(0, 0, now, true, true));
+    }
+
+    #[test]
+    fn active_sentinel_change_survives_cache_restamp_until_next_pump() {
+        let root = tempfile::tempdir().unwrap();
+        let now = thegn_core::util::now();
+        let last_walk = now - 30;
+        let cached_at = now + 30;
+        std::fs::write(root.path().join("sentinel"), b"changed").unwrap();
+
+        // A restamp makes the scheduler time newer than the sentinel change,
+        // but sentinel comparison must continue from the actual walk baseline.
+        assert!(thegn_core::disk::likely_unchanged_since(
+            root.path(),
+            cached_at
+        ));
+        assert!(!thegn_core::disk::likely_unchanged_since(
+            root.path(),
+            last_walk
+        ));
+
+        let pump = last_walk + ACTIVE_WALK_FLOOR_SECS;
+        assert!(active_should_walk(cached_at, last_walk, pump, false, false,));
     }
 
     #[test]

@@ -680,6 +680,92 @@ fn hidden_index_modifications_and_filters_refuse_without_running_driver() {
     );
 }
 
+/// Filter driver names are Git config subsections, which are case-sensitive.
+/// Lowercasing the whole config key turned `filter.MixedCase.clean` into an
+/// attribute lookup for `filter=mixedcase`, which matched nothing, so the probe
+/// went on to `git status` and executed the driver it exists to refuse.
+#[test]
+fn a_mixed_case_filter_driver_name_still_refuses_without_running_driver() {
+    let _isolation = TestIsolation::new();
+    let fixture = Fixture::new();
+    let canary = fixture._dir.path().join("mixed-case-filter-ran");
+    let command = format!(
+        "printf unsafe > {}; cat",
+        util::sh_quote(canary.to_str().unwrap())
+    );
+    setup_git(&fixture.wt, &["config", "filter.MixedCase.clean", &command]);
+    std::fs::write(
+        fixture.wt.join(".gitattributes"),
+        "tracked filter=MixedCase\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.wt.join("tracked"), "would invoke clean\n").unwrap();
+    let outcome = fixture.probe();
+    assert!(
+        !canary.exists(),
+        "a cleanup cleanliness probe must not execute filter code"
+    );
+    assert!(
+        matches!(&outcome, Err(Refusal::Unsafe(reason)) if reason.contains("MixedCase")),
+        "the selected driver must refuse under its real name: {:?}",
+        outcome.err()
+    );
+}
+
+#[test]
+fn an_empty_filter_driver_name_refuses_without_running_driver() {
+    let _isolation = TestIsolation::new();
+    let fixture = Fixture::new();
+    let canary = fixture._dir.path().join("empty-filter-ran");
+    let command = format!(
+        "printf unsafe > {}; cat",
+        util::sh_quote(canary.to_str().unwrap())
+    );
+    setup_git(&fixture.wt, &["config", "filter..clean", &command]);
+    std::fs::write(fixture.wt.join(".gitattributes"), "tracked filter=\n").unwrap();
+    std::fs::write(fixture.wt.join("tracked"), "would invoke clean\n").unwrap();
+
+    let outcome = fixture.probe();
+    assert!(
+        matches!(&outcome, Err(Refusal::Unsafe(reason)) if reason.contains("filter")),
+        "a tracked path selecting the empty-name driver must refuse: {:?}",
+        outcome.err()
+    );
+    assert!(
+        !canary.exists(),
+        "a cleanup cleanliness probe must not execute filter code"
+    );
+}
+
+#[test]
+fn filter_attribute_lookup_ignores_ambient_literal_pathspecs() {
+    let _isolation = TestIsolation::with_literal_pathspecs();
+    let fixture = Fixture::new();
+    let canary = fixture._dir.path().join("literal-filter-ran");
+    let command = format!(
+        "printf unsafe > {}; cat",
+        util::sh_quote(canary.to_str().unwrap())
+    );
+    setup_git(&fixture.wt, &["config", "filter.private.clean", &command]);
+    std::fs::write(
+        fixture.wt.join(".gitattributes"),
+        "tracked filter=private\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.wt.join("tracked"), "would invoke clean\n").unwrap();
+
+    let outcome = fixture.probe();
+    assert!(
+        matches!(&outcome, Err(Refusal::Unsafe(reason)) if reason.contains("private")),
+        "literal pathspec mode must not hide a selected filter: {:?}",
+        outcome.err()
+    );
+    assert!(
+        !canary.exists(),
+        "a cleanup cleanliness probe must not execute filter code"
+    );
+}
+
 /// THE-685: a filter driver only runs when a `filter=<name>` attribute selects
 /// it. Refusing on configuration alone meant one machine-wide `git lfs install`
 /// — which writes `filter.lfs.clean`/`.process` into `~/.gitconfig` — disabled

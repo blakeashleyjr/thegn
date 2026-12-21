@@ -458,18 +458,18 @@ impl SpawnSamplerHub {
         if targets.is_empty() {
             return;
         }
-        let mut sampled: HashMap<u32, Option<Vec<ProcSample>>> = HashMap::new();
+        let mut sampled = Vec::new();
         for (pane_id, pid) in targets {
             if let Some(pid) = pid {
-                sampled.insert(pane_id, descendants_under(pid));
+                sampled.push((pane_id, pid, descendants_under(pid)));
             }
         }
         let mut guard = self
             .targets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for (pane_id, payload) in sampled {
-            guard.entry(pane_id).or_default().latest = Some(payload);
+        for (pane_id, pid, payload) in sampled {
+            publish_sampled(&mut guard, pane_id, pid, payload);
         }
     }
 
@@ -486,6 +486,19 @@ impl SpawnSamplerHub {
     }
 }
 
+fn publish_sampled(
+    targets: &mut HashMap<u32, TargetSlot>,
+    pane_id: u32,
+    sampled_pid: u32,
+    payload: Option<Vec<ProcSample>>,
+) {
+    if let Some(slot) = targets.get_mut(&pane_id)
+        && slot.pid == Some(sampled_pid)
+    {
+        slot.latest = Some(payload);
+    }
+}
+
 /// The spawn-progress ticker — the exact idle contract the splash ticker
 /// keeps (`crate::loading::ticker`): `set_visible(true)` spawns a
 /// short-lived `thegn-spawn` thread that fires `tick` every
@@ -495,16 +508,15 @@ impl SpawnSamplerHub {
 ///
 /// `tick` runs on the ticker thread — off-loop — and must stay cheap at
 /// 4 Hz: sample the hub's targets, send `RefreshKind::SpawnProgressTick`,
-/// pulse the loop's `TerminalWaker`. The benign race from the splash ticker
-/// is inherited deliberately: a false→true flip landing exactly as the old
-/// thread exits can miss a replacement for one frame; the loop calls
-/// `set_visible` after every derive pass while a pane waits, so the next
-/// frame respawns it — a 250 ms hiccup, nothing more.
+/// pulse the loop's `TerminalWaker`. The exit handshake shares the splash
+/// ticker's visibility-recheck logic, so visibility cannot be stranded.
 pub(crate) struct SpawnTicker {
     active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     tick: Arc<dyn Fn() + Send + Sync>,
     period: Duration,
+    #[cfg(test)]
+    exit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SpawnTicker {
@@ -519,6 +531,8 @@ impl SpawnTicker {
             running: Arc::default(),
             tick: Arc::new(tick),
             period: Self::PERIOD,
+            #[cfg(test)]
+            exit_hook: None,
         }
     }
 
@@ -530,36 +544,50 @@ impl SpawnTicker {
         }
     }
 
+    #[cfg(test)]
+    fn with_exit_hook(mut self, exit_hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.exit_hook = Some(Arc::new(exit_hook));
+        self
+    }
+
     /// Declare whether any pane is still waiting for its first prompt.
     /// Cheap and idempotent — the loop calls it every frame after deriving.
     /// Spawns the ticker thread on the false→true edge; the thread parks
     /// itself out of existence (no send, no wake) within one period of
     /// `false`.
     pub(crate) fn set_visible(&self, visible: bool) {
-        self.active.store(visible, Ordering::Relaxed);
+        self.active.store(visible, Ordering::SeqCst);
         if visible
             && self
                 .running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
             let active = self.active.clone();
             let running = self.running.clone();
             let tick = self.tick.clone();
             let period = self.period;
+            #[cfg(test)]
+            let exit_hook = self.exit_hook.clone();
             thegn_core::thread_name::try_spawn_named("thegn-spawn", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
                 loop {
                     std::thread::sleep(period);
-                    if !active.load(Ordering::Relaxed) {
-                        running.store(false, Ordering::Release);
+                    if !active.load(Ordering::SeqCst) {
+                        #[cfg(test)]
+                        if let Some(exit_hook) = &exit_hook {
+                            exit_hook();
+                        }
+                        if crate::loading::ticker::release_or_reclaim(&active, &running) {
+                            continue;
+                        }
                         return;
                     }
                     tick();
                 }
             })
             .map(|_| ())
-            .unwrap_or_else(|_| self.running.store(false, Ordering::Release));
+            .unwrap_or_else(|_| self.running.store(false, Ordering::SeqCst));
         }
     }
 }

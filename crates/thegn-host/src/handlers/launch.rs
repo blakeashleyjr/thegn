@@ -32,6 +32,8 @@ use thegn_core::config_presets::{preset_pane_cwd, resolve_env};
 
 /// A resolved launch, delivered from the off-loop resolver to the loop drain.
 pub(crate) struct LaunchApply {
+    /// Opaque ID allocated for the agent/preset launch gesture.
+    pub request_id: crate::perf_timing::PaneRequestId,
     /// Worktree group to launch into (routing key: the group's unique name).
     pub group: String,
     /// The worktree path the launch targets (the notification key).
@@ -45,6 +47,22 @@ pub(crate) struct LaunchApply {
     pub specs: Vec<LaunchSpec>,
     /// Fallback/degradation warnings surfaced during resolution.
     pub warnings: Vec<String>,
+    /// A pane to add to an existing tab after asynchronous shell resolution.
+    pub split_target: Option<SplitTarget>,
+    /// Native provider shell resolved alongside a split target, when available.
+    pub split_native_shell: Option<crate::agent::NativeShell>,
+}
+
+/// Stable target captured when a split shell launch is requested. The pane id
+/// guards against applying a delayed result to a tab that has since changed.
+#[derive(Clone)]
+pub(crate) struct SplitTarget {
+    pub group: String,
+    pub tab: usize,
+    pub focused_pane: u32,
+    pub dir: crate::center::Dir,
+    pub cwd: Option<std::path::PathBuf>,
+    pub worktree: Option<std::path::PathBuf>,
 }
 
 pub(crate) type LaunchTx = tokio::sync::mpsc::UnboundedSender<LaunchApply>;
@@ -57,6 +75,8 @@ pub(crate) enum LaunchRequest {
     /// A named preset → its `mode` decides split vs one-tab-per-command. Never
     /// records a remembered agent.
     Preset(Preset),
+    /// Resolve a non-recording shell pane for a split in an existing tab.
+    SplitShell(SplitTarget),
 }
 
 /// Whether a preset's `mode` opens an even split (one tab) rather than one tab
@@ -78,18 +98,42 @@ pub(crate) fn spawn_resolve(
     worktree: String,
     req: LaunchRequest,
 ) {
-    tokio::task::spawn_blocking(move || {
-        let apply = resolve(&cfg, group, &worktree, req);
-        // best-effort: the loop may be gone (shutdown); either send failing is
-        // fine, but if the send lands we must wake so the drain runs.
-        if tx.send(apply).is_ok() {
+    let request_id = crate::perf_timing::PaneRequestId::next();
+    crate::perf_timing::pane_request_phase(request_id, "gesture_agent_launch", None);
+    resolve_off_loop(
+        tx,
+        move || {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
+            let apply = resolve(&cfg, group, &worktree, req, request_id);
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
+            apply
+        },
+        move || {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        },
+    );
+}
+
+fn resolve_off_loop(
+    tx: LaunchTx,
+    resolve: impl FnOnce() -> LaunchApply + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        if tx.send(resolve()).is_ok() {
+            wake();
         }
     });
 }
 
 /// The pure-ish off-loop body: compose the launch specs for `req`.
-fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> LaunchApply {
+pub(crate) fn resolve(
+    cfg: &Config,
+    group: String,
+    worktree: &str,
+    req: LaunchRequest,
+    request_id: crate::perf_timing::PaneRequestId,
+) -> LaunchApply {
     match req {
         LaunchRequest::Choice(choice) => {
             let mut specs = Vec::new();
@@ -102,12 +146,15 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 Err(e) => warnings.push(format!("{choice}: {e}")),
             }
             LaunchApply {
+                request_id,
                 group,
                 worktree: worktree.to_string(),
                 label: choice,
                 split: false,
                 specs,
                 warnings,
+                split_target: None,
+                split_native_shell: None,
             }
         }
         LaunchRequest::Preset(preset) => {
@@ -125,12 +172,72 @@ fn resolve(cfg: &Config, group: String, worktree: &str, req: LaunchRequest) -> L
                 }
             }
             LaunchApply {
+                request_id,
                 group,
                 worktree: worktree.to_string(),
                 label: preset.name.clone(),
                 split,
                 specs,
                 warnings,
+                split_target: None,
+                split_native_shell: None,
+            }
+        }
+        LaunchRequest::SplitShell(target) => {
+            let mut warnings = Vec::new();
+            let mut specs = Vec::new();
+            let native_shell = crate::agent::native_shell_exec(cfg, worktree);
+            if native_shell.is_none() {
+                if let Some((key, user, provider_workdir)) =
+                    crate::agent::sprite_ssh_connect(cfg, worktree)
+                {
+                    let exe = thegn_core::util::self_exe_str();
+                    specs.push(LaunchSpec {
+                        argv: crate::agent::sprite_ssh_argv(
+                            &exe,
+                            worktree,
+                            &key,
+                            &user,
+                            &provider_workdir,
+                        ),
+                        cwd: Some(std::path::PathBuf::from(worktree)),
+                        env: Vec::new(),
+                        secret_env_file: None,
+                        backend: "host".into(),
+                        warnings: Vec::new(),
+                        degraded: false,
+                        remote: false,
+                        provider_sandbox: false,
+                    });
+                } else {
+                    match crate::agent::launch_spec_center_with(
+                        cfg,
+                        worktree,
+                        None,
+                        "shell",
+                        LaunchExtras {
+                            suppress_agent_record: true,
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(spec) => {
+                            warnings.extend(spec.warnings.iter().cloned());
+                            specs.push(spec);
+                        }
+                        Err(error) => warnings.push(format!("shell: {error}")),
+                    }
+                }
+            }
+            LaunchApply {
+                group,
+                worktree: worktree.to_string(),
+                label: "shell split".to_string(),
+                split: false,
+                specs,
+                warnings,
+                split_target: Some(target),
+                split_native_shell: native_shell,
+                request_id,
             }
         }
     }
@@ -181,6 +288,10 @@ fn compose_preset_command(
             stage: None,
             permissions: &[],
             widen_permissions: false,
+            interactive_session_identity: None,
+            working_directory: None,
+            env: &[],
+            handoff_issue: None,
         },
     )?;
     // Preset `cwd` is worktree-relative; overlay only a local (Some) cwd — a
@@ -204,8 +315,11 @@ fn surface_warnings(worktree: &str, warnings: &[String], post: impl Fn(&str, &st
 }
 
 /// The name of the first preset command that resolves to a configured agent
-/// (not a tool/shell/raw) — the remembered agent a template's preset claims
-/// when the template sets no explicit `agent`.
+/// (not a tool/shell/raw) — a candidate remembered agent when a template sets
+/// no explicit `agent`.
+///
+/// Find the first agent command, including fallback commands for a named
+/// layout. Callers that know a saved layout resolved must suppress this claim.
 pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<String> {
     preset
         .resolved_commands(&cfg.agents, &cfg.tools)
@@ -222,19 +336,75 @@ pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<Str
 /// an even split of every spec; else one new tab per successfully spawned spec.
 pub(crate) fn apply_launch(
     apply: LaunchApply,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
+    if let Some(target) = apply.split_target.clone() {
+        surface_warnings(&apply.worktree, &apply.warnings, crate::launch_notice::post);
+        let gi = session
+            .worktrees
+            .iter()
+            .position(|g| g.name == target.group)?;
+        let tab = session.worktrees[gi].tabs.get(target.tab)?;
+        if tab.focused_pane != target.focused_pane {
+            return None;
+        }
+        if tab.center.pane_ids().len() >= crate::handlers::worktree_attach::MAX_PANES_PER_TAB {
+            crate::launch_notice::post(&apply.worktree, "Pane limit reached");
+            return None;
+        }
+        let launched = if let Some(native) = apply.split_native_shell {
+            panes.spawn_native_shell(native, None, "sh".into(), center)
+        } else {
+            let spec = apply.specs.into_iter().next()?;
+            panes.spawn_argv_env_in(
+                &spec.argv,
+                spec.cwd.as_deref().or(target.cwd.as_deref()),
+                target.worktree.as_deref(),
+                &spec.env,
+                center,
+            )
+        };
+        let id = launched
+            .map_err(|error| {
+                crate::launch_notice::post(&apply.worktree, &format!("pane launch failed: {error}"))
+            })
+            .ok()?;
+        if crate::session_handle::SessionHandle::split_tab_if_focused(
+            session,
+            &target.group,
+            target.tab,
+            target.focused_pane,
+            target.dir,
+            id,
+        ) {
+            return Some(id);
+        }
+        panes.table.remove(&id);
+        return None;
+    }
+    let previous_request_id = panes.active_request_id;
+    panes.active_request_id = Some(apply.request_id);
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
-        &mut |spec| panes.spawn_argv_env(&spec.argv, spec.cwd.as_deref(), &spec.env, center),
+        &mut |spec| {
+            panes.spawn_argv_env_in_with_secret(
+                &spec.argv,
+                spec.cwd.as_deref(),
+                spec.cwd.as_deref(),
+                &spec.env,
+                spec.secret_env_file.clone(),
+                center,
+            )
+        },
         crate::launch_notice::post,
     );
     for old in replaced {
         panes.table.remove(&old);
     }
+    panes.active_request_id = previous_request_id;
     focus
 }
 
@@ -254,8 +424,11 @@ fn apply_launch_with(
         return (None, Vec::new());
     }
     // Make the launched group the active one so the new tab is what the user
-    // sees (relevant for an `open --preset` into a background workspace).
-    session.active = gi;
+    // sees (relevant for an `open --preset` into a background workspace) —
+    // but only once something actually spawned: the loop refreshes the tab
+    // model only for a launch that returns a focus, so switching on a launch
+    // that spawned nothing left `session.active` on a group the chrome never
+    // showed.
     let worktree = apply.worktree.clone();
 
     if apply.split && apply.specs.len() > 1 {
@@ -282,6 +455,7 @@ fn apply_launch_with(
         let Some((tree, focus)) = built else {
             return (None, Vec::new());
         };
+        session.active = gi;
         let ti = session.worktrees[gi].add_tab();
         let g = &mut session.worktrees[gi];
         let mut replaced = Vec::new();
@@ -298,6 +472,7 @@ fn apply_launch_with(
         for spec in apply.specs {
             match spawn(&spec) {
                 Ok(id) => {
+                    session.active = gi;
                     let ti = session.worktrees[gi].add_tab();
                     let g = &mut session.worktrees[gi];
                     if let Some(tab) = g.tabs.get_mut(ti) {
@@ -421,6 +596,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -436,6 +613,8 @@ mod tests {
         });
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "lazygit".into(),
             command: "lazygit".into(),
             hints: Vec::new(),
@@ -463,6 +642,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(first_agent_of_preset(&cfg, &preset), None);
+        // A named layout's commands remain a candidate for when the saved
+        // layout is missing; the off-loop lookup decides whether to claim it.
+        let preset = Preset {
+            name: "ide".into(),
+            layout: Some("ide".into()),
+            commands: vec!["claude".into()],
+            ..Default::default()
+        };
+        assert_eq!(first_agent_of_preset(&cfg, &preset), Some("claude".into()));
+        // A blank layout is no layout: the commands decide.
+        let preset = Preset {
+            name: "blank".into(),
+            layout: Some("  ".into()),
+            commands: vec!["claude".into()],
+            ..Default::default()
+        };
+        assert_eq!(first_agent_of_preset(&cfg, &preset), Some("claude".into()));
     }
 
     fn spec(argv0: &str) -> LaunchSpec {
@@ -470,22 +666,51 @@ mod tests {
             argv: vec![argv0.to_string()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 
     fn launch_apply(split: bool, commands: &[&str]) -> LaunchApply {
         LaunchApply {
+            request_id: crate::perf_timing::PaneRequestId::next(),
             group: "app/wt".into(),
             worktree: "/wt/a".into(),
             label: "test".into(),
             split,
             specs: commands.iter().map(|command| spec(command)).collect(),
             warnings: Vec::new(),
+            split_target: None,
+            split_native_shell: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_launch_resolution_leaves_the_async_loop_responsive() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_release = std::sync::Arc::clone(&release);
+        resolve_off_loop(
+            tx,
+            move || {
+                worker_release.wait();
+                launch_apply(false, &["shell"])
+            },
+            || {},
+        );
+
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "blocked resolution completed early");
+        release.wait();
+        let apply = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("worker result should arrive")
+            .expect("worker channel should stay open");
+        assert_eq!(apply.specs.len(), 1);
     }
 
     fn session() -> Session {
@@ -579,6 +804,47 @@ mod tests {
         assert_eq!(posted.into_inner().len(), 1);
     }
 
+    fn two_group_session() -> Session {
+        Session {
+            id: "test".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/wt/home"),
+                WorktreeGroup::new("app/wt", GroupKind::Branch, "/wt/a"),
+            ],
+            active: 0,
+        }
+    }
+
+    #[test]
+    fn launch_that_spawns_nothing_keeps_the_active_worktree() {
+        for split in [false, true] {
+            let mut session = two_group_session();
+            let mut next_id = 100;
+            let (focus, _) = apply_launch_with(
+                launch_apply(split, &["bad", "bad"]),
+                &mut session,
+                &mut fake_spawn(&mut next_id),
+                |_, _| {},
+            );
+            assert_eq!(focus, None);
+            assert_eq!(session.active, 0, "split={split}: no switch to app/wt");
+        }
+    }
+
+    #[test]
+    fn launch_into_a_background_worktree_switches_to_it() {
+        let mut session = two_group_session();
+        let mut next_id = 100;
+        let (focus, _) = apply_launch_with(
+            launch_apply(false, &["bad", "ok"]),
+            &mut session,
+            &mut fake_spawn(&mut next_id),
+            |_, _| {},
+        );
+        assert!(focus.is_some());
+        assert_eq!(session.active, 1);
+    }
+
     #[test]
     fn split_success_adds_one_tab_with_every_pane() {
         let mut session = session();
@@ -633,5 +899,24 @@ mod tests {
             ]
         );
         assert_eq!(model.active_tab, 3);
+
+        let chrome = crate::layout::compute(120, 20, true, true);
+        let mut surface = termwiz::surface::Surface::new(120, 20);
+        crate::chrome::render_tab(
+            &mut surface,
+            &chrome,
+            &crate::center::CenterTree::Leaf(0),
+            0,
+            &model,
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        let frame = surface.screen_chars_to_string();
+        assert!(
+            frame.contains(" 1   2   3   4 "),
+            "agent tabs missing from frame: {frame:?}"
+        );
     }
 }

@@ -23,7 +23,7 @@ use std::time::Duration;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::host::{
-    HostCaps, HostFailure, HostStep, Reach, ReadyHostSpec, RuntimeKind, apply_ready_host,
+    HostCaps, HostFailure, HostId, HostStep, Reach, ReadyHostSpec, RuntimeKind, apply_ready_host,
 };
 use thegn_core::host_config::{HostBinding, InstallConsent};
 use thegn_core::host_machine::{
@@ -56,7 +56,7 @@ pub(crate) enum ConsentPolicy {
 }
 
 /// Outcome of [`ensure_ready`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum HostOutcome {
     /// Host is Ready; its assets are registered for spec injection.
     Ready(ReadyHostSpec),
@@ -103,14 +103,49 @@ impl HostUiTx {
 
 // ── Flight registry: in-process single-flight with live snapshots ──────────
 
+/// The leader's terminal snapshot: last step views plus the result.
+type FlightOutcome = (Vec<ProvisionStepView>, Result<HostOutcome, HostFailure>);
+
 #[derive(Default)]
 struct Flight {
     steps: Vec<ProvisionStepView>,
     seq: u64,
-    done: Option<Result<ReadyHostSpec, HostFailure>>,
+    /// Shared with every follower at join time, so the result survives the
+    /// leader removing this entry from the registry (which it does in the
+    /// same critical section that publishes the result).
+    outcome: std::sync::Arc<std::sync::OnceLock<FlightOutcome>>,
     /// A parked consent ask: `None` = not asked; `Some(None)` = awaiting;
     /// `Some(Some(granted))` = answered.
     consent: Option<Option<bool>>,
+}
+
+/// Leader-side ownership of a flight entry. Dropping it — on the normal path
+/// or while unwinding from a panic in the drive — publishes an outcome to the
+/// followers and removes the entry, so a dead leader can never wedge every
+/// later caller for this host as a follower of a flight that never finishes.
+struct FlightLease {
+    key: String,
+    result: Option<Result<HostOutcome, HostFailure>>,
+}
+
+impl Drop for FlightLease {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            Err(HostFailure {
+                step: HostStep::Connect,
+                error: "host provision aborted unexpectedly; retry".into(),
+                retryable: true,
+            })
+        });
+        let (map, cv) = &*FLIGHTS;
+        let mut m = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = m.remove(&self.key) {
+            let _ = f.outcome.set((f.steps, result)); // only the lease ever sets it
+        }
+        cv.notify_all();
+    }
 }
 
 static FLIGHTS: LazyLock<(Mutex<HashMap<String, Flight>>, Condvar)> =
@@ -121,9 +156,23 @@ const CONSENT_WAIT: Duration = Duration::from_secs(600);
 /// A DB heartbeat fresher than this means another PROCESS is driving: attach.
 const HEARTBEAT_FRESH_SECS: i64 = 60;
 
+/// Clear this drive's persisted heartbeat on every exit, including unwinding.
+/// Constructed only after external-driver detection, so an attached caller
+/// never clears another process's lease.
+struct HeartbeatLease<'a> {
+    db: &'a Db,
+    host: &'a HostId,
+}
+
+impl Drop for HeartbeatLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.db.host_heartbeat_clear(self.host);
+    }
+}
+
 /// Resolve a parked consent ask (the loop's confirm-modal handler and the
 /// panel's consent action call this).
-pub(crate) fn resolve_consent(host: &str, granted: bool) {
+pub(crate) fn resolve_consent(host: &str, granted: bool) -> bool {
     let (map, cv) = &*FLIGHTS;
     let mut m = map
         .lock()
@@ -133,13 +182,94 @@ pub(crate) fn resolve_consent(host: &str, granted: bool) {
     {
         f.consent = Some(Some(granted));
         cv.notify_all();
+        return true;
     }
+    false
+}
+
+/// Whether the named flight still has an unanswered interactive consent ask.
+pub(crate) fn consent_answerable(host: &str) -> bool {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(host)
+        .is_some_and(|flight| {
+            matches!(flight.consent, Some(None)) && flight.outcome.get().is_none()
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn test_park_consent(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            host.to_string(),
+            Flight {
+                consent: Some(None),
+                ..Flight::default()
+            },
+        );
+}
+
+#[cfg(test)]
+pub(crate) fn test_expire_consent(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    if let Some(flight) = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(host)
+    {
+        flight.consent = Some(Some(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_flight(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(host);
 }
 
 /// Per-worktree assets registered by a completed `ensure_ready`, consumed at
 /// sandbox-spec build time by [`apply_ready`].
 static READY_SPECS: LazyLock<Mutex<HashMap<String, ReadyHostSpec>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Latest ensure attempt for each worktree. Completion may publish only while
+/// it still owns the current generation, so stale eager work cannot overwrite
+/// a newer binding's assets or clear its Ready entry.
+static READY_GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn begin_ready_attempt(worktree: &str) -> u64 {
+    let mut generations = READY_GENERATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = generations.entry(worktree.to_string()).or_default();
+    *generation = (*generation).saturating_add(1);
+    *generation
+}
+
+fn finish_ready_attempt(worktree: &str, generation: u64, out: &Result<HostOutcome, HostFailure>) {
+    let generations = READY_GENERATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if generations.get(worktree) != Some(&generation) {
+        return;
+    }
+    let mut specs = READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match out {
+        Ok(HostOutcome::Ready(spec)) => {
+            specs.insert(worktree.to_string(), spec.clone());
+        }
+        _ => {
+            specs.remove(worktree);
+        }
+    }
+}
 
 /// Record the pane-entry hook the per-worktree pipeline derived (e.g. eval
 /// the synthesized devshell) so later spec builds inject it.
@@ -153,6 +283,13 @@ pub(crate) fn set_ready_init(worktree: &str, init: Option<String>) {
     }
 }
 
+fn clear_ready(worktree: &str) {
+    READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(worktree);
+}
+
 /// Inject a Ready host's assets into `spec` when this worktree's env is
 /// host-backed and its host reached Ready. No-op otherwise. Called from the
 /// sandbox-spec build path.
@@ -163,6 +300,17 @@ pub(crate) fn apply_ready(worktree: &str, spec: &mut thegn_core::sandbox::Sandbo
     if let Some(rh) = map.get(worktree) {
         apply_ready_host(spec, rh);
     }
+}
+
+/// Whether Ready-host data would select a daemon outside the CLI provider's
+/// local endpoint contract. The agent checks this before choosing the provider
+/// path, since `apply_ready` normally runs later during native spec creation.
+pub(crate) fn has_ready_remote_oci(worktree: &str) -> bool {
+    READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(worktree)
+        .is_some_and(|spec| spec.oci_url.is_some())
 }
 
 fn unix_now() -> i64 {
@@ -181,8 +329,8 @@ fn unix_now() -> i64 {
 ///    pin is recorded as `pinned` tenancy so capacity accounting stays
 ///    truthful — but the broker is never consulted.
 /// 2. **Placement engine** — with `[placement] enabled = true`, an unpinned
-///    local-placement (or implicit) env is placed by the broker
-///    ([`crate::placement_flow::place`]): `Commit` decides + reserves;
+///    implicit env is placed by the broker
+///    (`crate::placement_flow::place`): `Commit` decides + reserves;
 ///    `Query` only reads the sticky tenancy. Engine off ⇒ byte-identical to
 ///    the old behavior. `Err` = a loud placement halt
 ///    (`on_exhaustion = "error"`).
@@ -241,6 +389,9 @@ fn resolve_binding(
         crate::placement_flow::note_pin(cfg, worktree, envc, &binding, intent);
         return Ok(Some((environment.name, binding)));
     }
+    if envc.is_some_and(|env| env.placement == thegn_core::config::PlacementMode::Local) {
+        clear_ready(worktree);
+    }
     if let Some(binding) = crate::placement_flow::place(cfg, worktree, envc, intent)? {
         return Ok(Some((environment.name, binding)));
     }
@@ -282,8 +433,19 @@ pub(crate) fn provision_worktree(
     cfg: &Config,
     worktree: &str,
     policy: ConsentPolicy,
+    progress: impl FnMut(&[ProvisionStepView]),
+    ui: Option<&HostUiTx>,
+) -> anyhow::Result<crate::agent::ProvisionOutcome> {
+    provision_worktree_with_db(cfg, worktree, policy, progress, ui, None)
+}
+
+pub(crate) fn provision_worktree_with_db(
+    cfg: &Config,
+    worktree: &str,
+    policy: ConsentPolicy,
     mut progress: impl FnMut(&[ProvisionStepView]),
     ui: Option<&HostUiTx>,
+    db: Option<&thegn_core::db::Db>,
 ) -> anyhow::Result<crate::agent::ProvisionOutcome> {
     match ensure_ready(cfg, worktree, policy, &mut progress, ui) {
         Ok(HostOutcome::Ready(_)) => {
@@ -306,10 +468,11 @@ pub(crate) fn provision_worktree(
             // An ssh `in_env` worktree is seeded onto its host first (a no-op
             // otherwise); its failure fails the provision like any other step.
             let out = crate::ssh_seed::seed_if_needed(cfg, worktree).and_then(|seeded| {
-                crate::agent::provision_worktree_mode(
+                crate::agent::provision_worktree_mode_with_db(
                     cfg,
                     worktree,
                     crate::agent::ProvisionMode::Foreground,
+                    db,
                     progress,
                 )
                 .map(|mut outcome| {
@@ -328,10 +491,11 @@ pub(crate) fn provision_worktree(
         }
         Ok(_) => {
             let out = crate::ssh_seed::seed_if_needed(cfg, worktree).and_then(|seeded| {
-                crate::agent::provision_worktree_mode(
+                crate::agent::provision_worktree_mode_with_db(
                     cfg,
                     worktree,
                     crate::agent::ProvisionMode::Foreground,
+                    db,
                     progress,
                 )
                 .map(|mut outcome| {
@@ -388,21 +552,19 @@ pub(crate) fn ensure_ready(
     progress: &mut dyn FnMut(&[ProvisionStepView]),
     ui: Option<&HostUiTx>,
 ) -> Result<HostOutcome, HostFailure> {
-    let Some((_env, binding)) =
-        resolve_binding(cfg, worktree, crate::placement_flow::PlaceIntent::Commit)?
-    else {
-        return Ok(HostOutcome::NotHostBacked);
-    };
-    let out = ensure_host_ready(&binding, policy, progress, ui, &mut |reach| {
-        runner_for(reach)
-    })?;
-    if let HostOutcome::Ready(spec) = &out {
-        READY_SPECS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(worktree.to_string(), spec.clone());
-    }
-    Ok(out)
+    let generation = begin_ready_attempt(worktree);
+    let out = resolve_binding(cfg, worktree, crate::placement_flow::PlaceIntent::Commit).and_then(
+        |resolved| match resolved {
+            None => Ok(HostOutcome::NotHostBacked),
+            Some((_env, binding)) => {
+                ensure_host_ready(&binding, policy, progress, ui, &mut |reach| {
+                    runner_for(reach)
+                })
+            }
+        },
+    );
+    finish_ready_attempt(worktree, generation, &out);
+    out
 }
 
 /// The binding-level core (also the CLI entry): fast path → flight join →
@@ -430,6 +592,14 @@ pub(crate) fn ensure_host_ready_with(
     ui: Option<&HostUiTx>,
     make_runner: RunnerFactory<'_>,
 ) -> Result<HostOutcome, HostFailure> {
+    if let Reach::Cloud(cloud) = &binding.reach {
+        db.host_migrate_legacy_cloud_drain(&cloud.provider, &binding.id)
+            .map_err(|error| HostFailure {
+                step: HostStep::Connect,
+                error: format!("could not migrate legacy cloud drain: {error}"),
+                retryable: true,
+            })?;
+    }
     let key = binding.id.to_string();
     // A draining host accepts no new placements/provisions — only its
     // existing sandboxes run out (finalized by `host rm` at zero tenants).
@@ -452,17 +622,30 @@ pub(crate) fn ensure_host_ready_with(
     }
 
     // Join or start the in-process flight.
-    {
+    let mut lease = {
         let (map, _cv) = &*FLIGHTS;
         let mut m = map
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if m.contains_key(&key) {
+        if let Some(f) = m.get(&key) {
+            let outcome = std::sync::Arc::clone(&f.outcome);
             drop(m);
-            return follow_flight(&key, progress);
+            let followed = follow_flight(&key, &outcome, progress);
+            if matches!(&followed, Ok(HostOutcome::Deferred))
+                && policy != ConsentPolicy::BackgroundSkip
+            {
+                // A background leader intentionally stopped at consent. Re-enter
+                // after its flight is gone so this caller's policy can answer it.
+                return ensure_host_ready_with(db, binding, policy, progress, ui, make_runner);
+            }
+            return followed;
         }
         m.insert(key.clone(), Flight::default());
-    }
+        FlightLease {
+            key: key.clone(),
+            result: None,
+        }
+    };
 
     // Leader. The gate lock is belt-and-braces vs a racing CLI thread in the
     // same process that bypassed the flight map.
@@ -470,25 +653,8 @@ pub(crate) fn ensure_host_ready_with(
     let result = drive(db, binding, policy, progress, ui, make_runner);
 
     // Publish the terminal state and remove the flight.
-    let (map, cv) = &*FLIGHTS;
-    let mut m = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(f) = m.get_mut(&key) {
-        f.done = Some(match &result {
-            Ok(HostOutcome::Ready(spec)) => Ok(spec.clone()),
-            Ok(_) => Err(HostFailure {
-                step: HostStep::Consent,
-                error: "deferred (background provisioning never installs)".into(),
-                retryable: true,
-            }),
-            Err(e) => Err(e.clone()),
-        });
-        f.seq += 1;
-    }
-    cv.notify_all();
-    m.remove(&key);
-    drop(m);
+    lease.result = Some(result.clone());
+    drop(lease);
 
     if let Some(ui) = ui {
         ui.send(HostUiEvent::Done {
@@ -506,6 +672,7 @@ pub(crate) fn ensure_host_ready_with(
 /// finishes.
 fn follow_flight(
     key: &str,
+    outcome: &std::sync::OnceLock<FlightOutcome>,
     progress: &mut dyn FnMut(&[ProvisionStepView]),
 ) -> Result<HostOutcome, HostFailure> {
     let (map, cv) = &*FLIGHTS;
@@ -514,10 +681,20 @@ fn follow_flight(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut seen = 0u64;
     loop {
-        let Some(f) = m.get(key) else {
-            // Leader finished and cleaned up between wakes: re-read the DB via
-            // the caller retrying is overkill — the done snapshot was pushed
-            // before removal, so reaching here means we joined very late.
+        // The leader publishes into the shared slot and removes the registry
+        // entry in one critical section, so check the slot first: a woken
+        // follower always finds the entry already gone.
+        if let Some((steps, done)) = outcome.get() {
+            drop(m);
+            progress(steps);
+            return done.clone();
+        }
+        let Some(f) = m
+            .get(key)
+            .filter(|f| std::ptr::eq(std::sync::Arc::as_ptr(&f.outcome), outcome))
+        else {
+            // Unreachable while the lease publishes before removing; never
+            // follow a different (newer) flight's entry.
             return Err(HostFailure {
                 step: HostStep::Connect,
                 error: "host provision finished elsewhere; retry".into(),
@@ -527,21 +704,12 @@ fn follow_flight(
         if f.seq != seen {
             seen = f.seq;
             let steps = f.steps.clone();
-            if let Some(done) = &f.done {
-                let done = done.clone();
-                drop(m);
-                progress(&steps);
-                return done.map(HostOutcome::Ready);
-            }
             drop(m);
             progress(&steps);
             m = map
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             continue;
-        }
-        if let Some(done) = &f.done {
-            return done.clone().map(HostOutcome::Ready);
         }
         m = cv
             .wait_timeout(m, Duration::from_secs(2))
@@ -780,8 +948,7 @@ fn run_effect(
             );
             publish(board);
             let mut note = |s: String| {
-                board.start(HostStep::Install, Some(s));
-                publish(board);
+                report_install_progress(db, binding, board, publish, s);
             };
             // No retry: a package install is not idempotent enough to blindly
             // re-run on a flap — the background healer re-drives a failed
@@ -974,6 +1141,22 @@ fn run_effect(
     Some(DriveFlow::Event(ev))
 }
 
+fn report_install_progress(
+    db: &Db,
+    binding: &HostBinding,
+    board: &mut StepBoard,
+    publish: &mut dyn FnMut(&StepBoard),
+    detail: String,
+) {
+    board.start(HostStep::Install, Some(detail));
+    publish(board);
+    let _ = db.host_heartbeat(&binding.id, "install", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
+fn refresh_consent_heartbeat(db: &Db, binding: &HostBinding) {
+    let _ = db.host_heartbeat(&binding.id, "consent", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
 fn record_image(
     db: &Db,
     binding: &HostBinding,
@@ -1072,21 +1255,49 @@ fn consent_answer(
                 return Some(false);
             }
             let (map, cv) = &*FLIGHTS;
-            let mut m = map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = std::time::Instant::now() + CONSENT_WAIT;
-            loop {
-                match m.get(&key).and_then(|f| f.consent) {
-                    Some(Some(granted)) => return Some(granted),
-                    _ if std::time::Instant::now() >= deadline => return Some(false),
-                    _ => {
-                        let (guard, _) = cv
-                            .wait_timeout(m, Duration::from_secs(5))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        m = guard;
-                    }
+            wait_for_consent(db, binding, &key, map, cv)
+        }
+    }
+}
+
+fn wait_for_consent(
+    db: &Db,
+    binding: &HostBinding,
+    key: &str,
+    map: &Mutex<HashMap<String, Flight>>,
+    cv: &Condvar,
+) -> Option<bool> {
+    let deadline = std::time::Instant::now() + CONSENT_WAIT;
+    // The probe before consent can consume nearly its full budget. Stamp the
+    // interactive wait before taking the flight lock, then refresh on wakes.
+    refresh_consent_heartbeat(db, binding);
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        match m.get(key).and_then(|f| f.consent) {
+            Some(Some(granted)) => return Some(granted),
+            _ if std::time::Instant::now() >= deadline => {
+                // Record the timeout as a decline so a late UI answer and any
+                // follower waiting on this flight see the same outcome.
+                if let Some(flight) = m.get_mut(key)
+                    && matches!(flight.consent, Some(None))
+                {
+                    flight.consent = Some(Some(false));
+                    cv.notify_all();
                 }
+                return Some(false);
+            }
+            _ => {
+                let (guard, _) = cv
+                    .wait_timeout(m, Duration::from_secs(5))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m = guard;
+                drop(m);
+                refresh_consent_heartbeat(db, binding);
+                m = map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }
@@ -1110,6 +1321,10 @@ fn drive(
     {
         return attach_external(db, binding, progress);
     }
+    let _heartbeat = HeartbeatLease {
+        db,
+        host: &binding.id,
+    };
 
     let host_label = binding
         .id
@@ -1294,6 +1509,7 @@ fn drive(
             _ => {}
         }
     }
+    let _ = db.host_heartbeat_clear(&binding.id); // best-effort: cache write: stale-heartbeat cleanup
     Err(HostFailure {
         step: HostStep::Connect,
         error: "host machine settled without reaching Ready (driver bug)".into(),
@@ -1375,7 +1591,7 @@ impl ClonedOpt for Option<&HostUiTx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::host::{Arch, HostId, RuntimeInfo, VolumeSpec};
+    use thegn_core::host::{Arch, CloudReach, HostId, RuntimeInfo, VolumeSpec};
     use thegn_core::image::{DeliveryStrategy, Digest, ImageRef, ResolvedImage};
     use thegn_core::transport_error::ClassifiedErr;
 
@@ -1387,6 +1603,8 @@ mod tests {
         probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         delivers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         present_after_deliver: std::cell::Cell<bool>,
+        report_install_note: bool,
+        stale_install_heartbeat: Option<(std::path::PathBuf, HostId, i64)>,
     }
 
     impl MockRunner {
@@ -1398,6 +1616,8 @@ mod tests {
                 probes,
                 delivers,
                 present_after_deliver: std::cell::Cell::new(false),
+                report_install_note: false,
+                stale_install_heartbeat: None,
             }
         }
     }
@@ -1415,8 +1635,21 @@ mod tests {
         fn install_runtime(
             &mut self,
             _kind: RuntimeKind,
-            _note: &mut dyn FnMut(String),
+            note: &mut dyn FnMut(String),
         ) -> Result<RuntimeInfo, ClassifiedErr> {
+            if self.report_install_note {
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
+                note("installing runtime".into());
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
+                note("package manager still running".into());
+                return Err(ClassifiedErr::permanent("install intentionally stopped"));
+            }
             unreachable!("runtime present in mock probe")
         }
         fn resolve_image(&mut self, reference: &ImageRef) -> Result<ResolvedImage, ClassifiedErr> {
@@ -1469,6 +1702,24 @@ mod tests {
             consent: InstallConsent::Ask,
             image: ImageRef::parse("ghcr.io/x/base:v1").unwrap(),
             volumes: vec![VolumeSpec::by_name("nix-store").unwrap()],
+            delivery_prefs: Vec::new(),
+            probe_ttl_secs: 900,
+            declared_spec: None,
+        }
+    }
+
+    fn cloud_binding(provider: &str, template: &str, api_key_env: &str) -> HostBinding {
+        HostBinding {
+            id: HostId::cloud(provider, template),
+            reach: Reach::Cloud(CloudReach {
+                provider: provider.into(),
+                api_base: String::new(),
+                api_key_env: api_key_env.into(),
+                template: template.into(),
+            }),
+            consent: InstallConsent::Never,
+            image: ImageRef::parse("ghcr.io/x/base:v1").unwrap(),
+            volumes: Vec::new(),
             delivery_prefs: Vec::new(),
             probe_ttl_secs: 900,
             declared_spec: None,
@@ -1537,6 +1788,47 @@ mod tests {
         assert!(matches!(out2, HostOutcome::Ready(_)));
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(delivers.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_empty_template_drain_migrates_and_refuses_provisioning() {
+        let db = Db::open_memory().unwrap();
+        let b = cloud_binding("sprites", "default", "SPRITES_TOKEN");
+        db.host_checkpoint(&b.id, "canonical", "cloud", &HostState::Ready, None, 9)
+            .unwrap();
+        let legacy = HostId::cloud("sprites", "");
+        db.host_checkpoint(
+            &legacy,
+            "sprites-old",
+            "cloud",
+            &HostState::Draining,
+            None,
+            10,
+        )
+        .unwrap();
+        let mut runner_calls = 0;
+        let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+            runner_calls += 1;
+            Err("runner must not be constructed".into())
+        };
+        let mut progress = |_views: &[ProvisionStepView]| {};
+
+        let err = ensure_host_ready_with(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut progress,
+            None,
+            &mut mk,
+        )
+        .unwrap_err();
+
+        assert!(err.error.contains("host is draining"));
+        assert_eq!(runner_calls, 0);
+        assert_eq!(
+            db.host_get(&b.id).unwrap().unwrap().state,
+            HostState::Draining
+        );
     }
 
     #[test]
@@ -1671,6 +1963,175 @@ mod tests {
     }
 
     #[test]
+    fn consent_wait_refreshes_host_heartbeat_while_answer_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consent-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let b = binding("consent-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "consent-heartbeat",
+            "local",
+            &HostState::Unknown,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "resume", old_heartbeat).unwrap();
+
+        let key = b.id.to_string();
+        let (map, cv) = &*FLIGHTS;
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key.clone(),
+                Flight {
+                    consent: Some(None),
+                    ..Flight::default()
+                },
+            );
+        let answer_key = key.clone();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5) + Duration::from_millis(100));
+            resolve_consent(&answer_key, true);
+        });
+        let waiter_path = path.clone();
+        let waiter_binding = b.clone();
+        let waiter_key = key.clone();
+        let waiter = std::thread::spawn(move || {
+            let waiter_db = Db::open_at(&waiter_path).unwrap();
+            wait_for_consent(&waiter_db, &waiter_binding, &waiter_key, map, cv)
+        });
+
+        let pending_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut heartbeat_while_pending = None;
+        while std::time::Instant::now() < pending_deadline {
+            let row = db.host_get(&b.id).unwrap().unwrap();
+            let consent_pending = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|flight| flight.consent == Some(None));
+            if consent_pending
+                && row
+                    .heartbeat
+                    .is_some_and(|heartbeat| heartbeat > old_heartbeat)
+            {
+                heartbeat_while_pending = row.heartbeat;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let heartbeat_while_pending =
+            heartbeat_while_pending.expect("consent heartbeat refreshed before the answer");
+        assert_eq!(waiter.join().unwrap(), Some(true));
+        answer.join().unwrap();
+
+        let row = db.host_get(&b.id).unwrap().unwrap();
+        assert_eq!(row.active_step.as_deref(), Some("consent"));
+        assert!(row.heartbeat.unwrap() > old_heartbeat);
+        assert!(row.heartbeat.unwrap() > heartbeat_while_pending);
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    #[test]
+    fn install_progress_ticks_refresh_host_heartbeat_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("install-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let b = binding("install-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "install-heartbeat",
+            "local",
+            &HostState::Unknown,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "install", old_heartbeat).unwrap();
+        let mut runner = MockRunner::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        runner.report_install_note = true;
+        runner.stale_install_heartbeat = Some((path, b.id.clone(), old_heartbeat));
+        let mut board = StepBoard::new("install-heartbeat");
+        let mut publish = |_board: &StepBoard| {};
+
+        let result = run_effect(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut runner,
+            &MachineCtx::new(
+                b.consent,
+                local_caps(),
+                b.image.clone(),
+                b.volumes.clone(),
+                b.delivery_prefs.clone(),
+            ),
+            &mut board,
+            &mut publish,
+            None,
+            HostEffect::Install {
+                runtime: RuntimeKind::Podman,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Some(DriveFlow::Event(MachineEvent::InstallFailed { .. }))
+        ));
+        let row = db.host_get(&b.id).unwrap().unwrap();
+        assert_eq!(row.active_step.as_deref(), Some("install"));
+        assert!(row.heartbeat.unwrap() > old_heartbeat);
+    }
+
+    #[test]
+    fn settled_driver_error_clears_its_resume_heartbeat() {
+        let db = Db::open_memory().unwrap();
+        let b = binding("settled-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "settled-heartbeat",
+            "local",
+            &HostState::Draining,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "old-step", old_heartbeat).unwrap();
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut progress = |_views: &[ProvisionStepView]| {};
+        let mut make_runner = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+            Ok(Box::new(MockRunner::new(
+                std::sync::Arc::clone(&probes),
+                std::sync::Arc::clone(&delivers),
+            )))
+        };
+
+        let error = drive(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut progress,
+            None,
+            &mut make_runner,
+        )
+        .unwrap_err();
+
+        assert!(error.error.contains("settled without reaching Ready"));
+        assert_eq!(db.host_get(&b.id).unwrap().unwrap().heartbeat, None);
+    }
+
+    #[test]
     fn concurrent_callers_single_flight_through_one_drive() {
         // Two threads target the same host id; the flight registry must ensure
         // only one drive runs. (Each thread gets its own in-memory DB, so the
@@ -1705,14 +2166,305 @@ mod tests {
             }));
         }
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        // One leader drove; the follower either got the leader's Ready result
-        // or a benign "finished elsewhere" retryable error.
+        // One leader drove, and one caller observed a successful outcome.
         assert_eq!(
             builds.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "exactly one runner built ⇒ single-flight held"
         );
         assert!(results.iter().any(|r| r.is_ok()));
+    }
+
+    /// Delegates to [`MockRunner`] but blocks in `connect` until released.
+    struct GatedRunner {
+        inner: MockRunner,
+        gate: std::sync::mpsc::Receiver<()>,
+        panic_on_connect: bool,
+    }
+
+    impl HostRunner for GatedRunner {
+        fn connect(&mut self) -> Result<(), ClassifiedErr> {
+            self.gate.recv().ok();
+            assert!(
+                !self.panic_on_connect,
+                "connect panicked after heartbeat stamp"
+            );
+            self.inner.connect()
+        }
+        fn probe(&mut self) -> Result<HostCaps, ClassifiedErr> {
+            self.inner.probe()
+        }
+        fn install_runtime(
+            &mut self,
+            kind: RuntimeKind,
+            note: &mut dyn FnMut(String),
+        ) -> Result<RuntimeInfo, ClassifiedErr> {
+            self.inner.install_runtime(kind, note)
+        }
+        fn resolve_image(&mut self, reference: &ImageRef) -> Result<ResolvedImage, ClassifiedErr> {
+            self.inner.resolve_image(reference)
+        }
+        fn image_present(
+            &mut self,
+            image: &ImageRef,
+            digest: &Digest,
+        ) -> Result<bool, ClassifiedErr> {
+            self.inner.image_present(image, digest)
+        }
+        fn deliver(
+            &mut self,
+            strategy: DeliveryStrategy,
+            image: &ImageRef,
+            digest: &Digest,
+            progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<Digest, ClassifiedErr> {
+            self.inner.deliver(strategy, image, digest, progress)
+        }
+        fn seed_volume(
+            &mut self,
+            spec: &VolumeSpec,
+            image: &ImageRef,
+            digest: &Digest,
+        ) -> Result<(), ClassifiedErr> {
+            self.inner.seed_volume(spec, image, digest)
+        }
+        fn oci_url(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn follower_receives_the_leaders_ready_result() {
+        let b = binding("follower-box");
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<()>();
+        let (built_tx, built_rx) = std::sync::mpsc::channel::<()>();
+
+        let leader_binding = b.clone();
+        let leader = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut gate = Some(release_rx);
+            let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                built_tx.send(()).ok();
+                Ok(Box::new(GatedRunner {
+                    inner: MockRunner::new(Default::default(), Default::default()),
+                    gate: gate.take().expect("one runner"),
+                    panic_on_connect: false,
+                }))
+            };
+            ensure_host_ready_with(
+                &db,
+                &leader_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut mk,
+            )
+        });
+        // The leader owns the flight once it builds its runner.
+        built_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("leader must start its runner");
+
+        let follower_binding = b.clone();
+        let follower = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut joined = Some(joined_tx);
+            ensure_host_ready_with(
+                &db,
+                &follower_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {
+                    if let Some(tx) = joined.take() {
+                        tx.send(()).ok();
+                    }
+                },
+                None,
+                &mut |_| panic!("a follower must not build a runner"),
+            )
+        });
+        // The follower forwarded the leader's connect snapshot: it is attached.
+        joined_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("follower must attach to the leader flight");
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(leader.join().unwrap(), Ok(HostOutcome::Ready(_))));
+        match follower.join().unwrap() {
+            Ok(HostOutcome::Ready(spec)) => {
+                assert_eq!(spec.image, managed_tag(&Digest::parse(D_AMD).unwrap()));
+            }
+            other => panic!("follower must receive the leader's Ready result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn focused_follower_takes_over_after_background_consent_deferral() {
+        struct BareRunner {
+            gate: Option<std::sync::mpsc::Receiver<()>>,
+        }
+        impl HostRunner for BareRunner {
+            fn connect(&mut self) -> Result<(), ClassifiedErr> {
+                if let Some(gate) = self.gate.take() {
+                    gate.recv().ok();
+                }
+                Ok(())
+            }
+            fn probe(&mut self) -> Result<HostCaps, ClassifiedErr> {
+                HostCaps::parse_probe("ARCH=x86_64\nOS=linux\nPKGMGR=apt\n")
+                    .map_err(ClassifiedErr::from)
+            }
+            fn install_runtime(
+                &mut self,
+                _kind: RuntimeKind,
+                _note: &mut dyn FnMut(String),
+            ) -> Result<RuntimeInfo, ClassifiedErr> {
+                panic!("the interactive caller has no UI and must decline consent")
+            }
+            fn resolve_image(
+                &mut self,
+                _reference: &ImageRef,
+            ) -> Result<ResolvedImage, ClassifiedErr> {
+                unreachable!()
+            }
+            fn image_present(
+                &mut self,
+                _image: &ImageRef,
+                _digest: &Digest,
+            ) -> Result<bool, ClassifiedErr> {
+                unreachable!()
+            }
+            fn deliver(
+                &mut self,
+                _strategy: DeliveryStrategy,
+                _image: &ImageRef,
+                _digest: &Digest,
+                _progress: &mut dyn FnMut(u64, Option<u64>),
+            ) -> Result<Digest, ClassifiedErr> {
+                unreachable!()
+            }
+            fn seed_volume(
+                &mut self,
+                _spec: &VolumeSpec,
+                _image: &ImageRef,
+                _digest: &Digest,
+            ) -> Result<(), ClassifiedErr> {
+                unreachable!()
+            }
+            fn oci_url(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let b = binding("deferred-follower-box");
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (leader_started_tx, leader_started_rx) = std::sync::mpsc::channel();
+        let (follower_joined_tx, follower_joined_rx) = std::sync::mpsc::channel();
+        let leader_binding = b.clone();
+        let leader = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut gate = Some(release_rx);
+            let mut runner = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                leader_started_tx.send(()).ok();
+                Ok(Box::new(BareRunner { gate: gate.take() }))
+            };
+            ensure_host_ready_with(
+                &db,
+                &leader_binding,
+                ConsentPolicy::BackgroundSkip,
+                &mut |_| {},
+                None,
+                &mut runner,
+            )
+        });
+        leader_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("background leader must enter its drive");
+
+        let follower_binding = b.clone();
+        let follower = std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut joined = Some(follower_joined_tx);
+            let mut runner = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                Ok(Box::new(BareRunner { gate: None }))
+            };
+            ensure_host_ready_with(
+                &db,
+                &follower_binding,
+                ConsentPolicy::Interactive,
+                &mut |_| {
+                    if let Some(tx) = joined.take() {
+                        tx.send(()).ok();
+                    }
+                },
+                None,
+                &mut runner,
+            )
+        });
+        follower_joined_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("focused follower must attach to the background flight");
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(leader.join().unwrap(), Ok(HostOutcome::Deferred)));
+        let err = follower.join().unwrap().unwrap_err();
+        assert_eq!(err.step, HostStep::Consent);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn panicking_leader_does_not_wedge_later_callers() {
+        let db = Db::open_memory().unwrap();
+        let b = binding("panic-box");
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        release_tx.send(()).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut gate = Some(release_rx);
+            let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+                Ok(Box::new(GatedRunner {
+                    inner: MockRunner::new(Default::default(), Default::default()),
+                    gate: gate.take().expect("one runner"),
+                    panic_on_connect: true,
+                }))
+            };
+            ensure_host_ready_with(
+                &db,
+                &b,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut mk,
+            )
+        }));
+        assert!(
+            panicked.is_err(),
+            "connect panicked after stamping heartbeat"
+        );
+        let row = db.host_get(&b.id).unwrap().unwrap();
+        assert!(
+            row.heartbeat.is_none(),
+            "unwinding clears the drive heartbeat"
+        );
+
+        // The immediate retry uses the same DB and can become leader instead
+        // of attaching to the abandoned persisted heartbeat.
+        let mut retry = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+            Ok(Box::new(MockRunner::new(
+                Default::default(),
+                Default::default(),
+            )))
+        };
+        assert!(matches!(
+            ensure_host_ready_with(
+                &db,
+                &b,
+                ConsentPolicy::Interactive,
+                &mut |_| {},
+                None,
+                &mut retry,
+            ),
+            Ok(HostOutcome::Ready(_))
+        ));
     }
 
     #[test]
@@ -1789,6 +2541,86 @@ mod tests {
     }
 
     #[test]
+    fn ensure_ready_drops_assets_when_the_worktree_is_no_longer_host_backed() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_string_lossy().into_owned();
+        READY_SPECS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                wt.clone(),
+                ReadyHostSpec {
+                    image: managed_tag(&Digest::parse(D_AMD).unwrap()),
+                    oci_url: None,
+                    volumes: vec![("thegn-nix-store".into(), "/nix".into())],
+                    init_script: None,
+                },
+            );
+
+        let out = ensure_ready(
+            &Config::default(),
+            &wt,
+            ConsentPolicy::BackgroundSkip,
+            &mut |_| {},
+            None,
+        );
+
+        assert!(matches!(out, Ok(HostOutcome::NotHostBacked)));
+        assert!(
+            !READY_SPECS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&wt),
+            "a stale host's image must not keep pinning this worktree's spec"
+        );
+    }
+
+    #[test]
+    fn stale_ready_completion_cannot_publish_or_clear_current_worktree_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_string_lossy().into_owned();
+        let older = begin_ready_attempt(&wt);
+        let current = begin_ready_attempt(&wt);
+        let current_spec = ReadyHostSpec {
+            image: "image-b@sha256:current".into(),
+            oci_url: Some("ssh://build-host-1".into()),
+            volumes: vec![("current-volume".into(), "/current".into())],
+            init_script: None,
+        };
+        finish_ready_attempt(&wt, current, &Ok(HostOutcome::Ready(current_spec)));
+
+        finish_ready_attempt(
+            &wt,
+            older,
+            &Ok(HostOutcome::Ready(ReadyHostSpec {
+                image: "image-a@sha256:stale".into(),
+                oci_url: Some("ssh://old-host".into()),
+                volumes: vec![("stale-volume".into(), "/stale".into())],
+                init_script: None,
+            })),
+        );
+        finish_ready_attempt(
+            &wt,
+            older,
+            &Err(HostFailure {
+                step: HostStep::Connect,
+                error: "stale failure".into(),
+                retryable: true,
+            }),
+        );
+
+        let mut spec = thegn_core::sandbox::SandboxSpec::default();
+        apply_ready(&wt, &mut spec);
+        assert_eq!(spec.image.as_deref(), Some("image-b@sha256:current"));
+        assert_eq!(spec.oci_host.as_deref(), Some("ssh://build-host-1"));
+        assert_eq!(
+            spec.volumes,
+            vec![("current-volume".into(), "/current".into())]
+        );
+    }
+
+    #[test]
     fn resolve_binding_keeps_local_only_config_on_an_unreadable_location() {
         use thegn_core::store::WorkspaceStore;
 
@@ -1808,5 +2640,43 @@ mod tests {
             ),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn reopening_local_worktree_clears_cached_ready_host_assets() {
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_string_lossy().into_owned();
+        let db = Db::open().unwrap();
+        db.put_worktree("app/wt", &wt, &wt, "main", None, None)
+            .unwrap();
+        drop(db);
+        READY_SPECS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                wt.clone(),
+                ReadyHostSpec {
+                    image: "example/image:latest".into(),
+                    oci_url: Some("tcp://build-host-1:2376".into()),
+                    volumes: Vec::new(),
+                    init_script: None,
+                },
+            );
+        assert!(has_ready_remote_oci(&wt));
+
+        let outcome = ensure_ready(
+            &Config::default(),
+            &wt,
+            ConsentPolicy::BackgroundSkip,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, HostOutcome::NotHostBacked));
+        assert!(!has_ready_remote_oci(&wt));
     }
 }

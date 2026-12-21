@@ -111,6 +111,7 @@ pub fn dir() -> PathBuf {
 const GENERATION_FILE: &str = ".custody.generation";
 const MAX_CUSTODY_ROW_BYTES: u64 = 64 * 1024;
 const MAX_CUSTODY_ROWS: usize = 1024;
+const CUSTODY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_ledger_dir(dir: &Path) -> Result<Option<crate::fsperm::PrivateDir>> {
     match crate::fsperm::open_private_dir(dir) {
@@ -558,8 +559,24 @@ fn lock_ledger(dir: &Path) -> Result<LockedLedger> {
     let file = held
         .open_or_create_regular_nofollow(".custody.lock")
         .with_context(|| format!("open managed SSH custody ledger lock {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock managed SSH custody ledger {}", path.display()))?;
+    let deadline = std::time::Instant::now() + CUSTODY_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "timed out waiting for managed SSH custody ledger lock {}",
+                path.display()
+            ),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| {
+                    format!("lock managed SSH custody ledger {}", path.display())
+                });
+            }
+        }
+    }
     Ok(LockedLedger {
         dir: held,
         _lock: file,
@@ -637,7 +654,24 @@ pub fn publish_if_unchanged_at(
 }
 
 pub fn record_revoked(provider: &str, account: &str, instance: &str) -> Result<()> {
-    let existing = revoke_at(&dir(), provider, account, instance)?;
+    record_revoked_audited_at(&dir(), provider, account, instance)
+}
+
+/// Retire the custody row and emit the audit event. When no row existed the
+/// outcome is `absent`, so a destroy with nothing in custody is never logged
+/// as indistinguishable from a real revocation.
+fn record_revoked_audited_at(
+    dir: &Path,
+    provider: &str,
+    account: &str,
+    instance: &str,
+) -> Result<()> {
+    let existing = revoke_at(dir, provider, account, instance)?;
+    let outcome = if existing.is_some() {
+        "revoked"
+    } else {
+        "absent"
+    };
     tracing::info!(
         target: "thegn::secret::audit",
         consumer = "managed-ssh:destroy",
@@ -648,7 +682,7 @@ pub fn record_revoked(provider: &str, account: &str, instance: &str) -> Result<(
             .as_ref()
             .map(|r| r.key_fingerprint.as_str())
             .unwrap_or("unknown"),
-        outcome = "revoked",
+        outcome,
         "managed SSH key authorization retired with instance",
     );
     Ok(())
@@ -851,6 +885,59 @@ mod tests {
             proxy_worktree: None,
             rotation_recovery: None,
         }
+    }
+
+    fn capture_audit(f: impl FnOnce()) -> String {
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(capture.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Regression (THE-3392): destroying an instance with no custody row
+    /// audited `outcome="revoked"`, indistinguishable from a real revocation.
+    #[test]
+    fn revoke_audit_reports_absent_when_no_custody_row_existed() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = record();
+        let log = capture_audit(|| {
+            record_revoked_audited_at(temp.path(), &input.provider, &input.account, "missing")
+                .unwrap();
+        });
+        assert!(log.contains("outcome=\"absent\""), "{log}");
+        assert!(!log.contains("outcome=\"revoked\""), "{log}");
+
+        record_authorized_at(temp.path(), &input).unwrap();
+        let log = capture_audit(|| {
+            record_revoked_audited_at(
+                temp.path(),
+                &input.provider,
+                &input.account,
+                &input.instance,
+            )
+            .unwrap();
+        });
+        assert!(log.contains("outcome=\"revoked\""), "{log}");
+        assert!(
+            log.contains(&format!("account=\"{}\"", input.account)),
+            "{log}"
+        );
     }
 
     #[test]
@@ -2319,13 +2406,15 @@ mod tests {
         for row in 0..=MAX_CUSTODY_ROWS {
             let path = temp.path().join(format!("row-{row}.json"));
             std::fs::write(&path, []).unwrap();
-            crate::fsperm::set_mode_for_test(&path, 0o600).unwrap();
         }
 
         let error = list_at(temp.path()).unwrap_err();
         assert!(format!("{error:#}").contains("more than"));
     }
 
+    // Windows anchors row opens to the path and does not promise a pinned
+    // directory handle across a rename. Handle anchoring remains a portability gap.
+    #[cfg(unix)]
     #[test]
     fn custody_writes_stay_in_the_held_directory_when_the_path_is_swapped() {
         let temp = tempfile::tempdir().unwrap();

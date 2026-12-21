@@ -67,7 +67,10 @@ impl EnvVarGuard {
 #[cfg(test)]
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
-        for (k, prev) in self.restore.drain(..) {
+        // Restore newest-first: when a key was touched twice (set then unset,
+        // or listed twice), the first entry holds the true original, so it
+        // must be applied last.
+        for (k, prev) in self.restore.drain(..).rev() {
             // SAFETY: ENV_LOCK is still held until this guard finishes dropping.
             unsafe {
                 match prev {
@@ -199,7 +202,23 @@ impl IsolatedState {
 
 #[cfg(test)]
 mod isolated_state_tests {
-    use super::IsolatedState;
+    use super::{EnvVarGuard, IsolatedState};
+
+    #[test]
+    fn env_guard_restores_the_original_when_a_key_repeats() {
+        const KEY: &str = "THEGN_TEST_ENV_GUARD_REPEAT";
+        let previous = std::env::var_os(KEY);
+        {
+            let _env = EnvVarGuard::set(&[(KEY, "first"), (KEY, "second")]);
+            assert_eq!(std::env::var(KEY).unwrap(), "second");
+        }
+        assert_eq!(std::env::var_os(KEY), previous, "set twice leaked");
+        {
+            let _env = EnvVarGuard::set_and_unset(&[(KEY, "set")], &[KEY]);
+            assert_eq!(std::env::var_os(KEY), None);
+        }
+        assert_eq!(std::env::var_os(KEY), previous, "set then unset leaked");
+    }
 
     #[test]
     fn isolated_state_accessors_resolve_inside_root() {

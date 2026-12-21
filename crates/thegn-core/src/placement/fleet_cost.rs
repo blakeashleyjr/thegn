@@ -112,9 +112,10 @@ fn usable(rate: f64) -> bool {
 
 /// Resolve a rate. Precedence: `[placement.price]` `"provider:size"`, then
 /// `"provider"`, then a bundled row for (provider, size, region), then a
-/// bundled region-less row for (provider, size), then a bundled provider-wide
-/// row (empty size). `None` is unpriced. Non-finite or negative config values
-/// are ignored.
+/// bundled region-less row for (provider, size). A size with no bundled row is
+/// unpriced without a usable config override, never guessed: the bundled
+/// provider-wide row (empty size) applies only when the row reports no size.
+/// `None` is unpriced. Non-finite or negative config values are ignored.
 pub fn rate_for(
     bundled: &[PriceRow],
     overrides: &BTreeMap<String, f64>,
@@ -404,13 +405,15 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
 }
 
 /// Whether a provider state means the sandbox is not currently burning
-/// compute (storage may still bill).
+/// compute (storage may still bill). Vercel's `failed` and `aborted` are
+/// ended sessions its provider treats like `stopped`; `stopping` still bills.
 pub fn is_stopped_state(state: Option<&str>) -> bool {
     state.is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "stopped"
-                | "stopping"
+                | "failed"
+                | "aborted"
                 | "suspended"
                 | "destroyed"
                 | "destroying"
@@ -479,6 +482,10 @@ pub struct SpritesAccountUsage {
     pub recent_gb_hours: f64,
     /// Length of that window in hours (`0` = not read; no burn estimate).
     pub recent_window_hours: f64,
+    /// The usage API reported at least one of these windows as incomplete
+    /// (`partial`): the readings are a lower bound.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Sprites spend priced from usage. The burn is an estimate: recent usage
@@ -492,6 +499,10 @@ pub struct SpritesSpend {
     /// Sprites listed on the account that this host never recorded; their
     /// usage is included above.
     pub unrecorded: usize,
+    /// Some account's usage window was incomplete: today, MTD and burn are
+    /// lower bounds, and display surfaces must say so.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// USD for `cpu_hours` and `gb_hours` at the published Sprites rates.
@@ -526,6 +537,7 @@ pub fn apply_sprites_usage(cost: &mut FleetCost, view: &FleetView, usage: &[Spri
         ..SpritesSpend::default()
     };
     for account in usage {
+        spend.partial |= account.partial;
         spend.today_usd += sprites_usd(account.today_cpu_hours, account.today_gb_hours);
         spend.mtd_usd += sprites_usd(account.mtd_cpu_hours, account.mtd_gb_hours);
         if account.recent_window_hours.is_finite() && account.recent_window_hours > 0.0 {
@@ -857,6 +869,7 @@ mod tests {
             recent_cpu_hours: 1.0,
             recent_gb_hours: 2.0,
             recent_window_hours: 2.0,
+            partial: false,
         };
         apply_sprites_usage(&mut cost, &view, &[usage]);
         let today = 2.0 * 0.0385 + 4.0 * 0.021875;
@@ -870,6 +883,34 @@ mod tests {
         let spend = cost.sprites.unwrap();
         assert_eq!(spend.unrecorded, 1);
         assert!(close(spend.today_usd, today));
+        assert!(!spend.partial);
+    }
+
+    /// THE-3460: an incomplete usage window from any account marks the
+    /// whole sprites spend partial (a lower bound), without changing the math.
+    #[test]
+    fn sprites_partial_usage_window_marks_spend_partial() {
+        let view = FleetView::default();
+        let mut cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 0);
+        let complete = SpritesAccountUsage {
+            today_cpu_hours: 1.0,
+            ..SpritesAccountUsage::default()
+        };
+        let partial = SpritesAccountUsage {
+            today_cpu_hours: 1.0,
+            partial: true,
+            ..SpritesAccountUsage::default()
+        };
+        apply_sprites_usage(&mut cost, &view, &[complete, partial]);
+        let spend = cost.sprites.unwrap();
+        assert!(spend.partial, "one partial account makes the spend partial");
+        assert!(close(spend.today_usd, 2.0 * SPRITES_CPU_USD_PER_HOUR));
+        // An older serialized spend without the field reads as complete.
+        let old: SpritesSpend = serde_json::from_str(
+            r#"{"today_usd":0.0,"mtd_usd":0.0,"burn_usd_per_hour":0.0,"unrecorded":0}"#,
+        )
+        .unwrap();
+        assert!(!old.partial);
     }
 
     #[test]
@@ -1171,6 +1212,72 @@ mod tests {
         assert!(is_stopped_state(Some("COLD")));
         assert!(!is_stopped_state(Some("started")));
         assert!(!is_stopped_state(None));
+        assert!(!is_stopped_state(Some("stopping")));
+    }
+
+    /// Vercel reports an ended sandbox as `failed` or `aborted` (the provider
+    /// treats both like `stopped` and must resume them); neither burns.
+    #[test]
+    fn vercel_failed_and_aborted_sandboxes_do_not_burn() {
+        assert!(is_stopped_state(Some("failed")));
+        assert!(is_stopped_state(Some("Aborted")));
+        let view = FleetView {
+            rows: ["failed", "aborted"]
+                .into_iter()
+                .map(|state| FleetRow {
+                    provider: "vercel".into(),
+                    id: state.into(),
+                    size: Some("4vcpu".into()),
+                    state: Some(state.into()),
+                    ..FleetRow::default()
+                })
+                .collect(),
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 3_600_000);
+        assert!(close(cost.total_hourly, 0.0), "{}", cost.total_hourly);
+        let caps = budgets(&[("vercel", 0.0, 0.5)]);
+        assert_eq!(admit_new(&cost, "vercel", &caps), Ok(()));
+    }
+
+    #[test]
+    fn vercel_stopping_sandboxes_still_burn_and_count_toward_admission() {
+        let view = FleetView {
+            rows: vec![FleetRow {
+                provider: "vercel".into(),
+                id: "stopping".into(),
+                size: Some("4vcpu".into()),
+                state: Some("stopping".into()),
+                ..FleetRow::default()
+            }],
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 3_600_000);
+        assert!(close(cost.total_hourly, 0.6816));
+        let caps = budgets(&[("vercel", 0.0, 0.6816)]);
+        assert!(admit_new(&cost, "vercel", &caps).is_err());
+    }
+
+    /// A provider-reported creation time far in the past must not overflow
+    /// the age subtraction (a debug panic, a negative cost in release).
+    #[test]
+    fn accrual_from_an_absurd_creation_time_neither_panics_nor_goes_negative() {
+        let now = ms("2026-11-15T12:00:00Z");
+        let accrued = accrued_usd(1.0, i64::MIN + 1, now);
+        assert!(accrued.is_finite() && accrued > 0.0, "{accrued}");
+        let view = FleetView {
+            rows: vec![FleetRow {
+                provider: "p".into(),
+                id: "ancient".into(),
+                size: Some("s".into()),
+                created_ms: Some(i64::MIN),
+                ..FleetRow::default()
+            }],
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, TABLE, &BTreeMap::new(), now);
+        assert!(cost.per_row[0].accrued_usd.is_some_and(|v| v > 0.0));
+        assert!(close(cost.today, 12.0));
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! The level is **per tab** (`Tab::grow`), so leaving a zoomed worktree and
 //! coming back restores the zoom and the pane you left. The loop keeps only the
 //! older sidebar/panel zone-zoom in its `zoom: Option<Zone>` local;
-//! [`effective_zoom`] folds the two into the zone [`compute_chrome`] grows.
+//! `effective_zoom` folds the two into the zone `compute_chrome` grows.
 
 use crate::center::{CenterTree, Grow, PaneId};
 use crate::compositor::Rect;
@@ -28,7 +28,7 @@ use crate::layout;
 /// top/bottom bars per `want_masthead`/`want_statusbar`; a `Sidebar`/`Panel`
 /// zoom widens that one zone; otherwise the normal layout is computed. Level-2
 /// maximize needs no branch here — its chrome is the normal tiled grid; only the
-/// center tree changes (see [`grown_tree`]).
+/// center tree changes (see `grown_tree`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_chrome(
     cols: usize,
@@ -113,12 +113,15 @@ pub(crate) fn compute_chrome(
                 0,
                 false,
             );
+            // `w` is floored at 1, so on a zero-width window `cols - w` would
+            // underflow; saturate like the sidebar arm does.
             let w = cols.saturating_sub(2).max(1);
+            let x = cols.saturating_sub(w);
             if let Some(pn) = l.panel.as_mut() {
-                pn.x = cols - w;
+                pn.x = x;
                 pn.cols = w;
             }
-            l.sep_right = Some((cols - w).saturating_sub(1));
+            l.sep_right = Some(x.saturating_sub(1));
             for r in [&mut l.center_tabs, &mut l.center] {
                 r.x = 0;
                 r.cols = 1;
@@ -189,7 +192,7 @@ pub(crate) fn cycle_or_zoom(
     }
 }
 
-/// The zone [`compute_chrome`] should grow: `Center` while the active tab is
+/// The zone `compute_chrome` should grow: `Center` while the active tab is
 /// fullscreen **and** the center owns focus, otherwise the sidebar/panel zone
 /// zoom (if any). Non-destructive by design — a fullscreen tab whose focus has
 /// moved to chrome simply shows that chrome (still stacked, i.e. maximized)
@@ -242,7 +245,7 @@ pub(crate) fn grown_tree(grow: Grow, focused: PaneId, tab_tree: &CenterTree) -> 
     CenterTree::Stack { panes, active }
 }
 
-/// [`grown_tree`] for the session's active tab — the one tree the relayout,
+/// `grown_tree` for the session's active tab — the one tree the relayout,
 /// the renderer and mouse hit-testing all share, so what you click is what is
 /// drawn.
 pub(crate) fn displayed_tree(session: &crate::session::Session) -> CenterTree {
@@ -271,15 +274,12 @@ pub(crate) fn nav_layout(tab: Option<&crate::session::Tab>, center: Rect) -> Vec
 /// also needs its `active` index moved, or restoring tiled would display a
 /// different pane from the one receiving keyboard input.
 pub(crate) fn activate_stack_member(
-    session: &mut crate::session::Session,
+    session: &mut crate::session_handle::LocalSession,
     focus: &mut FocusState,
     pane: PaneId,
 ) {
-    if let Some(tab) = session.active_tab_mut() {
-        let op = crate::session::SessionOp::FocusPane { pane };
-        if !tab.apply_op(&op) {
-            tracing::debug!(pane, "session model rejected focus for a missing pane");
-        }
+    if !crate::session_handle::SessionHandle::activate_stack_member(session, pane) {
+        tracing::debug!(pane, "session model rejected focus for a missing pane");
     }
     focus.zone = Zone::Center;
 }
@@ -311,6 +311,41 @@ mod tests {
             y: 0,
             cols: 100,
             rows: 40,
+        }
+    }
+
+    /// A zero-width window (a pty whose winsize was never set reports 0x0) must
+    /// not panic any zoom arm. The panel arm subtracted the 1-column floor from
+    /// `cols` unchecked and overflowed.
+    #[test]
+    fn zone_zoom_chrome_survives_a_zero_width_window() {
+        let supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+        for zoom in [
+            None,
+            Some(Zone::Center),
+            Some(Zone::Sidebar),
+            Some(Zone::Panel),
+        ] {
+            for cols in [0, 1, 2] {
+                let l = compute_chrome(
+                    cols,
+                    0,
+                    true,
+                    true,
+                    false,
+                    layout::PanelWidth::Normal,
+                    20,
+                    zoom,
+                    &supervisor,
+                    0,
+                    false,
+                    true,
+                    true,
+                );
+                if let Some(pn) = l.panel {
+                    assert!(pn.x + pn.cols <= cols.max(1), "{zoom:?} at {cols} cols");
+                }
+            }
         }
     }
 
@@ -520,6 +555,108 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_navigation_uses_tiled_chrome_geometry() {
+        use crate::center::{Branch, Move};
+        use crate::focus::{FocusMove, NavMove, RouteCtx, resolve_nav, route};
+
+        // At 80×60, the tiled center is 47×56 beside a 32-column sidebar,
+        // while fullscreen uses an 80×56 center. The one-cell width difference
+        // changes the nearest pane below pane 1 in this equal-weight layout.
+        let tiled_chrome = crate::layout::compute_full(
+            80,
+            60,
+            true,
+            false,
+            false,
+            crate::layout::PanelWidth::Normal,
+            32,
+            false,
+            0.0,
+            0,
+            false,
+        );
+        let fullscreen_chrome = crate::layout::compute_full_bars(
+            80,
+            60,
+            false,
+            false,
+            false,
+            crate::layout::PanelWidth::Normal,
+            32,
+            false,
+            0.0,
+            0,
+            false,
+            true,
+            true,
+        );
+        assert_eq!((tiled_chrome.center.cols, tiled_chrome.center.rows), (47, 56));
+        assert_eq!(
+            (fullscreen_chrome.center.cols, fullscreen_chrome.center.rows),
+            (80, 56)
+        );
+
+        let mut tab = crate::session::Tab::new("1");
+        tab.center = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Split {
+                        dir: Dir::Col,
+                        children: vec![
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::Leaf(1),
+                            },
+                            Branch {
+                                weight: 1.0,
+                                child: CenterTree::Leaf(2),
+                            },
+                        ],
+                    },
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(3),
+                },
+            ],
+        };
+
+        let tiled_layout = nav_layout(Some(&tab), tiled_chrome.center);
+        let fullscreen_layout = nav_layout(Some(&tab), fullscreen_chrome.center);
+        assert_eq!(
+            crate::center::neighbor(&tiled_layout, 1, Move::Down),
+            Some(3)
+        );
+        assert_eq!(
+            crate::center::neighbor(&fullscreen_layout, 1, Move::Down),
+            Some(2)
+        );
+
+        // Alt+Down resolves through `resolve_nav`; Ctrl+Down enters `route`
+        // directly. Both must receive the tiled geometry while fullscreen.
+        tab.grow = Grow::Fullscreen;
+        let geometry = nav_layout(Some(&tab), tiled_chrome.center);
+        assert_eq!(
+            resolve_nav(true, Move::Down, &geometry, 1),
+            NavMove::Focus(Move::Down)
+        );
+        let routed = route(
+            Zone::Center,
+            Move::Down,
+            &RouteCtx {
+                sidebar_visible: true,
+                panel_visible: false,
+                drawer_visible: false,
+                layout: &geometry,
+                focused_pane: 1,
+            },
+        );
+        assert_eq!(routed, FocusMove::CenterPane(3));
+    }
+
+    #[test]
     fn nav_layout_reaches_collapsed_members_of_a_real_stack() {
         use crate::center::{Move, neighbor};
         let mut tab = crate::session::Tab::new("1");
@@ -537,7 +674,9 @@ mod tests {
 
     #[test]
     fn activating_a_stack_bar_focuses_that_pane() {
-        let mut session = crate::session::Session::default();
+        let mut session = crate::session_handle::LocalSession::new(
+            crate::session::Session::default(),
+        );
         let mut g =
             crate::session::WorktreeGroup::new("main", crate::session::GroupKind::Home, "/tmp/x");
         let tab = &mut g.tabs[0];
@@ -586,10 +725,12 @@ mod tests {
                     };
                     group.tabs[0].focused_pane = 1;
                     group.tabs[0].grow = initial;
-                    let mut session = crate::session::Session {
-                        worktrees: vec![group],
-                        ..Default::default()
-                    };
+                    let mut session = crate::session_handle::LocalSession::new(
+                        crate::session::Session {
+                            worktrees: vec![group],
+                            ..Default::default()
+                        },
+                    );
                     let mut f = focus(Zone::Center);
                     let geometry = nav_layout(session.active_tab(), center_rect());
                     // Alt first resolves to the directional focus action; Ctrl

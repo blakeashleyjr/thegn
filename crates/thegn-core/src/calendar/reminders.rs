@@ -162,13 +162,26 @@ where
                     url: e.url.clone(),
                     occurrence_start_ms: start_ms,
                     trigger_mins: r.minutes_before,
-                    starts_in_mins: (start_ms - now_ms) / 60_000,
+                    starts_in_mins: starts_in_mins(start_ms, now_ms),
                 });
             }
         }
     }
     out.sort_by_key(|d| (d.occurrence_start_ms, d.trigger_mins));
     out
+}
+
+/// Whole minutes from `now_ms` to `start_ms`: rounded up while the occurrence
+/// is pending (a tick always lands a little after the trigger, so truncating
+/// would read a 10-minute reminder as "in 9m"), and rounded down once it has
+/// begun so any elapsed time is negative.
+fn starts_in_mins(start_ms: i64, now_ms: i64) -> i64 {
+    let delta = start_ms.saturating_sub(now_ms);
+    if delta > 0 {
+        delta / 60_000 + i64::from(delta % 60_000 != 0)
+    } else {
+        delta.div_euclid(60_000)
+    }
 }
 
 /// The soonest upcoming occurrence, for a "next event" readout.

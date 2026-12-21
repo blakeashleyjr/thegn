@@ -10,7 +10,6 @@ of opening the Lead. The
 setup SHALL check bubblewrap, preview the `[lead]` and `[daemon] enabled` lines before writing them with
 the config writer, confirm before restarting the daemon, run the agent and MCP logins by running
 `thegn lead login` in a thegn pane, and offer a reset that removes `[lead]`. Only claude SHALL be offered as the Lead's agent.
-
 #### Scenario: Unconfigured jump
 
 - **WHEN** the jump key is pressed with no `[lead]`
@@ -21,11 +20,37 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **WHEN** the setup is interrupted and the jump key is pressed again
 - **THEN** the step shown is derived from the config file and host state, not remembered state
 
+#### Scenario: Resume with a delimiter in the configured Claude agent name
+
+- **WHEN** `[lead] agent` names a configured Claude agent whose name contains `;` or `|`, and
+  the daemon's Lead listener is not up
+- **THEN** setup preserves that agent name in its menu rows and offers the daemon restart path
+- **AND** the ready step can still reset the Lead config
+
 #### Scenario: Stable channel
 
 - **WHEN** the running channel is stable
 - **THEN** the setup describes the Lead as a preview, writes `[lead] preview = true` with the rest
   of the config, and continues to the daemon restart with no relaunch step
+
+#### Scenario: Login command with quoted program path
+
+- **WHEN** the Lead's configured Claude command begins with a quoted executable path containing spaces
+- **THEN** login and sandbox admission resolve that complete path as the program
+- **AND** a command beginning with a `NAME=value` assignment is refused
+
+#### Scenario: Login seeds missing Claude state
+
+- **WHEN** the login writes `.credentials.json` and `.claude.json` in its temporary directory
+- **AND** the Lead's private home has no `.claude.json`
+- **THEN** both files are copied into the private home
+- **AND** an existing `.claude.json` in the private home is preserved
+
+#### Scenario: MCP config publication fails during prepare
+
+- **WHEN** Lead MCP prepare mints a pairing and cannot publish its config file
+- **THEN** prepare revokes the pairing minted by that call
+- **AND** any newer pairing for the same label remains live
 
 ### Requirement: Stable keeps an explicitly set-up Lead
 

@@ -244,15 +244,18 @@ fn day_sky(day: &serde_json::Value) -> Sky {
 }
 
 /// A `j1` number: a JSON string in practice, a real number if a deployment ever
-/// tidies up. Absent or unparseable ⇒ `0.0`, never a failed decode.
+/// tidies up. Absent, unparseable or non-finite (`"inf"`, `"NaN"`, a literal
+/// beyond `f32`) ⇒ `0.0`, never a failed decode. Non-finite values must not
+/// reach the snapshot: serde_json caches them as `null`, which does not load.
 fn number(v: &serde_json::Value, key: &str) -> f32 {
     let Some(field) = v.get(key) else {
         return 0.0;
     };
-    if let Some(s) = field.as_str() {
-        return s.trim().parse::<f32>().unwrap_or(0.0);
-    }
-    field.as_f64().unwrap_or(0.0) as f32
+    let value = match field.as_str() {
+        Some(s) => s.trim().parse::<f32>().unwrap_or(0.0),
+        None => field.as_f64().unwrap_or(0.0) as f32,
+    };
+    if value.is_finite() { value } else { 0.0 }
 }
 
 /// The `j1` "array of one object with a `value`" idiom: `obj[key][0].value`,
@@ -346,14 +349,11 @@ pub fn resolve_units(pref: Option<Units>, locale: Option<&str>) -> Units {
 /// `"Berlin"` and `" berlin "` share a row.
 ///
 /// Control characters are dropped: this is a DB key, and a stray newline in a
-/// hand-edited `[weather] location` must not split it.
+/// hand-edited `[weather] location` must not split it. They are dropped before
+/// trimming, so whitespace they would otherwise shield is trimmed too.
 pub fn cache_key(provider: &str, location: &str, units: Units) -> String {
-    let loc: String = location
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let loc: String = location.chars().filter(|c| !c.is_control()).collect();
+    let loc = loc.trim().to_lowercase();
     format!("{provider}|{loc}|{}", units.as_str())
 }
 
@@ -401,6 +401,100 @@ pub fn sky_glyph(sky: Sky, set: &crate::termcaps::GlyphSet) -> &'static str {
         Sky::Snow => set.wx_snow,
         Sky::Storm => set.wx_storm,
         Sky::Wind => set.wx_wind,
+    }
+}
+
+// --- the wire form ------------------------------------------------------------
+
+/// The wire form of a reading, as the `weather` view topic publishes it. Field
+/// for field and variant for variant, so a field added to [`WeatherSnapshot`]
+/// is a compile error here rather than a silent omission on the wire.
+pub fn to_reading(snapshot: &WeatherSnapshot) -> crate::view::WeatherReading {
+    use crate::view::{ForecastDayView, SkyView, UnitsView, WeatherReading};
+    let sky = |sky: Sky| match sky {
+        Sky::Unknown => SkyView::Unknown,
+        Sky::Clear => SkyView::Clear,
+        Sky::Partly => SkyView::Partly,
+        Sky::Cloudy => SkyView::Cloudy,
+        Sky::Fog => SkyView::Fog,
+        Sky::Rain => SkyView::Rain,
+        Sky::Snow => SkyView::Snow,
+        Sky::Storm => SkyView::Storm,
+        Sky::Wind => SkyView::Wind,
+    };
+    WeatherReading {
+        provider: snapshot.provider.clone(),
+        place: snapshot.place.clone(),
+        sky: sky(snapshot.sky),
+        description: snapshot.description.clone(),
+        temp: snapshot.temp,
+        feels_like: snapshot.feels_like,
+        hi: snapshot.hi,
+        lo: snapshot.lo,
+        humidity_pct: snapshot.humidity_pct,
+        wind: snapshot.wind,
+        units: match snapshot.units {
+            Units::Metric => UnitsView::Metric,
+            Units::Imperial => UnitsView::Imperial,
+        },
+        fetched_at: snapshot.fetched_at,
+        forecast: snapshot
+            .forecast
+            .iter()
+            .map(|day| ForecastDayView {
+                date: day.date.to_string(),
+                hi: day.hi,
+                lo: day.lo,
+                sky: sky(day.sky),
+            })
+            .collect(),
+    }
+}
+
+/// The inverse of [`to_reading`]. A forecast day whose date does not parse is
+/// dropped (a newer service's format) rather than failing the whole reading;
+/// a sky class this build does not know reads as [`Sky::Unknown`].
+pub fn from_reading(reading: &crate::view::WeatherReading) -> WeatherSnapshot {
+    use crate::view::{SkyView, UnitsView};
+    let sky = |sky: SkyView| match sky {
+        SkyView::Unknown => Sky::Unknown,
+        SkyView::Clear => Sky::Clear,
+        SkyView::Partly => Sky::Partly,
+        SkyView::Cloudy => Sky::Cloudy,
+        SkyView::Fog => Sky::Fog,
+        SkyView::Rain => Sky::Rain,
+        SkyView::Snow => Sky::Snow,
+        SkyView::Storm => Sky::Storm,
+        SkyView::Wind => Sky::Wind,
+    };
+    WeatherSnapshot {
+        provider: reading.provider.clone(),
+        place: reading.place.clone(),
+        sky: sky(reading.sky),
+        description: reading.description.clone(),
+        temp: reading.temp,
+        feels_like: reading.feels_like,
+        hi: reading.hi,
+        lo: reading.lo,
+        humidity_pct: reading.humidity_pct,
+        wind: reading.wind,
+        units: match reading.units {
+            UnitsView::Metric | UnitsView::Unknown => Units::Metric,
+            UnitsView::Imperial => Units::Imperial,
+        },
+        fetched_at: reading.fetched_at,
+        forecast: reading
+            .forecast
+            .iter()
+            .filter_map(|day| {
+                Some(ForecastDay {
+                    date: day.date.parse().ok()?,
+                    hi: day.hi,
+                    lo: day.lo,
+                    sky: sky(day.sky),
+                })
+            })
+            .collect(),
     }
 }
 

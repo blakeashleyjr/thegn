@@ -44,8 +44,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub enum PeerIdentity {
     /// Effective uid returned by the Unix peer-credential syscall.
     UnixEuid(u32),
-    /// A local-only Windows named pipe (`reject_remote_clients(true)`).
-    LocalPipe,
+    /// User SIDs from the impersonated Windows pipe client and daemon process.
+    /// Equality is required before the transport can grant implicit admin.
+    WindowsPipeSids { client: Vec<u8>, daemon: Vec<u8> },
     /// A daemon-internal dispatch whose caller already authenticated it.
     TrustedInternal,
     /// An Iroh endpoint identity authenticated by the QUIC handshake.
@@ -88,14 +89,336 @@ pub fn effective_uid() -> Option<u32> {
     }
 }
 
+/// Whether two binary Windows SIDs are well-formed and identical.
+pub(crate) fn matching_windows_sids(client: &[u8], daemon: &[u8]) -> bool {
+    fn valid_sid(sid: &[u8]) -> bool {
+        // SID layout: revision, sub-authority count, six-byte identifier
+        // authority, then one little-endian u32 per sub-authority.
+        sid.len() >= 8 && sid[0] == 1 && sid.len() == 8 + usize::from(sid[1]) * 4 && sid[1] <= 15
+    }
+
+    valid_sid(client) && valid_sid(daemon) && client == daemon
+}
+
+/// Protected named-pipe DACL granting pipe data access to the daemon owner and SYSTEM.
+/// The owner also needs `FILE_CREATE_PIPE_INSTANCE` for successor instances;
+/// the explicit mask omits DACL, ownership, and deletion rights from `GA`.
+#[cfg(any(windows, test))]
+fn owner_pipe_sddl(owner_sid: &str) -> String {
+    format!("O:{owner_sid}D:P(A;;0x12019f;;;{owner_sid})(A;;0x12019f;;;SY)")
+}
+
+#[cfg(windows)]
+fn create_owner_pipe(
+    name: &str,
+    first_pipe_instance: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    let mut sid = windows_pipe::process_user_sid()
+        .map_err(|error| PipeCreateError::setup("query daemon process token", error))?;
+    let mut sid_string = std::ptr::null_mut();
+    // SAFETY: `sid` is a valid SID copied from the daemon's process token;
+    // the API allocates `sid_string`, which is released with LocalFree below.
+    if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut sid_string) } == 0 {
+        return Err(PipeCreateError::setup(
+            "convert daemon SID to text",
+            io::Error::last_os_error(),
+        )
+        .into_io());
+    }
+    // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string.
+    let owner_sid = unsafe {
+        let mut len = 0;
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len))
+    };
+    // SAFETY: pointer is the allocation returned by ConvertSidToStringSidW.
+    unsafe { LocalFree(sid_string.cast()) };
+
+    let sddl: Vec<u16> = format!("{}\0", owner_pipe_sddl(&owner_sid))
+        .encode_utf16()
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated and descriptor is an output pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(PipeCreateError::setup(
+            "convert pipe security descriptor",
+            io::Error::last_os_error(),
+        )
+        .into_io());
+    }
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let result = {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(first_pipe_instance)
+            .reject_remote_clients(true);
+        // SAFETY: `attrs` and its descriptor stay alive until CreateNamedPipeW
+        // returns; the API copies the descriptor into the pipe object.
+        unsafe {
+            options.create_with_security_attributes_raw(
+                std::ffi::OsStr::new(name),
+                (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+        }
+    };
+    // SAFETY: pointer is the allocation returned by the SDDL conversion API.
+    unsafe { LocalFree(descriptor.cast()) };
+    result.map_err(|error| PipeCreateError::bind(error).into_io())
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct PipeCreateError {
+    stage: &'static str,
+    source: io::Error,
+    bind: bool,
+}
+
+#[cfg(windows)]
+impl PipeCreateError {
+    fn setup(stage: &'static str, source: io::Error) -> Self {
+        Self {
+            stage,
+            source,
+            bind: false,
+        }
+    }
+
+    fn bind(source: io::Error) -> Self {
+        Self {
+            stage: "create named-pipe instance",
+            source,
+            bind: true,
+        }
+    }
+
+    fn into_io(self) -> io::Error {
+        io::Error::new(self.source.kind(), self)
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for PipeCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.stage, self.source)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for PipeCreateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[cfg(windows)]
+fn pipe_bind_access_denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(5)
+        || error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<PipeCreateError>())
+            .is_some_and(|source| source.bind && source.source.raw_os_error() == Some(5))
+}
+
+#[cfg(windows)]
+mod windows_pipe {
+    use std::io;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    };
+
+    /// Owned kernel handle (token or process), closed on drop.
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: this RAII wrapper only holds valid token handles.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn token_user_sid(token: HANDLE) -> io::Result<Vec<u8>> {
+        let mut needed = 0;
+        // SAFETY: a null buffer asks Windows for the required TOKEN_USER size.
+        unsafe {
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        // SAFETY: storage is aligned, sized from the preceding query, and the
+        // token remains open for the duration of this call.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful TokenUser query writes a TOKEN_USER structure.
+        let user = unsafe { &*(storage.as_ptr().cast::<TOKEN_USER>()) };
+        copy_valid_sid(user.User.Sid)
+    }
+
+    fn copy_valid_sid(sid: *mut std::ffi::c_void) -> io::Result<Vec<u8>> {
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows token has an invalid user SID",
+            ));
+        }
+        // SAFETY: IsValidSid checked this SID pointer.
+        let length = unsafe { GetLengthSid(sid) } as usize;
+        if length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows token has an empty user SID",
+            ));
+        }
+        // SAFETY: GetLengthSid returned the length of this valid SID.
+        Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) }.to_vec())
+    }
+
+    pub(super) fn process_user_sid() -> io::Result<Vec<u8>> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: opens the current process token for a read-only identity query.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Token(handle);
+        token_user_sid(token.0)
+    }
+
+    /// Owner SID of the connected pipe object itself. This identity is bound
+    /// to the object handle, unlike resolving its creator PID after the fact.
+    pub(super) fn pipe_owner_user_sid(
+        pipe: std::os::windows::io::RawHandle,
+    ) -> io::Result<Vec<u8>> {
+        let pipe: HANDLE = pipe;
+        let mut owner = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `pipe` is the connected client handle; GetSecurityInfo
+        // returns owner and descriptor pointers allocated by Windows.
+        let result = unsafe {
+            GetSecurityInfo(
+                pipe,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let copied = copy_valid_sid(owner);
+        // SAFETY: `descriptor` is the allocation returned by GetSecurityInfo.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor.cast()) };
+        copied
+    }
+
+    pub(super) fn impersonated_client_sid(
+        pipe: std::os::windows::io::RawHandle,
+    ) -> io::Result<Vec<u8>> {
+        let pipe: HANDLE = pipe;
+        // SAFETY: `pipe` is the connected server pipe handle.
+        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let impersonation = ImpersonationGuard;
+        let queried = (|| {
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: the current thread is impersonating this pipe's client.
+            if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut handle) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = Token(handle);
+            token_user_sid(token.0)
+        })();
+        // Always drop impersonation, including when opening/querying the token fails.
+        // SAFETY: this balances the successful ImpersonateNamedPipeClient above.
+        drop(impersonation);
+        queried
+    }
+
+    struct ImpersonationGuard;
+    impl Drop for ImpersonationGuard {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after successful impersonation.
+            if unsafe { windows_sys::Win32::Security::RevertToSelf() } == 0 {
+                match std::panic::catch_unwind(|| {
+                    tracing::error!(target: "thegn::daemon", "failed to revert Windows named-pipe client impersonation; terminating to avoid running as the client");
+                }) {
+                    Ok(()) | Err(_) => {}
+                }
+                std::process::abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn token_query_failure_and_malformed_sid_fail_closed() {
+            assert!(token_user_sid(std::ptr::null_mut()).is_err());
+
+            let mut malformed_sid = [0u8; 12];
+            malformed_sid[0] = 2;
+            malformed_sid[1] = 1;
+            assert!(copy_valid_sid(malformed_sid.as_mut_ptr().cast()).is_err());
+        }
+    }
+}
+
 /// The Windows named-pipe namespace prefix.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// Deterministic pipe name for a daemon socket path. Its SHA-256 digest is
 /// domain-separated with `thegn/daemon-pipe/v2\0` and truncated to 128 bits.
-/// Valid UTF-8 paths use normalized Windows spelling and Unicode lowercase;
-/// non-UTF-8 paths retain their raw encoded bytes. Display strings are
-/// diagnostic only and are never identity keys.
+/// Valid UTF-8 paths use the supported Windows alias normalization and Unicode
+/// lowercase; non-UTF-8 paths retain their raw encoded bytes without
+/// normalization. Display strings are diagnostic only and are never identity
+/// keys.
 pub fn pipe_name_for_path(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -106,26 +429,125 @@ pub fn pipe_name_for_path(path: &Path) -> String {
     format!("{PIPE_PREFIX}thegn-v2-{hex}")
 }
 
+/// Pipe name used by the v2 implementation before Windows path aliases were
+/// normalized. Kept only so a new daemon can retain its old singleton lock
+/// while a pre-normalization daemon may still be running.
+fn legacy_pipe_name_for_path(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = path.as_os_str().as_encoded_bytes();
+    let identity = match std::str::from_utf8(encoded) {
+        Ok(path) => {
+            let path = path.replace('/', "\\");
+            let path = if let Some(verbatim_path) = path.strip_prefix(r"\\?\") {
+                let bytes = verbatim_path.as_bytes();
+                if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\'
+                {
+                    format!(r"\\{}", &verbatim_path[4..])
+                } else {
+                    verbatim_path.to_owned()
+                }
+            } else {
+                path
+            };
+            path.to_lowercase().into_bytes()
+        }
+        Err(_) => encoded.to_vec(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn/daemon-pipe/v2\0");
+    hasher.update(identity);
+    let digest = hasher.finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(r"{PIPE_PREFIX}thegn-v2-{hex}")
+}
+
 /// Lossless identity bytes with Windows path spelling normalized where the
-/// encoded path is valid UTF-8. Raw encoded bytes preserve non-UTF-8 identities.
+/// encoded path is valid UTF-8: supported device-prefix aliases, separators,
+/// repeated separators, `.` / `..` components and case. Raw encoded bytes
+/// preserve non-UTF-8 identities without normalization.
 fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     let encoded = path.as_os_str().as_encoded_bytes();
     let Ok(path) = std::str::from_utf8(encoded) else {
         return encoded.to_vec();
     };
 
-    let path = path.replace('/', "\\");
-    let path = if let Some(verbatim_path) = path.strip_prefix(r"\\?\") {
-        let bytes = verbatim_path.as_bytes();
-        if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
-            format!(r"\\{}", &verbatim_path[4..])
-        } else {
-            verbatim_path.to_owned()
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if !rest.contains('/')
+            && is_unc_device_path(rest)
+            && !has_verbatim_sensitive_spelling(&rest[4..])
+        {
+            return format!(r"\\{}", &rest[4..]).to_lowercase().into_bytes();
         }
-    } else {
-        path
+        if !rest.contains('/') && is_drive_rooted(rest) && !has_verbatim_sensitive_spelling(rest) {
+            return rest.to_lowercase().into_bytes();
+        }
+        // Win32 does not resolve dot components or repeated separators in a
+        // verbatim path. Keep the namespace so it cannot collide with a
+        // current-directory-relative spelling.
+        return path.to_lowercase().into_bytes();
+    }
+
+    let path = path.replace('/', "\\");
+    let path = match path.strip_prefix(r"\\.\") {
+        Some(rest) if is_unc_device_path(rest) => format!(r"\\{}", &rest[4..]),
+        Some(rest) if is_drive_rooted(rest) => rest.to_owned(),
+        Some(_) => path.clone(),
+        None => path,
     };
-    path.to_lowercase().into_bytes()
+
+    // Keep the path kind and root while folding ordinary Win32 aliases.
+    let (root, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+        (r"\\", rest)
+    } else if is_drive_rooted(&path) {
+        (&path[..3], &path[3..])
+    } else if let Some(rest) = path.strip_prefix('\\') {
+        ("\\", rest)
+    } else if path.as_bytes().get(1) == Some(&b':') {
+        (&path[..2], &path[2..])
+    } else {
+        ("", path.as_str())
+    };
+    let trailing_separator = path.ends_with('\\');
+    let protected_root_components = if root == r"\\" { 2 } else { 0 };
+    let mut components: Vec<&str> = Vec::new();
+    for component in rest.split('\\') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.len() > protected_root_components
+                    && components.last().is_some_and(|last| *last != "..")
+                {
+                    components.pop();
+                } else if root.is_empty() || (root.len() == 2 && root.ends_with(':')) {
+                    components.push(component);
+                }
+            }
+            _ => components.push(component),
+        }
+    }
+    let mut normalized = format!("{root}{}", components.join("\\"));
+    if trailing_separator && !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    normalized.to_lowercase().into_bytes()
+}
+
+fn is_drive_rooted(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+fn is_unc_device_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\'
+}
+
+fn has_dot_components(path: &str) -> bool {
+    path.split('\\').any(|part| part == "." || part == "..")
+}
+
+fn has_verbatim_sensitive_spelling(path: &str) -> bool {
+    has_dot_components(path) || path.contains(r"\\") || path.ends_with('\\')
 }
 
 /// Where local daemon IPC lives.
@@ -135,6 +557,9 @@ pub enum IpcEndpoint {
     Unix(PathBuf),
     /// Windows named pipe (`\\.\pipe\…`).
     Pipe(String),
+    /// A pipe derived from a Windows socket path, retaining its source so the
+    /// pre-normalization pipe name can remain reserved during upgrades.
+    WindowsPath { name: String, legacy_name: String },
 }
 
 impl IpcEndpoint {
@@ -153,7 +578,10 @@ impl IpcEndpoint {
         if s.starts_with(PIPE_PREFIX) {
             IpcEndpoint::Pipe(s.into_owned())
         } else if windows {
-            IpcEndpoint::Pipe(pipe_name_for_path(path))
+            IpcEndpoint::WindowsPath {
+                name: pipe_name_for_path(path),
+                legacy_name: legacy_pipe_name_for_path(path),
+            }
         } else {
             IpcEndpoint::Unix(path.to_path_buf())
         }
@@ -165,6 +593,7 @@ impl IpcEndpoint {
         match self {
             IpcEndpoint::Unix(p) => p.to_string_lossy().into_owned(),
             IpcEndpoint::Pipe(name) => name.clone(),
+            IpcEndpoint::WindowsPath { name, .. } => name.clone(),
         }
     }
 }
@@ -176,7 +605,52 @@ pub enum IpcStream {
     #[cfg(windows)]
     PipeClient(tokio::net::windows::named_pipe::NamedPipeClient),
     #[cfg(windows)]
-    PipeServer(tokio::net::windows::named_pipe::NamedPipeServer),
+    PipeServer(PrefixedPipeServer),
+}
+
+#[cfg(windows)]
+pub struct PrefixedPipeServer {
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+    first_byte: Option<u8>,
+}
+
+#[cfg(windows)]
+impl AsyncRead for PrefixedPipeServer {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(byte) = this.first_byte.take() {
+            if buf.remaining() > 0 {
+                buf.put_slice(&[byte]);
+                return Poll::Ready(Ok(()));
+            }
+            this.first_byte = Some(byte);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.server).poll_read(cx, buf)
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for PrefixedPipeServer {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().server).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().server).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().server).poll_shutdown(cx)
+    }
 }
 
 macro_rules! delegate {
@@ -241,32 +715,50 @@ pub async fn connect(ep: &IpcEndpoint) -> io::Result<IpcStream> {
                 Err(unsupported("unix-socket IPC on a non-unix host"))
             }
         }
-        IpcEndpoint::Pipe(name) => {
+        IpcEndpoint::Pipe(name) | IpcEndpoint::WindowsPath { name, .. } => {
             #[cfg(windows)]
             {
-                use tokio::net::windows::named_pipe::ClientOptions;
-                // ERROR_PIPE_BUSY (231): instances exist but none is free —
-                // the server is alive and about to create the next instance,
-                // so a short bounded backoff (~127ms worst case) is correct.
-                // Unknown-name (daemon gone) errors surface immediately.
-                const ERROR_PIPE_BUSY: i32 = 231;
-                let mut delay_ms = 1u64;
-                loop {
-                    match ClientOptions::new().open(name) {
-                        Ok(c) => return Ok(IpcStream::PipeClient(c)),
-                        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && delay_ms <= 64 => {
-                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                            delay_ms *= 2;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                connect_pipe_with(name, |handle| {
+                    pipe_server_allowed(
+                        windows_pipe::pipe_owner_user_sid(handle),
+                        windows_pipe::process_user_sid(),
+                    )
+                })
+                .await
+                .map(IpcStream::PipeClient)
             }
             #[cfg(not(windows))]
             {
                 let _ = name; // best-effort: non-Result discard — param unused in this stub
                 Err(unsupported("named-pipe IPC on a non-Windows host"))
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn connect_pipe_with(
+    name: &str,
+    verify_server: impl Fn(std::os::windows::io::RawHandle) -> io::Result<()>,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    // ERROR_PIPE_BUSY (231): instances exist but none is free — the server
+    // is alive and about to create the next instance, so a short bounded
+    // backoff (~127ms worst case) is correct. Unknown-name errors are instant.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut delay_ms = 1u64;
+    loop {
+        match ClientOptions::new().open(name) {
+            Ok(client) => {
+                use std::os::windows::io::AsRawHandle as _;
+                verify_server(client.as_raw_handle())?;
+                return Ok(client);
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && delay_ms <= 64 => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                delay_ms *= 2;
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -313,6 +805,57 @@ fn server_peer_allowed(peer_uid: Option<u32>, euid: u32) -> io::Result<()> {
             ),
         ))
     }
+}
+
+/// Windows counterpart of `server_peer_allowed`: the connected pipe object's
+/// owner SID must be well-formed and equal ours. A failed identity query on
+/// either side fails closed.
+#[cfg(any(windows, test))]
+fn pipe_server_allowed(
+    server_sid: io::Result<Vec<u8>>,
+    own_sid: io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let denied = |detail: String| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("named-pipe control server identity not verified: {detail}"),
+        )
+    };
+    let server = server_sid.map_err(|error| denied(format!("server SID query: {error}")))?;
+    let own = own_sid.map_err(|error| denied(format!("client SID query: {error}")))?;
+    if matching_windows_sids(&server, &own) {
+        Ok(())
+    } else {
+        Err(denied(
+            "server runs as a different user than this client".into(),
+        ))
+    }
+}
+
+/// Reject control socket paths the daemon cannot serve faithfully: a relative
+/// path (its meaning depends on the cwd, and on Windows every directory hashes
+/// it to the same pipe name) or a non-UTF-8 path (the daemon registry stores
+/// endpoints as text, so discovery would target a different path). An explicit
+/// `\\.\pipe\…` name is accepted as is.
+pub fn validate_control_socket_path(path: &Path) -> io::Result<()> {
+    let Some(text) = path.to_str() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "control socket path {:?} is not valid UTF-8; set [daemon] socket (or XDG_RUNTIME_DIR) to a UTF-8 path",
+                path.to_string_lossy()
+            ),
+        ));
+    };
+    if (cfg!(windows) && text.starts_with(PIPE_PREFIX)) || path.is_absolute() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "control socket path {text:?} is relative; set [daemon] socket (or --socket) to an absolute path"
+        ),
+    ))
 }
 
 fn unsupported(what: &str) -> io::Error {
@@ -370,13 +913,57 @@ fn io_error_with_path_context(
 /// unlinking; every binder re-checks after acquiring the flock that the path
 /// still names the inode it locked and reopens otherwise, so two binders can
 /// never hold different inodes for one endpoint. The flock (std's
-/// `File::lock`) dies with the process, so it can't go stale. Acquisition is bounded by [`BIND_LOCK_WAIT`]; a held
+/// `File::lock`) dies with the process, so it can't go stale. Acquisition is bounded by `BIND_LOCK_WAIT`; a held
 /// lock that exceeds the bound is a startup error, never a wait without end.
 /// The caller is already on a blocking thread. Failure is fatal: probing or
 /// unlinking without this lock can race another daemon endpoint.
 #[cfg(unix)]
 fn bind_lock(sock: &Path) -> io::Result<std::fs::File> {
     bind_lock_with_wait(sock, BIND_LOCK_WAIT)
+}
+
+/// Remove a bound Unix socket only when the path still names the captured
+/// socket, serialized with binders' probe→unlink→bind critical section.
+/// Callers must run this blocking filesystem operation off their async loop.
+#[cfg(unix)]
+pub fn remove_bound_unix_socket_if_unchanged(
+    sock: &Path,
+    identity: (u64, u64, i64, i64),
+) -> io::Result<bool> {
+    remove_bound_unix_socket_if_unchanged_with(sock, identity, || {})
+}
+
+#[cfg(unix)]
+fn remove_bound_unix_socket_if_unchanged_with(
+    sock: &Path,
+    identity: (u64, u64, i64, i64),
+    after_identity_check: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let _lock = bind_parent_and_lock(sock)?;
+    let Ok(metadata) = std::fs::symlink_metadata(sock) else {
+        return Ok(false);
+    };
+    let current = metadata.file_type().is_socket().then_some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ));
+    if current != Some(identity) {
+        return Ok(false);
+    }
+    after_identity_check();
+    match std::fs::remove_file(sock) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error_with_path_context(
+            error,
+            "remove control socket",
+            sock,
+        )),
+    }
 }
 
 /// Verify the control socket's parent directory, then take the bind lock. An
@@ -701,11 +1288,11 @@ fn prune_idle_control_dirs(
         if !dir_meta.file_type().is_dir()
             || dir_meta.uid() != uid
             || dir_meta.mode() & 0o777 != 0o700
-            || !dir_meta
+            || dir_meta
                 .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= min_idle)
+                .is_none_or(|age| age < min_idle)
         {
             continue;
         }
@@ -908,10 +1495,9 @@ pub enum IpcListener {
     #[cfg(windows)]
     Pipe {
         name: String,
-        /// The pre-created next server instance. Always `Some` between
-        /// accepts so a client connecting concurrently never sees
-        /// file-not-found; recreated after each hand-off.
-        next: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+        _legacy_guard: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+        incoming: tokio::sync::mpsc::Receiver<io::Result<(IpcStream, IpcConnectInfo)>>,
+        worker: tokio::task::JoinHandle<()>,
     },
 }
 
@@ -939,7 +1525,7 @@ impl IpcListener {
                     // live daemon; only a refused socket is unlinked. Any
                     // other probe result is a startup error. The whole
                     // probe→unlink→bind sequence runs under the advisory bind
-                    // lock (see [`bind_lock`]) on a blocking thread — two
+                    // lock (see `bind_lock`) on a blocking thread — two
                     // racing binders could otherwise BOTH probe-fail the same
                     // stale socket, and the loser's `remove_file` would unlink
                     // the winner's freshly-bound live socket (unlink succeeds
@@ -950,6 +1536,7 @@ impl IpcListener {
                         Bound(std::os::unix::net::UnixListener),
                         AlreadyRunning,
                     }
+                    validate_control_socket_path(sock)?;
                     let sock = sock.clone();
                     let decision = tokio::task::spawn_blocking(move || -> io::Result<UnixBind> {
                         let _lock = bind_parent_and_lock(&sock)?;
@@ -1053,66 +1640,109 @@ impl IpcListener {
             IpcEndpoint::Pipe(name) => {
                 #[cfg(windows)]
                 {
-                    use tokio::net::windows::named_pipe::ServerOptions;
-                    // ERROR_ACCESS_DENIED (5): an instance of the name already
-                    // exists. Usually that means a live daemon owns it — but
-                    // not always, so retry briefly before concluding it.
-                    //
-                    // Windows keeps the name reserved for a moment after the
-                    // last handle closes, if any of its instances ever carried
-                    // a connection. Measured on the runner: a bind right after
-                    // the previous owner drops its handles needs ONE ~5ms retry
-                    // when there was a client, and zero when there wasn't. A
-                    // daemon restarting into that window (`thegn daemon`
-                    // straight after the old one exits) would otherwise decide
-                    // a rival owned the pipe and exit, leaving no daemon at all.
-                    //
-                    // Deliberately NOT probed by connecting, unlike the unix
-                    // arm. A unix probe connect is free — the listener's
-                    // backlog absorbs it. A pipe probe is destructive: it
-                    // consumes the one free instance the listener pre-created,
-                    // and Windows then wants an explicit DisconnectNamedPipe
-                    // before that instance can serve anyone else, so the next
-                    // `accept_stream` hands out a corpse whose first read fails
-                    // with "early eof". Also measured, the hard way.
-                    const ERROR_ACCESS_DENIED: i32 = 5;
-                    // ~122ms total. Only ever paid on daemon startup, and only
-                    // when the name is taken — a losing racer is exiting anyway.
-                    const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
-                    let mut backoff = REBIND_BACKOFF_MS.iter();
-                    loop {
-                        match ServerOptions::new()
-                            .first_pipe_instance(true)
-                            .reject_remote_clients(true)
-                            .create(name)
-                        {
-                            Ok(server) => {
-                                return Ok(BindOutcome::Bound(IpcListener::Pipe {
-                                    name: name.clone(),
-                                    next: Some(server),
-                                }));
-                            }
-                            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                                match backoff.next() {
-                                    Some(ms) => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(*ms))
-                                            .await;
-                                    }
-                                    // Still held after the whole budget: a real
-                                    // daemon. Refusing to start is recoverable;
-                                    // stealing a live daemon's pipe is not.
-                                    None => return Ok(BindOutcome::AlreadyRunning),
-                                }
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    Self::bind_pipe(name, None).await
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = name; // best-effort: non-Result discard — param unused in this stub
+                    let _ = name;
                     Err(unsupported("named-pipe IPC on a non-Windows host"))
                 }
+            }
+            IpcEndpoint::WindowsPath { name, legacy_name } => {
+                #[cfg(windows)]
+                {
+                    let legacy_guard = if legacy_name == name {
+                        None
+                    } else {
+                        match Self::bind_pipe_guard(legacy_name).await? {
+                            Some(server) => Some(server),
+                            None => return Ok(BindOutcome::AlreadyRunning),
+                        }
+                    };
+                    Self::bind_pipe(name, legacy_guard).await
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (name, legacy_name);
+                    Err(unsupported("named-pipe IPC on a non-Windows host"))
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn bind_pipe(
+        name: &str,
+        legacy_guard: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    ) -> io::Result<BindOutcome> {
+        // ERROR_ACCESS_DENIED (5): an instance of the name already
+        // exists. Usually that means a live daemon owns it — but
+        // not always, so retry briefly before concluding it.
+        //
+        // Windows keeps the name reserved for a moment after the
+        // last handle closes, if any of its instances ever carried
+        // a connection. Measured on the runner: a bind right after
+        // the previous owner drops its handles needs ONE ~5ms retry
+        // when there was a client, and zero when there wasn't. A
+        // daemon restarting into that window (`thegn daemon`
+        // straight after the old one exits) would otherwise decide
+        // a rival owned the pipe and exit, leaving no daemon at all.
+        //
+        // Deliberately NOT probed by connecting, unlike the unix
+        // arm. A unix probe connect is free — the listener's
+        // backlog absorbs it. A pipe probe is destructive: it
+        // consumes the one free instance the listener pre-created,
+        // and Windows then wants an explicit DisconnectNamedPipe
+        // before that instance can serve anyone else, so the next
+        // `accept_stream` hands out a corpse whose first read fails
+        // with "early eof". Also measured, the hard way.
+        // ~122ms total. Only ever paid on daemon startup, and only
+        // when the name is taken — a losing racer is exiting anyway.
+        const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
+        let mut backoff = REBIND_BACKOFF_MS.iter();
+        loop {
+            match create_owner_pipe(name, true) {
+                Ok(server) => {
+                    let (sender, incoming) = tokio::sync::mpsc::channel(32);
+                    let worker =
+                        tokio::spawn(accept_pipe_connections(name.to_owned(), server, sender));
+                    return Ok(BindOutcome::Bound(IpcListener::Pipe {
+                        name: name.to_owned(),
+                        _legacy_guard: legacy_guard,
+                        incoming,
+                        worker,
+                    }));
+                }
+                Err(e) if pipe_bind_access_denied(&e) => {
+                    match backoff.next() {
+                        Some(ms) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                        }
+                        // Still held after the whole budget: a real
+                        // daemon. Refusing to start is recoverable;
+                        // stealing a live daemon's pipe is not.
+                        None => return Ok(BindOutcome::AlreadyRunning),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn bind_pipe_guard(
+        name: &str,
+    ) -> io::Result<Option<tokio::net::windows::named_pipe::NamedPipeServer>> {
+        const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
+        let mut backoff = REBIND_BACKOFF_MS.iter();
+        loop {
+            match create_owner_pipe(name, true) {
+                Ok(server) => return Ok(Some(server)),
+                Err(error) if pipe_bind_access_denied(&error) => match backoff.next() {
+                    Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
+                    None => return Ok(None),
+                },
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1138,28 +1768,12 @@ impl IpcListener {
                 Ok((IpcStream::Unix(stream), IpcConnectInfo { endpoint, peer }))
             }
             #[cfg(windows)]
-            IpcListener::Pipe { name, next } => {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let server = match next.take() {
-                    Some(s) => s,
-                    None => ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&*name)?,
-                };
-                server.connect().await?;
-                // Pre-create the successor before handing this one out.
-                *next = ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&*name)
-                    .ok();
-                Ok((
-                    IpcStream::PipeServer(server),
-                    IpcConnectInfo {
-                        endpoint: name.clone(),
-                        peer: PeerIdentity::LocalPipe,
-                    },
+            IpcListener::Pipe { incoming, .. } => incoming.recv().await.unwrap_or_else(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Windows named-pipe acceptor stopped",
                 ))
-            }
+            }),
         }
     }
 
@@ -1183,6 +1797,187 @@ impl IpcListener {
             #[cfg(windows)]
             IpcListener::Pipe { name, .. } => name.clone(),
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IpcListener {
+    fn drop(&mut self) {
+        if let IpcListener::Pipe { worker, .. } = self {
+            worker.abort();
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn accept_pipe_connections(
+    name: String,
+    first: tokio::net::windows::named_pipe::NamedPipeServer,
+    sender: tokio::sync::mpsc::Sender<io::Result<(IpcStream, IpcConnectInfo)>>,
+) {
+    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+    let mut next = first;
+    loop {
+        let permit = match limit.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+        let mut server = next;
+        if let Err(error) = server.connect().await {
+            if sender.send(Err(error)).await.is_err() {
+                return;
+            }
+            next = match create_owner_pipe(&name, false) {
+                Ok(server) => server,
+                Err(error) => {
+                    if sender.send(Err(error)).await.is_err() {
+                        return;
+                    }
+                    drop(sender);
+                    // Keep the failed instance handle alive until the listener
+                    // is dropped so this worker cannot lose the pipe name.
+                    let _held = server;
+                    std::future::pending::<()>().await;
+                    return;
+                }
+            };
+            drop(permit);
+            continue;
+        }
+        let successor = match create_owner_pipe(&name, false) {
+            Ok(server) => server,
+            Err(error) => {
+                if sender.send(Err(error)).await.is_err() {
+                    return;
+                }
+                drop(sender);
+                // Retain the connected instance as the exclusive name lock.
+                // No later accept can create a non-first competing listener.
+                let _held = server;
+                std::future::pending::<()>().await;
+                return;
+            }
+        };
+        let sender = sender.clone();
+        let endpoint = name.clone();
+        drop(tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut server = server;
+            let mut first_byte = [0u8; 1];
+            let first_read = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                server.read(&mut first_byte),
+            )
+            .await;
+            send_pipe_connection_after_first_read(
+                server,
+                endpoint,
+                first_read.ok(),
+                first_byte[0],
+                sender,
+            )
+            .await;
+            drop(permit);
+        }));
+        next = successor;
+    }
+}
+
+#[cfg(windows)]
+async fn send_pipe_connection_after_first_read(
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+    endpoint: String,
+    read: Option<io::Result<usize>>,
+    byte: u8,
+    sender: tokio::sync::mpsc::Sender<io::Result<(IpcStream, IpcConnectInfo)>>,
+) {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let Some(first_read) = classify_pipe_first_read_for_worker(read, byte) else {
+        return;
+    };
+    let (prefix, identity) = match first_read {
+        PipeFirstRead::Request(byte) => {
+            let identity = windows_pipe::impersonated_client_sid(server.as_raw_handle())
+                .and_then(|client| {
+                    windows_pipe::process_user_sid()
+                        .map(|daemon| PeerIdentity::WindowsPipeSids { client, daemon })
+                })
+                .unwrap_or_else(|error| {
+                    tracing::warn!(target: "thegn::daemon", "failed to authenticate named-pipe client SID: {error}");
+                    PeerIdentity::Unavailable(format!("Windows pipe SID query: {error}"))
+                });
+            (Some(byte), identity)
+        }
+        PipeFirstRead::Empty => (
+            None,
+            PeerIdentity::Unavailable("Windows pipe client sent no request data".into()),
+        ),
+        PipeFirstRead::TimedOut => {
+            let reason = "Windows pipe client identity read timed out";
+            tracing::warn!(target: "thegn::daemon", "{reason}");
+            (None, PeerIdentity::Unavailable(reason.into()))
+        }
+        PipeFirstRead::Drop(error) => {
+            tracing::debug!(target: "thegn::daemon", "dropping named-pipe client before its first request: {error}");
+            return;
+        }
+    };
+    match sender
+        .send(Ok((
+            IpcStream::PipeServer(PrefixedPipeServer {
+                server,
+                first_byte: prefix,
+            }),
+            IpcConnectInfo { endpoint, peer: identity },
+        )))
+        .await
+    {
+        Ok(()) => {}
+        Err(_) => return,
+    }
+}
+
+/// Outcome of the one-byte identity read on an accepted pipe connection.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+enum PipeFirstRead {
+    /// The client sent its first request byte; authenticate and serve it.
+    Request(u8),
+    /// The client closed without sending anything.
+    Empty,
+    /// The client sent nothing within the identity-read budget.
+    TimedOut,
+    /// A per-connection failure: log and drop the connection. It is never a
+    /// listener error, which is reserved for pipe create/connect failures.
+    Drop(io::Error),
+}
+
+/// Classify the first-byte read; `None` means the read timed out.
+#[cfg(any(windows, test))]
+fn classify_pipe_first_read(read: Option<io::Result<usize>>, byte: u8) -> PipeFirstRead {
+    match read {
+        Some(Ok(1)) => PipeFirstRead::Request(byte),
+        Some(Ok(0)) => PipeFirstRead::Empty,
+        Some(Ok(_)) => PipeFirstRead::Drop(io::Error::other(
+            "one-byte Windows pipe read returned too many bytes",
+        )),
+        Some(Err(error)) => PipeFirstRead::Drop(error),
+        None => PipeFirstRead::TimedOut,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn classify_pipe_first_read_for_worker(
+    read: Option<io::Result<usize>>,
+    byte: u8,
+) -> Option<PipeFirstRead> {
+    match classify_pipe_first_read(read, byte) {
+        PipeFirstRead::Drop(error) => {
+            tracing::debug!(target: "thegn::daemon", "dropping named-pipe client before its first request: {error}");
+            None
+        }
+        outcome => Some(outcome),
     }
 }
 
@@ -1229,7 +2024,7 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
     if cfg!(windows) {
         return Ok(());
     }
-    std::fs::create_dir_all(path).map_err(|error| {
+    create_private_directories(path).map_err(|error| {
         io_error_with_path_context(
             error,
             "prepare control socket directory; move [daemon] socket into a private directory",
@@ -1256,6 +2051,67 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             path,
         )
     })
+}
+
+/// Create `path` and every missing ancestor with an explicit `0700` mode.
+///
+/// `create_dir_all` takes its mode from the umask, and under `umask 002` (the
+/// default of many distributions' user-private groups) it makes the
+/// `$XDG_RUNTIME_DIR/thegn` ancestor `0775`. The compositor's socket check
+/// rejects a group-writable ancestor, so such a daemon was silently ignored and
+/// every pane fell back to in-process. A umask can only remove bits, so asking
+/// for `0700` yields `0700` under any umask.
+///
+/// Only `$XDG_RUNTIME_DIR/thegn` may be repaired, and it is opened without
+/// following symlinks so owner/mode checks and chmod target the same inode.
+fn create_private_directories(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let configured_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|root| root.join("thegn"));
+        if let Some(runtime) = path
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "thegn"))
+            && let (Some(configured), Some(uid)) = (configured_runtime, effective_uid())
+        {
+            repair_runtime_root(runtime, &configured, uid)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+#[cfg(unix)]
+fn repair_runtime_root(runtime: &Path, configured: &Path, uid: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    if runtime != configured {
+        return Ok(());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(runtime)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 == 0 {
+        return Ok(());
+    }
+    // SAFETY: `dir` is an open directory descriptor; fchmod does not follow a
+    // path and the ownership check above came from fstat on this same fd.
+    if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Read-only hardening status used by `thegn doctor`.
@@ -1327,6 +2183,155 @@ fn verify_unix_owner_mode(path: &Path, expected_mode: u32, directory: bool) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_preserves_a_replacement_bound_socket() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private socket directory");
+        let sock = dir.path().join("daemon.sock");
+        let original = std::os::unix::net::UnixListener::bind(&sock).expect("original bind");
+        let metadata = std::fs::symlink_metadata(&sock).expect("original socket metadata");
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
+
+        // Model the daemon dropping its listener while a competing binder
+        // replaces the stale path before teardown gets the bind lock.
+        std::fs::remove_file(&sock).expect("unlink original socket");
+        let replacement = std::os::unix::net::UnixListener::bind(&sock).expect("replacement bind");
+        assert!(
+            !remove_bound_unix_socket_if_unchanged(&sock, identity)
+                .expect("identity-checked cleanup")
+        );
+        // The probe blocks on the runtime handle, so run it where production does.
+        let probe_sock = sock.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_unix_listener(&probe_sock))
+            .await
+            .expect("probe worker");
+        assert!(probe.is_ok(), "replacement stays live");
+
+        drop(replacement);
+        drop(original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn teardown_socket_cleanup_serializes_identity_check_with_production_binder() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::time::Duration;
+
+        let dir = private_tempdir();
+        let sock = dir.path().join("daemon.sock");
+        let ep = IpcEndpoint::for_socket_path(&sock);
+        let old = match IpcListener::bind_exclusive(&ep).await.unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => panic!("fresh socket must bind"),
+        };
+        let metadata = std::fs::symlink_metadata(&sock).unwrap();
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
+        drop(old);
+
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let cleanup_sock = sock.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            remove_bound_unix_socket_if_unchanged_with(&cleanup_sock, identity, || {
+                checked_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            })
+        });
+        checked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup reaches its locked identity check");
+
+        let mut successor_bind = tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut successor_bind)
+                .await
+                .is_err(),
+            "the production binder must wait while teardown owns the sidecar lock"
+        );
+        continue_tx.send(()).unwrap();
+        assert!(cleanup.await.unwrap().unwrap());
+        let successor = match successor_bind.await.unwrap().unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => {
+                panic!("teardown removes the old socket before successor bind")
+            }
+        };
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        drop(successor);
+    }
+
+    #[test]
+    fn windows_pipe_dacl_is_protected_and_owner_scoped() {
+        assert_eq!(
+            owner_pipe_sddl("S-1-5-21-10-20-30-1001"),
+            "O:S-1-5-21-10-20-30-1001D:P(A;;0x12019f;;;S-1-5-21-10-20-30-1001)(A;;0x12019f;;;SY)"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_setup_access_denied_is_not_classified_as_bind_contention() {
+        let setup_error = PipeCreateError::setup(
+            "query daemon process token",
+            io::Error::from_raw_os_error(5),
+        )
+        .into_io();
+        assert!(!pipe_bind_access_denied(&setup_error));
+        let bind_error = PipeCreateError::bind(io::Error::from_raw_os_error(5)).into_io();
+        assert!(pipe_bind_access_denied(&bind_error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_repair_refuses_symlinks_and_ignores_other_thegn_directories() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = private_tempdir();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = root.path().join("thegn");
+        symlink(&victim, &link).unwrap();
+        assert!(repair_runtime_root(&link, &link, effective_uid().unwrap()).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let unrelated = root.path().join("custom/thegn");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let configured = root.path().join("runtime/thegn");
+        assert!(repair_runtime_root(&unrelated, &configured, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let repairable = root.path().join("runtime/thegn");
+        std::fs::create_dir_all(&repairable).unwrap();
+        std::fs::set_permissions(&repairable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(repair_runtime_root(&repairable, &repairable, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&repairable).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     #[test]
     fn bind_probe_classifies_every_probe_result() {
@@ -1482,6 +2487,208 @@ mod tests {
         );
     }
 
+    /// THE-3437: the Windows control client must verify the pipe server's
+    /// user before it writes a bearer token, failing closed on any mismatch or
+    /// identity-query failure (the pipe namespace is machine-global).
+    #[test]
+    fn pipe_server_identity_requires_same_user_sid() {
+        // S-1-5-21-10-20-30-1001 and -1002 as binary SIDs.
+        let sid = |rid: u32| {
+            let mut sid = vec![1u8, 5, 0, 0, 0, 0, 0, 5];
+            for sub in [21u32, 10, 20, 30, rid] {
+                sid.extend_from_slice(&sub.to_le_bytes());
+            }
+            sid
+        };
+        assert!(pipe_server_allowed(Ok(sid(1001)), Ok(sid(1001))).is_ok());
+        for (server, own) in [
+            (Ok(sid(1002)), Ok(sid(1001))),
+            (Err(io::Error::other("cannot query pipe owner")), Ok(sid(1001))),
+            (Ok(sid(1001)), Err(io::Error::other("no own token"))),
+            (Ok(vec![1, 0]), Ok(vec![1, 0])),
+        ] {
+            assert_eq!(
+                pipe_server_allowed(server, own).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn connect_does_not_return_a_stream_when_pipe_verification_fails() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"{}thegn-test-{}-{nonce}", PIPE_PREFIX, std::process::id());
+        let server = create_owner_pipe(&name, true).unwrap();
+        let connection = tokio::spawn(connect_pipe_with(&name, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted or unverifiable server",
+            ))
+        }));
+        server.connect().await.unwrap();
+        let error = match connection.await.unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("untrusted pipe server yielded a client stream"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// THE-3437: a client that errors or resets during the identity read is a
+    /// per-connection failure to drop, not a listener error for the accept
+    /// channel (which makes axum's accept loop back off for everyone).
+    #[test]
+    fn pipe_first_read_failures_are_dropped_not_listener_errors() {
+        assert!(matches!(
+            classify_pipe_first_read(Some(Ok(1)), b'G'),
+            PipeFirstRead::Request(b'G')
+        ));
+        assert!(matches!(
+            classify_pipe_first_read(Some(Ok(0)), 0),
+            PipeFirstRead::Empty
+        ));
+        assert!(matches!(
+            classify_pipe_first_read(None, 0),
+            PipeFirstRead::TimedOut
+        ));
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            classify_pipe_first_read(Some(Err(reset)), 0),
+            PipeFirstRead::Drop(error) if error.kind() == io::ErrorKind::ConnectionReset
+        ));
+        assert!(matches!(
+            classify_pipe_first_read(Some(Ok(2)), 0),
+            PipeFirstRead::Drop(_)
+        ));
+        assert!(classify_pipe_first_read_for_worker(
+            Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
+            0
+        )
+        .is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn connection_worker_drops_first_read_error_before_next_valid_accept() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"{}thegn-test-{}-{nonce}", PIPE_PREFIX, std::process::id());
+        let (sender, mut incoming) = tokio::sync::mpsc::channel(2);
+        let failed_server = create_owner_pipe(&name, true).unwrap();
+        let failed_client = ClientOptions::new().open(&name).unwrap();
+        failed_server.connect().await.unwrap();
+        send_pipe_connection_after_first_read(
+            failed_server,
+            name,
+            Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
+            0,
+            sender.clone(),
+        )
+        .await;
+        drop(failed_client);
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let next_name = format!("{name}-next");
+        let server = create_owner_pipe(&next_name, true).unwrap();
+        let mut client = ClientOptions::new().open(&next_name).unwrap();
+        server.connect().await.unwrap();
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        client.write_all(b"G").await.unwrap();
+        let mut server = server;
+        let mut first_byte = [0u8; 1];
+        let read = server.read(&mut first_byte).await;
+        send_pipe_connection_after_first_read(
+            server,
+            next_name,
+            Some(read),
+            first_byte[0],
+            sender.clone(),
+        )
+        .await;
+        let accepted = incoming.recv().await.unwrap().unwrap();
+        drop((accepted, client));
+    }
+
+    /// THE-3437: relative and non-UTF-8 control socket paths are refused with
+    /// an error naming the value; absolute paths and explicit pipe names pass.
+    #[test]
+    fn control_socket_path_must_be_absolute_utf8() {
+        let relative = validate_control_socket_path(Path::new("daemon.sock")).unwrap_err();
+        assert_eq!(relative.kind(), io::ErrorKind::InvalidInput);
+        assert!(relative.to_string().contains("\"daemon.sock\" is relative"));
+        assert!(validate_control_socket_path(Path::new("run/daemon.sock")).is_err());
+        let explicit_pipe = Path::new(r"\\.\pipe\thegn-explicit");
+        if cfg!(windows) {
+            assert!(validate_control_socket_path(explicit_pipe).is_ok());
+        } else {
+            let error = validate_control_socket_path(explicit_pipe).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("is relative"));
+        }
+        let absolute = if cfg!(windows) {
+            r"C:\thegn\daemon.sock"
+        } else {
+            "/run/user/1000/thegn/daemon.sock"
+        };
+        assert!(validate_control_socket_path(Path::new(absolute)).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let lossy = Path::new(std::ffi::OsStr::from_bytes(
+                b"/run/user/1000/th\xffgn/d.sock",
+            ));
+            let error = validate_control_socket_path(lossy).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+        }
+    }
+
+    /// THE-3437: `bind_exclusive` refuses a bare relative socket name with a
+    /// message naming it (it used to fail with a bare NotFound from the empty
+    /// parent), and refuses a non-UTF-8 path whose registry string would be
+    /// lossy (it used to bind and register a path with U+FFFD in it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_rejects_relative_and_non_utf8_socket_paths() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let relative = IpcEndpoint::Unix(PathBuf::from("daemon.sock"));
+        let error = match IpcListener::bind_exclusive(&relative).await {
+            Err(error) => error,
+            Ok(_) => panic!("relative socket path bound"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("daemon.sock"), "{error}");
+
+        let explicit_pipe_spelling = IpcEndpoint::Unix(PathBuf::from(r"\\.\pipe\thegn-explicit"));
+        let error = match IpcListener::bind_exclusive(&explicit_pipe_spelling).await {
+            Err(error) => error,
+            Ok(_) => panic!("Windows pipe spelling bound as a Unix socket"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("is relative"), "{error}");
+
+        let dir = private_tempdir();
+        let sock = dir.path().join(std::ffi::OsStr::from_bytes(b"d\xff.sock"));
+        let error = match IpcListener::bind_exclusive(&IpcEndpoint::Unix(sock.clone())).await {
+            Err(error) => error,
+            Ok(_) => panic!("non-UTF-8 socket path bound"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(!sock.exists(), "nothing is bound at the non-UTF-8 path");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_connect_rejects_symlinked_and_shared_parents_before_connecting() {
@@ -1600,6 +2807,73 @@ mod tests {
         }
     }
 
+    /// Win32 resolves repeated separators, `.` components and the `\\.\`
+    /// device prefix to the same file, so they must not mint a second pipe
+    /// (a second daemon) for one state directory.
+    #[test]
+    fn pipe_name_collapses_repeated_separators_dot_components_and_device_prefix() {
+        let expected = pipe_name_for_path(Path::new(r"C:\Users\U\AppData\Local\thegn\daemon.sock"));
+        for spelling in [
+            r"C:\Users\\U\AppData\Local\thegn\daemon.sock",
+            r"C:\Users\U\.\AppData\Local\thegn\daemon.sock",
+            "C:/Users//U/./AppData/Local/thegn//daemon.sock",
+            r"\\.\C:\Users\U\AppData\Local\thegn\daemon.sock",
+            r"\\?\C:\Users\U\AppData\Local\thegn\daemon.sock",
+        ] {
+            assert_eq!(
+                pipe_name_for_path(Path::new(spelling)),
+                expected,
+                "{spelling} names the same file"
+            );
+        }
+        let unc = pipe_name_for_path(Path::new(r"\\server\share\thegn\daemon.sock"));
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\server\\share\.\thegn\daemon.sock")),
+            unc
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\.\UNC\server\share\thegn\daemon.sock")),
+            unc
+        );
+        // Roots and relative spellings stay distinct.
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"\thegn\daemon.sock")),
+            pipe_name_for_path(Path::new(r"thegn\daemon.sock"))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"C:\")),
+            pipe_name_for_path(Path::new("C:"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"C:\.")),
+            pipe_name_for_path(Path::new(r"C:\"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"C:\thegn\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"C:\thegn\daemon.sock"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\server\share\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"\\server\share\daemon.sock"))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(
+                r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock"
+            )),
+            pipe_name_for_path(Path::new(
+                r"Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock"
+            ))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"\\?\C:\thegn\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"C:\thegn\daemon.sock"))
+        );
+        assert_ne!(
+            unc,
+            pipe_name_for_path(Path::new(r"\server\share\thegn\daemon.sock"))
+        );
+    }
+
     #[test]
     fn pipe_name_unc_verbatim_prefix_matches_plain_unc() {
         let verbatim = pipe_name_for_path(Path::new(r"\\?\UNC\server\share\thegn\daemon.sock"));
@@ -1637,7 +2911,10 @@ mod tests {
         );
         assert_eq!(
             IpcEndpoint::classify(sock, true),
-            IpcEndpoint::Pipe(pipe_name_for_path(sock))
+            IpcEndpoint::WindowsPath {
+                name: pipe_name_for_path(sock),
+                legacy_name: legacy_pipe_name_for_path(sock),
+            }
         );
         // A stored pipe name (DaemonRow.endpoint from a Windows daemon) is
         // recognized as-is on either platform — discovery round-trips.
@@ -1648,6 +2925,22 @@ mod tests {
                 IpcEndpoint::Pipe(pipe.to_string_lossy().into_owned())
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn normalized_pipe_startup_preserves_the_pre_normalization_lock() {
+        let socket = PathBuf::from(format!(r"C:\thegn\.\daemon-{}.sock", std::process::id()));
+        let old_name = legacy_pipe_name_for_path(&socket);
+        let _pre_change_endpoint =
+            create_owner_pipe(&old_name, true).expect("pre-change daemon pipe name should bind");
+
+        assert!(matches!(
+            IpcListener::bind_exclusive(&IpcEndpoint::classify(&socket, true))
+                .await
+                .unwrap(),
+            BindOutcome::AlreadyRunning
+        ));
     }
 
     #[cfg(unix)]
@@ -1670,6 +2963,7 @@ mod tests {
             IpcListener::bind_exclusive(&ep).await.unwrap(),
             BindOutcome::AlreadyRunning
         ));
+
         // That liveness probe connected once; drain it from the backlog so the
         // round-trip below accepts the real client.
         let (probe, probe_info) = listener.accept_stream_with_info().await.unwrap();
@@ -2437,20 +3731,124 @@ mod tests {
                 buf
             }
         });
-        let mut server_side = listener.accept_stream().await.unwrap();
+        let (mut server_side, connect_info) = listener.accept_stream_with_info().await.unwrap();
+        assert!(matches!(
+            connect_info.peer,
+            PeerIdentity::WindowsPipeSids { ref client, ref daemon }
+                if matching_windows_sids(client, daemon)
+        ));
+        assert!(crate::control::auth::implicit_local_admin(
+            true,
+            None,
+            Some(&connect_info.peer)
+        ));
         let mut buf = [0u8; 2];
         server_side.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hi");
         server_side.write_all(b"ok").await.unwrap();
         assert_eq!(&client.await.unwrap(), b"ok");
+        let remote_name = format!(r"\\localhost\pipe\thegn-test-{}", std::process::id());
+        assert!(
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&remote_name)
+                .is_err(),
+            "the live local positive control succeeded, so remote rejection is meaningful"
+        );
+
+        let next_client = tokio::spawn({
+            let ep = ep.clone();
+            async move {
+                let mut client = connect(&ep).await.unwrap();
+                client.write_all(b"x").await.unwrap();
+                client
+            }
+        });
+        let (_, next_info) = listener.accept_stream_with_info().await.unwrap();
+        assert!(matches!(
+            next_info.peer,
+            PeerIdentity::WindowsPipeSids { ref client, ref daemon }
+                if matching_windows_sids(client, daemon)
+        ));
+        assert!(crate::control::auth::implicit_local_admin(
+            true,
+            None,
+            Some(&next_info.peer)
+        ));
+        assert!(
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&remote_name)
+                .is_err(),
+            "successor instances must reject remote clients too"
+        );
+        drop(next_client.await.unwrap());
 
         // Pipes die with their handles: dropping the listener frees the name.
         drop(server_side);
         drop(listener);
+        let mut restarted = match IpcListener::bind_exclusive(&ep).await.unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => panic!("dropped pipe name must be available"),
+        };
+        let client = tokio::spawn({
+            let ep = ep.clone();
+            async move {
+                let mut client = connect(&ep).await.unwrap();
+                client.write_all(b"x").await.unwrap();
+                client
+            }
+        });
+        let (_, restart_info) = restarted.accept_stream_with_info().await.unwrap();
         assert!(matches!(
-            IpcListener::bind_exclusive(&ep).await.unwrap(),
-            BindOutcome::Bound(_)
+            restart_info.peer,
+            PeerIdentity::WindowsPipeSids { ref client, ref daemon }
+                if matching_windows_sids(client, daemon)
         ));
+        assert!(crate::control::auth::implicit_local_admin(
+            true,
+            None,
+            Some(&restart_info.peer)
+        ));
+        assert!(
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&remote_name)
+                .is_err(),
+            "restarted instances must reject remote clients too"
+        );
+        drop(client.await.unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn idle_pipe_client_does_not_block_ready_successor() {
+        use tokio::io::AsyncWriteExt as _;
+        let ep = IpcEndpoint::Pipe(format!(r"\\.\pipe\thegn-idle-test-{}", std::process::id()));
+        let mut listener = match IpcListener::bind_exclusive(&ep).await.unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => panic!("fresh pipe must bind"),
+        };
+        let idle = connect(&ep).await.unwrap();
+        let ready = tokio::spawn({
+            let ep = ep.clone();
+            async move {
+                let mut client = connect(&ep).await.unwrap();
+                client.write_all(b"x").await.unwrap();
+            }
+        });
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            listener.accept_stream_with_info(),
+        )
+        .await
+        .expect("ready successor must not wait for idle client's deadline")
+        .unwrap();
+        assert!(matches!(
+            accepted.1.peer,
+            PeerIdentity::WindowsPipeSids { ref client, ref daemon }
+                if matching_windows_sids(client, daemon)
+        ));
+        drop(accepted);
+        drop(idle);
+        ready.await.unwrap();
     }
 
     #[cfg(unix)]

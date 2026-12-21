@@ -27,6 +27,25 @@ MUST NOT depend on the AI layer.
 - **THEN** the issue is recorded as linked to that worktree and shown as linked in
   the work panel, persisting across restart
 
+#### Scenario: Starting an already-linked issue focuses its worktree
+
+- **WHEN** the user presses `s` on an issue whose linked worktree is open or
+  registered
+- **THEN** that worktree is focused and no new worktree is created
+
+#### Scenario: Start without auto-create only focuses
+
+- **WHEN** `auto_create_worktree` is disabled and the issue has no linked
+  worktree
+- **THEN** no worktree is created and the status line explains why
+
+#### Scenario: Started branch names are sanitized and collision-safe
+
+- **WHEN** the template expands to characters outside `[a-z0-9-]`, or to a
+  branch that already exists
+- **THEN** the branch is sanitized to `[a-z0-9-]` (at most 48 characters
+  before the prefix) and suffixed `-1`, `-2`, … until it is free
+
 #### Scenario: Worktree creation works with no agent
 
 - **WHEN** no agent is configured

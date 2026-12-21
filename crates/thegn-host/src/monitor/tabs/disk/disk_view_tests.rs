@@ -875,6 +875,89 @@ fn mirrored_io_plot_places_newest_read_and_write_samples_at_the_right_edge() {
 }
 
 #[test]
+fn disk_io_labels_read_down_and_write_up() {
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame_fixture());
+    let mut grid = CellGrid::new(70, 8);
+    super::paint_io(&mut grid, Rect::full(70, 8), &model);
+
+    let rendered = (0..grid.cols())
+        .filter_map(|x| grid.get(x, 1))
+        .map(|cell| cell.ch)
+        .collect::<String>();
+    let glyphs = crate::caps::active_glyphs();
+    assert!(
+        rendered.find(glyphs.arrow_down).unwrap() < rendered.find(glyphs.arrow_up).unwrap(),
+        "read is shown before write with the down then up convention: {rendered}"
+    );
+}
+
+#[test]
+fn disk_io_plot_rows_skip_non_physical_devices() {
+    let mut frame = frame_fixture();
+    frame.parts.diskstats.devices.truncate(5);
+    for device in &mut frame.parts.diskstats.devices[..3] {
+        device.physical = false;
+        device.kind = DevKind::Loop;
+    }
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut grid = CellGrid::new(40, 16);
+        super::paint_io(&mut grid, Rect::full(40, 16), &model);
+
+        let row_has_plot = |first_row: usize| {
+            (first_row..first_row + 2).any(|y| {
+                (1..19).any(|x| {
+                    grid.get(x, y)
+                        .is_some_and(|cell| ('\u{2801}'..='\u{28ff}').contains(&cell.ch))
+                })
+            })
+        };
+        assert!(
+            row_has_plot(4),
+            "first physical device uses the first plot row"
+        );
+        assert!(
+            row_has_plot(7),
+            "second physical device uses the second plot row"
+        );
+        assert!(!row_has_plot(10), "no third physical device plot is present");
+    });
+}
+
+#[test]
+fn disk_io_plot_keeps_physical_devices_after_the_device_limit() {
+    let mut frame = frame_fixture();
+    for device in &mut frame.parts.diskstats.devices {
+        device.physical = false;
+        device.kind = DevKind::Loop;
+    }
+    let mut physical = frame.parts.diskstats.devices[0].clone();
+    physical.id = InstanceId(8);
+    physical.name = Arc::from("nvme8n1");
+    physical.kind = DevKind::Disk;
+    physical.physical = true;
+    frame.parts.diskstats.devices.push(physical);
+
+    let mut model = DiskModel::default();
+    model.absorb_frame(&frame);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut grid = CellGrid::new(40, 16);
+        super::paint_io(&mut grid, Rect::full(40, 16), &model);
+        assert!(
+            (4..6).any(|y| {
+                (1..19).any(|x| {
+                    grid.get(x, y)
+                        .is_some_and(|cell| ('\u{2801}'..='\u{28ff}').contains(&cell.ch))
+                })
+            }),
+            "physical device after eight virtual devices uses the first plot row"
+        );
+    });
+}
+
+#[test]
 fn filesystem_fill_history_tracks_newest_sample_and_is_drawn_at_the_right_edge() {
     let mut model = DiskModel::default();
     let mut frame = frame_fixture();
@@ -993,4 +1076,65 @@ fn physical_device_rows_paint_read_write_minicores_and_degrade_when_narrow() {
     for cols in [20_usize, 40, 60, 80] {
         drop(render(&model, cols, 30));
     }
+}
+
+#[test]
+fn io_history_plots_do_not_overwrite_the_trend_scale_line() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    for tick in 0..240_u32 {
+        let factor = f64::from(tick % 7 + 1);
+        frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0 * factor);
+        frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0 * factor);
+        for device in &mut frame.parts.diskstats.devices {
+            device.read_bps = Some(2_000_000.0 * factor);
+            device.write_bps = Some(500_000.0 * factor);
+        }
+        model.absorb_frame(&frame);
+    }
+    let (cols, rows) = (80, 24);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+    });
+    let line: String = (1..cols - 1)
+        .map(|x| grid.get(x, 4).map_or(' ', |cell| cell.ch))
+        .collect();
+    assert!(
+        line.starts_with("device trend scale: each row peak, labeled"),
+        "history plots must start below the header lines: {line:?}"
+    );
+}
+
+#[test]
+fn compact_io_history_keeps_both_series_inside_the_panel_border() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0);
+    frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0);
+    model.absorb_frame(&frame);
+
+    let (cols, rows) = (80, 7);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+        let blank = crate::caps::raster_table().blank;
+        for row in [4, 5] {
+            assert!(
+                (40..cols - 1).any(|col| {
+                    grid.get(col, row)
+                        .is_some_and(|cell| {
+                            cell.ch != blank && ('\u{2800}'..='\u{28ff}').contains(&cell.ch)
+                        })
+                }),
+                "aggregate history row {row} should contain its series"
+            );
+        }
+        let border = crate::caps::active_glyphs()
+            .box_h
+            .chars()
+            .next()
+            .unwrap_or('-');
+        assert!((1..cols - 1).all(|col| grid.get(col, 6).is_some_and(|cell| cell.ch == border)));
+    });
 }

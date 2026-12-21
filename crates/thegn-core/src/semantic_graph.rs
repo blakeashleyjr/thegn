@@ -13,7 +13,6 @@
 //! clock — so it is unit-tested under the 95% core coverage gate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,12 +23,33 @@ use crate::semantic::{Entity, EntityKind, Touch};
 /// yields a different id. Fields are separated so `("ab","c")` cannot collide
 /// with `("a","bc")`.
 pub fn entity_id(repo: &str, file: &str, qualified_name: &str, kind: EntityKind) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for part in [repo, file, qualified_name, kind.as_db_str()] {
-        part.hash(&mut h);
-        0u8.hash(&mut h);
+    stable_entity_id(&[repo, file, qualified_name, kind.as_db_str()])
+}
+
+/// A stable join key for an entity when the parser's name is not unique in its
+/// file. The 1-based start line distinguishes same-named methods or functions.
+pub fn entity_id_at(
+    repo: &str,
+    file: &str,
+    qualified_name: &str,
+    kind: EntityKind,
+    start_line: u32,
+) -> String {
+    let line = start_line.to_string();
+    stable_entity_id(&[repo, file, qualified_name, kind.as_db_str(), &line])
+}
+
+fn stable_entity_id(parts: &[&str]) -> String {
+    // Fixed FNV-1a 64-bit: unlike DefaultHasher, the algorithm is part of this
+    // implementation and remains stable across Rust toolchain upgrades.
+    let mut hash = 0xcbf29ce484222325u64;
+    for part in parts {
+        for byte in part.as_bytes().iter().copied().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
-    format!("{:016x}", h.finish())
+    format!("{hash:016x}")
 }
 
 /// A caller reference location: a 1-based line in a file. LSP 0-based positions
@@ -49,8 +69,8 @@ pub struct ResolvedRef {
 }
 
 /// Resolve each caller location to the entity that encloses it, using
-/// [`Entity::contains`]. When spans nest, the innermost (last-by-start, mirroring
-/// [`crate::semantic::entities_for_diff`]'s `owner`) wins. Locations that fall in
+/// [`Entity::contains`]. When spans nest, the innermost (narrowest span, the same
+/// rule [`crate::semantic::entities_for_diff`] uses) wins. Locations that fall in
 /// no entity (module-level, comments) or in an unknown file are dropped.
 pub fn map_reference_to_entity(
     refs: &[RefLoc],
@@ -61,10 +81,10 @@ pub fn map_reference_to_entity(
         let Some(entities) = entities_by_file.get(&r.file) else {
             continue;
         };
-        if let Some(e) = entities.iter().rev().find(|e| e.contains(r.line)) {
+        if let Some(i) = crate::semantic::innermost_containing(entities, r.line) {
             out.push(ResolvedRef {
                 file: r.file.clone(),
-                entity: e.clone(),
+                entity: entities[i].clone(),
             });
         }
     }
@@ -92,23 +112,30 @@ pub fn is_test_entity(file: &str, name: &str) -> bool {
         || base.ends_with(".spec.jsx");
     let name_test = name.starts_with("test_")
         || matches!(name, "it" | "describe" | "test")
-        || is_go_test_name(name);
+        || (base.ends_with(".go") && is_go_test_name(name));
     path_test || name_test
 }
 
 /// Go test/bench/example convention: `TestXxx`/`BenchmarkXxx`/`ExampleXxx` where
-/// the suffix begins with an uppercase letter or digit (so `Testable` is not a
-/// test, but `TestLogin` is).
+/// the suffix begins with a non-lowercase rune (so `Test_login` is a test, but
+/// `Testable` is not).
 fn is_go_test_name(name: &str) -> bool {
     for prefix in ["Test", "Benchmark", "Example"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             match rest.chars().next() {
-                Some(c) if c.is_uppercase() || c.is_ascii_digit() => return true,
+                Some(c) if !is_go_lowercase(c) => return true,
                 _ => {}
             }
         }
     }
     false
+}
+
+/// Match Go's Unicode `Lower` table. Rust's derived `Lowercase` property also
+/// includes modifier letters such as U+02B0, which Go does not classify as
+/// lowercase for this naming rule.
+fn is_go_lowercase(c: char) -> bool {
+    c.is_lowercase() && !matches!(c, '\u{02B0}')
 }
 
 /// Only callable entities are eligible to be flagged "untested" — flagging a
@@ -367,6 +394,7 @@ pub fn compute_blast_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic::{Lang, parse_entities};
 
     fn ent(kind: EntityKind, name: &str, start: u32, end: u32) -> Entity {
         Entity {
@@ -409,6 +437,68 @@ mod tests {
             entity_id("ab", "c", "n", EntityKind::Const),
             entity_id("a", "bc", "n", EntityKind::Const)
         );
+    }
+
+    #[test]
+    fn entity_id_at_distinguishes_same_named_entities_in_one_file() {
+        let first = entity_id_at("repo", "src/a.rs", "new", EntityKind::Method, 4);
+        let second = entity_id_at("repo", "src/a.rs", "new", EntityKind::Method, 18);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            entity_id_at("repo", "src/a.rs", "new", EntityKind::Method, 4)
+        );
+    }
+
+    #[test]
+    fn same_named_members_in_distinct_impl_blocks_have_distinct_ids() {
+        let source = "impl First { fn new() {} }\nimpl Second { fn new() {} }\n";
+        let entities = parse_entities(source, Lang::Rust);
+        let methods: Vec<_> = entities
+            .iter()
+            .filter(|entity| entity.kind == EntityKind::Function && entity.name == "new")
+            .collect();
+
+        assert_eq!(methods.len(), 2);
+        assert_ne!(
+            entity_id_at(
+                "repo",
+                "src/a.rs",
+                &methods[0].name,
+                methods[0].kind,
+                methods[0].start_line
+            ),
+            entity_id_at(
+                "repo",
+                "src/a.rs",
+                &methods[1].name,
+                methods[1].kind,
+                methods[1].start_line
+            )
+        );
+    }
+
+    #[test]
+    fn entity_id_uses_a_pinned_stable_hash() {
+        assert_eq!(
+            entity_id("repo", "src/a.rs", "foo", EntityKind::Function),
+            "9d1b5e4ecf1b95b8"
+        );
+    }
+
+    #[test]
+    fn go_test_name_accepts_non_lowercase_suffix_runes() {
+        assert!(is_go_test_name("Test_login"));
+        assert!(is_go_test_name("Benchmark9"));
+        assert!(!is_go_test_name("Test"));
+        assert!(!is_go_test_name("Testable"));
+        assert!(is_go_test_name("Testʰ"));
+        assert!(is_test_entity("pkg/example.go", "Test_login"));
+        assert!(!is_test_entity("pkg/example.ts", "Test_login"));
+        assert!(!is_test_entity("pkg/example.ts", "Testʰ"));
+        assert!(is_test_entity("pkg/example.go", "Testʰ"));
+        assert!(!is_test_entity("pkg/example.go", "Test"));
     }
 
     // ─── map_reference_to_entity ──────────────────────────────────────────────
@@ -468,6 +558,27 @@ mod tests {
         let got = map_reference_to_entity(&refs, &by_file);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].entity.name, "bar");
+    }
+
+    #[test]
+    fn nested_spans_sharing_a_start_line_pick_innermost() {
+        // parse_entities sorts by (start, end), so a method opened on its
+        // class's first line sorts before the class.
+        let mut by_file = BTreeMap::new();
+        by_file.insert(
+            "app/w.js".to_string(),
+            vec![
+                ent(EntityKind::Method, "render", 1, 3),
+                ent(EntityKind::Class, "Widget", 1, 9),
+            ],
+        );
+        let refs = vec![RefLoc {
+            file: "app/w.js".to_string(),
+            line: 2,
+        }];
+        let got = map_reference_to_entity(&refs, &by_file);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].entity.name, "render");
     }
 
     // ─── is_test_entity ───────────────────────────────────────────────────────

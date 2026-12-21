@@ -6,6 +6,30 @@ The sidebar's per-worktree activity dots and the signal model behind them: what 
 
 ## Requirements
 
+### Requirement: Pane program detection recognizes shell invocation forms
+
+Pane program detection SHALL recognize login shells whose argv[0] begins with
+`-` as interactive shells. When a shell is invoked with a short option cluster
+containing `c`, the detected pane program SHALL come from the first word of
+the shell command argument, as it does for `-c`. Only shell option words before
+the `--` option terminator or first positional operand SHALL be considered;
+flags appearing in script arguments SHALL NOT be treated as shell options.
+
+#### Scenario: Login shell is treated as a shell prompt
+
+- **WHEN** a pane's foreground process has argv[0] `-bash` or `-zsh`
+- **THEN** foreground detection treats it as an interactive shell
+
+#### Scenario: Combined shell flags expose the command program
+
+- **WHEN** a pane starts `sh -ec "exec yazi"` or `bash -xc "exec yazi"`
+- **THEN** its detected program is `yazi`
+
+#### Scenario: Script arguments do not become shell options
+
+- **WHEN** a pane starts `sh ./script.sh -ec yazi` or `sh -s -- -ec yazi`
+- **THEN** its detected program remains `sh`
+
 ### Requirement: A needs-attention dot requires a real agent
 
 A worktree's activity state SHALL only reach a needs-attention state
@@ -87,6 +111,43 @@ process identifier MUST be treated as reuse and re-baselined.
 - **THEN** the surviving process's advance is still reported, with no false idle
   window
 
+### Requirement: Activity attribution ignores empty worktree paths
+
+The activity scanner SHALL NOT attribute any process to a managed worktree
+whose path is empty. Empty paths remain representable in snapshots, but SHALL
+NOT act as a prefix matching every process working directory.
+
+#### Scenario: An empty worktree path claims no process
+
+- **WHEN** the activity scan receives a managed worktree with an empty path
+- **THEN** it records no process CPU for that worktree and leaves other
+  worktrees' attribution unchanged
+
+### Requirement: Persisted activity dots recover from a missing or corrupt snapshot
+
+Activity snapshot publication SHALL sync each temporary snapshot file before
+atomic replacement and sync the containing directory after replacement. Before
+replacing a valid snapshot, the writer SHALL publish a separately synced backup
+containing the exact validated previous bytes. Readers SHALL try that backup
+when the live snapshot is missing or unreadable; when both files are absent,
+the reader SHALL treat the state as a first run and return the default snapshot.
+
+#### Scenario: A corrupt live snapshot recovers the last-good dot
+
+- **WHEN** the live activity snapshot becomes unreadable while its backup is
+  valid
+- **THEN** the persisted activity state is read from the backup
+
+#### Scenario: A missing live snapshot recovers the last-good dot
+
+- **WHEN** the live activity snapshot disappears while its backup remains
+- **THEN** the persisted activity state is read from the backup
+
+#### Scenario: Both activity snapshots are absent on first run
+
+- **WHEN** neither the live snapshot nor its backup exists
+- **THEN** activity starts with the default empty state
+
 ### Requirement: Solicited repaints are not agent output
 
 Output a pane produces in direct response to a user or transport action SHALL
@@ -137,6 +198,15 @@ unattributed hand can light no sidebar row. Recording an additional inbox row
 SHALL be opt-in (`[notifications] agent_attention_inbox`, default off), and when
 enabled MUST hold at most one current row per session rather than one per signal.
 
+For `OSC 9`, the first text segment after the OSC number SHALL be joined with
+any later semicolon-separated segments as notification text, including when the
+first segment is numeric. One-digit numeric values SHALL remain reserved as
+control parameters for compatibility; recognized multi-digit ConEmu command
+IDs `10`, `11`, and `12` SHALL also remain reserved. Other numeric text, such as
+`42`, SHALL be treated as notification text. An abandoned OSC payload that
+encounters a fresh `ESC ]` introducer SHALL be discarded and scanning SHALL
+resume at that new introducer.
+
 #### Scenario: A raised hand marks the worktree needs-you and leaves the inbox empty
 
 - **WHEN** a process in a worktree's pane emits `OSC 9` with the default
@@ -145,12 +215,36 @@ enabled MUST hold at most one current row per session rather than one per signal
   reason an `agent_attention` notification uses — the sidebar dot, the `✋` chip
   and the needs-you ring all count it — and no notification row is written
 
+#### Scenario: Numeric OSC 9 notification text is preserved
+
+- **WHEN** a process emits `OSC 9 ; 42 ; retry`
+- **THEN** `42;retry` is recorded as the notification body
+
+#### Scenario: ConEmu OSC 9 commands remain control sequences
+
+- **WHEN** a process emits an `OSC 9` command with a reserved numeric ID,
+  including `4`, `9`, `10`, `11`, or `12`
+- **THEN** the sequence does not raise attention
+
+#### Scenario: A fresh introducer recovers from an abandoned OSC
+
+- **WHEN** an unterminated OSC payload is followed by a fresh `ESC ]` and a
+  complete attention signal
+- **THEN** the abandoned payload is discarded and the fresh signal is recorded
+
 #### Scenario: Answering the agent lowers the hand
 
 - **WHEN** the user types into a pane whose process had raised a hand
 - **THEN** the live per-session state is deleted, the worktree stops being
   blocked on the next hydration, and no inbox row was created or marked read in
   the process
+
+#### Scenario: A failed raised-hand lookup preserves notification edges
+
+- **WHEN** reading live raised hands fails before the first successful
+  snapshot, or between two identical successful snapshots
+- **THEN** the failed lookup does not seed or clear the edge baseline, and the
+  next successful snapshot does not notify again for an unchanged hand
 
 #### Scenario: A deliberate push still records an inbox row
 

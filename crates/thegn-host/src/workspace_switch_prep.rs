@@ -3,13 +3,16 @@
 use crate::session::{PreparedWorkspaceSwitch, Session};
 use thegn_core::store::WorkspaceStore;
 
-type WorktreeRegistryRow = (String, String, String);
-type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<String>);
+type WorktreeRegistryRow = (String, String, String, String);
+type ConnectRegistry = (Vec<WorktreeRegistryRow>, Vec<(String, String)>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AfterSwitch {
+    /// Pane request that initiated a sidebar activation leading to this result.
+    pub(crate) pane_request_id: Option<crate::perf_timing::PaneRequestId>,
     pub(crate) focus_center: bool,
     pub(crate) landed_status: Option<String>,
+    pub(crate) landed_notice: Option<String>,
     /// The DB-shaped sidebar entry `(slug, name, kind, repo_path)` of a project
     /// just created, so its row shows the display name at once instead of the
     /// slug until hydration.
@@ -106,6 +109,17 @@ impl PendingSwitch {
     }
 }
 
+pub(crate) fn apply_landed_status(after: &AfterSwitch, status: &mut String) {
+    if let Some(landed) = &after.landed_status {
+        status.clone_from(landed);
+    } else {
+        status.clear();
+    }
+    if let Some(notice) = &after.landed_notice {
+        status.clone_from(notice);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SwitchResult {
     /// THE-2463: a project create resolved its repo; show its row now.
@@ -139,7 +153,8 @@ pub(crate) enum SwitchResult {
         session_id: String,
         root: Option<std::path::PathBuf>,
         cwd: Option<std::path::PathBuf>,
-        group_paths: Vec<String>,
+        /// `(canonical path, original registry key)` per open group.
+        group_paths: Vec<(String, String)>,
         result: anyhow::Result<ConnectRegistry>,
     },
 }
@@ -173,7 +188,21 @@ pub(crate) fn request_workspace_create(
     cfg: &thegn_core::config::Config,
     status: &mut String,
 ) {
-    let request = pending.begin(workspace_create_spec(input));
+    request_workspace_create_with_notice(input, None, pending, tx, waker, cfg, status);
+}
+
+pub(crate) fn request_workspace_create_with_notice(
+    input: &str,
+    landed_notice: Option<String>,
+    pending: &mut PendingSwitch,
+    tx: &tokio::sync::mpsc::UnboundedSender<SwitchResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+    cfg: &thegn_core::config::Config,
+    status: &mut String,
+) {
+    let mut spec = workspace_create_spec(input);
+    spec.after.landed_notice = landed_notice;
+    let request = pending.begin(spec);
     let name = std::path::Path::new(&request.target)
         .file_name()
         .map(|part| part.to_string_lossy().into_owned())
@@ -211,10 +240,11 @@ pub(crate) fn request_workspace_create(
                     tracing::debug!(target: "thegn::workspace_switch", %error, "workspace create preview wake failed");
                 }
                 let enqueued_at = std::time::Instant::now();
+                let runtime = tokio::runtime::Handle::current();
                 crate::db_task::persist_critical(move |db| {
                     let queue_wait_ms = enqueued_at.elapsed().as_millis() as u64;
                     let seed_started = std::time::Instant::now();
-                    let result =
+                    let mut result =
                         crate::workspace_create::seed_workspace_create(db, &root, &name, &cfg);
                     let seed_ms = seed_started.elapsed().as_millis() as u64;
                     tracing::debug!(
@@ -224,7 +254,28 @@ pub(crate) fn request_workspace_create(
                         queue_wait_ms,
                         "workspace create stages"
                     );
-                    send_created(&tx, &wake, job_request, result);
+                    let capture_plan = match result.as_mut() {
+                        Ok(CreateOutcome::Repo { prepared, .. }) => {
+                            crate::drawer_state::prepare_group_identity_capture(
+                                db,
+                                &cfg,
+                                &mut prepared.worktrees,
+                            )
+                        }
+                        _ => crate::drawer_state::GroupIdentityCapturePlan::default(),
+                    };
+                    runtime.spawn_blocking(move || {
+                        let result = result.map(|mut outcome| {
+                            if let CreateOutcome::Repo { prepared, .. } = &mut outcome {
+                                crate::drawer_state::run_group_identity_capture(
+                                    &mut prepared.worktrees,
+                                    capture_plan,
+                                );
+                            }
+                            outcome
+                        });
+                        send_created(&tx, &wake, job_request, result);
+                    });
                 });
             }
             Ok(crate::workspace_create::WorkspaceResolution::NotARepo(path)) => {
@@ -317,17 +368,43 @@ pub(crate) fn request_workspace_switch(
     let job_tx = tx.clone();
     let wake = waker.clone();
     let cfg = cfg.clone();
-    crate::db_task::persist_critical(move |db| {
-        let result = Session::prepare_workspace_switch(&job_request.target, db, &cfg);
-        if let Err(error) = job_tx.send(SwitchResult::Cold {
-            request: job_request,
-            result,
-        }) {
-            tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result receiver is gone");
-        }
-        if let Err(error) = wake.wake() {
-            tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result wake failed");
-        }
+    let runtime = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        let target = std::path::PathBuf::from(&job_request.target);
+        let is_git_repo =
+            tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&target).is_some())
+                .await
+                .unwrap_or(false);
+        crate::db_task::persist_critical(move |db| {
+            let mut result =
+                Session::prepare_workspace_switch(&job_request.target, db, &cfg, is_git_repo);
+            let capture_plan = match result.as_mut() {
+                Ok(prepared) => crate::drawer_state::prepare_group_identity_capture(
+                    db,
+                    &cfg,
+                    &mut prepared.worktrees,
+                ),
+                Err(_) => crate::drawer_state::GroupIdentityCapturePlan::default(),
+            };
+            runtime.spawn_blocking(move || {
+                let result = result.map(|mut prepared| {
+                    crate::drawer_state::run_group_identity_capture(
+                        &mut prepared.worktrees,
+                        capture_plan,
+                    );
+                    prepared
+                });
+                if let Err(error) = job_tx.send(SwitchResult::Cold {
+                    request: job_request,
+                    result,
+                }) {
+                    tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result receiver is gone");
+                }
+                if let Err(error) = wake.wake() {
+                    tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result wake failed");
+                }
+            });
+        });
     });
     request
 }
@@ -351,8 +428,10 @@ pub(crate) fn request_registered_adoption(
     let tx = tx.clone();
     let wake = waker.clone();
     let cfg = cfg.clone();
+    let runtime = tokio::runtime::Handle::current();
     crate::db_task::persist_critical(move |db| {
-        let rows = Session::prepare_registered_adoption(&session_id, &existing, db, &cfg);
+        let mut rows = Session::prepare_registered_adoption(&session_id, &existing, db, &cfg);
+        let capture_plan = crate::drawer_state::prepare_group_identity_capture(db, &cfg, &mut rows);
         let (registry, _observations) = crate::hydrate::db_worktree_list_with_snapshot(db, &cfg);
         // Read AFTER the registry pass: it deletes dead rows, and the raw rows
         // keep THE-516 quarantined tabs that the registry list drops on purpose.
@@ -363,19 +442,22 @@ pub(crate) fn request_registered_adoption(
                 Vec::new()
             }
         };
-        if let Err(error) = tx.send(SwitchResult::Adopted {
-            seq,
-            session_id,
-            rows,
-            registry,
-            removed,
-            land_on,
-        }) {
-            tracing::debug!(target: "thegn::workspace_switch", %error, "worktree adoption result receiver is gone");
-        }
-        if let Err(error) = wake.wake() {
-            tracing::debug!(target: "thegn::workspace_switch", %error, "worktree adoption result wake failed");
-        }
+        runtime.spawn_blocking(move || {
+            crate::drawer_state::run_group_identity_capture(&mut rows, capture_plan);
+            if let Err(error) = tx.send(SwitchResult::Adopted {
+                seq,
+                session_id,
+                rows,
+                registry,
+                removed,
+                land_on,
+            }) {
+                tracing::debug!(target: "thegn::workspace_switch", %error, "worktree adoption result receiver is gone");
+            }
+            if let Err(error) = wake.wake() {
+                tracing::debug!(target: "thegn::workspace_switch", %error, "worktree adoption result wake failed");
+            }
+        });
     });
 }
 
@@ -405,33 +487,60 @@ pub(crate) fn drop_removed_placeholders(
     session: &mut Session,
     removed: &[String],
     live_pane: impl Fn(u32) -> bool,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> usize {
     let active_name = session
         .worktrees
         .get(session.active)
         .map(|g| g.name.clone());
-    let before = session.worktrees.len();
-    session.worktrees.retain(|g| {
-        !(removed.contains(&g.name)
-            && Some(&g.name) != active_name.as_ref()
-            && !g
-                .tabs
-                .iter()
-                .any(|t| t.center.pane_ids().into_iter().any(&live_pane)))
-    });
+    let removed_indices: Vec<usize> = session
+        .worktrees
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            removed.contains(&g.name)
+                && Some(&g.name) != active_name.as_ref()
+                && !g
+                    .tabs
+                    .iter()
+                    .any(|t| t.center.pane_ids().into_iter().any(&live_pane))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // Remove from right to left so each index still identifies the group
+    // whose positional state must be dropped and shifted.
+    for index in removed_indices.iter().rev().copied() {
+        session.worktrees.remove(index);
+        group_indexed_state.on_group_removed(index);
+    }
     if let Some(name) = active_name
         && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)
     {
         session.active = idx;
     }
-    before - session.worktrees.len()
+    removed_indices.len()
 }
 
 /// Whether an `Adopted` registry snapshot may replace the loop's: not while an
 /// optimistic sidebar edit younger than hydration's 2 s window is still
 /// unpersisted (the same carry-over rule hydration honours).
 pub(crate) fn adopted_snapshot_may_replace(optimistic_edit_at: Option<std::time::Instant>) -> bool {
-    !optimistic_edit_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+    optimistic_edit_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+}
+
+pub(crate) fn adopted_snapshot_is_newest(
+    session_id: &str,
+    seq: u64,
+    newest_by_session: &mut std::collections::HashMap<String, u64>,
+) -> bool {
+    let newest = newest_by_session
+        .entry(session_id.to_owned())
+        .or_insert(seq);
+    if seq < *newest {
+        return false;
+    }
+    *newest = seq;
+    true
 }
 
 pub(crate) fn request_connect_root(
@@ -453,11 +562,28 @@ pub(crate) fn request_connect_root(
     let wake = waker.clone();
     tokio::spawn(async move {
         let root_cwd = cwd.clone();
-        let root = match tokio::task::spawn_blocking(move || resolve_connect_root(root_cwd)).await {
-            Ok(root) => root,
+        let group_paths_for_worker = group_paths.clone();
+        let fallback_group_paths = group_paths.clone();
+        let (root, group_paths) = match tokio::task::spawn_blocking(move || {
+            let root = resolve_connect_root(root_cwd);
+            let group_paths = group_paths_for_worker
+                .iter()
+                .map(|path| (crate::nav::canonicalize_registered_path(path), path.clone()))
+                .collect();
+            (root, group_paths)
+        })
+        .await
+        {
+            Ok(result) => result,
             Err(error) => {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "connect-root root lookup worker failed");
-                None
+                (
+                    None,
+                    fallback_group_paths
+                        .into_iter()
+                        .map(|p| (p.clone(), p))
+                        .collect(),
+                )
             }
         };
         crate::db_task::persist_critical(move |db| {
@@ -489,12 +615,24 @@ fn read_connect_registry(db: &thegn_core::db::Db) -> anyhow::Result<ConnectRegis
     let worktrees = db
         .worktrees()?
         .into_iter()
-        .map(|row| (row.worktree, row.repo_root, row.tab_name))
+        .map(|row| {
+            (
+                crate::nav::canonicalize_registered_path(&row.worktree),
+                crate::nav::canonicalize_registered_path(&row.repo_root),
+                row.repo_root,
+                row.tab_name,
+            )
+        })
         .collect();
     let workspaces = db
         .workspaces()?
         .into_iter()
-        .map(|row| row.repo_path)
+        .map(|row| {
+            (
+                crate::nav::canonicalize_registered_path(&row.repo_path),
+                row.repo_path,
+            )
+        })
         .collect();
     Ok((worktrees, workspaces))
 }
@@ -550,6 +688,11 @@ pub(crate) fn adopt_sidebar_entry(
     }
 }
 
+pub(crate) type SidebarWorkspace = (String, String, String, String);
+
+/// The sequence and row currently owned by a create preview.
+pub(crate) type CreatePreview = Option<(u64, SidebarWorkspace)>;
+
 /// Build the row shown while a newly-created repository is still switching.
 pub(crate) fn preview_entry(
     root: &std::path::Path,
@@ -588,19 +731,63 @@ pub(crate) fn preview_sidebar_entry(
     true
 }
 
-/// Remove the entry whose repo path is `root`.
+/// Remove `entry` only while the sidebar still contains that exact preview row.
 pub(crate) fn remove_preview_entry(
     list: &mut Vec<(String, String, String, String)>,
-    root: &str,
+    entry: &(String, String, String, String),
 ) -> bool {
-    let Some(index) = list
-        .iter()
-        .position(|(_, _, _, repo_path)| repo_path == root)
-    else {
+    let Some(index) = list.iter().position(|listed| listed == entry) else {
         return false;
     };
     list.remove(index);
     true
+}
+
+/// Clear preview ownership once hydration and the displayed list both contain
+/// the same row. The row then belongs to the registered workspace, not preview
+/// cleanup.
+pub(crate) fn clear_hydrated_preview(
+    preview: &mut CreatePreview,
+    hydrated_contains_entry: bool,
+    displayed: &[SidebarWorkspace],
+) -> bool {
+    if hydrated_contains_entry
+        && preview
+            .as_ref()
+            .is_some_and(|(_, entry)| displayed.iter().any(|row| row == entry))
+    {
+        *preview = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply stale-create cleanup to its still-owned preview row, if any.
+pub(crate) fn clear_stale_create_preview(
+    list: &mut Vec<SidebarWorkspace>,
+    preview: &mut CreatePreview,
+    seq: u64,
+) -> bool {
+    if let Some((_, entry)) = preview.take_if(|(preview_seq, _)| *preview_seq == seq) {
+        remove_preview_entry(list, &entry)
+    } else {
+        false
+    }
+}
+
+/// Clear a create preview when another request lands, removing only a row
+/// owned by a different request. A matching create keeps its landed row.
+pub(crate) fn clear_preview_for_cold_switch(
+    list: &mut Vec<SidebarWorkspace>,
+    preview: &mut CreatePreview,
+    applied_seq: u64,
+) -> bool {
+    match preview.take() {
+        Some((seq, _)) if seq == applied_seq => false,
+        Some((_, entry)) => remove_preview_entry(list, &entry),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,13 +848,13 @@ pub(crate) fn should_replace_jump_status(activation_pending: bool) -> bool {
 pub(crate) fn resolve_connect_tab_index(
     session_matches: bool,
     requested_index: usize,
-    requested_paths: &[String],
+    requested_paths: &[(String, String)],
     current_paths: &[String],
 ) -> Option<usize> {
     if !session_matches {
         return None;
     }
-    let target = requested_paths.get(requested_index)?;
+    let (_, target) = requested_paths.get(requested_index)?;
     current_paths
         .iter()
         .position(|path| path.as_str() == target.as_str())
@@ -687,6 +874,67 @@ pub(crate) fn seed_deferred_preset(
 mod tests {
     use super::*;
     use crate::session::{GroupKind, WorktreeGroup};
+
+    #[test]
+    fn switch_identity_capture_runs_after_db_writer_callback() {
+        let source = include_str!("workspace_switch_prep.rs");
+        for function in [
+            "pub(crate) fn request_workspace_create_with_notice(",
+            "pub(crate) fn request_workspace_switch(",
+            "pub(crate) fn request_registered_adoption(",
+        ] {
+            let start = source.find(function).expect("switch request function");
+            let function_source = &source[start..];
+            let function_open = function_source.find('{').expect("function body");
+            let mut function_depth = 0usize;
+            let function_close = function_source[function_open..]
+                .char_indices()
+                .find_map(|(offset, ch)| {
+                    match ch {
+                        '{' => function_depth += 1,
+                        '}' => function_depth -= 1,
+                        _ => {}
+                    }
+                    (function_depth == 0).then_some(function_open + offset)
+                })
+                .expect("closed request function");
+            let function_source = &function_source[..=function_close];
+            let callback = function_source
+                .find("persist_critical(move |db| {")
+                .expect("DB writer callback");
+            let open = callback
+                + function_source[callback..]
+                    .find('{')
+                    .expect("callback body");
+            let mut depth = 0usize;
+            let close = function_source[open..]
+                .char_indices()
+                .find_map(|(offset, ch)| {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(open + offset)
+                })
+                .expect("closed DB writer callback");
+            let callback_body = &function_source[open..=close];
+            let worker = callback_body
+                .find("runtime.spawn_blocking(move ||")
+                .expect("identity worker scheduled after DB reads");
+            assert!(callback_body[..worker].contains("prepare_group_identity_capture("));
+            assert!(!callback_body[..worker].contains("run_group_identity_capture("));
+            assert!(callback_body[worker..].contains("run_group_identity_capture("));
+        }
+    }
+
+    #[test]
+    fn reverse_delivered_adoption_snapshots_reject_the_older_result() {
+        let mut newest = std::collections::HashMap::new();
+        assert!(adopted_snapshot_is_newest("/workspace/a", 2, &mut newest));
+        assert!(!adopted_snapshot_is_newest("/workspace/a", 1, &mut newest));
+        assert!(adopted_snapshot_is_newest("/workspace/b", 1, &mut newest));
+    }
 
     fn group(name: &str, path: &str) -> WorktreeGroup {
         WorktreeGroup::new(name, GroupKind::Branch, path)
@@ -747,7 +995,19 @@ mod tests {
             active: 3,
         };
         // `a` is a placeholder, `b` has a live pane, `c` is active.
-        let dropped = drop_removed_placeholders(&mut s, &removed, |_| false);
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        let dropped = drop_removed_placeholders(
+            &mut s,
+            &removed,
+            |_| false,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
         assert_eq!(dropped, 2);
         assert_eq!(
             s.worktrees
@@ -763,8 +1023,56 @@ mod tests {
             worktrees: vec![group("app/home", "/h"), group("app/b", "/b")],
             active: 0,
         };
-        assert_eq!(drop_removed_placeholders(&mut live, &removed, |_| true), 0);
+        assert_eq!(
+            drop_removed_placeholders(
+                &mut live,
+                &removed,
+                |_| true,
+                &mut crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut counts,
+                    shell_watchdog_fired: &mut fired,
+                    shell_watchdog_extended: &mut extended,
+                },
+            ),
+            0
+        );
         assert_eq!(live.worktrees.len(), 2);
+    }
+
+    #[test]
+    fn dropping_a_group_rekeys_survivor_crash_and_watchdog_marks() {
+        let removed = vec!["app/gone".to_string()];
+        let mut session = Session {
+            id: "s".into(),
+            worktrees: vec![
+                group("app/home", "/h"),
+                group("app/gone", "/gone"),
+                group("app/live", "/live"),
+            ],
+            active: 0,
+        };
+        let mut counts = std::collections::HashMap::from([((1, 0), 7), ((2, 1), 3)]);
+        let mut fired = std::collections::HashSet::from([(1, 0), (2, 1)]);
+        let mut extended = std::collections::HashSet::from([(1, 0), (2, 1)]);
+
+        assert_eq!(
+            drop_removed_placeholders(
+                &mut session,
+                &removed,
+                |_| false,
+                &mut crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut counts,
+                    shell_watchdog_fired: &mut fired,
+                    shell_watchdog_extended: &mut extended,
+                },
+            ),
+            1
+        );
+
+        assert_eq!(counts, std::collections::HashMap::from([((1, 1), 3)]));
+        assert_eq!(fired, std::collections::HashSet::from([(1, 1)]));
+        assert_eq!(extended, std::collections::HashSet::from([(1, 1)]));
+        assert_eq!(session.worktrees[1].name, "app/live");
     }
 
     #[test]
@@ -928,7 +1236,10 @@ mod tests {
     #[test]
     fn created_repo_carries_its_sidebar_entry_into_the_cold_apply() {
         let mut pending = PendingSwitch::default();
-        let request = pending.begin(workspace_create_spec("~/typed"));
+        let mut spec = workspace_create_spec("~/typed");
+        spec.after.landed_notice =
+            Some("submodules were not initialized: approval required".into());
+        let request = pending.begin(spec);
         let prepared = PreparedWorkspaceSwitch {
             worktrees: vec![crate::session::WorktreeGroup::new(
                 "new/home",
@@ -936,6 +1247,7 @@ mod tests {
                 "/r/new",
             )],
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         let route = route_created(
             request.clone(),
@@ -975,6 +1287,13 @@ mod tests {
             cold.after.landed_status.as_deref(),
             Some("project created: /r/new")
         );
+        assert_eq!(
+            cold.after.landed_notice.as_deref(),
+            Some("submodules were not initialized: approval required")
+        );
+        let mut status = "Opening project…".to_string();
+        apply_landed_status(&cold.after, &mut status);
+        assert_eq!(status, "submodules were not initialized: approval required");
         assert_eq!(prepared.worktrees.len(), 1);
         assert_eq!(
             cold_result_decision(cold.seq, pending.seq(), "/r/old", &cold.target, true),
@@ -989,6 +1308,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(
@@ -1050,6 +1370,7 @@ mod tests {
         let prepared = PreparedWorkspaceSwitch {
             worktrees: Vec::new(),
             active: 0,
+            orphaned_daemon_sessions: Vec::new(),
         };
         assert!(matches!(
             route_created(
@@ -1071,12 +1392,14 @@ mod tests {
         let after = AfterSwitch {
             focus_center: true,
             landed_status: None,
+            landed_notice: None,
             sidebar_entry: None,
             set_region_last_w: true,
             reveal_active: true,
             focus_active_row: true,
             region_bookmark: Some((true, Some("terminal".into()))),
             open_merge_queue: true,
+            pane_request_id: None,
         };
         let session = Session {
             id: "/repo".into(),
@@ -1209,15 +1532,94 @@ mod tests {
     }
 
     #[test]
-    fn remove_preview_entry_removes_only_that_root() {
+    fn remove_preview_entry_removes_only_that_preview_identity() {
         let mut list = vec![
             ("one".into(), "One".into(), "repo".into(), "/same".into()),
             ("two".into(), "Two".into(), "repo".into(), "/other".into()),
         ];
-        assert!(remove_preview_entry(&mut list, "/same"));
+        let preview = list[0].clone();
+        assert!(remove_preview_entry(&mut list, &preview));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].0, "two");
-        assert!(!remove_preview_entry(&mut list, "/same"));
+        assert!(!remove_preview_entry(
+            &mut list,
+            &("one".into(), "One".into(), "repo".into(), "/same".into())
+        ));
+    }
+
+    #[test]
+    fn remove_preview_entry_preserves_a_hydrated_row_for_the_same_root() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![(
+            "project".into(),
+            "project".into(),
+            "repo".into(),
+            "/same".into(),
+        )];
+
+        assert!(!remove_preview_entry(&mut list, &preview));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].1, "project");
+    }
+
+    #[test]
+    fn identical_hydrated_row_is_preserved_by_later_stale_cleanup() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut marker = Some((7, preview.clone()));
+        let mut list = vec![preview.clone()];
+        let hydrated = [preview.clone()];
+        let hydrated_contains_entry = hydrated.iter().any(|row| row == &preview);
+
+        assert!(clear_hydrated_preview(
+            &mut marker,
+            hydrated_contains_entry,
+            &list
+        ));
+        assert!(!clear_stale_create_preview(&mut list, &mut marker, 7));
+        assert!(marker.is_none());
+        assert_eq!(list, vec![preview]);
+    }
+
+    #[test]
+    fn cold_switch_clears_an_unrelated_preview_row() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![preview.clone()];
+        let mut marker = Some((4, preview));
+
+        assert!(clear_preview_for_cold_switch(&mut list, &mut marker, 5));
+        assert!(list.is_empty());
+        assert!(marker.is_none());
+    }
+
+    #[test]
+    fn cold_switch_keeps_its_own_preview_row() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![preview.clone()];
+        let mut marker = Some((5, preview));
+
+        assert!(!clear_preview_for_cold_switch(&mut list, &mut marker, 5));
+        assert_eq!(list.len(), 1);
+        assert!(marker.is_none());
     }
 
     #[test]
@@ -1278,7 +1680,10 @@ mod tests {
 
     #[test]
     fn connect_root_tab_is_resolved_against_the_current_session_paths() {
-        let requested = vec!["/a".to_string(), "/b".to_string()];
+        let requested = vec![
+            ("/a".to_string(), "/a".to_string()),
+            ("/b".to_string(), "/b".to_string()),
+        ];
         let current = vec!["/b".to_string(), "/a".to_string()];
         assert_eq!(
             resolve_connect_tab_index(true, 1, &requested, &current),

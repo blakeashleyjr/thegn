@@ -9,31 +9,7 @@ use termwiz::surface::{Change, Position, Surface};
 
 use crate::emulator::{CellColor, PaneEmulator};
 
-/// A rectangle in surface cells (origin + size).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: usize,
-    pub y: usize,
-    pub cols: usize,
-    pub rows: usize,
-}
-
-impl Rect {
-    /// Whether cell `(x, y)` falls inside this rect.
-    pub fn contains(&self, x: usize, y: usize) -> bool {
-        x >= self.x && x < self.x + self.cols && y >= self.y && y < self.y + self.rows
-    }
-
-    /// The whole screen as a rect (origin 0,0).
-    pub fn full(cols: usize, rows: usize) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            cols,
-            rows,
-        }
-    }
-}
+pub use thegn_ui_core::geom::Rect;
 
 fn color_attr(c: CellColor) -> ColorAttribute {
     match c {
@@ -67,7 +43,7 @@ struct CellStyle {
 /// Catppuccin Mocha outside (`#1e1e2e`) against the prism `bg0` chrome field
 /// (`#0b0e16`), a visibly lighter hole in the middle of the UI.
 ///
-/// thegn already *claims* this pair — [`crate::queries`] answers a pane's
+/// thegn already *claims* this pair — `crate::queries` answers a pane's
 /// OSC 10/11 "what are your colors?" with exactly these tokens, so programs
 /// inside a pane theme themselves against a background thegn was not painting.
 /// Resolving here makes the answer true, and makes a pane look the same in
@@ -87,7 +63,7 @@ fn default_pair() -> (CellColor, CellColor) {
 }
 
 /// The same pair as sRGB triples, for callers outside the compose loop —
-/// notably [`crate::queries`], so OSC 10/11 report what we actually paint.
+/// notably `crate::queries`, so OSC 10/11 report what we actually paint.
 pub fn pane_colors() -> ((u8, u8, u8), (u8, u8, u8)) {
     (
         crate::chrome::col_rgb(crate::chrome::S::Text),
@@ -177,6 +153,59 @@ pub fn compose_pane(surface: &mut Surface, emu: &dyn PaneEmulator, rect: Rect) {
     }
 }
 
+/// Paint the immutable grid captured at the start of a mouse drag.
+pub fn compose_mouse_freeze(
+    surface: &mut Surface,
+    freeze: &crate::copymode::MouseFreeze,
+    rect: Rect,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let last_col = rect.cols.min(freeze.cols).saturating_sub(1);
+    let (def_fg, def_bg) = default_pair();
+    let mut current_style: Option<CellStyle> = None;
+    let mut run = String::new();
+    for row in 0..rect.rows.min(freeze.rows) {
+        flush_run(surface, &mut run);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(rect.x),
+            y: Position::Absolute(rect.y + row),
+        });
+        let mut skip_spacer = false;
+        for col in 0..rect.cols.min(freeze.cols) {
+            if skip_spacer {
+                skip_spacer = false;
+                continue;
+            }
+            let Some(c) = freeze.cell(row, col) else {
+                continue;
+            };
+            let style = CellStyle {
+                fg: c.fg,
+                bg: c.bg,
+                bold: c.bold,
+                italic: c.italic,
+                underline: c.underline,
+            }
+            .resolved(def_fg, def_bg, c.inverse);
+            if current_style != Some(style) {
+                flush_run(surface, &mut run);
+                emit_style(surface, style);
+                current_style = Some(style);
+            }
+            let width = UnicodeWidthStr::width(c.text.as_str());
+            if width > 1 && col == last_col {
+                run.push(' ');
+            } else {
+                if width > 1 {
+                    skip_spacer = true;
+                }
+                run.push_str(&c.text);
+            }
+        }
+    }
+    flush_run(surface, &mut run);
+}
+
 /// Compose only the emulator rows damaged since the previous compose. Returns
 /// the visible pane row indices painted, so callers can restrict the surface
 /// diff to the same rows. Emulators without damage tracking use the full path.
@@ -202,8 +231,11 @@ pub fn compose_damaged_pane(
         let mut run = String::new();
         let mut offset = 0;
         for &(row, left, right) in &snap.damaged_rows {
-            if row >= rect.rows || left >= rect.cols || right < left {
-                offset += right.saturating_sub(left).saturating_add(1);
+            // Advance by exactly what the emulator packed for this row (zero
+            // for a row it skipped), whether or not it is painted here.
+            let width = snap.damaged_row_width((row, left, right));
+            if width == 0 || row >= rect.rows || left >= rect.cols {
+                offset += width;
                 continue;
             }
             flush_run(surface, &mut run);
@@ -212,7 +244,7 @@ pub fn compose_damaged_pane(
                 x: Position::Absolute(rect.x + left),
                 y: Position::Absolute(rect.y + row),
             });
-            let end = right.min(rect.cols.saturating_sub(1));
+            let end = right.min(rect.cols.saturating_sub(1)).min(left + width - 1);
             let mut col = left;
             while col <= end {
                 let Some(c) = snap.cells.get(offset + col - left).copied() else {
@@ -241,7 +273,7 @@ pub fn compose_damaged_pane(
             }
             flush_run(surface, &mut run);
             rows.push(row);
-            offset += right.saturating_sub(left).saturating_add(1);
+            offset += width;
         }
         rows
     })
@@ -493,6 +525,12 @@ pub fn overlay_selection(
     fg: termwiz::color::ColorAttribute,
     bg: termwiz::color::ColorAttribute,
 ) {
+    // An empty rect has no cell to highlight; without this guard the
+    // saturating `last_col`/`last_row` below collapse to 0 and the patch lands
+    // on `(content.x, content.y)` — a cell the rect does not own.
+    if content.cols == 0 || content.rows == 0 {
+        return;
+    }
     let (sr, sc, er, ec) = sel.ordered();
     let last_col = content.cols.saturating_sub(1);
     // Selection rows are absolute grid lines; the highlight is screen-relative,
@@ -518,11 +556,35 @@ pub fn overlay_selection(
                 continue;
             }
             let y = content.y + screen_row as usize;
-            for c in from..=to.min(last_col as u16) {
-                let x = content.x + c as usize;
-                if let Some(cell) = cells.get(y).and_then(|row| row.get(x)) {
-                    patches.push((x, y, cell.str().to_string()));
+            let mut c = from as usize;
+            let end = to.min(last_col as u16) as usize;
+            if c > 0
+                && cells
+                    .get(y)
+                    .and_then(|row| row.get(content.x + c - 1))
+                    .is_some_and(|cell| cell.width() > 1)
+            {
+                // A selection can begin on a wide grapheme's trailing cell.
+                // Expand left so that cell can be repainted only with its glyph.
+                c -= 1;
+            }
+            while c <= end {
+                let x = content.x + c;
+                if let Some(row) = cells.get(y) {
+                    if c > 0 && row.get(x - 1).is_some_and(|cell| cell.width() > 1) {
+                        // The previous selected cell already repainted this
+                        // wide grapheme as a unit.
+                        c += 1;
+                        continue;
+                    }
+                    if let Some(cell) = row.get(x) {
+                        let width = cell.width().max(1);
+                        patches.push((x, y, cell.str().to_string()));
+                        c += width;
+                        continue;
+                    }
                 }
+                c += 1;
             }
         }
     }
@@ -553,7 +615,12 @@ pub fn overlay_predicted(
     cur_col: u16,
     predicted: &[char],
 ) {
-    if predicted.is_empty() || cur_row as usize >= rect.rows {
+    if predicted.is_empty()
+        || rect.cols == 0
+        || rect.rows == 0
+        || cur_row as usize >= rect.rows
+        || cur_col as usize >= rect.cols
+    {
         return;
     }
     let y = rect.y + cur_row as usize;
@@ -568,9 +635,16 @@ pub fn overlay_predicted(
     surface.add_change(Change::Attribute(AttributeChange::Underline(
         Underline::Single,
     )));
-    // Clip to the pane's right edge — only as many predictions as fit.
-    let room = (rect.x + rect.cols).saturating_sub(x);
-    for &c in predicted.iter().take(room) {
+    // Clip to the pane's right edge using the width termwiz consumes for each
+    // separate Text change. A zero-width combining mark still advances one
+    // cell when written separately.
+    let mut room = (rect.x + rect.cols).saturating_sub(x);
+    for &c in predicted {
+        let width = predicted_char_cells(c);
+        if room == 0 || width > room {
+            break;
+        }
+        room -= width;
         surface.add_change(Change::Text(c.to_string()));
     }
     surface.add_change(Change::Attribute(AttributeChange::Underline(
@@ -579,6 +653,23 @@ pub fn overlay_predicted(
     surface.add_change(Change::Attribute(AttributeChange::Foreground(
         ColorAttribute::Default,
     )));
+}
+
+fn predicted_char_cells(c: char) -> usize {
+    let text = c.to_string();
+    termwiz::cell::Cell::new_grapheme(&text, termwiz::cell::CellAttributes::blank(), None)
+        .width()
+        .max(1)
+}
+
+pub(crate) fn predicted_caret_col(cur_col: u16, cols: usize, predicted: &[char]) -> usize {
+    let painted = predicted
+        .iter()
+        .map(|&c| predicted_char_cells(c))
+        .fold(0usize, usize::saturating_add);
+    (cur_col as usize)
+        .saturating_add(painted)
+        .min(cols.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -610,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_freeze_paints_the_captured_frame_until_live_recompose() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"pressed frame");
+        let freeze =
+            crate::copymode::MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        emu.advance(b"\x1b[2J\x1b[3J\x1b[Hlive frame");
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 2,
+        };
+        let mut surface = Surface::new(20, 2);
+        compose_pane(&mut surface, &emu, rect);
+        compose_mouse_freeze(&mut surface, &freeze, rect);
+        let frozen = surface.screen_chars_to_string();
+        assert!(frozen.contains("pressed frame"), "got: {frozen:?}");
+        assert!(!frozen.contains("live frame"), "got: {frozen:?}");
+
+        compose_pane(&mut surface, &emu, rect);
+        let live = surface.screen_chars_to_string();
+        assert!(live.contains("live frame"), "got: {live:?}");
+    }
+
+    #[test]
     fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
         let mut emu = AlacrittyEmulator::new(60, 200, 0);
         let mut surface = Surface::new(202, 62);
@@ -628,6 +745,108 @@ mod tests {
             "the update damages at least one row"
         );
         assert!(composed_rows.len() <= 2);
+    }
+
+    /// A damage-tracking emulator that hands back a fixed snapshot, so a test
+    /// can feed `compose_damaged_pane` damage spans alacritty does not produce.
+    struct FixedDamage {
+        rows: usize,
+        cols: usize,
+        damaged_rows: Vec<(usize, usize, usize)>,
+        cells: &'static str,
+    }
+
+    impl PaneEmulator for FixedDamage {
+        fn advance(&mut self, _bytes: &[u8]) {}
+        fn resize(&mut self, _rows: u16, _cols: u16) {}
+        fn size(&self) -> (u16, u16) {
+            (self.rows as u16, self.cols as u16)
+        }
+        fn cell(&self, _row: u16, _col: u16) -> Option<crate::emulator::GridCell> {
+            None
+        }
+        fn cursor(&self) -> (u16, u16) {
+            (0, 0)
+        }
+        fn grid_damage_snapshot_into(&self, out: &mut crate::emulator::GridSnapshot) -> bool {
+            out.rows = self.rows;
+            out.cols = self.cols;
+            out.damaged_rows.clone_from(&self.damaged_rows);
+            out.cells.clear();
+            out.cells
+                .extend(self.cells.chars().map(|ch| crate::emulator::SnapCell {
+                    ch,
+                    ..Default::default()
+                }));
+            true
+        }
+    }
+
+    /// HUNT-host-42: a damaged row the emulator packs no cells for (an empty
+    /// `right < left` span, or a span outside the snapshot's own dimensions)
+    /// advanced the compositor's cell offset by `right - left + 1` anyway, so
+    /// every later row was painted from shifted cells. The invalid left edge
+    /// fits the pane rect but exceeds the smaller snapshot width.
+    #[test]
+    fn a_damaged_row_with_no_packed_cells_does_not_shift_later_rows() {
+        let emu = FixedDamage {
+            rows: 2,
+            cols: 3,
+            damaged_rows: vec![(0, 3, 3), (1, 0, 2)],
+            cells: "xyz",
+        };
+        let mut surface = Surface::new(4, 3);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 3,
+        };
+        let painted = compose_damaged_pane(&mut surface, &emu, rect);
+        assert_eq!(painted, vec![1]);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().nth(1), Some("xyz "), "got: {text:?}");
+    }
+
+    /// A damage span whose right edge is the grid width (one past the last
+    /// column) crashed the host with an index out of bounds while packing
+    /// (`emulator.rs`, len 121 index 121). The span is clamped to the grid:
+    /// the emulator packs, and the compositor paints, only up to the last
+    /// column, and the next row's cells are not read into this one.
+    #[test]
+    fn a_damage_span_past_the_last_column_is_clamped_to_the_grid() {
+        let emu = FixedDamage {
+            rows: 2,
+            cols: 3,
+            damaged_rows: vec![(0, 1, 3), (1, 0, 2)],
+            cells: "bcxyz",
+        };
+        let mut surface = Surface::new(5, 2);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 5,
+            rows: 2,
+        };
+        let painted = compose_damaged_pane(&mut surface, &emu, rect);
+        assert_eq!(painted, vec![0, 1]);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().next(), Some(" bc  "), "got: {text:?}");
+        assert_eq!(text.lines().nth(1), Some("xyz  "), "got: {text:?}");
+    }
+
+    /// `damaged_row_width`, which the emulator's packing loop also uses, clamps a
+    /// span to the grid and drops one that starts past it.
+    #[test]
+    fn damaged_row_width_clamps_to_the_grid() {
+        let snap = crate::emulator::GridSnapshot {
+            rows: 1,
+            cols: 3,
+            ..Default::default()
+        };
+        assert_eq!(snap.damaged_row_width((0, 0, 3)), 3);
+        assert_eq!(snap.damaged_row_width((0, 2, 9)), 1);
+        assert_eq!(snap.damaged_row_width((0, 3, 9)), 0);
     }
 
     #[test]
@@ -826,6 +1045,23 @@ mod tests {
         );
         // A wide glyph that can't fit the last cell is blanked, not half-drawn.
         assert_eq!(cells[0][4].str(), " ", "edge wide glyph blanked");
+
+        // Four cells remain from column 1. A wide glyph, a separately written
+        // combining mark and another wide glyph must share the actual paint
+        // budget so the last write cannot reach the border sentinel.
+        overlay_predicted(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 5,
+                rows: 1,
+            },
+            0,
+            1,
+            &['世', '\u{0301}', '界'],
+        );
+        assert_eq!(surface.screen_cells()[0][5].str(), "\u{2502}");
     }
 
     /// `"r;g;b"` for a resolved cell color, so palette contrast helpers apply.
@@ -967,6 +1203,131 @@ mod tests {
             &rgb(crate::chrome::S::Accent),
         );
         assert!(ratio >= 4.5, "selection pair = {ratio:.2}:1 (want ≥ 4.5)");
+    }
+
+    #[test]
+    fn predicted_wide_glyphs_are_clipped_by_display_width() {
+        // A 4-cell pane at x=1 with a border sentinel at x=5. Two CJK
+        // predictions from col 1 need 4 cells but only 3 remain: the second
+        // one must be dropped, not drawn across the border.
+        let mut surface = Surface::new(8, 1);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(5),
+            y: Position::Absolute(0),
+        });
+        surface.add_change(Change::Text("\u{2502}".into()));
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        overlay_predicted(&mut surface, rect, 0, 1, &['世', '界']);
+        let cells = surface.screen_cells();
+        assert_eq!(cells[0][2].str(), "世", "the first glyph fits");
+        assert_eq!(
+            cells[0][5].str(),
+            "\u{2502}",
+            "a prediction must not overrun the pane's right edge"
+        );
+
+        // Narrow predictions still fill exactly the room there is.
+        let mut surface = Surface::new(8, 1);
+        overlay_predicted(&mut surface, rect, 0, 1, &['a', 'b', 'c', 'd']);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().next().unwrap_or("").trim_end(), "  abc");
+    }
+
+    #[test]
+    fn predicted_combining_marks_share_the_paint_budget_and_caret_width() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        let mut surface = Surface::new(5, 1);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(4),
+            y: Position::Absolute(0),
+        });
+        surface.add_change(Change::Text("\u{2502}".into()));
+        overlay_predicted(&mut surface, rect, 0, 0, &['世', '\u{0301}', '界']);
+        assert_eq!(surface.screen_cells()[0][4].str(), "\u{2502}");
+
+        assert_eq!(predicted_caret_col(1, 8, &['世']), 3);
+        assert_eq!(predicted_caret_col(1, 8, &['世', '\u{0301}']), 4);
+    }
+
+    #[test]
+    fn selecting_both_cells_of_a_wide_glyph_repaints_it_once() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        let mut surface = Surface::new(4, 1);
+        surface.add_change(Change::Text("世x".into()));
+        let selection = crate::copymode::Selection {
+            anchor: (0, 0),
+            cursor: (0, 1),
+        };
+        let fg = ColorAttribute::PaletteIndex(0);
+        let bg = ColorAttribute::PaletteIndex(6);
+        overlay_selection(&mut surface, rect, &selection, 0, fg, bg);
+
+        let cells = surface.screen_cells();
+        assert_eq!(cells[0][0].str(), "世");
+        assert_eq!(cells[0][0].attrs().foreground(), fg);
+        assert_eq!(cells[0][0].attrs().background(), bg);
+        assert_eq!(cells[0][1].attrs().background(), bg);
+        assert_eq!(cells[0][2].str(), "x");
+    }
+
+    #[test]
+    fn selection_overlay_on_an_empty_rect_paints_nothing() {
+        // A collapsed pane (zero columns or rows) has no cell to highlight;
+        // the overlay must not tint the cell at the rect's origin, which
+        // belongs to a neighbour.
+        let bg = ColorAttribute::PaletteIndex(6);
+        let sel = crate::copymode::Selection {
+            anchor: (0, 0),
+            cursor: (0, 3),
+        };
+        for (cols, rows) in [(0, 2), (4, 0)] {
+            let mut surface = Surface::new(6, 3);
+            surface.add_change(Change::CursorPosition {
+                x: Position::Absolute(0),
+                y: Position::Absolute(1),
+            });
+            surface.add_change(Change::Text("neighb".into()));
+            let content = Rect {
+                x: 1,
+                y: 1,
+                cols,
+                rows,
+            };
+            overlay_predicted(&mut surface, content, 0, 0, &['x']);
+            overlay_selection(
+                &mut surface,
+                content,
+                &sel,
+                0,
+                ColorAttribute::PaletteIndex(0),
+                bg,
+            );
+            let cells = surface.screen_cells();
+            for row in cells.iter() {
+                for cell in row.iter() {
+                    assert_ne!(
+                        cell.attrs().background(),
+                        bg,
+                        "{cols}x{rows} rect painted a selection cell"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

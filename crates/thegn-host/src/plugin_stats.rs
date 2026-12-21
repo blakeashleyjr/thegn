@@ -115,8 +115,10 @@ pub(crate) fn sched_counts(plugin: &str) -> Option<(u64, u64)> {
 }
 
 /// Overlay each live bridge's counters onto the published rows (one bridge
-/// per provider plugin, keyed by plugin id). A plugin whose bridge counters are
-/// all zero adds no row; rows stay sorted by id and capped at [`MAX_ROWS`].
+/// per provider plugin, keyed by plugin id). A plugin that already has a row
+/// always carries its bridge counters (including `calls`); a plugin whose
+/// displayed bridge counters are all zero adds no new row. Rows stay sorted by
+/// id and capped at [`MAX_ROWS`].
 pub(crate) fn merge_bridge(
     rows: Vec<PluginCounters>,
     bridge: &BTreeMap<String, thegn_svc::plugin::BridgeStats>,
@@ -131,13 +133,17 @@ pub(crate) fn merge_bridge(
             || stats.late_replies > 0
             || stats.malformed > 0
             || stats.closed_wakeups > 0;
-        if has_displayed_counts {
-            rows.entry(plugin.clone())
-                .or_insert_with(|| PluginCounters {
+        if let Some(row) = rows.get_mut(plugin) {
+            row.bridge = *stats;
+        } else if has_displayed_counts {
+            rows.insert(
+                plugin.clone(),
+                PluginCounters {
                     plugin: plugin.clone(),
+                    bridge: *stats,
                     ..Default::default()
-                })
-                .bridge = *stats;
+                },
+            );
         }
     }
     rows.into_values().take(MAX_ROWS).collect()
@@ -270,9 +276,17 @@ fn spawn_status_writer(state_dir: PathBuf) -> (Sender<Arc<Vec<PluginCounters>>>,
     let (tx, rx) = mpsc::channel::<Arc<Vec<PluginCounters>>>();
     let handle = thegn_core::thread_name::spawn_named("thegn-plugstat", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        while let Ok(mut rows) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                rows = newer;
+        let mut rows = Arc::new(Vec::new());
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(newer) => {
+                    rows = newer;
+                    while let Ok(newer) = rx.try_recv() {
+                        rows = newer;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             if let Err(error) = write_status_file(
                 &state_dir,
@@ -296,6 +310,8 @@ fn write_status_file(
     let snapshot = thegn_core::plugin_status::PluginStatusSnapshot {
         schema: thegn_core::plugin_status::STATUS_SCHEMA,
         pid,
+        pid_start: crate::platform::proxy_process_start_time(pid),
+        pid_boot_id: crate::platform::process_boot_id(),
         published_at_ms: now_ms,
         rows: rows.iter().map(Into::into).collect(),
     };
@@ -447,6 +463,29 @@ mod tests {
     }
 
     #[test]
+    fn merge_bridge_reports_calls_on_an_existing_row_without_failures() {
+        // A plugin already has a row (a dispatcher rejection), and its bridge
+        // has served calls with no failures. The row must report the real call
+        // count, not a zeroed bridge block.
+        let rows = vec![PluginCounters {
+            plugin: "m".into(),
+            rejected: 1,
+            ..Default::default()
+        }];
+        let bridge = BTreeMap::from([(
+            "m".into(),
+            BridgeStats {
+                calls: 3,
+                ..Default::default()
+            },
+        )]);
+        let merged = merge_bridge(rows, &bridge);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].rejected, 1);
+        assert_eq!(merged[0].bridge.calls, 3);
+    }
+
+    #[test]
     fn merge_bridge_caps_at_max_rows() {
         let bridge = (0..(MAX_ROWS + 5))
             .map(|index| {
@@ -562,6 +601,19 @@ mod tests {
         assert_eq!(decoded.pid, 8);
         assert_eq!(decoded.published_at_ms, 20);
         assert_eq!(decoded.rows, vec![PluginStatusRow::from(&second)]);
+
+        // The writer records its own start identity so the daemon can tell a
+        // recycled pid from the publishing UI.
+        let own = std::process::id();
+        write_status_file(dir.path(), &[], own, 30).expect("write own snapshot");
+        let bytes =
+            std::fs::read(dir.path().join("run").join(STATUS_FILE)).expect("status snapshot file");
+        let decoded = decode(&bytes).expect("decode status snapshot");
+        assert_eq!(
+            decoded.pid_start,
+            crate::platform::proxy_process_start_time(own)
+        );
+        assert_eq!(decoded.pid_boot_id, crate::platform::process_boot_id());
     }
 
     #[test]

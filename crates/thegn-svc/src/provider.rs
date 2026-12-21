@@ -15,8 +15,11 @@
 //! auth); field names are defensive and easy to retarget to another platform.
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::fmt;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -38,7 +41,7 @@ pub(crate) fn provider_http_client() -> reqwest::Client {
 
 /// Same policy with an injectable total deadline; tests use a short one.
 fn provider_http_client_with_deadline(total: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(total)
         // Reap idle keep-alive sockets so a half-open connection to a sprite that
@@ -58,7 +61,8 @@ pub(crate) const CONTROL_GLOBAL_PRIORITY_RESERVE: usize = 2;
 pub(crate) const CONTROL_PER_AUTHORITY_PRIORITY_RESERVE: usize = 1;
 /// File contents use a separate, longer policy than metadata/control calls.
 pub(crate) const FILE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
+pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
+const SPRITES2_LIST_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const TRANSFER_GLOBAL_CONCURRENCY: usize = 16;
 const TRANSFER_PER_AUTHORITY_CONCURRENCY: usize = 4;
 
@@ -87,7 +91,7 @@ pub(crate) async fn response_text(
         .with_context(|| format!("{provider}: decode {operation} response text"))
 }
 
-async fn response_bytes(
+pub(crate) async fn response_bytes(
     mut response: reqwest::Response,
     provider: &str,
     operation: &str,
@@ -141,6 +145,84 @@ pub(crate) fn redacted_transport_error(
         "request failed"
     };
     anyhow::anyhow!("{provider}: {method} provider endpoint {kind}")
+}
+
+/// HTTP status retained as structured data while preserving a useful message.
+/// The message may include a provider path; callers must use `status` rather
+/// than parsing the rendered error to classify the response.
+#[derive(Debug)]
+pub(crate) struct ProviderHttpStatusError {
+    pub(crate) status: reqwest::StatusCode,
+    message: String,
+}
+
+impl ProviderHttpStatusError {
+    pub(crate) fn new(message: String, status: reqwest::StatusCode) -> Self {
+        Self { status, message }
+    }
+}
+
+impl fmt::Display for ProviderHttpStatusError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} ({})", self.message, self.status)
+    }
+}
+
+impl StdError for ProviderHttpStatusError {}
+
+/// A Sprites 2 endpoint or policy that is not available in the selected API.
+#[derive(Debug)]
+pub struct SpritesUnsupportedError {
+    pub operation: &'static str,
+}
+
+impl fmt::Display for SpritesUnsupportedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "sprites: {0} is not available on Sprites 2 yet",
+            self.operation
+        )
+    }
+}
+
+impl StdError for SpritesUnsupportedError {}
+
+/// A Sprites 2 rate limit that the current operation cannot safely wait out.
+#[derive(Debug)]
+pub struct SpritesRateLimitError {
+    pub retry_after: Duration,
+    operation: &'static str,
+}
+
+impl fmt::Display for SpritesRateLimitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "sprites: {} rate limited; retry after {} seconds",
+            self.operation,
+            self.retry_after.as_secs()
+        )
+    }
+}
+
+impl StdError for SpritesRateLimitError {}
+
+fn sprites_rate_limit(
+    response: &reqwest::Response,
+    operation: &'static str,
+) -> SpritesRateLimitError {
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(1));
+    SpritesRateLimitError {
+        retry_after,
+        operation,
+    }
 }
 
 #[path = "provider_sessions.rs"]
@@ -298,7 +380,7 @@ pub(crate) static CONTROL_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
 });
 
 /// Bounds simultaneous long-running file transfers independently of control calls.
-static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
+pub(crate) static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     ControlGate::new(
         TRANSFER_GLOBAL_CONCURRENCY,
         TRANSFER_PER_AUTHORITY_CONCURRENCY,
@@ -388,6 +470,88 @@ pub struct SandboxHandle {
     pub exec: ExecKind,
 }
 
+/// A provider rejected a lifecycle request because its credentials are no
+/// longer accepted. The context contains only provider-owned, sanitized
+/// operation details; response bodies and credentials are never retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAuthExpired {
+    provider: &'static str,
+    operation: String,
+    status: u16,
+    context: Option<String>,
+}
+
+impl ProviderAuthExpired {
+    /// Provider whose control plane refused the credentials.
+    pub fn provider(&self) -> &'static str {
+        self.provider
+    }
+
+    /// Lifecycle operation that received the refusal.
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    /// HTTP status returned by the provider.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Sanitized provider detail, when that adapter has safe detail available.
+    pub fn context(&self) -> Option<&str> {
+        self.context.as_deref()
+    }
+}
+
+impl std::fmt::Display for ProviderAuthExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} authentication expired (HTTP {})",
+            self.provider, self.operation, self.status
+        )?;
+        if let Some(context) = self.context.as_deref() {
+            write!(f, ": {context}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProviderAuthExpired {}
+
+pub(crate) fn is_provider_auth_expired(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ProviderAuthExpired>().is_some()
+}
+
+/// Preserve provider-specific status meanings while unifying auth refusal at
+/// the lifecycle boundary. A 404 remains an ordinary provider error and
+/// transport failures never become authentication errors.
+pub(crate) fn lifecycle_status_error(
+    provider: &'static str,
+    operation: &str,
+    status: reqwest::StatusCode,
+) -> anyhow::Error {
+    lifecycle_status_error_with_context(provider, operation, status, None)
+}
+
+pub(crate) fn lifecycle_status_error_with_context(
+    provider: &'static str,
+    operation: &str,
+    status: reqwest::StatusCode,
+    context: Option<String>,
+) -> anyhow::Error {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::Error::new(ProviderAuthExpired {
+            provider,
+            operation: operation.to_string(),
+            status: status.as_u16(),
+            context,
+        })
+    } else {
+        anyhow!("{provider}: {operation} failed ({status})")
+    }
+}
+
 /// A managed-sandbox provider. Object-safe async seam (mirrors
 /// `thegn_core::seam`): methods return [`BoxFuture`]s (not native `async fn`)
 /// so the trait stays `dyn`-compatible; concrete impls own their HTTP client.
@@ -446,6 +610,9 @@ impl DaytonaProvider {
     }
 
     fn sandbox_id_url(&self, id: &str) -> Result<String> {
+        // One URL path segment only: an id carrying `/`, `..`, `?` or `#`
+        // would aim the authenticated DELETE at another endpoint.
+        let id = checked_exec_session(id).map_err(|_| anyhow!("daytona: invalid sandbox id"))?;
         Ok(format!("{}/sandbox/{id}", self.base()?))
     }
 
@@ -543,10 +710,12 @@ impl RemoteProvider for DaytonaProvider {
                 .await
                 .context("daytona: POST /sandbox")?;
             let status = resp.status();
-            let body = response_json(resp, "daytona", "POST /sandbox").await?;
+            // Status first: an error answer is often an HTML or plain-text
+            // page, and decoding it as JSON would hide the HTTP status.
             if !status.is_success() {
                 return Err(anyhow!("daytona create failed ({status})"));
             }
+            let body = response_json(resp, "daytona", "POST /sandbox").await?;
             let id = Self::parse_id(&body)
                 .ok_or_else(|| anyhow!("daytona create: response did not contain a sandbox id"))?;
             let exec = Self::exec_for(&id);
@@ -585,6 +754,7 @@ impl RemoteProvider for DaytonaProvider {
                     rows.len()
                 )),
                 crate::vps::Inventory::Unknown(reason) => Err(anyhow!(reason)),
+                crate::vps::Inventory::UnknownError(error) => Err(error),
             }
         })
     }
@@ -629,10 +799,16 @@ impl DaytonaProvider {
         .await;
         let body = match fetched {
             Ok(body) => body,
+            Err(error) if is_provider_auth_expired(&error) => {
+                return (Inventory::UnknownError(error), None);
+            }
             Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
         };
         let ids = match Self::parse_infos(&body) {
             Ok(ids) => ids,
+            Err(error) if is_provider_auth_expired(&error) => {
+                return (Inventory::UnknownError(error), None);
+            }
             Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
         };
         let announced = body
@@ -663,6 +839,7 @@ pub struct SpritesProvider {
     api_base: String,
     base_error: Option<String>,
     token: String,
+    api_version: u8,
     /// The sprite name to create/attach (caller-chosen; sprites are persistent).
     name: String,
     /// Exact value-free custody namespace for managed SSH teardown. Direct
@@ -686,6 +863,19 @@ pub struct SpritesProvider {
     destroy_budget: Duration,
     destroy_poll: Duration,
     client: reqwest::Client,
+}
+
+/// Whether an error came from the Sprites exec WebSocket handshake with the
+/// requested HTTP status. This inspects the typed transport source so command
+/// output cannot masquerade as a handshake failure.
+pub fn is_sprites_exec_handshake_status(error: &anyhow::Error, status: u16) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status().as_u16() == status
+        )
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -736,6 +926,7 @@ impl SpritesProvider {
             api_base,
             base_error,
             token: token.to_string(),
+            api_version: 1,
             name: name.trim().to_string(),
             custody_accounts: Vec::new(),
             scope: None,
@@ -748,6 +939,24 @@ impl SpritesProvider {
             destroy_poll: DESTROY_CONFIRM_POLL,
             client: provider_http_client(),
         }
+    }
+
+    /// Select the Sprites API generation. Version 1 remains the default.
+    #[must_use]
+    pub fn with_api_version(mut self, api_version: u8) -> Self {
+        self.api_version = api_version;
+        self
+    }
+
+    fn request_headers(&self) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if self.api_version == 2 {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("sprites-api-version"),
+                reqwest::header::HeaderValue::from_static("2026-12-01"),
+            );
+        }
+        headers
     }
 
     /// The ownership scope create records under and destroy proves against.
@@ -829,6 +1038,11 @@ impl SpritesProvider {
         self.memory_limit_mb
     }
 
+    /// The selected Sprites API generation.
+    pub fn api_version(&self) -> u8 {
+        self.api_version
+    }
+
     fn ledger_dir(&self) -> std::path::PathBuf {
         self.ledger_dir
             .clone()
@@ -842,7 +1056,15 @@ impl SpritesProvider {
             base: self.base()?,
             token: &self.token,
             name: &self.name,
+            api_version: self.api_version,
         })
+    }
+
+    pub(crate) fn require_sprites1(&self, operation: &'static str) -> Result<()> {
+        if self.api_version == 2 {
+            return Err(SpritesUnsupportedError { operation }.into());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -924,6 +1146,14 @@ impl SpritesProvider {
     /// The create body — sprites are named by the caller.
     fn create_body(name: &str) -> serde_json::Value {
         serde_json::json!({ "name": name, "url_settings": { "auth": "sprite" } })
+    }
+
+    fn create_body_for_version(name: &str, api_version: u8) -> serde_json::Value {
+        let mut body = Self::create_body(name);
+        if api_version == 2 {
+            body["start"] = serde_json::Value::Bool(true);
+        }
+        body
     }
 
     /// Pull a sprite name from a create/list element (`{ "name": … }`, tolerating
@@ -1010,6 +1240,7 @@ impl SpritesProvider {
                 .client
                 .get(url)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -1019,13 +1250,22 @@ impl SpritesProvider {
                     if status.is_success() {
                         return response_json(resp, "sprites", operation).await;
                     }
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        return Err(lifecycle_status_error("sprites", operation, status));
+                    }
+                    if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        return Err(anyhow::Error::new(sprites_rate_limit(&resp, "list")));
+                    }
                     last = Some(status.to_string());
                     if !transient_status(status) {
                         break;
                     }
                 }
                 Err(error) => {
-                    last = Some(error.to_string());
+                    last = Some(format!(
+                        "{:#}",
+                        redacted_transport_error("sprites", operation, &error)
+                    ));
                     if !transient_err(&error) {
                         break;
                     }
@@ -1064,6 +1304,34 @@ impl SpritesProvider {
         }
     }
 
+    /// Remove only this fresh reservation after a definite create rejection.
+    /// The reservation identity and inherited state were captured under the
+    /// ledger lock before the provider request.
+    async fn forget_reservation(
+        &self,
+        dir: &std::path::Path,
+        guard: &crate::vps::registry::IntentGuard,
+        scope: &crate::sprites::ledger::OwnerScope,
+    ) {
+        let Some(record) = guard.record().cloned() else {
+            return;
+        };
+        let (dir, scope, inherited) = (dir.to_path_buf(), scope.clone(), guard.inherited());
+        match tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::forget_reservation_at(&dir, &scope, &record, inherited)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "thegn::sprites", error = %format!("{error:#}"), "sprites: rejected reservation left in place");
+            }
+            Err(error) => {
+                tracing::warn!(target: "thegn::sprites", %error, "sprites: reservation cleanup worker failed");
+            }
+        }
+    }
+
     /// The exec handle for a sprite: thegn's own `sprite-exec` self-bridge, which
     /// streams a PTY over the native exec API (reattaching across network blips),
     /// so the handle never depends on the vendor `sprite` CLI being installed.
@@ -1096,17 +1364,27 @@ impl SpritesProvider {
                     self.client
                         .get(self.sprite_name_url(id)?)
                         .bearer_auth(&self.token)
+                        .headers(self.request_headers())
                         .timeout(CONTROL_TIMEOUT)
                         .send(),
                 ),
             )
             .await
             {
-                Ok(response) => response.context("sprites: GET /sprites/{name} after DELETE")?,
+                Ok(response) => response.map_err(|error| {
+                    redacted_transport_error("sprites", "GET /sprites/{name} after DELETE", &error)
+                })?,
                 Err(_) => return Ok(false),
             };
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(true);
+            }
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(lifecycle_status_error(
+                    "sprites",
+                    "GET /sprites/{name} after DELETE",
+                    response.status(),
+                ));
             }
 
             let now = tokio::time::Instant::now();
@@ -1160,6 +1438,14 @@ impl SpritesProvider {
         {
             tracing::debug!(target: "thegn::sprites", sprite = %name, "cannot write the creation marker: {error:#}");
         }
+    }
+
+    /// Renew the creation-marker lease only after the local ownership ledger
+    /// still proves this listed sprite belongs to this controller and account.
+    pub async fn renew_owned_marker(&self, name: &str) -> Result<()> {
+        self.prove_listed_sprite(name).await?;
+        self.write_marker(name).await;
+        Ok(())
     }
 
     /// A listed sprite is used only when this instance's ledger proves it
@@ -1224,10 +1510,18 @@ impl SpritesProvider {
                     .client
                     .get(self.sprite_name_url(id)?)
                     .bearer_auth(&self.token)
+                    .headers(self.request_headers())
                     .timeout(CONTROL_TIMEOUT)
                     .send()
                     .await
                 {
+                    Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                        return Err(lifecycle_status_error(
+                            "sprites",
+                            "GET /sprites/{name} before DELETE",
+                            resp.status(),
+                        ));
+                    }
                     Ok(resp) => resp.status() == reqwest::StatusCode::NOT_FOUND,
                     Err(_) => false,
                 };
@@ -1246,19 +1540,45 @@ impl SpritesProvider {
         // teardown (the observed "sprites destroy failed (500)") is retried a few
         // times with a short backoff rather than immediately leaking a paid
         // sandbox. 404 (already gone) and 2xx are terminal-OK; other 4xx are the
-        // caller's fault and won't change on retry, so we stop early.
+        // caller's fault and won't change on retry, so we stop early. A
+        // transient transport error (timeout, refused connection) is retried
+        // the same way: a flaky network must not leak the sandbox either.
         const ATTEMPTS: u32 = 3;
-        let mut last_status = None;
+        let mut last_error = None;
         for attempt in 0..ATTEMPTS {
-            let resp = self
+            let resp = match self
                 .client
                 .delete(self.sprite_name_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: DELETE /sprites/{name}")?;
+            {
+                Ok(resp) => resp,
+                Err(error) => {
+                    // A reset after connect is a request-send error in reqwest,
+                    // not a connect error. For this idempotent teardown only,
+                    // retry that category within the same bounded budget.
+                    let transient = transient_err(&error) || error.is_request();
+                    last_error = Some(redacted_transport_error(
+                        "sprites",
+                        "DELETE /sprites/{name}",
+                        &error,
+                    ));
+                    if !transient {
+                        break;
+                    }
+                    if attempt + 1 < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    continue;
+                }
+            };
             let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(sprites_rate_limit(&resp, "delete")));
+            }
             // 404 = already gone — idempotent teardown.
             if status == reqwest::StatusCode::NOT_FOUND {
                 if let Some(account) = custody_account.as_deref() {
@@ -1271,6 +1591,11 @@ impl SpritesProvider {
             if status.is_success() {
                 let confirmed = match self.confirm_sprite_gone(id, budget, poll).await {
                     Ok(confirmed) => confirmed,
+                    Err(error) if is_provider_auth_expired(&error) => {
+                        return Err(error.context(format!(
+                            "sprites: cannot confirm DELETE for {id}; keeping ownership record"
+                        )));
+                    }
                     Err(error) => {
                         tracing::debug!(target: "thegn::sprites", %error, "sprites: delete confirmation GET failed");
                         false
@@ -1289,7 +1614,11 @@ impl SpritesProvider {
                     budget.as_secs()
                 ));
             }
-            last_status = Some(status);
+            last_error = Some(lifecycle_status_error(
+                "sprites",
+                "DELETE /sprites/{name}",
+                status,
+            ));
             if !transient_status(status) {
                 break;
             }
@@ -1297,12 +1626,7 @@ impl SpritesProvider {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        Err(anyhow!(
-            "sprites destroy failed ({})",
-            last_status
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "no response".into())
-        ))
+        Err(last_error.unwrap_or_else(|| anyhow!("sprites destroy failed (no response)")))
     }
 }
 
@@ -1331,6 +1655,12 @@ fn checked_exec_session(session: &str) -> Result<&str> {
 impl RemoteProvider for SpritesProvider {
     fn create<'a>(&'a self) -> BoxFuture<'a, Result<SandboxHandle>> {
         Box::pin(async move {
+            if self.memory_limit_mb > 0 && self.api_version == 2 {
+                return Err(SpritesUnsupportedError {
+                    operation: "memory policy",
+                }
+                .into());
+            }
             // Ownership first: a sprite is never created without a ledger
             // record, so a missing scope refuses before any request.
             let scope = self.scope.clone().ok_or_else(|| {
@@ -1379,7 +1709,6 @@ impl RemoteProvider for SpritesProvider {
             // definitively refused (removed explicitly below), so the reaper can
             // resolve an ambiguous outcome.
             guard.preserve();
-            drop(guard);
 
             // Bounded per-request timeout + a small retry budget: a cold-booting
             // control plane can stall or transiently 5xx, and an untimed create is
@@ -1393,8 +1722,13 @@ impl RemoteProvider for SpritesProvider {
                     .client
                     .post(self.sprites_url()?)
                     .bearer_auth(&self.token)
-                    .timeout(CONTROL_TIMEOUT)
-                    .json(&Self::create_body(&self.name))
+                    .headers(self.request_headers())
+                    .timeout(if self.api_version == 2 {
+                        Duration::from_secs(600)
+                    } else {
+                        CONTROL_TIMEOUT
+                    })
+                    .json(&Self::create_body_for_version(&self.name, self.api_version))
                     .send()
                     .await
                 {
@@ -1402,10 +1736,24 @@ impl RemoteProvider for SpritesProvider {
                         let status = resp.status();
                         if status.is_success() {
                             let body = response_json(resp, "sprites", "POST /sprites").await?;
+                            if self.api_version == 2
+                                && body
+                                    .get("backend")
+                                    .or_else(|| {
+                                        body.get("sprite").and_then(|sprite| sprite.get("backend"))
+                                    })
+                                    .and_then(serde_json::Value::as_str)
+                                    != Some("sprites_2")
+                            {
+                                self.forget_record(&dir, &self.name).await;
+                                return Err(anyhow!(
+                                    "sprites: create did not confirm backend sprites_2; refusing a Sprites 1 result"
+                                ));
+                            }
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
-                                self.forget_record(&dir, &self.name).await;
+                                self.forget_reservation(&dir, &guard, &scope).await;
                                 let shown = echoed
                                     .chars()
                                     .filter(|character| !character.is_control())
@@ -1420,6 +1768,23 @@ impl RemoteProvider for SpritesProvider {
                             created = Some(self.name.clone());
                             break;
                         }
+                        if status == reqwest::StatusCode::UNAUTHORIZED {
+                            let error = lifecycle_status_error("sprites", "POST /sprites", status);
+                            if ambiguous {
+                                return Err(error.context(
+                                    "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
+                                ));
+                            }
+                            self.forget_reservation(&dir, &guard, &scope).await;
+                            return Err(error);
+                        }
+                        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            let rate_limit = sprites_rate_limit(&resp, "create");
+                            if !ambiguous {
+                                self.forget_record(&dir, &self.name).await;
+                            }
+                            return Err(anyhow::Error::new(rate_limit));
+                        }
                         if status == reqwest::StatusCode::CONFLICT {
                             if prior {
                                 // Ours from an earlier (ambiguous) attempt.
@@ -1428,7 +1793,7 @@ impl RemoteProvider for SpritesProvider {
                             }
                             // Someone else's name: drop the fresh intent so it
                             // can never prove a foreign sprite ours.
-                            self.forget_record(&dir, &self.name).await;
+                            self.forget_reservation(&dir, &guard, &scope).await;
                             let ambiguity = if ambiguous {
                                 " (an earlier attempt in this create may have made it: thegn env reap --provider sprites --unrecorded lists it, and thegn env adopt records it)"
                             } else {
@@ -1452,7 +1817,10 @@ impl RemoteProvider for SpritesProvider {
                     }
                     Err(e) => {
                         ambiguous = true;
-                        last = Some(e.to_string());
+                        last = Some(format!(
+                            "{:#}",
+                            redacted_transport_error("sprites", "POST /sprites", &e)
+                        ));
                         if !transient_err(&e) {
                             break;
                         }
@@ -1464,7 +1832,7 @@ impl RemoteProvider for SpritesProvider {
             }
             let Some(name) = created else {
                 if refused {
-                    self.forget_record(&dir, &self.name).await;
+                    self.forget_reservation(&dir, &guard, &scope).await;
                 }
                 // Otherwise (transport failure, exhausted 5xx) the intent stays
                 // for the reaper: the sprite may exist.
@@ -1510,7 +1878,7 @@ impl RemoteProvider for SpritesProvider {
 
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let (inventory, duplicate) = self.list_inventory_detail().await;
+            let (inventory, duplicate, auth_error) = self.list_inventory_detail().await;
             match inventory {
                 crate::vps::Inventory::Complete(names) => Ok(names),
                 crate::vps::Inventory::Partial { reason, .. } => Err(match reason {
@@ -1541,7 +1909,10 @@ impl RemoteProvider for SpritesProvider {
                         )
                     }
                 }),
-                crate::vps::Inventory::Unknown(reason) => Err(anyhow!(reason)),
+                crate::vps::Inventory::Unknown(reason) => {
+                    Err(auth_error.unwrap_or_else(|| anyhow!(reason)))
+                }
+                crate::vps::Inventory::UnknownError(error) => Err(auth_error.unwrap_or(error)),
             }
         })
     }
@@ -1555,26 +1926,45 @@ impl SpritesProvider {
 
     /// The typed `thegn fleet` inventory (the same paged, bounded listing).
     pub async fn sandbox_inventory(&self) -> Result<InventoryReport> {
-        InventoryReport::from_inventory(self.list_infos_detail().await.0)
+        let (inventory, _, typed_error) = self.list_infos_detail().await;
+        if let Some(error) =
+            typed_error.filter(|error| error.downcast_ref::<ProviderAuthExpired>().is_some())
+        {
+            return Err(error);
+        }
+        InventoryReport::from_inventory(inventory)
     }
 
-    /// The name inventory plus, for `DuplicateId`, the offending name (so
-    /// `list()` can keep its legacy message).
-    async fn list_inventory_detail(&self) -> (crate::vps::Inventory<String>, Option<String>) {
-        let (inventory, duplicate) = self.list_infos_detail().await;
-        (inventory.map_rows(|row| row.id), duplicate)
+    /// The name inventory plus the duplicate name for legacy list errors and
+    /// any typed auth error needed by lifecycle callers.
+    async fn list_inventory_detail(
+        &self,
+    ) -> (
+        crate::vps::Inventory<String>,
+        Option<String>,
+        Option<anyhow::Error>,
+    ) {
+        let (inventory, duplicate, auth_error) = self.list_infos_detail().await;
+        (inventory.map_rows(|row| row.id), duplicate, auth_error)
     }
 
-    /// The typed inventory plus, for `DuplicateId`, the offending name.
-    async fn list_infos_detail(&self) -> (crate::vps::Inventory<SandboxInfo>, Option<String>) {
+    /// The typed inventory plus duplicate-name and auth-error details retained
+    /// for the lifecycle adapter when inventory is unavailable.
+    async fn list_infos_detail(
+        &self,
+    ) -> (
+        crate::vps::Inventory<SandboxInfo>,
+        Option<String>,
+        Option<anyhow::Error>,
+    ) {
         use crate::vps::{Inventory, PartialReason};
         let authority = match self.authority() {
             Ok(authority) => authority,
-            Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
+            Err(error) => return (Inventory::Unknown(format!("{error:#}")), None, None),
         };
         let _permit = match CONTROL_GATE.acquire(&authority).await {
             Ok(permit) => permit,
-            Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
+            Err(error) => return (Inventory::Unknown(format!("{error:#}")), None, None),
         };
         let listing = async {
             let mut names: Vec<SandboxInfo> = Vec::new();
@@ -1590,6 +1980,7 @@ impl SpritesProvider {
                             reason: PartialReason::PageCap,
                         },
                         None,
+                        None,
                     );
                 }
                 pages += 1;
@@ -1601,7 +1992,15 @@ impl SpritesProvider {
                 .await;
                 let page = match page {
                     Ok(page) => page,
-                    Err(error) => return (Inventory::Unknown(format!("{error:#}")), None),
+                    Err(error) => {
+                        // Typed errors a caller acts on ride along: expired
+                        // auth, and a Sprites 2 rate limit with its Retry-After.
+                        let keep = error.downcast_ref::<ProviderAuthExpired>().is_some()
+                            || error.downcast_ref::<SpritesRateLimitError>().is_some();
+                        let message = format!("{error:#}");
+                        let typed_error = if keep { Some(error) } else { None };
+                        return (Inventory::Unknown(message), None, typed_error);
+                    }
                 };
                 if names.len().saturating_add(page.rows.len()) > crate::vps::MAX_INVENTORY_ROWS {
                     return (
@@ -1609,6 +2008,7 @@ impl SpritesProvider {
                             rows: names,
                             reason: PartialReason::RowCap,
                         },
+                        None,
                         None,
                     );
                 }
@@ -1620,18 +2020,20 @@ impl SpritesProvider {
                                 reason: PartialReason::DuplicateId,
                             },
                             Some(row.id),
+                            None,
                         );
                     }
                     names.push(row);
                 }
                 let Some(next) = page.next else {
-                    return (Inventory::Complete(names), None);
+                    return (Inventory::Complete(names), None, None);
                 };
                 if !seen_tokens.insert(next.clone()) {
                     return (
                         Inventory::Unknown(
                             "sprites list returned a repeated continuation token".to_string(),
                         ),
+                        None,
                         None,
                     );
                 }
@@ -1647,6 +2049,7 @@ impl SpritesProvider {
                     rows: Vec::new(),
                     reason: PartialReason::Budget,
                 },
+                None,
                 None,
             ),
         }
@@ -1899,11 +2302,14 @@ impl ProviderEgress for SpritesProvider {
                 .client
                 .post(self.policy_network_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .json(&body)
                 .send()
                 .await
-                .context("sprites: POST /policy/network")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "POST /policy/network", &error)
+                })?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -1920,10 +2326,13 @@ impl ProviderEgress for SpritesProvider {
                 .client
                 .get(self.policy_network_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: GET /policy/network")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "GET /policy/network", &error)
+                })?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(anyhow!("sprites GET /policy/network failed ({status})"));
@@ -2028,8 +2437,10 @@ impl SpritesProvider {
                 continue;
             };
             let data = v.get("data").and_then(|d| d.as_str()).unwrap_or("");
-            if let Some(rest) = data.trim().strip_prefix("ID:") {
-                return Some(rest.trim().to_string());
+            if let Some(rest) = data.trim().strip_prefix("ID:")
+                && let Some(id) = Some(rest.trim()).filter(|id| !id.is_empty())
+            {
+                return Some(id.to_string());
             }
             if v.get("type").and_then(|t| t.as_str()) == Some("complete")
                 && let Some(rest) = data.strip_prefix("Checkpoint ")
@@ -2088,11 +2499,12 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .post(self.checkpoint_create_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .json(&serde_json::Value::Object(body))
                 .send()
                 .await
-                .context("sprites: POST /checkpoint")?;
+                .map_err(|error| redacted_transport_error("sprites", "POST /checkpoint", &error))?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(anyhow!("sprites checkpoint failed ({status})"));
@@ -2177,10 +2589,13 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .get(self.checkpoint_url(id, checkpoint)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: GET /checkpoints/{id}")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "GET /checkpoints/{id}", &error)
+                })?;
             let checkpoint_status = checkpoint_resp.status();
             if checkpoint_status == reqwest::StatusCode::NOT_FOUND {
                 return Err(anyhow!(
@@ -2215,10 +2630,13 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .post(self.restore_url(id, checkpoint)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: POST /checkpoints/{id}/restore")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "POST /checkpoints/{id}/restore", &error)
+                })?;
             if resp.status().is_success() {
                 let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore").await?;
                 match Self::stream_outcome(&text) {
@@ -2369,9 +2787,19 @@ pub(crate) fn join_remote(base: &str, rel: &str) -> String {
     }
 }
 
+fn absolute_file_operation_path(path: &str) -> String {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
 /// Collect files under `root` as `(absolute, relative)` pairs for upload. Pure +
 /// iterative (no recursion); skips `.git` (never sync the repo metadata into a
-/// sandbox). Returns an error only if `root` can't be read.
+/// sandbox). Errors if `root` is missing, a walk step fails, or a path is not
+/// valid UTF-8. Blocking: async callers run it on the blocking pool.
 fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     use ignore::WalkBuilder;
     // A missing source is an error (don't silently sync nothing).
@@ -2387,7 +2815,6 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     // clone). Dotfiles are KEPT (`hidden(false)`) since `.envrc`/`.config` are real
     // state; `require_git(false)` applies `.gitignore` even though a worktree's
     // `.git` is a file pointing into the canonical repo.
-    let mut out = Vec::new();
     let walk = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -2396,14 +2823,43 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
         .require_git(false)
         .filter_entry(|e| e.file_name() != ".git")
         .build();
-    for entry in walk.flatten() {
+    collect_walked(root, walk)
+}
+
+/// The file list from a walk of `root`. A walk error (an unreadable or
+/// vanished directory) fails the sync rather than silently dropping files from
+/// the upload and the baseline, and a path that is not valid UTF-8 is refused:
+/// a lossy name could make two local files upload to one remote path.
+fn collect_walked(
+    root: &Path,
+    walk: impl IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+) -> Result<Vec<(std::path::PathBuf, String)>> {
+    let mut out = Vec::new();
+    for entry in walk {
+        let entry = entry
+            .map_err(|error| anyhow!("{error}"))
+            .with_context(|| format!("walk {}", root.display()))?;
+        if let Some(error) = entry.error() {
+            return Err(anyhow!("{error}"))
+                .with_context(|| format!("walk {}", entry.path().display()));
+        }
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(rel) = entry.path().strip_prefix(root)
         {
-            out.push((
-                entry.path().to_path_buf(),
-                rel.to_string_lossy().replace('\\', "/"),
-            ));
+            rel.to_str().with_context(|| {
+                format!(
+                    "refusing to sync {}: the path is not valid UTF-8",
+                    entry.path().display()
+                )
+            })?;
+            // Join the path's own components with `/`: a blanket `\` → `/`
+            // rewrite would split a Unix file named `a\b` into `a/b`.
+            let rel = rel
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((entry.path().to_path_buf(), rel));
         }
     }
     Ok(out)
@@ -2419,6 +2875,27 @@ pub trait ProviderFiles: Send + Sync {
     -> BoxFuture<'a, Result<()>>;
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>>;
     fn delete<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Read a file, refusing one larger than `max` bytes. Providers stream the
+    /// transfer and abort it once it passes `max`, so the host never buffers
+    /// more than about `max` bytes of a file the sandbox controls. The default
+    /// checks after a full [`read`](Self::read): only for providers whose `read`
+    /// is itself bounded (test doubles); every network provider overrides it.
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let data = self.read(id, path).await?;
+            anyhow::ensure!(
+                data.len() <= max,
+                "read {path}: the file exceeds the {max}-byte limit"
+            );
+            Ok(data)
+        })
+    }
 
     /// Write `data` as an **executable** (mode 0755 where the provider's file API
     /// supports a mode). Default delegates to [`write`](Self::write) — the bytes
@@ -2581,11 +3058,58 @@ pub(crate) async fn upload_tree<F: ProviderFiles + ?Sized>(
     local: &Path,
     remote: &str,
 ) -> Result<SyncBaseline> {
+    upload_tree_with_io(
+        files,
+        id,
+        local.to_path_buf(),
+        remote,
+        |root: std::path::PathBuf| collect_files(&root),
+        std::fs::read,
+    )
+    .await
+}
+
+async fn upload_tree_with_io<F, Walk, ReadFile>(
+    files: &F,
+    id: &str,
+    root: std::path::PathBuf,
+    remote: &str,
+    walk: Walk,
+    read_file: ReadFile,
+) -> Result<SyncBaseline>
+where
+    F: ProviderFiles + ?Sized,
+    Walk: FnOnce(std::path::PathBuf) -> Result<Vec<(std::path::PathBuf, String)>> + Send + 'static,
+    ReadFile: Fn(std::path::PathBuf) -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
+{
     use sha2::{Digest, Sha256};
 
     let mut baseline = SyncBaseline::new();
-    for (abs, rel) in collect_files(local)? {
-        let data = std::fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
+    // The gitignore walk and the reads are blocking file I/O: keep them on the
+    // blocking pool, never on the async runtime.
+    let selected = tokio::task::spawn_blocking(move || walk(root))
+        .await
+        .context("sync: file walk worker failed")??;
+    // Validate the complete upload before the first provider write. Some local
+    // names (notably `\\` on Unix) cannot be represented as safe remote
+    // components and would make pull-back reject the very baseline we create.
+    for (abs, rel) in &selected {
+        for component in rel.split('/') {
+            anyhow::ensure!(
+                valid_remote_component(component),
+                "unsupported local path component {component:?} in {}",
+                abs.display()
+            );
+        }
+    }
+    let read_file = Arc::new(read_file);
+    for (abs, rel) in selected {
+        let path = abs.clone();
+        let read_file = Arc::clone(&read_file);
+        let data = tokio::task::spawn_blocking(move || read_file(path))
+            .await
+            .context("sync: file read worker failed")?
+            .with_context(|| format!("read {}", abs.display()))?;
         files.write(id, &join_remote(remote, &rel), &data).await?;
         baseline.insert(rel, Sha256::digest(&data).into());
     }
@@ -2929,6 +3453,11 @@ impl SpritesProvider {
     /// once the in-guest fs service is up. Bounded by construction: each probe is
     /// itself capped by [`CONTROL_TIMEOUT`], and the loop stops at `budget`.
     async fn wait_ready(&self, id: &str, budget: std::time::Duration) -> Result<()> {
+        if self.api_version == 2 {
+            // Sprites 2 create waits for the Sprite to be running. The old
+            // filesystem readiness probe does not exist in that API.
+            return Ok(());
+        }
         // Adaptive: a cold sprite usually answers within a few seconds, so probe
         // quickly at first (250 ms) and back off to 1 s for a slow boot.
         const PROBE_BACKOFF_START: std::time::Duration = std::time::Duration::from_millis(250);
@@ -2973,29 +3502,43 @@ impl SpritesProvider {
             data.len() <= FILE_TRANSFER_BODY_LIMIT,
             "sprites file write exceeded the {FILE_TRANSFER_BODY_LIMIT}-byte limit"
         );
-        let resp = self
+        let request = self
             .client
             .put(self.fs_op_url(id, "write")?)
             .bearer_auth(&self.token)
-            .timeout(FILE_TRANSFER_TIMEOUT)
-            .query(&[
+            .headers(self.request_headers())
+            .timeout(FILE_TRANSFER_TIMEOUT);
+        let request = if self.api_version == 2 {
+            request.query(&[
                 ("path", path),
                 ("workingDir", "/"),
                 ("mode", mode),
-                // The published parameter (openapi PUT /v1/sprites/{name}/fs/write).
-                ("mkdir", "true"),
-                // Kept: the live API created nested parents with it (agent_configs.rs:1702).
                 ("mkdirParents", "true"),
             ])
+        } else {
+            request.query(&[
+                ("path", path),
+                ("workingDir", "/"),
+                ("mode", mode),
+                ("mkdir", "true"),
+                ("mkdirParents", "true"),
+            ])
+        };
+        let resp = request
             .header("Content-Type", "application/octet-stream")
             .body(data.to_vec())
             .send()
             .await
-            .context("sprites: PUT /fs/write")?;
-        if resp.status().is_success() {
+            .map_err(|error| redacted_transport_error("sprites", "PUT /fs/write", &error))?;
+        let status = resp.status();
+        if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(anyhow::Error::new(sprites_rate_limit(&resp, "fs/write")));
+        }
+        if status.is_success() {
             Ok(())
         } else {
-            Err(anyhow!("sprites write {path} failed ({})", resp.status()))
+            // Typed like `fs_read_capped`: callers classify a 404 by status.
+            Err(ProviderHttpStatusError::new(format!("sprites write {path} failed"), status).into())
         }
     }
 
@@ -3011,25 +3554,292 @@ impl SpritesProvider {
         let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         Some(FileEntry { name, is_dir, size })
     }
+
+    /// Parse a whole `/fs/list` answer: `{ "entries": [...] }` (a `null`
+    /// array is an empty directory) or a bare array. An unrecognised envelope
+    /// or a nameless entry is an error, never a shorter listing: a sync pull
+    /// would otherwise silently skip the sandbox's files.
+    fn parse_list_dir(v: &serde_json::Value) -> Result<Vec<FileEntry>> {
+        let entries = match v.get("entries") {
+            Some(serde_json::Value::Null) => return Ok(Vec::new()),
+            Some(entries) => entries.as_array(),
+            None => v.as_array(),
+        }
+        .ok_or_else(|| {
+            anyhow!("sprites: GET /fs/list returned an unrecognised listing envelope")
+        })?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                Self::parse_entry(entry).ok_or_else(|| {
+                    anyhow!("sprites: GET /fs/list entry {index} has no string name")
+                })
+            })
+            .collect()
+    }
+}
+
+impl SpritesProvider {
+    /// Read a file without exposing binary bytes to Sprites 2's text exec
+    /// stream. The encoded data is fetched in bounded chunks so each exec stays
+    /// under the HTTP exec output cap.
+    async fn fs_read_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
+        if self.api_version == 2 {
+            return self.fs_read_v2_capped(id, path, limit).await;
+        }
+        let resp = self
+            .client
+            .get(self.fs_op_url(id, "read")?)
+            .bearer_auth(&self.token)
+            .headers(self.request_headers())
+            .timeout(FILE_TRANSFER_TIMEOUT)
+            .query(&[("path", path), ("workingDir", "/")])
+            .send()
+            .await
+            .map_err(|error| redacted_transport_error("sprites", "GET /fs/read", &error))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ProviderHttpStatusError::new(
+                format!("sprites read {path} failed"),
+                status,
+            )
+            .into());
+        }
+        response_bytes(resp, "sprites", "GET /fs/read", limit).await
+    }
+
+    async fn fs_read_v2_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        self.fs_read_v2_capped_with_timeout(id, path, limit, FILE_TRANSFER_TIMEOUT)
+            .await
+    }
+
+    async fn fs_read_v2_capped_with_timeout(
+        &self,
+        id: &str,
+        path: &str,
+        limit: usize,
+        transfer_timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        const CHUNK_BYTES: usize = 393_216;
+        let id = checked_sprite_name(id)?;
+        let absolute_path = absolute_file_operation_path(path);
+        let transfer_deadline = tokio::time::Instant::now() + transfer_timeout;
+        let remaining = transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let probe_script = concat!(
+            "if [ -L \"$1\" ]; then echo 'not a regular file' >&2; exit 2; fi; ",
+            "if [ ! -e \"$1\" ]; then exec /usr/bin/wc -c -- \"$1\"; fi; ",
+            "if [ ! -f \"$1\" ]; then echo 'not a regular file' >&2; exit 2; fi; ",
+            "exec /usr/bin/wc -c -- \"$1\""
+        );
+        let (code, output) = tokio::time::timeout_at(
+            transfer_deadline,
+            self.run_exec_within(
+                id,
+                &[
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    probe_script.into(),
+                    "sprites-read".into(),
+                    absolute_path.clone(),
+                ],
+                None,
+                &[],
+                remaining,
+            ),
+        )
+        .await
+        .context("sprites: file read exceeded its transfer deadline")??;
+        if code != 0 && output.contains("No such file or directory") {
+            return Err(ProviderHttpStatusError::new(
+                format!("sprites read {path} failed"),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into());
+        }
+        anyhow::ensure!(
+            code == 0,
+            "sprites: file size check for {path} exited {code}: {output}"
+        );
+        let size = output
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("sprites: invalid file size response for {path}"))?;
+        anyhow::ensure!(
+            size <= limit,
+            "sprites: file {path} is {size} bytes, over the {limit}-byte read limit"
+        );
+
+        let quoted_path = thegn_core::util::sh_quote(&absolute_path);
+        let mut bytes = Vec::with_capacity(size);
+        for offset in (0..size).step_by(CHUNK_BYTES) {
+            let remaining =
+                transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "sprites: file read exceeded its transfer deadline"
+            );
+            let script = format!(
+                "dd if={quoted_path} bs={CHUNK_BYTES} skip={} count=1 status=none | base64 -w0",
+                offset / CHUNK_BYTES
+            );
+            let (code, output) = tokio::time::timeout_at(
+                transfer_deadline,
+                self.run_exec_within(
+                    id,
+                    &[
+                        "/bin/bash".into(),
+                        "-o".into(),
+                        "pipefail".into(),
+                        "-c".into(),
+                        script,
+                    ],
+                    None,
+                    &[],
+                    remaining,
+                ),
+            )
+            .await
+            .context("sprites: file read exceeded its transfer deadline")??;
+            anyhow::ensure!(
+                code == 0,
+                "sprites: file read for {path} exited {code}: {output}"
+            );
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(output.as_bytes())
+                .with_context(|| format!("sprites: invalid base64 while reading {path}"))?;
+            let expected = (size - bytes.len()).min(CHUNK_BYTES);
+            anyhow::ensure!(
+                chunk.len() <= expected && bytes.len().saturating_add(chunk.len()) <= limit,
+                "sprites: file {path} grew beyond its probed size or read limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        anyhow::ensure!(
+            bytes.len() == size,
+            "sprites: file {path} changed while it was being read"
+        );
+        let remaining = transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "sprites: file read exceeded its transfer deadline"
+        );
+        let (code, final_size) = tokio::time::timeout_at(
+            transfer_deadline,
+            self.run_exec_within(
+                id,
+                &[
+                    "/usr/bin/wc".into(),
+                    "-c".into(),
+                    "--".into(),
+                    absolute_path,
+                ],
+                None,
+                &[],
+                remaining,
+            ),
+        )
+        .await
+        .context("sprites: file read exceeded its transfer deadline")??;
+        anyhow::ensure!(
+            code == 0,
+            "sprites: final file size check for {path} exited {code}: {final_size}"
+        );
+        let final_size = final_size
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("sprites: invalid final file size response for {path}"))?;
+        anyhow::ensure!(
+            final_size == size,
+            "sprites: file {path} changed while it was being read"
+        );
+        Ok(bytes)
+    }
+
+    async fn fs_list_v2(&self, id: &str, path: &str) -> Result<Vec<FileEntry>> {
+        let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+        let id = checked_sprite_name(id)?;
+        let absolute_path = absolute_file_operation_path(path);
+        let quoted_path = thegn_core::util::sh_quote(&absolute_path);
+        let script = format!(
+            "if [ -L {quoted_path} ] || [ ! -d {quoted_path} ]; then echo 'listing root is not a directory' >&2; exit 2; fi; find {quoted_path} -mindepth 1 -maxdepth 1 -printf '%y\\0%s\\0%f\\0' | base64 -w0"
+        );
+        let (code, output) = self
+            .run_exec_with_output_limit(
+                id,
+                &[
+                    "/bin/bash".into(),
+                    "-o".into(),
+                    "pipefail".into(),
+                    "-c".into(),
+                    script,
+                ],
+                None,
+                &[],
+                CONTROL_TIMEOUT,
+                SPRITES2_LIST_OUTPUT_LIMIT,
+            )
+            .await?;
+        anyhow::ensure!(
+            code == 0,
+            "sprites: directory listing for {path} exited {code}: {output}"
+        );
+        let entries = base64::engine::general_purpose::STANDARD
+            .decode(output.as_bytes())
+            .with_context(|| format!("sprites: invalid base64 while listing {path}"))?;
+        let fields = entries.split(|byte| *byte == 0).collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.last().is_some_and(|field| field.is_empty()) && fields.len() % 3 == 1,
+            "sprites: malformed directory listing under {path}"
+        );
+        fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|entry| {
+                let kind = entry[0];
+                let size = std::str::from_utf8(entry[1])
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry size under {path}"))?;
+                let name = std::str::from_utf8(entry[2])
+                    .ok()
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry name under {path}"))?;
+                let is_dir = match kind {
+                    b"d" => true,
+                    b"f" | b"l" => false,
+                    _ => false,
+                };
+                Ok(FileEntry {
+                    name: name.to_string(),
+                    is_dir,
+                    size,
+                })
+            })
+            .collect()
+    }
 }
 
 impl ProviderFiles for SpritesProvider {
     fn read<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
-            let resp = self
-                .client
-                .get(self.fs_op_url(id, "read")?)
-                .bearer_auth(&self.token)
-                .timeout(FILE_TRANSFER_TIMEOUT)
-                .query(&[("path", path), ("workingDir", "/")])
-                .send()
+            self.fs_read_capped(id, path, FILE_TRANSFER_BODY_LIMIT)
                 .await
-                .context("sprites: GET /fs/read")?;
-            if !resp.status().is_success() {
-                return Err(anyhow!("sprites read {path} failed ({})", resp.status()));
-            }
-            response_bytes(resp, "sprites", "GET /fs/read", FILE_TRANSFER_BODY_LIMIT).await
+        })
+    }
+
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            self.fs_read_capped(id, path, max.min(FILE_TRANSFER_BODY_LIMIT))
+                .await
         })
     }
 
@@ -3062,37 +3872,37 @@ impl ProviderFiles for SpritesProvider {
 
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
         Box::pin(async move {
+            if self.api_version == 2 {
+                return self.fs_list_v2(id, path).await;
+            }
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
                 .get(self.fs_op_url(id, "list")?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .query(&[("path", path), ("workingDir", "/")])
                 .send()
                 .await
-                .context("sprites: GET /fs/list")?;
+                .map_err(|error| redacted_transport_error("sprites", "GET /fs/list", &error))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("sprites list {path} failed ({})", resp.status()));
             }
             let v = response_json(resp, "sprites", "GET /fs/list").await?;
-            let arr = v
-                .get("entries")
-                .and_then(|e| e.as_array())
-                .cloned()
-                .or_else(|| v.as_array().cloned())
-                .unwrap_or_default();
-            Ok(arr.iter().filter_map(Self::parse_entry).collect())
+            Self::parse_list_dir(&v)
         })
     }
 
     fn delete<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.require_sprites1("fs/delete")?;
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
                 .delete(self.fs_op_url(id, "delete")?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 // UNVERIFIED which form the server honours; send both the live
                 // query parameters and the documented JSON body.
@@ -3105,7 +3915,9 @@ impl ProviderFiles for SpritesProvider {
                 }))
                 .send()
                 .await
-                .context("sprites: DELETE /fs/delete")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "DELETE /fs/delete", &error)
+                })?;
             if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
                 Ok(())
             } else {
@@ -4289,6 +5101,18 @@ impl SpritesProvider {
         env: &[(String, String)],
         deadline: Duration,
     ) -> Result<(i32, String)> {
+        if self.api_version == 2 {
+            return self
+                .run_exec_http_v2(
+                    id,
+                    argv,
+                    cwd,
+                    env,
+                    deadline,
+                    crate::vps::ssh_shim::EXEC_OUTPUT_CAP,
+                )
+                .await;
+        }
         let spec = ExecSpec {
             argv: argv.to_vec(),
             tty: false,
@@ -4349,6 +5173,134 @@ impl SpritesProvider {
         Ok((code, append_stderr_tail(output, code, &stderr)))
     }
 
+    async fn run_exec_http_v2(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        deadline: Duration,
+        output_limit: usize,
+    ) -> Result<(i32, String)> {
+        anyhow::ensure!(!argv.is_empty(), "sprites: exec argv must not be empty");
+        let id = checked_sprite_name(id)?;
+        let timeout_ms = deadline.as_millis().clamp(1, 600_000) as u64;
+        let mut body = serde_json::json!({
+            "argv": argv,
+            "env": env
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+            "timeout_ms": timeout_ms,
+            "max_output_bytes": output_limit,
+        });
+        if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+            body["dir"] = serde_json::Value::String(cwd.to_string());
+        }
+        let url = format!("{}/sprites/{id}/exec", self.base()?);
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .headers(self.request_headers())
+            .timeout(Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(10)))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| redacted_transport_error("sprites", "POST /exec", &error))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(anyhow::Error::new(sprites_rate_limit(&response, "exec")));
+        }
+        if !response.status().is_success() {
+            return Err(lifecycle_status_error(
+                "sprites",
+                "POST /exec",
+                response.status(),
+            ));
+        }
+        let response_limit = (20 * 1024 * 1024).max(
+            output_limit
+                .saturating_mul(2)
+                .saturating_add(4 * 1024 * 1024),
+        );
+        let bytes = response_bytes(response, "sprites", "POST /exec", response_limit).await?;
+        let mut output = Vec::new();
+        let mut dropped = 0usize;
+        let mut saw_stream = false;
+        let mut exit_status = None;
+        for line in bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let event: serde_json::Value =
+                serde_json::from_slice(line).context("sprites: invalid Sprites 2 exec event")?;
+            match event.get("type").and_then(serde_json::Value::as_str) {
+                Some("stdout" | "stderr") => {
+                    saw_stream = true;
+                    if let Some(data) = event.get("data").and_then(serde_json::Value::as_str) {
+                        let available = output_limit.saturating_sub(output.len());
+                        let bytes = data.as_bytes();
+                        let kept = available.min(bytes.len());
+                        output.extend_from_slice(&bytes[..kept]);
+                        dropped = dropped.saturating_add(bytes.len() - kept);
+                    }
+                }
+                Some("exec") => {
+                    exit_status = event
+                        .get("exit_status")
+                        .and_then(serde_json::Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok());
+                    if !saw_stream {
+                        for key in ["stdout", "stderr"] {
+                            if let Some(data) = event.get(key).and_then(serde_json::Value::as_str) {
+                                let available = output_limit.saturating_sub(output.len());
+                                let bytes = data.as_bytes();
+                                let kept = available.min(bytes.len());
+                                output.extend_from_slice(&bytes[..kept]);
+                                dropped = dropped.saturating_add(bytes.len() - kept);
+                            }
+                        }
+                    }
+                }
+                Some("error") => {
+                    let message = event
+                        .pointer("/error/message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("exec failed");
+                    anyhow::bail!("sprites: Sprites 2 exec failed: {message}");
+                }
+                _ => {}
+            }
+        }
+        let code = exit_status
+            .ok_or_else(|| anyhow!("sprites: exec stream ended without an exit status"))?;
+        anyhow::ensure!(
+            dropped == 0,
+            "sprites: exec output exceeded the {output_limit}-byte collection limit"
+        );
+        let output = crate::vps::ssh_shim::render_capped_output(
+            &output,
+            u64::try_from(dropped).unwrap_or(u64::MAX),
+        );
+        Ok((code, output))
+    }
+
+    async fn run_exec_with_output_limit(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        deadline: Duration,
+        output_limit: usize,
+    ) -> Result<(i32, String)> {
+        if self.api_version != 2 {
+            return self.run_exec_within(id, argv, cwd, env, deadline).await;
+        }
+        self.run_exec_http_v2(id, argv, cwd, env, deadline, output_limit)
+            .await
+    }
+
     /// Run the WSS handshake (bearer auth) and spawn the bridge task. `tty`
     /// selects the wire framing: raw (PTY) vs 1-byte stream-id prefixes (non-PTY).
     async fn start_session(
@@ -4392,6 +5344,14 @@ impl SpritesProvider {
                 .into_client_request()
                 .context("sprites: build exec ws request")?;
             req.headers_mut().insert("Authorization", auth.clone());
+            if self.api_version == 2 {
+                req.headers_mut().insert(
+                    "Sprites-Api-Version",
+                    "2026-12-01"
+                        .parse()
+                        .context("sprites: API version header")?,
+                );
+            }
             let Some(attempt_timeout) =
                 next_connect_wait(start.elapsed(), CONNECT_BUDGET, ATTEMPT_TIMEOUT)
             else {
@@ -4464,6 +5424,7 @@ impl SpritesProvider {
     /// WSS endpoint (bearer auth + a `{host,port}` init frame, then a transparent
     /// byte relay). Used to tunnel an `ssh` connection to an in-sandbox `sshd`.
     pub async fn open_proxy(&self, id: &str, host: &str, port: u16) -> Result<ProxyStream> {
+        self.require_sprites1("/proxy")?;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let url = proxy_ws_url(self.base()?, id)?;
         let mut req = url
@@ -5070,7 +6031,7 @@ pub(crate) fn inventory_time_ms(obj: &serde_json::Value, keys: &[&str]) -> Optio
     // 1e11 seconds is ~year 5138; any real epoch above it is milliseconds.
     const SECONDS_CEILING: i64 = 100_000_000_000;
     let epoch = |n: i64| {
-        if n.abs() >= SECONDS_CEILING {
+        if n.unsigned_abs() >= SECONDS_CEILING as u64 {
             Some(n)
         } else {
             n.checked_mul(1000)
@@ -5117,6 +6078,7 @@ impl InventoryReport {
                 reason: reason.message().to_string(),
             }),
             Inventory::Unknown(reason) => Err(anyhow!(reason)),
+            Inventory::UnknownError(error) => Err(error),
         }
     }
 }
@@ -5334,27 +6296,38 @@ impl Provider {
     /// record is adopted (readiness, provisioning, custody) and the record retired;
     /// an adoption failure is an error and keeps the record.
     pub async fn ensure_exists(&self, name: &str) -> Result<bool> {
+        self.ensure_exists_with_object(name)
+            .await
+            .map(|(created, _)| created)
+    }
+
+    /// As [`Self::ensure_exists`], also returning the exact listed or created
+    /// provider object identity used by the lifecycle operation.
+    pub async fn ensure_exists_with_object(&self, name: &str) -> Result<(bool, String)> {
+        if let Provider::Fly(provider) = self {
+            return provider.ensure_exists_scoped(name).await;
+        }
         if let Some(owner) = self.binding_owner() {
             let name = name.to_owned();
             let owner = owner.to_owned();
             tokio::task::spawn_blocking(move || crate::vps::registry::check_owner(&name, &owner))
                 .await??;
         }
-        if self.list().await?.iter().any(|n| n == name) {
+        if let Some(object) = self.list().await?.into_iter().find(|object| object == name) {
             if let Provider::Machine0(provider) = self {
-                provider.adopt_listed_pending(name).await?;
+                provider.adopt_listed_pending(&object).await?;
             }
             if let Provider::Sprites(provider) = self {
-                provider.prove_listed_sprite(name).await?;
-                provider.write_marker(name).await;
+                provider.prove_listed_sprite(&object).await?;
+                provider.write_marker(&object).await;
             }
-            return Ok(false);
+            return Ok((false, object));
         }
-        self.create().await?;
+        let object = self.create().await?.id;
         if let Provider::Sprites(provider) = self {
-            provider.write_marker(name).await;
+            provider.write_marker(&object).await;
         }
-        Ok(true)
+        Ok((true, object))
     }
 
     fn binding_owner(&self) -> Option<&str> {
@@ -5461,6 +6434,15 @@ impl Provider {
         self.files_ops()
             .ok_or_else(|| self.no_files())?
             .read(id, path)
+            .await
+    }
+
+    /// Read a file from the sandbox fs, refusing (and aborting the transfer of)
+    /// one larger than `max` bytes. Use it for any file sandbox code can grow.
+    pub async fn read_limited(&self, id: &str, path: &str, max: usize) -> Result<Vec<u8>> {
+        self.files_ops()
+            .ok_or_else(|| self.no_files())?
+            .read_limited(id, path, max)
             .await
     }
 
@@ -5932,8 +6914,63 @@ mod tests {
         DaytonaProvider::new("https://app.daytona.io/api/", "tok", "debian:stable")
     }
 
+    #[tokio::test]
+    async fn sprites_lifecycle_list_preserves_auth_and_keeps_other_controls_distinct() {
+        for (status, expected_auth) in [
+            ("401 Unauthorized", true),
+            ("404 Not Found", false),
+            ("403 Forbidden", false),
+        ] {
+            let (base, server) = list_response(status, "sensitive response text").await;
+            let error = SpritesProvider::new(&base, "test-token", "sprite")
+                .list()
+                .await
+                .expect_err("failed list must be returned to lifecycle caller");
+            assert_eq!(
+                error.downcast_ref::<ProviderAuthExpired>().is_some(),
+                expected_auth,
+                "{status}: {error:#}"
+            );
+            assert!(!format!("{error:#} {error:?}").contains("sensitive response text"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sprites_lifecycle_list_transport_failure_is_ambiguous() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let error = SpritesProvider::new(&format!("http://{address}"), "test-token", "sprite")
+            .list()
+            .await
+            .expect_err("closed control connection must fail");
+        assert!(error.downcast_ref::<ProviderAuthExpired>().is_none());
+        server.await.unwrap();
+    }
+
     fn sprites() -> SpritesProvider {
         SpritesProvider::new("https://api.sprites.dev/v1/", "tok", "my-sprite")
+    }
+
+    #[test]
+    fn sprites_api_version_header_is_only_set_for_version_two() {
+        let v1 = SpritesProvider::new("", "tok", "sprite").request_headers();
+        assert!(!v1.contains_key("sprites-api-version"));
+
+        let v2 = SpritesProvider::new("", "tok", "sprite")
+            .with_api_version(2)
+            .request_headers();
+        assert_eq!(
+            v2.get("sprites-api-version")
+                .and_then(|value| value.to_str().ok()),
+            Some("2026-12-01")
+        );
     }
 
     #[test]
@@ -5972,6 +7009,62 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         (format!("http://{address}"), server)
+    }
+
+    /// A server that answers one request with a chunked body that never ends:
+    /// a sandbox file that keeps growing while the host downloads it.
+    async fn endless_body_server() -> (String, tokio::task::JoinHandle<u64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            assert!(n > 0);
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return 0;
+            }
+            let chunk = vec![b'x'; 16 * 1024];
+            let framed = [
+                format!("{:x}\r\n", chunk.len()).into_bytes(),
+                chunk,
+                b"\r\n".to_vec(),
+            ]
+            .concat();
+            let mut sent = 0_u64;
+            // Stop once the client hangs up (or after 64 MiB, so a client that
+            // never stops still ends the test instead of hanging it).
+            while sent < 64 * 1024 * 1024 {
+                if socket.write_all(&framed).await.is_err() {
+                    break;
+                }
+                sent += 16 * 1024;
+            }
+            sent
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn read_limited_aborts_a_growing_sprites_file_past_the_limit() {
+        let (base, server) = endless_body_server().await;
+        let provider = Provider::Sprites(SpritesProvider::new(&base, "tok", "x"));
+        let error = provider
+            .read_limited("x", "/tmp/stage/pull.bundle", 256 * 1024)
+            .await
+            .expect_err("a file past the limit must be refused");
+        assert!(
+            format!("{error:#}").contains("262144-byte body limit"),
+            "{error:#}"
+        );
+        let sent = server.await.unwrap();
+        assert!(
+            sent < 64 * 1024 * 1024,
+            "the download must stop near the limit, not drain the stream ({sent} bytes sent)"
+        );
     }
 
     async fn paged_list_server(
@@ -6016,6 +7109,14 @@ mod tests {
         responses: Vec<HttpResponse>,
         repeat: Option<HttpResponse>,
     ) -> (String, HttpSequence) {
+        http_sequence_server_delayed(responses, repeat, Duration::ZERO).await
+    }
+
+    async fn http_sequence_server_delayed(
+        responses: Vec<HttpResponse>,
+        repeat: Option<HttpResponse>,
+        delay: Duration,
+    ) -> (String, HttpSequence) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6034,18 +7135,34 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 4096];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let header_end = loop {
+                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break index + 4;
+                    }
                     let read = socket.read(&mut buffer).await.unwrap();
                     assert!(read > 0, "request ended before headers completed");
                     request.extend_from_slice(&buffer[..read]);
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end.saturating_add(content_length) {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "request ended before body completed");
+                    request.extend_from_slice(&buffer[..read]);
                 }
-                request_lines.push(
-                    String::from_utf8_lossy(&request)
-                        .lines()
-                        .next()
-                        .expect("HTTP request must contain a request line")
-                        .to_string(),
-                );
+                request_lines.push(String::from_utf8_lossy(&request).into_owned());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let (status, body) = response;
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -7288,6 +8405,7 @@ mod tests {
             crate::machine0::Machine0Spec {
                 endpoint: String::new(),
                 api_key: "k".into(),
+                account_identity: "test-credential".into(),
                 name: "tg-m0-1".into(),
                 image: String::new(),
                 size: String::new(),
@@ -7407,7 +8525,10 @@ mod tests {
 
         let requests = server.await.unwrap();
         assert_eq!(
-            requests,
+            requests
+                .iter()
+                .map(|request| request.lines().next().unwrap_or_default())
+                .collect::<Vec<_>>(),
             vec![
                 "DELETE /sprites/sprite HTTP/1.1",
                 "GET /sprites/sprite HTTP/1.1",
@@ -7543,10 +8664,7 @@ mod tests {
             .destroy_confirmed("sprite", Duration::ZERO, Duration::ZERO)
             .await
             .unwrap();
-        assert_eq!(
-            server.await.unwrap(),
-            vec!["DELETE /sprites/sprite HTTP/1.1"]
-        );
+        assert!(server.await.unwrap()[0].starts_with("DELETE /sprites/sprite HTTP/1.1\r\n"));
     }
 
     #[test]
@@ -9399,6 +10517,23 @@ mod tests {
     }
 
     #[test]
+    fn vercel_login_egress_omits_unrepresentable_long_wildcard() {
+        let hostname = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60),
+        );
+        assert_eq!(hostname.len(), 252);
+
+        let allow =
+            thegn_core::vercel::creds::narrowed_egress(&[], std::slice::from_ref(&hostname), false);
+        assert_eq!(allow, vec![hostname.clone()]);
+        assert!(rules_from(&allow, &[]).is_ok());
+    }
+
+    #[test]
     fn parse_policy_rules_refuses_missing_rules_and_malformed_elements() {
         for body in [
             serde_json::json!({}),
@@ -9496,6 +10631,23 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_stream_skips_an_empty_id_line() {
+        // THE-3344: an `ID:` line with nothing after it is not an id; the
+        // `complete` message still names the checkpoint.
+        let body = "\
+{\"type\":\"info\",\"data\":\"  ID:   \"}\n\
+{\"type\":\"complete\",\"data\":\"Checkpoint v9 created successfully\"}\n";
+        assert_eq!(
+            SpritesProvider::parse_checkpoint_stream(body).as_deref(),
+            Some("v9")
+        );
+        assert!(
+            SpritesProvider::parse_checkpoint_stream("{\"type\":\"info\",\"data\":\"ID:\"}")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn stream_outcome_reads_error_complete_and_absent() {
         let body = "{\"type\":\"info\",\"data\":\"Creating checkpoint...\"}\n{\"type\":\"info\",\"data\":\"  ID: v1\"}\n{\"type\":\"complete\",\"data\":\"Checkpoint v1 created successfully\"}\n";
         assert_eq!(SpritesProvider::stream_outcome(body), Ok(true));
@@ -9558,6 +10710,444 @@ mod tests {
     }
 
     #[test]
+    fn sprites_parse_list_dir_refuses_unrecognised_listings() {
+        assert_eq!(
+            SpritesProvider::parse_list_dir(&serde_json::json!({
+                "entries": [{"name": "a.rs", "isDir": false, "size": 3}]
+            }))
+            .unwrap(),
+            vec![FileEntry {
+                name: "a.rs".into(),
+                is_dir: false,
+                size: 3
+            }]
+        );
+        assert_eq!(
+            SpritesProvider::parse_list_dir(&serde_json::json!([{"name": "src", "isDir": true}]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            SpritesProvider::parse_list_dir(&serde_json::json!({"entries": null}))
+                .unwrap()
+                .is_empty()
+        );
+        // An error object, a wrong-typed `entries` or a nameless entry used to
+        // read as an empty (or shorter) directory, so a sync pull dropped files.
+        for body in [
+            serde_json::json!({"error": "fs service unavailable"}),
+            serde_json::json!({"entries": "a.rs"}),
+            serde_json::json!({"entries": [{"name": "a.rs"}, {"path": "/b.rs"}]}),
+            serde_json::Value::Null,
+        ] {
+            assert!(
+                SpritesProvider::parse_list_dir(&body).is_err(),
+                "{body} must be refused"
+            );
+        }
+    }
+
+    fn sprites_v2_exec_response(stdout: &str, exit_status: i32) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "stdout", "data": stdout}),
+            serde_json::json!({"type": "exec", "exit_status": exit_status})
+        )
+    }
+
+    fn request_body(request: &str) -> &str {
+        request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("")
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_uses_exec_for_binary_file_bytes() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([0x00, 0xff, 0x41, 0x0a]);
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("4 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("4 /tmp/data\n", 0),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let bytes = ProviderFiles::read(&provider, "sprite", "/tmp/data")
+            .await
+            .expect("binary file read over exec");
+        assert_eq!(bytes, [0x00, 0xff, 0x41, 0x0a]);
+        let requests = server.await.unwrap();
+        // Size probe, one chunk, then the final size check.
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| {
+            request.starts_with("POST /sprites/sprite/exec HTTP/1.1\r\n")
+                && request.contains("sprites-api-version: 2026-12-01\r\n")
+        }));
+        let probe: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        let fetch: serde_json::Value = serde_json::from_str(request_body(&requests[1])).unwrap();
+        assert_eq!(probe["argv"][0], "/bin/bash");
+        assert_eq!(probe["argv"][3], "sprites-read");
+        assert_eq!(probe["argv"][4], "/tmp/data");
+        assert!(
+            probe["argv"][2]
+                .as_str()
+                .unwrap()
+                .contains("exec /usr/bin/wc -c --")
+        );
+        assert_eq!(fetch["argv"][0], "/bin/bash");
+        // `sh_quote` leaves a plain path bare.
+        assert!(
+            fetch["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("dd if=/tmp/data ")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_reports_a_missing_file_from_exec_exit_code() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("wc: /missing: No such file or directory\n", 1),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read(&provider, "sprite", "/missing")
+            .await
+            .expect_err("missing file must fail");
+        assert!(error.downcast_ref::<ProviderHttpStatusError>().is_some());
+        assert_eq!(
+            error
+                .downcast_ref::<ProviderHttpStatusError>()
+                .map(|error| error.status),
+            Some(reqwest::StatusCode::NOT_FOUND)
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("sprites-api-version: 2026-12-01\r\n"));
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_keeps_permission_failures_distinct_from_missing_files() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("wc: /private: Permission denied\n", 1),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read(&provider, "sprite", "/private")
+            .await
+            .expect_err("permission errors must remain failures");
+        assert!(error.downcast_ref::<ProviderHttpStatusError>().is_none());
+        assert!(error.to_string().contains("exited 1"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_file_over_limit_before_fetching_content() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("5 /tmp/data\n", 0),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", 4)
+            .await
+            .expect_err("oversized file must fail");
+        assert!(error.to_string().contains("over the 4-byte read limit"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_a_chunk_larger_than_the_remaining_limit() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"abc");
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("2 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_growth_past_an_aligned_probe_boundary() {
+        const CHUNK_BYTES: usize = 393_216;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; CHUNK_BYTES]);
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("393216 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("393217 /tmp/data\n", 0),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", CHUNK_BYTES)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_uses_one_deadline_for_all_exec_requests() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"x");
+        let (base, server) = http_sequence_server_delayed(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("1 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("1 /tmp/data\n", 0),
+                ),
+            ],
+            None,
+            Duration::from_millis(40),
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = provider
+            .fs_read_v2_capped_with_timeout("sprite", "/tmp/data", 10, Duration::from_millis(65))
+            .await
+            .expect_err("multiple individually short calls must share one deadline");
+        assert!(error.to_string().contains("transfer deadline"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_list_dir_decodes_exec_entries() {
+        let entries = [
+            b'd', 0, b'0', 0, b's', b'r', b'c', 0, b'f', 0, b'1', b'2', 0, b'm', b'a', b'i', b'n',
+            b'.', b'r', b's', 0,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(entries);
+        let (base, server) = http_sequence_server(
+            vec![("200 OK".into(), sprites_v2_exec_response(&encoded, 0))],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("directory listing over exec");
+        assert_eq!(
+            entries,
+            vec![
+                FileEntry {
+                    name: "src".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                FileEntry {
+                    name: "main.rs".into(),
+                    is_dir: false,
+                    size: 12,
+                },
+            ]
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /sprites/sprite/exec HTTP/1.1\r\n"));
+        assert!(requests[0].contains("sprites-api-version: 2026-12-01\r\n"));
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body["argv"][0], "/bin/bash");
+        assert!(
+            body["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("find /workspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_list_anchors_option_like_paths_and_rejects_non_directory_roots() {
+        let entries = base64::engine::general_purpose::STANDARD.encode(b"");
+        let (base, server) = http_sequence_server(
+            vec![
+                ("200 OK".into(), sprites_v2_exec_response(&entries, 0)),
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("listing root is not a directory\n", 2),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        assert!(
+            ProviderFiles::list_dir(&provider, "sprite", "-delete")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let error = ProviderFiles::list_dir(&provider, "sprite", "/workspace/file")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exited 2"));
+        let requests = server.await.unwrap();
+        let option_body: serde_json::Value =
+            serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert!(
+            option_body["argv"][4]
+                .as_str()
+                .unwrap()
+                .contains("find /-delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_keeps_ignored_symlink_records_for_sync_filtering() {
+        let raw = [
+            b'l', 0, b'6', 0, b'r', b'e', b's', b'u', b'l', b't', 0, b'f', 0, b'6', 0, b'm', b'a',
+            b'i', b'n', b'.', b'r', b's', 0,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        let (base, server) = http_sequence_server(
+            vec![("200 OK".into(), sprites_v2_exec_response(&encoded, 0))],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("ignored symlinks must reach the sync ignore walker");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "result");
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[1].name, "main.rs");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_accepts_output_over_the_generic_exec_cap() {
+        let mut raw = Vec::new();
+        for index in 0..4_500 {
+            raw.extend_from_slice(b"f\x000\x00");
+            raw.resize(raw.len() + 190, b'x');
+            raw.extend_from_slice(index.to_string().as_bytes());
+            raw.push(0);
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert!(encoded.len() > crate::vps::ssh_shim::EXEC_OUTPUT_CAP);
+        let response = sprites_v2_exec_response(&encoded, 0);
+        let (base, server) = http_sequence_server(vec![("200 OK".into(), response)], None).await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("large supported directory listing must not hit the generic text cap");
+        assert_eq!(entries.len(), 4_500);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body["max_output_bytes"], SPRITES2_LIST_OUTPUT_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_listing_rejects_genuinely_truncated_exec_output() {
+        let truncated = "x".repeat(SPRITES2_LIST_OUTPUT_LIMIT + 1);
+        let response = sprites_v2_exec_response(&truncated, 0);
+        let (base, server) = http_sequence_server(vec![("200 OK".into(), response)], None).await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect_err("output over the listing cap must not be accepted");
+        assert!(error.to_string().contains("collection limit"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn collect_files_keeps_a_backslash_inside_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // Windows treats `\` as a path separator, so this fixture only applies
+        // on platforms where it is a legal filename character.
+        if cfg!(windows) {
+            return;
+        }
+        std::fs::write(dir.path().join("a\\b.txt"), b"x").unwrap();
+        let rels: Vec<String> = collect_files(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        let expected = if dir.path().join("a").is_dir() {
+            "a/b.txt"
+        } else {
+            "a\\b.txt"
+        };
+        assert_eq!(rels, vec![expected.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sync_upload_rejects_backslash_name_before_provider_writes() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        if cfg!(windows) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a\\b.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let files = TreeFiles::new();
+
+        let error = upload_tree(&files, "id", temp.path(), "/w")
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported local path component")
+        );
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(
+            files.files.lock().unwrap().is_empty(),
+            "invalid local names must be rejected before any provider write"
+        );
+    }
+
+    #[test]
     fn collect_files_skips_git_and_relativizes() {
         let dir = std::env::temp_dir().join(format!("tg-prov-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
@@ -9577,6 +11167,89 @@ mod tests {
             vec!["README.md".to_string(), "src/main.rs".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn collect_walked_fails_on_a_walk_error() {
+        // THE-3344: the deterministic form of the test above (which root
+        // skips): any walk error fails the collection, naming the root.
+        let root = Path::new("/build-host-1/worktree");
+        let walk = [Err(ignore::Error::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "directory vanished",
+        )))];
+        let error = collect_walked(root, walk).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("walk /build-host-1/worktree") && rendered.contains("vanished"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_tree_runs_walk_and_read_off_the_runtime_thread() {
+        // THE-3344: record the executing thread separately for each blocking
+        // operation, so a fast worker completing before its JoinHandle is
+        // polled cannot make the test infer where it ran.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"one").unwrap();
+        let runtime_thread = Arc::new(std::thread::current().id());
+        let runtime_thread_walk = Arc::clone(&runtime_thread);
+        let runtime_thread_read = Arc::clone(&runtime_thread);
+        let walk_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let walk_flag = Arc::clone(&walk_off_runtime);
+        let read_flag = Arc::clone(&read_off_runtime);
+        struct Probe {
+            writes: std::sync::Mutex<usize>,
+        }
+        impl ProviderFiles for Probe {
+            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+                Box::pin(async { Err(anyhow!("unused")) })
+            }
+            fn write<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<()>> {
+                *self.writes.lock().unwrap() += 1;
+                Box::pin(async { Ok(()) })
+            }
+            fn list_dir<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let probe = Probe {
+            writes: std::sync::Mutex::new(0),
+        };
+        let walk = move |root: std::path::PathBuf| {
+            walk_flag.store(
+                !std::thread::current().id().eq(runtime_thread_walk.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            collect_files(&root)
+        };
+        let read = move |path: std::path::PathBuf| {
+            read_flag.store(
+                !std::thread::current().id().eq(runtime_thread_read.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            std::fs::read(path)
+        };
+        upload_tree_with_io(&probe, "id", temp.path().to_path_buf(), "/w", walk, read)
+            .await
+            .unwrap();
+        assert!(walk_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(read_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*probe.writes.lock().unwrap(), 1);
     }
 
     #[test]
@@ -9602,6 +11275,60 @@ mod tests {
             p.sandbox_id_url("sb-1").unwrap(),
             "https://app.daytona.io/api/sandbox/sb-1"
         );
+    }
+
+    #[test]
+    fn daytona_sandbox_id_url_refuses_ids_that_leave_one_path_segment() {
+        let p = provider();
+        for id in [
+            "",
+            ".",
+            "..",
+            "../snapshots",
+            "a/b",
+            "a?force=true",
+            "a#b",
+            "a b",
+        ] {
+            assert!(p.sandbox_id_url(id).is_err(), "{id:?} must be refused");
+        }
+        assert_eq!(
+            p.sandbox_id_url("3f2c1a9e-0b7d-4c55-9f00-1234abcd5678")
+                .unwrap(),
+            "https://app.daytona.io/api/sandbox/3f2c1a9e-0b7d-4c55-9f00-1234abcd5678"
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_sends_no_request_for_a_traversing_id() {
+        let (base, server) = http_sequence_server(vec![], None).await;
+        let error = DaytonaProvider::new(&base, "tok", "snap")
+            .destroy("../snapshot/base")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid sandbox id"),
+            "{error:#}"
+        );
+        assert!(server.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daytona_create_reports_the_status_of_a_non_json_error_page() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "502 Bad Gateway".into(),
+                "<html>upstream unavailable</html>".into(),
+            )],
+            None,
+        )
+        .await;
+        let error = DaytonaProvider::new(&base, "tok", "snap")
+            .create()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("502"), "{error:#}");
+        assert!(server.await.unwrap()[0].starts_with("POST /sandbox HTTP/1.1\r\n"));
     }
 
     #[test]
@@ -11429,6 +13156,7 @@ mod tests {
             ),
             (serde_json::json!("1700000000"), Some(1_700_000_000_000)),
             (serde_json::json!(1_700_000_000.9), Some(1_700_000_000_000)),
+            (serde_json::json!(i64::MIN), Some(i64::MIN)),
             (serde_json::json!("not a time"), None),
             (serde_json::json!(true), None),
             (serde_json::json!({"seconds": 1}), None),

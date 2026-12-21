@@ -64,10 +64,15 @@ fn is_spinner(ch: char) -> bool {
 }
 
 fn is_bare_path(title: &str) -> bool {
-    if title.contains(char::is_whitespace) && !title.starts_with(['/', '~', '.']) {
+    let bytes = title.as_bytes();
+    let drive_path = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    // A rooted path keeps its spaces (`C:\Program Files\…`, `/My Project`).
+    if title.contains(char::is_whitespace) && !title.starts_with(['/', '~', '.']) && !drive_path {
         return false;
     }
-    let bytes = title.as_bytes();
     title == "~"
         || title.starts_with('/')
         || title.starts_with("~/")
@@ -75,10 +80,7 @@ fn is_bare_path(title: &str) -> bool {
         || title.starts_with("../")
         || title.ends_with('/')
         || title.ends_with('\\')
-        || (bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/'))
+        || drive_path
 }
 
 #[cfg(test)]
@@ -106,6 +108,18 @@ mod tests {
             Some("Q: why is CI red".into())
         );
         assert_eq!(clean_terminal_title("and/or"), Some("and/or".into()));
+    }
+
+    #[test]
+    fn windows_drive_paths_with_spaces_are_bare_paths() {
+        // Regression: the whitespace early-return only exempted `/`, `~` and
+        // `.`, so a Windows cwd title with a space became the tab label.
+        assert_eq!(clean_terminal_title(r"C:\Users\John Doe\project"), None);
+        assert_eq!(clean_terminal_title("C:/Program Files/PowerShell/7"), None);
+        assert_eq!(
+            clean_terminal_title("Q: why is CI red"),
+            Some("Q: why is CI red".into())
+        );
     }
 
     #[test]

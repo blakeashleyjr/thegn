@@ -1,0 +1,3 @@
+{"api_major":1,"request_id":"req-003","status":200,"headers":{"content-type":"application/json"},"usage":{"input_tokens":12,"output_tokens":8},"event_kinds":["message_start","message_stop"],"body":"optional redacted body"}
+{"annotations":{"review":"complete"}}
+{"code":"deadline-exceeded","message":"callback deadline elapsed"}

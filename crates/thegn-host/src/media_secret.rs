@@ -1,15 +1,60 @@
 //! Host boundary for MPD endpoint credentials. Passwords are resolved and
 //! audited here, before any leaf backend is constructed.
 
-use thegn_core::config::MediaConfig;
+use std::sync::OnceLock;
+
+use thegn_core::config::{MediaBackendKind, MediaConfig};
 use thegn_core::secretref::SecretRef;
 
 use crate::secret::{SecretResolveFailure, resolve_ref_for_outcome};
 
 const CONSUMER: &str = "media:mpd";
 
+type Resolution = Result<Option<String>, SecretResolveFailure>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct MediaCredentialKey {
+    enabled: bool,
+    backend: MediaBackendKind,
+    socket: String,
+    reference: SecretRef,
+}
+
+impl MediaCredentialKey {
+    fn from_config(cfg: &MediaConfig, socket: &str, reference: &SecretRef) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            backend: cfg.backend,
+            socket: socket.to_string(),
+            reference: reference.clone(),
+        }
+    }
+}
+
+struct CachedResolution {
+    key: MediaCredentialKey,
+    result: Resolution,
+}
+
+type ResolutionCache = tokio::sync::Mutex<Option<CachedResolution>>;
+
+static RESOLUTION_CACHE: OnceLock<ResolutionCache> = OnceLock::new();
+
+fn resolution_cache() -> &'static ResolutionCache {
+    RESOLUTION_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_opts(
     cfg: &MediaConfig,
+) -> Result<thegn_media::ResolveOpts, SecretResolveFailure> {
+    resolve_opts_with(cfg, resolve_ref_for_outcome)
+}
+
+#[cfg(test)]
+fn resolve_opts_with(
+    cfg: &MediaConfig,
+    mut resolve: impl FnMut(&SecretRef, &str) -> Result<Option<String>, SecretResolveFailure>,
 ) -> Result<thegn_media::ResolveOpts, SecretResolveFailure> {
     let mut opts = cfg.resolve_opts();
     if opts.backend != thegn_media::BackendKind::Mpd
@@ -22,24 +67,25 @@ pub(crate) fn resolve_opts(
 
     let configured = cfg.mpd.password.as_ref().map(|value| value.secret_ref());
     if let Some(reference) = configured.or(embedded.as_ref()) {
-        let value = match resolve_ref_for_outcome(reference, CONSUMER) {
+        let value = match resolve(reference, CONSUMER) {
             Ok(Some(value)) => value,
-            Ok(None) if opts.backend == thegn_media::BackendKind::Auto => {
+            Ok(None) => {
                 let outcome = SecretResolveFailure::Missing;
-                tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
-                opts.mpd_socket.clear();
-                return Ok(opts);
+                if opts.backend == thegn_media::BackendKind::Auto {
+                    tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
+                    opts.mpd_socket.clear();
+                    return Ok(opts);
+                }
+                return Err(outcome);
             }
-            Ok(None) => return Err(SecretResolveFailure::Missing),
-            Err(SecretResolveFailure::Missing)
-                if opts.backend == thegn_media::BackendKind::Auto =>
-            {
-                let outcome = SecretResolveFailure::Missing;
-                tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
-                opts.mpd_socket.clear();
-                return Ok(opts);
+            Err(outcome) => {
+                if opts.backend == thegn_media::BackendKind::Auto {
+                    tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
+                    opts.mpd_socket.clear();
+                    return Ok(opts);
+                }
+                return Err(outcome);
             }
-            Err(outcome) => return Err(outcome),
         };
         opts.mpd_password = Some(thegn_media::MpdPassword::new(value));
     }
@@ -49,6 +95,61 @@ pub(crate) fn resolve_opts(
 pub(crate) enum MediaClientError {
     Credential(String),
     Unavailable(thegn_media::Unavailable),
+}
+
+async fn cached_opts_with(
+    cfg: &MediaConfig,
+    cache: &ResolutionCache,
+    resolve: impl FnOnce(&SecretRef, &str) -> Resolution + Send + 'static,
+) -> Result<Result<thegn_media::ResolveOpts, SecretResolveFailure>, tokio::task::JoinError> {
+    let mut opts = cfg.resolve_opts();
+    if opts.backend != thegn_media::BackendKind::Mpd
+        && !(opts.backend == thegn_media::BackendKind::Auto && cfg!(target_os = "linux"))
+    {
+        return Ok(Ok(opts));
+    }
+    let (socket, embedded) = effective_socket(&opts.mpd_socket);
+    opts.mpd_socket = socket;
+    let configured = cfg.mpd.password.as_ref().map(|value| value.secret_ref());
+    let Some(reference) = configured.or(embedded.as_ref()) else {
+        return Ok(Ok(opts));
+    };
+
+    let key = MediaCredentialKey::from_config(cfg, &opts.mpd_socket, reference);
+    let mut cached = cache.lock().await;
+    let result = if let Some(entry) = cached.as_ref().filter(|entry| entry.key == key) {
+        entry.result.clone()
+    } else {
+        let reference = reference.clone();
+        let result = tokio::task::spawn_blocking(move || resolve(&reference, CONSUMER)).await?;
+        *cached = Some(CachedResolution {
+            key,
+            result: result.clone(),
+        });
+        result
+    };
+
+    Ok(match result {
+        Ok(Some(value)) => {
+            opts.mpd_password = Some(thegn_media::MpdPassword::new(value));
+            Ok(opts)
+        }
+        Ok(None) => resolve_refusal(opts, SecretResolveFailure::Missing),
+        Err(outcome) => resolve_refusal(opts, outcome),
+    })
+}
+
+fn resolve_refusal(
+    mut opts: thegn_media::ResolveOpts,
+    outcome: SecretResolveFailure,
+) -> Result<thegn_media::ResolveOpts, SecretResolveFailure> {
+    if opts.backend == thegn_media::BackendKind::Auto {
+        tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
+        opts.mpd_socket.clear();
+        Ok(opts)
+    } else {
+        Err(outcome)
+    }
 }
 
 impl std::fmt::Display for MediaClientError {
@@ -63,9 +164,15 @@ impl std::fmt::Display for MediaClientError {
 pub(crate) async fn client_for(
     cfg: &MediaConfig,
 ) -> Result<thegn_media::MediaClient, MediaClientError> {
-    let opts = match resolve_opts(cfg) {
-        Ok(opts) => opts,
-        Err(outcome) => {
+    let opts = match cached_opts_with(cfg, resolution_cache(), resolve_ref_for_outcome).await {
+        Err(_) => {
+            tracing::warn!(target: "thegn::media", component = CONSUMER, "MPD credential resolution worker failed");
+            return Err(MediaClientError::Credential(
+                "credential resolution worker failed".into(),
+            ));
+        }
+        Ok(Ok(opts)) => opts,
+        Ok(Err(outcome)) => {
             tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD credential resolution refused");
             return Err(MediaClientError::Credential(outcome.to_string()));
         }
@@ -195,6 +302,91 @@ mod tests {
             assert!(opts.mpd_socket.is_empty());
         }
         assert!(opts.mpd_password.is_none());
+    }
+
+    #[test]
+    fn auto_skips_mpd_for_every_credential_resolution_failure() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut cfg = MediaConfig::default();
+        cfg.mpd.password = Some("env:TG_MPD_SECRET_DEFINITELY_UNSET".into());
+        for outcome in [
+            SecretResolveFailure::Missing,
+            SecretResolveFailure::Unavailable,
+            SecretResolveFailure::Denied,
+            SecretResolveFailure::OutcomeUnknown,
+        ] {
+            let opts = resolve_opts_with(&cfg, |_, _| Err(outcome)).unwrap();
+            assert_eq!(opts.backend, thegn_media::BackendKind::Auto);
+            assert!(opts.mpd_socket.is_empty(), "{outcome}");
+            assert!(opts.mpd_password.is_none(), "{outcome}");
+        }
+    }
+
+    #[test]
+    fn auto_skips_mpd_when_credential_resolution_returns_no_value() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut cfg = MediaConfig::default();
+        cfg.mpd.password = Some("env:TG_MPD_SECRET_DEFINITELY_UNSET".into());
+        let opts = resolve_opts_with(&cfg, |_, _| Ok(None)).unwrap();
+        assert_eq!(opts.backend, thegn_media::BackendKind::Auto);
+        assert!(opts.mpd_socket.is_empty());
+        assert!(opts.mpd_password.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn credential_resolution_runs_on_a_blocking_worker() {
+        let runtime_thread = std::thread::current().id();
+        let mut cfg = MediaConfig {
+            backend: thegn_core::config::MediaBackendKind::Mpd,
+            ..MediaConfig::default()
+        };
+        cfg.mpd.password = Some("env:TG_MPD_WORKER_TEST".into());
+        let cache = ResolutionCache::new(None);
+        let result = cached_opts_with(&cfg, &cache, move |_, _| {
+            assert_ne!(std::thread::current().id(), runtime_thread);
+            Err(SecretResolveFailure::Missing)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(SecretResolveFailure::Missing)));
+    }
+
+    #[tokio::test]
+    async fn cached_resolution_runs_once_per_media_credential_configuration() {
+        let cache = ResolutionCache::new(None);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg = MediaConfig {
+            backend: thegn_core::config::MediaBackendKind::Mpd,
+            ..MediaConfig::default()
+        };
+        cfg.mpd.password = Some("env:TG_MPD_CACHE_TEST_A".into());
+
+        for _ in 0..2 {
+            let calls = calls.clone();
+            cached_opts_with(&cfg, &cache, move |_, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some("test-password".to_string()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        cfg.mpd.password = Some("env:TG_MPD_CACHE_TEST_B".into());
+        let calls_on_changed_config = calls.clone();
+        cached_opts_with(&cfg, &cache, move |_, _| {
+            calls_on_changed_config.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some("test-password-2".to_string()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

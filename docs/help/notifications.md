@@ -24,12 +24,18 @@ still-failing process from producing a new failure. An agent failure clears when
 agent run in that worktree finishes cleanly, and a test failure clears when a test runner
 (`pytest`, `nextest`, `jest`, `vitest`, `rspec`) later exits cleanly there.
 
+Do-not-disturb windows use `HH:MM-HH:MM` with optional weekday prefixes. The
+end time may be `24:00`, which ends the window at midnight after that weekday;
+the start time must be between `00:00` and `23:59`.
+
 An "agent needs input" notification clears itself when its cause is gone: the
 agent session ends, the worktree is removed, or the pipeline lane that raised it
 finishes. On startup thegn also clears the ones left behind by sessions that are
 no longer running or by worktrees that no longer exist. Pipeline lane rows carry
-their lane, so the inbox can group them, and they count as stale after 24 hours,
-as does any informational notification.
+their lane, so the inbox can group them, and they count as stale after 24 hours.
+Other notification rows age out according to their effective priority after
+`[notifications.priority]` overrides; an Info override also ages out interactive
+agent attention.
 
 ### `agent_error_signatures`
 
@@ -84,8 +90,13 @@ after rules and do-not-disturb have been evaluated.
 
 Delivery is best-effort and off-loop: queue overflow, provider rate limits, and
 bounded retry failures are dropped or dead-lettered without affecting the
-durable inbox row. Notification text can include branch names, issue titles,
-and log fragments, so route chat sinks with care. `thegn doctor` performs an
+durable inbox row. Each sink has its own bounded queue and worker, so a slow or
+rate-limited sink never delays another. A sink whose `env:`/`file:` secret
+cannot be resolved is logged by name (never by URL) and its messages count as
+dead letters. Notification text can include branch names, issue titles,
+and log fragments, so route chat sinks with care. Generic webhook text escapes
+CommonMark HTML and entity syntax, and Discord text escapes masked-link syntax
+such as `[label](url)`. `thegn doctor` performs an
 offline configuration/request-shape probe and never posts a test message.
 
 ## The notifications overlay
@@ -96,6 +107,8 @@ pipeline batch or project into a single row with a count. `↵`/`→` expands a
 group, `←` collapses it, `x` dismisses the row or group under the cursor, `D`
 dismisses everything older than 24 hours, and `/` filters by text. Older items
 sit in a collapsed **Older (N)** group and are not counted on the chip.
+Notification staleness follows effective priority, so a promoted
+worktree-created alert remains live after 24 hours.
 
 ## Approvals
 
@@ -124,7 +137,9 @@ The available keys are:
 - `min_priority` — `"info"`, `"notice"`, or `"alert"`; sound below this
   priority is suppressed.
 - `always_kinds` — notification kind names that bypass only `min_priority`.
-  The defaults are `agent_done`, `agent_attention`, and `agent_failed`.
+  The defaults are `agent_done`, `agent_attention`, and `agent_failed`. Names
+  must exactly match the notification catalog; padded or unknown names fail
+  config validation.
 - `suppress_focused` — when true, suppresses sound for the worktree currently
   in view; it does not suppress the inbox or other eligible channels.
 - `pack` — an absolute or `~`-expanded trusted directory containing sound
@@ -136,7 +151,8 @@ The available keys are:
 - `per_priority` — legacy command-mode overrides keyed by `info`, `notice`, or
   `alert`.
 - `per_kind` — a map from the single notification catalog's snake_case names
-  to sound references.
+  to sound references. Names must exactly match the catalog; padded or unknown
+  names fail config validation.
 
 `per_kind` values are deliberately not a command language. Accepted values
 are `off`/`none`, `bell`/`terminal`, `builtin:bell`, `pack:<name>`, or an
@@ -193,7 +209,8 @@ Two tools expose the inbox to agents (HTTP, CLI via `thegn api call`, MCP):
   `worktree` and `limit` (default 50, max 500). An unknown `kind` is an error.
   It returns `{notifications, unread_total}`.
 - `notifications.ack` takes exactly one of `id`, `all` or `worktree` and
-  returns `{acked}`.
+  returns `{acked}`. It skips approval requests so this tool cannot remove
+  them from the owner's pending approvals.
 
 Live changes arrive as opt-in event frames. Subscribe with
 `thegn events tail --kinds notification,dispatch,automation_run`; a

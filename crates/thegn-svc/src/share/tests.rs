@@ -1,6 +1,6 @@
 use super::*;
 use thegn_core::config::{BoreConfig, FrpConfig, FrpProxyType, ShareConfig, ShareProviderKind};
-use thegn_core::share::build_share_spec;
+use thegn_core::share::{build_share_spec, label_for};
 
 fn spec_with(bore: BoreConfig, port: u16) -> ShareSpec {
     let cfg = ShareConfig {
@@ -536,11 +536,34 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
         a,
         share_state_dir_at(&base, &nested, "bore", 3000, 2).expect("generation identity")
     );
+    assert_ne!(
+        a,
+        share_state_dir_at(&base, &nested, "bore", 3001, 1).expect("local port identity")
+    );
     assert_eq!(
         a,
         share_state_dir_at(&base, &nested.join("."), "bore", 3000, 1).expect("canonical alias")
     );
     assert!(a.file_name().expect("component").to_string_lossy().len() < 100);
+
+    let mut long_worktree = repo.clone();
+    for _ in 0..2 {
+        long_worktree.push("x".repeat(140));
+    }
+    long_worktree.push("worktree");
+    std::fs::create_dir_all(&long_worktree).expect("long nested worktree fixture");
+    assert!(long_worktree.as_os_str().as_encoded_bytes().len() > 255);
+    let long_state = share_state_dir_at(&base, &long_worktree, "bore", 3004, 1)
+        .expect("long worktree state directory");
+    assert!(long_state.is_dir());
+    assert!(
+        long_state
+            .file_name()
+            .expect("component")
+            .to_string_lossy()
+            .len()
+            < 100
+    );
 
     let moved = repo.join("renamed");
     let before_rename = share_state_dir_at(&base, &moved, "bore", 3001, 1).expect("before rename");
@@ -553,6 +576,23 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     assert!(
         share_state_dir_at(&base, &missing_worktree, "bore", 3002, 1).is_ok(),
         "missing worktree paths retain a usable identity"
+    );
+    let parent_alias = temp.path().join("repo-alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&repo, &parent_alias).expect("parent symlink alias");
+    #[cfg(not(unix))]
+    let parent_alias = repo.clone();
+    assert_eq!(
+        share_state_dir_at(&base, &missing_worktree, "bore", 3005, 1)
+            .expect("missing path via real parent"),
+        share_state_dir_at(
+            &base,
+            &parent_alias.join("remote-or-deleted-worktree"),
+            "bore",
+            3005,
+            1,
+        )
+        .expect("missing path via aliased parent")
     );
     let relative = std::path::PathBuf::from(format!("missing-share-wt-{}", std::process::id()));
     let absolute = std::env::current_dir()
@@ -607,6 +647,75 @@ fn share_state_identity_preserves_non_utf8_path_bytes() {
     assert_ne!(actual, other);
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let worktree = temp.path().join("linked-worktree");
+    let git_dir = temp.path().join("git-dir");
+    let common_dir = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"common-\xff"));
+    std::fs::create_dir_all(&worktree).expect("worktree fixture");
+    std::fs::create_dir_all(&git_dir).expect("git dir fixture");
+    std::fs::create_dir_all(&common_dir).expect("common dir fixture");
+    let mut git_file = b"gitdir: ".to_vec();
+    git_file.extend_from_slice(git_dir.as_os_str().as_encoded_bytes());
+    std::fs::write(worktree.join(".git"), git_file).expect("linked worktree .git file");
+    let relative_common =
+        std::path::Path::new("..").join(common_dir.strip_prefix(temp.path()).unwrap());
+    std::fs::write(
+        git_dir.join("commondir"),
+        relative_common.as_os_str().as_encoded_bytes(),
+    )
+    .expect("commondir file");
+
+    let resolved = repository_identity(&worktree);
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(common_dir)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()
+    );
+}
+
+/// HUNT-svc-43: `{statedir}` in provider args must expand to the exact native
+/// path bytes. A lossy UTF-8 expansion points frpc at a file that does not
+/// exist when the state base (XDG_STATE_HOME/HOME) is not valid UTF-8.
+#[cfg(unix)]
+#[test]
+fn start_expands_statedir_token_with_non_utf8_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let statedir = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    let ready = temp.path().join("file-check-passed");
+    match std::fs::create_dir(&statedir) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+        Err(error) => panic!("non-UTF-8 state dir: {error}"),
+    }
+    let plan = file_plan(
+        vec![("frpc.toml", "config")],
+        "sh",
+        vec![
+            "-c".into(),
+            "test -f \"$1\" || exit 3; : > \"$2\"; exec sleep 30".into(),
+            "sh".into(),
+            "{statedir}/frpc.toml".into(),
+            ready.to_string_lossy().into_owned(),
+        ],
+    );
+    let running = start(&plan, &statedir, Duration::from_secs(3))
+        .expect("provider must find its materialized file under a non-UTF-8 state dir");
+    assert!(ready.is_file(), "provider must announce after checking the file");
+    running.stop();
+}
+
 #[test]
 fn share_state_identity_distinguishes_unicode_normalization_when_supported() {
     let temp = tempfile::tempdir().expect("temporary root");
@@ -645,6 +754,24 @@ fn foreign_manifest_collision_blocks_reuse_and_cleanup() {
     assert_eq!(
         std::fs::read(manifest).expect("foreign manifest remains"),
         b"different canonical identity"
+    );
+}
+
+#[test]
+fn stale_share_state_without_manifest_is_not_reused() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let base = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir(&worktree).expect("worktree fixture");
+    let state =
+        share_state_dir_at(&base, &worktree, "bore", 3000, 1).expect("owned state directory");
+    std::fs::remove_file(state.join("owner.manifest")).expect("remove owner manifest");
+
+    assert!(share_state_dir_at(&base, &worktree, "bore", 3000, 1).is_err());
+    assert!(state.is_dir(), "stale state must not be adopted or deleted");
+    assert!(
+        !state.join("owner.manifest").exists(),
+        "reuse must not silently recreate ownership for stale state"
     );
 }
 
@@ -705,6 +832,44 @@ fn concurrent_share_state_creation_agrees_on_one_manifest() {
     });
 }
 
+#[test]
+fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
+    let temp = tempfile::tempdir().expect("temporary root");
+    let base = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir_all(&worktree).expect("worktree fixture");
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let creator = scope.spawn(|| {
+            share_state_dir_at_with_staged_hook(&base, &worktree, "bore", 3000, 8, move || {
+                staged_tx.send(()).expect("signal staged manifest");
+                resume_rx.recv().expect("resume staged publisher");
+            })
+        });
+        staged_rx.recv().expect("creator staged complete manifest");
+
+        // The first creator is paused after writing its manifest but before
+        // publishing the directory. A second process can publish its own
+        // complete directory without observing a partial owner manifest.
+        let contender = share_state_dir_at(&base, &worktree, "bore", 3000, 8);
+        resume_tx.send(()).expect("resume first publisher");
+        let contender = contender.expect("contender publishes complete state");
+        let manifest =
+            std::fs::read(contender.join("owner.manifest")).expect("published owner manifest");
+        assert!(String::from_utf8_lossy(&manifest).starts_with("share-state-v1\n"));
+
+        assert_eq!(
+            creator
+                .join()
+                .expect("creator thread")
+                .expect("creator resolves race"),
+            contender
+        );
+    });
+}
+
 // ── frp ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -740,6 +905,69 @@ fn frp_https_materializes_toml_and_derives_subdomain_url() {
 }
 
 #[test]
+fn frp_default_web_subdomain_fits_for_a_long_worktree_name() {
+    let worktree = format!("/wt/{}", "a".repeat(70));
+    let label = label_for(&worktree);
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plan = process_plan(&frp_spec(frp, &label, 3000));
+
+    let endpoint = plan
+        .url_rule
+        .fixed()
+        .map(|endpoint| endpoint.canonical())
+        .expect("fixed FRP endpoint");
+    assert!(endpoint.starts_with("https://"));
+    assert!(endpoint.ends_with(".share.example.com"));
+    assert!(
+        plan.files[0]
+            .contents
+            .expose()
+            .contains(&format!("subdomain = \"{label}-3000\""))
+    );
+    assert!(format!("{label}-3000").len() <= 63);
+}
+
+#[test]
+fn frp_generated_worktree_names_and_endpoints_keep_repaired_identities() {
+    let shared_prefix = "feature-".repeat(12);
+    let long_first = format!("/wt/{shared_prefix}one");
+    let long_second = format!("/wt/{shared_prefix}two");
+    let worktrees: [&str; 4] = ["/wt/日本語", "/wt/中文", &long_first, &long_second];
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plans: Vec<_> = worktrees
+        .iter()
+        .map(|worktree| {
+            let label = label_for(worktree);
+            let plan = process_plan(&frp_spec(frp.clone(), &label, 3000));
+            let endpoint = plan
+                .url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .expect("fixed FRP endpoint");
+            let document = plan.files[0].contents.expose().to_string();
+            (label, endpoint, document)
+        })
+        .collect();
+
+    assert_ne!(plans[0].0, plans[1].0);
+    assert_ne!(plans[0].1, plans[1].1);
+    assert_ne!(plans[0].2, plans[1].2);
+    assert_ne!(plans[2].0, plans[3].0);
+    assert_ne!(plans[2].1, plans[3].1);
+    assert_ne!(plans[2].2, plans[3].2);
+}
+
+#[test]
 fn frp_token_and_explicit_subdomain_and_vhost_port() {
     let frp = FrpConfig {
         server_addr: "frps".into(),
@@ -762,6 +990,68 @@ fn frp_token_and_explicit_subdomain_and_vhost_port() {
     assert!(toml.contains("[auth]"));
     assert!(toml.contains("token = \"literal-token\""));
     assert!(toml.contains("subdomain = \"demo\""));
+}
+
+/// HUNT-svc-43: `vhost_https_port` (default 443) is the HTTPS vhost port; it
+/// must not turn the default plain-HTTP URL into `http://…:443`.
+#[test]
+fn frp_http_default_vhost_https_port_does_not_leak_into_http_url() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        proxy_type: FrpProxyType::Http,
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    assert_eq!(frp.vhost_https_port, 443, "test relies on the default");
+    assert_eq!(frp.vhost_http_port, 80, "test relies on the default");
+    let plan = process_plan(&frp_spec(frp, "wt", 3000));
+    assert_eq!(
+        plan.url_rule
+            .fixed()
+            .map(|endpoint| endpoint.canonical())
+            .as_deref(),
+        Some("http://wt-3000.share.example.com")
+    );
+}
+
+#[test]
+fn frp_http_and_https_urls_use_their_matching_vhost_ports() {
+    for (proxy_type, http_port, expected_url) in [
+        (
+            FrpProxyType::Http,
+            8080,
+            "http://wt-3000.share.example.com:8080",
+        ),
+        (
+            FrpProxyType::Https,
+            8080,
+            "https://wt-3000.share.example.com:8443",
+        ),
+        (
+            FrpProxyType::Http,
+            443,
+            "http://wt-3000.share.example.com:443",
+        ),
+    ] {
+        let frp = FrpConfig {
+            server_addr: "frps.example.com".into(),
+            subdomain_host: "share.example.com".into(),
+            proxy_type,
+            vhost_http_port: http_port,
+            vhost_https_port: 8443,
+            token: String::new(),
+            ..FrpConfig::default()
+        };
+        let plan = process_plan(&frp_spec(frp, "wt", 3000));
+        assert_eq!(
+            plan.url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .as_deref(),
+            Some(expected_url)
+        );
+    }
 }
 
 #[test]
@@ -1232,6 +1522,16 @@ fn serve_down_errs_on_unparseable_status() {
 }
 
 #[test]
+fn serve_down_rejects_blank_status_as_unverified() {
+    let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
+    let result = serve_down_with(&[OciRuntime::podman()], &plan, |_, _| {
+        Ok((true, String::new()))
+    });
+    let error = result.expect_err("blank status cannot prove ingress absence");
+    assert!(is_teardown_unverified(&error), "{error:#}");
+}
+
+#[test]
 fn serve_down_errs_when_status_cannot_be_read() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
     let runtimes = [OciRuntime::podman()];
@@ -1254,7 +1554,7 @@ fn serve_down_ok_when_down_fails_but_status_lacks_the_port() {
         if argv == plan.down_argv.as_slice() {
             Ok((false, String::new()))
         } else {
-            Ok((true, "{}".into()))
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
         }
     });
     assert!(result.is_ok());
@@ -1285,7 +1585,7 @@ fn serve_up_uses_only_the_recorded_runtime_and_id() {
         {
             Ok((
                 true,
-                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.example.ts.net:443":{}}}"#.into(),
+                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{}}"#.into(),
             ))
         } else {
             panic!("unexpected tailscale argv: {argv:?}")
@@ -1416,13 +1716,21 @@ fn serve_down_without_a_record_is_unverified() {
 #[test]
 fn serve_status_parser_cases() {
     for (json, expected) in [
-        ("", false),
-        ("{}", false),
-        (r#"{"TCP":{"443":{"HTTPS":true}}}"#, true),
-        (r#"{"Web":{"host.ts.net:443":{}}}"#, true),
-        (r#"{"AllowFunnel":{"host.ts.net:443":true}}"#, true),
+        (r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#, false),
         (
-            r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}}}"#,
+            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}},"AllowFunnel":{}}"#,
             false,
         ),
     ] {
@@ -1432,6 +1740,8 @@ fn serve_status_parser_cases() {
             "{json}"
         );
     }
+    assert!(serve_status_has_port("", 443).is_err());
+    assert!(serve_status_has_port("{}", 443).is_err());
     assert!(serve_status_has_port("{broken", 443).is_err());
 }
 
@@ -1463,10 +1773,10 @@ fn serve_up_refuses_and_turns_off_a_serve_missing_from_status() {
             if serve_status_reads == 1 {
                 Ok((
                     true,
-                    r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"other.ts.net:443":{}}}"#.into(),
+                    r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"other.ts.net:443":{}},"AllowFunnel":{}}"#.into(),
                 ))
             } else {
-                Ok((true, "{}".into()))
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
             }
         } else if argv == plan.down_argv.as_slice() {
             Ok((true, String::new()))
@@ -1549,7 +1859,7 @@ fn serve_up_turns_off_the_serve_when_the_dns_lookup_fails() {
             .map(String::as_str)
             .eq(["tailscale", "serve", "status", "--json"])
         {
-            Ok((true, "{}".into()))
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
         } else {
             panic!("unexpected tailscale argv: {argv:?}")
         }
@@ -1564,18 +1874,16 @@ fn serve_up_turns_off_the_serve_when_the_dns_lookup_fails() {
 
 #[test]
 fn serve_status_shows_url_cases() {
-    for (json, dns, port, funnel, expected) in [
-        (
-            r#"{"Web":{"node.ts.net:443":{}}}"#,
-            "node.ts.net",
-            443,
-            false,
-            Some(true),
-        ),
+    let private_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{}}"#;
+    let public_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
+    let wrong_target = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}},"AllowFunnel":{}}"#;
+    for (json, dns, port, local_port, funnel, expected) in [
+        (private_handler, "node.ts.net", 443, 3000, false, Some(true)),
         (
             r#"{"Web":{"other.ts.net:443":{}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
@@ -1583,6 +1891,7 @@ fn serve_status_shows_url_cases() {
             r#"{"Web":{"node.ts.net:8443":{}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
@@ -1590,32 +1899,23 @@ fn serve_status_shows_url_cases() {
             r#"{"TCP":{"443":{"HTTPS":true}}}"#,
             "node.ts.net",
             443,
+            3000,
             false,
             Some(false),
         ),
-        (
-            r#"{"Web":{"node.ts.net:443":{}}}"#,
-            "node.ts.net",
-            443,
-            true,
-            Some(false),
-        ),
-        (
-            r#"{"Web":{"node.ts.net:443":{}},"AllowFunnel":{"node.ts.net:443":true}}"#,
-            "node.ts.net",
-            443,
-            true,
-            Some(true),
-        ),
-        ("{broken", "node.ts.net", 443, false, None),
+        (private_handler, "node.ts.net", 443, 3000, true, Some(false)),
+        (public_handler, "node.ts.net", 443, 3000, true, Some(true)),
+        (wrong_target, "node.ts.net", 443, 3000, false, Some(false)),
+        (public_handler, "node.ts.net", 443, 3000, false, Some(false)),
+        ("{broken", "node.ts.net", 443, 3000, false, None),
     ] {
         match expected {
             Some(expected) => assert_eq!(
-                serve_status_shows_url(json, dns, port, funnel).unwrap(),
+                serve_status_shows_url(json, dns, port, local_port, funnel).unwrap(),
                 expected,
                 "{json}"
             ),
-            None => assert!(serve_status_shows_url(json, dns, port, funnel).is_err()),
+            None => assert!(serve_status_shows_url(json, dns, port, local_port, funnel).is_err()),
         }
     }
 }
@@ -1870,6 +2170,49 @@ fn group_stop_kills_pipe_holding_grandchild() {
     );
 }
 
+/// HUNT-svc-43: a descendant must complete bounded TERM cleanup after its
+/// leader exits, while the group sweep still closes inherited output pipes.
+#[cfg(unix)]
+#[test]
+fn group_stop_preserves_grace_for_grandchild_after_leader_exits() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let ready_path = state.path().join("grandchild-ready");
+    let cleaned_path = state.path().join("grandchild-cleaned");
+    let script = format!(
+        "(trap 'trap \"\" TERM; sleep 0.25; : > \"{}\"; sleep 3; exit' TERM; : > \"{}\"; while :; do sleep 1; done) </dev/null & echo 'public: grand.example:443'; wait",
+        cleaned_path.display(),
+        ready_path.display(),
+    );
+    let plan = group_stop_plan(script);
+    let running = start_cancellable(
+        &plan,
+        state.path(),
+        Duration::from_secs(3),
+        &AtomicBool::new(false),
+    )
+    .expect("start grouped client");
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_path.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = ready_path.is_file();
+    assert_eq!(
+        running
+            .stop_handle()
+            .stop_with_grace(Duration::from_secs(1)),
+        StopOutcome::Terminated
+    );
+    let started = Instant::now();
+    let report = running.wait_verified();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(report.leaked_readers, 0);
+    assert!(ready, "grandchild must install TERM handler before stop");
+    assert!(
+        cleaned_path.is_file(),
+        "descendant must finish bounded TERM cleanup before the group sweep"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn group_stop_escalates_when_the_client_ignores_sigterm() {
@@ -2083,6 +2426,295 @@ fn running_share_accepts_post_startup_identical_announcements() {
 
 #[cfg(unix)]
 #[test]
+fn stop_barrier_closes_endpoint_and_output_updates() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "printf 'public: first.example:4123\\n'; exec sleep 30".into(),
+        ],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::AfterMarker {
+            marker: "public: ".into(),
+            scheme: "https".into(),
+        },
+    };
+    let running = start(&plan, state.path(), Duration::from_secs(2)).expect("start share");
+    let tracker = running.endpoint_tracker.clone();
+    let accepted_before = tracker.accepted.get().cloned();
+    let (read_started_tx, read_started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_read_tx, release_read_rx) = std::sync::mpsc::sync_channel(1);
+    let late_tracker = tracker.clone();
+    let late_reader = std::thread::spawn(move || {
+        struct PausedRead {
+            started: Option<std::sync::mpsc::SyncSender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+            bytes: Vec<u8>,
+            offset: usize,
+        }
+        impl std::io::Read for PausedRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started
+                        .send(())
+                        .map_err(|_| std::io::Error::other("read-start receiver closed"))?;
+                    self.release
+                        .recv()
+                        .map_err(|_| std::io::Error::other("read release sender closed"))?;
+                }
+                if self.offset == self.bytes.len() {
+                    return Ok(0);
+                }
+                let count = buffer.len().min(self.bytes.len() - self.offset);
+                buffer[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (url_tx, _url_rx) = std::sync::mpsc::sync_channel(1);
+        let mut late_input = b"public: after-stop.example:4123\n".to_vec();
+        late_input.extend(vec![b'x'; super::MAX_PROVIDER_LINE + 1]);
+        super::drain_reader(
+            PausedRead {
+                started: Some(read_started_tx),
+                release: release_read_rx,
+                bytes: late_input,
+                offset: 0,
+            },
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "public: ".into(),
+                scheme: "https".into(),
+            },
+            late_tracker,
+        );
+    });
+
+    read_started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("reader entered its in-flight read");
+    let report = running.stop_verified();
+    let retained_bytes = tracker
+        .forwarded_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    release_read_tx.send(()).expect("release in-flight read");
+    late_reader.join().expect("late reader exits");
+
+    assert!(!tracker.conflict.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(tracker.accepted.get().cloned(), accepted_before);
+    assert_eq!(
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        retained_bytes
+    );
+    assert_eq!(report.leaked_readers, 0);
+    assert_eq!(
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
+        report.truncated_lines
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_keeps_conflict_updates_live_until_child_exit() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let script = "printf 'public: first.example:4123\\n'; sleep 0.2; \
+                  printf 'public: second.example:4123\\n'; sleep 0.2";
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::AfterMarker {
+            marker: "public: ".into(),
+            scheme: "https".into(),
+        },
+    };
+    let running = start(&plan, state.path(), Duration::from_secs(2)).expect("start share");
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    running.on_endpoint_conflict(Box::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let waiter = std::thread::spawn(move || running.wait());
+    waiter.join().expect("wait completes");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn teardown_cancels_an_observed_conflict_pending_delivery() {
+    let tracker = super::EndpointTracker::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    *tracker.conflict_hook.lock().expect("hook lock") = Some(Box::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    tracker
+        .conflict
+        .store(true, std::sync::atomic::Ordering::Release);
+    tracker
+        .update_gate
+        .0
+        .lock()
+        .expect("update gate")
+        .conflict_pending = true;
+    let delivery_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let paused_delivery = delivery_barrier.clone();
+    let delayed_tracker = tracker.clone();
+    let delayed = std::thread::spawn(move || {
+        paused_delivery.wait();
+        paused_delivery.wait();
+        delayed_tracker.deliver_conflict();
+    });
+    delivery_barrier.wait();
+    tracker.close_updates();
+    delivery_barrier.wait();
+    delayed.join().expect("delayed conflict delivery exits");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
+    let (written_tx, written_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let tracker = super::EndpointTracker::default();
+    let reader_tracker = tracker.clone();
+    let reader = std::thread::spawn(move || {
+        struct OpenWriter {
+            remaining: usize,
+            written: Option<std::sync::mpsc::SyncSender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for OpenWriter {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining > 0 {
+                    let count = buffer.len().min(self.remaining);
+                    buffer[..count].fill(b'x');
+                    self.remaining -= count;
+                    return Ok(count);
+                }
+                if let Some(written) = self.written.take() {
+                    written
+                        .send(())
+                        .map_err(|_| std::io::Error::other("write observer closed"))?;
+                }
+                self.release
+                    .recv()
+                    .map_err(|_| std::io::Error::other("writer release sender closed"))?;
+                Ok(0)
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (url_tx, _url_rx) = std::sync::mpsc::sync_channel(1);
+        super::drain_reader(
+            OpenWriter {
+                remaining: super::MAX_PROVIDER_LINE + 1,
+                written: Some(written_tx),
+                release: release_rx,
+            },
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            reader_tracker,
+        );
+    });
+    written_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("writer remains open after oversized frame");
+    assert_eq!(
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(
+        !reader.is_finished(),
+        "reader waits while writer keeps the line open"
+    );
+    release_tx.send(()).expect("close writer");
+    reader.join().expect("reader exits after EOF");
+    assert_eq!(
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn shared_stream_flood_coalesces_diagnostics_and_keeps_late_url() {
+    let tracker = super::EndpointTracker::default();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (url_tx, url_rx) = std::sync::mpsc::sync_channel(2);
+    let stdout_tracker = tracker.clone();
+    let stdout_tx = tx.clone();
+    let stdout_url_tx = url_tx.clone();
+    let stdout = std::thread::spawn(move || {
+        let mut input = Vec::with_capacity(4 * 1024 * 1024);
+        for _ in 0..2 * 1024 * 1024 {
+            input.extend_from_slice(b"x\n");
+        }
+        super::drain_reader(
+            std::io::Cursor::new(input),
+            stdout_tx,
+            stdout_url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            stdout_tracker,
+        );
+    });
+    let stderr_tracker = tracker.clone();
+    let stderr = std::thread::spawn(move || {
+        super::drain_reader(
+            std::io::Cursor::new(b"listening at late.example:4123\n".to_vec()),
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            stderr_tracker,
+        );
+    });
+    stdout.join().expect("stdout reader");
+    stderr.join().expect("stderr reader");
+    assert_eq!(
+        url_rx.recv().expect("late URL signal").canonical(),
+        "http://late.example:4123"
+    );
+    let pending = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        pending.len() <= 1,
+        "coalesced diagnostic queue exceeded one item"
+    );
+    assert!(pending.iter().map(String::len).sum::<usize>() <= super::MAX_PROVIDER_LINE);
+    assert!(
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES
+    );
+    let budget = tracker
+        .diagnostic_budget
+        .lock()
+        .expect("diagnostic budget lock");
+    assert!(budget.lines <= super::DIAGNOSTIC_LINES_PER_SECOND);
+}
+
+#[cfg(unix)]
+#[test]
 fn endpoint_conflict_hook_fires_once_for_post_startup_changes() {
     // Acceptance: a mutating announcement invokes the conflict hook exactly
     // once even if later output changes again.
@@ -2148,6 +2780,12 @@ fn endpoint_conflict_hook_fires_when_installed_after_conflict() {
     running.on_endpoint_conflict(Box::new(move || {
         hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     running.stop();
 }
@@ -2461,6 +3099,43 @@ fn bounded_reader_caps_forwarded_diagnostic_bytes() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0
     );
+}
+
+#[test]
+fn oversized_unterminated_line_is_bounded_and_does_not_hide_late_url() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let (url_tx, url_rx) = std::sync::mpsc::sync_channel(1);
+    let tracker = super::EndpointTracker::default();
+    let mut input = vec![b'x'; 8 * super::MAX_PROVIDER_LINE];
+    input.extend_from_slice(b"\nlistening at after-line.example:4123\n");
+
+    super::drain_reader(
+        std::io::Cursor::new(input),
+        tx,
+        url_tx,
+        UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+        tracker.clone(),
+    );
+
+    assert_eq!(
+        url_rx
+            .recv()
+            .expect("late URL after unterminated line")
+            .canonical(),
+        "http://after-line.example:4123"
+    );
+    assert_eq!(
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let retained = rx.into_iter().map(|line| line.len()).sum::<usize>();
+    assert!(retained <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    assert!(retained <= 8 * super::MAX_PROVIDER_LINE);
 }
 
 #[test]
@@ -3389,4 +4064,229 @@ fn verified_teardown_survives_a_failed_clear() {
 
     // No record: the clear fails, the verified teardown still succeeds.
     assert!(apply_teardown_outcome(Ok(()), "c-missing", worktree.path(), 443, None).is_ok());
+}
+
+// ── THE-3464: share startup follow-ups ──────────────────────────────────────
+
+#[cfg(unix)]
+fn assert_pid_gone(pid: i32, what: &str) {
+    let mut gone = false;
+    for _ in 0..200 {
+        // SAFETY: signal zero checks process existence and does not deliver a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(gone, "{what} must be killed and reaped");
+}
+
+#[cfg(unix)]
+fn fixed_probe_failure_observes_cleanup(grouping: ProcessGrouping, errno: i32, cleaned_up: bool) {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let plan = SharePlan {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::Fixed("http://fixed.example".into()),
+    };
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(Some(errno)));
+    let error = start_with_ambient(
+        &plan,
+        state.path(),
+        Duration::from_secs(3),
+        std::iter::empty(),
+        &AtomicBool::new(false),
+        grouping,
+    )
+    .expect_err("a failed exit probe must fail startup");
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(None));
+    assert!(
+        format!("{error:#}").contains("failed to observe"),
+        "unexpected error: {error:#}"
+    );
+    let pid = super::LAST_EXIT_PROBE_PID
+        .with(std::cell::Cell::take)
+        .expect("injected probe captures spawned child PID") as i32;
+    if cleaned_up {
+        assert_pid_gone(pid, "fixed-URL client after a failed exit probe");
+    } else {
+        assert_pid_alive(pid, "ECHILD must not signal an unverified child PID");
+        // The injected ECHILD leaves this test's real child owned by us; reap
+        // it explicitly after proving startup did not signal its PID/group.
+        // SAFETY: this test captured the PID from the child being started.
+        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(rc, 0, "cleanup of deliberately retained test child");
+        let mut status = 0;
+        // SAFETY: the child is a direct child of this test process and was signaled above.
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid, "reap deliberately retained test child");
+    }
+}
+
+#[cfg(unix)]
+fn assert_pid_alive(pid: i32, what: &str) {
+    // SAFETY: signal zero checks process existence and does not deliver a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, 0, "{what}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_echild_does_not_signal_unverified_foreground_pid() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_echild_does_not_signal_unverified_group() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_foreground_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::EINTR, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_grouped_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::EINTR, true);
+}
+
+#[test]
+fn startup_timeout_message_keeps_sub_second_precision() {
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(500)),
+        "0.500s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_secs(30)),
+        "30.000s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(20)),
+        "0.020s"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn start_timeout_error_reports_sub_second_timeout() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let plan = SharePlan {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "exec sleep 30".into()],
+        env: vec![],
+        files: vec![],
+        url_rule: UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+    };
+    let error = start(&plan, state.path(), Duration::from_millis(500))
+        .expect_err("no URL within the timeout");
+    let text = error.to_string();
+    assert!(text.contains("within 0.500s"), "unexpected error: {text}");
+    assert!(!text.contains("within 0s"), "unexpected error: {text}");
+}
+
+#[cfg(unix)]
+fn unreadable_secret_ref(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("secret");
+    std::fs::write(&path, "world-readable-secret").expect("secret fixture");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    format!("file:{}", path.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
+    let dir = tempfile::tempdir().expect("temporary dir");
+    let refs = [
+        format!("file:{}", dir.path().join("missing").display()),
+        unreadable_secret_ref(dir.path()),
+        "env:THEGN_TEST_3464_BORE_SECRET_UNSET".to_string(),
+    ];
+    for secret in refs {
+        let configured_ref = secret.clone();
+        let spec = spec_with(
+            BoreConfig {
+                secret,
+                ..BoreConfig::default()
+            },
+            3000,
+        );
+        let error = for_provider(&spec)
+            .launch()
+            .expect_err("unresolved configured secret must fail planning");
+        let text = error.to_string();
+        assert!(text.contains("bore") && text.contains("secret"), "{text}");
+        assert!(
+            !text.contains(&configured_ref),
+            "credential reference leaked: {text}"
+        );
+        assert!(!text.contains("world-readable-secret"), "{text}");
+    }
+}
+
+#[test]
+fn bore_default_and_empty_secret_mean_no_secret() {
+    let default_secret = BoreConfig::default().secret;
+    assert!(default_secret.is_empty());
+    let resolved = super::resolve_configured_secret("bore", "secret", &default_secret, "", || None)
+        .expect("omitted secret is not an error");
+    assert_eq!(resolved, None);
+}
+
+#[test]
+fn bore_explicit_default_environment_secret_must_resolve() {
+    let bore: BoreConfig =
+        toml::from_str("secret = \"env:BORE_SECRET\"").expect("explicit Bore secret parses");
+    let spec = spec_with(bore, 3000);
+    let ShareParams::Bore(bore) = &spec.params else {
+        panic!("expected Bore parameters");
+    };
+    let error = super::plan_bore_resolving_secret(&spec, bore, || None)
+        .expect_err("an explicitly configured unresolved secret must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("bore") && text.contains("secret"), "{text}");
+    assert!(
+        !text.contains("env:BORE_SECRET"),
+        "credential reference leaked: {text}"
+    );
+}
+
+#[test]
+fn frp_refuses_a_non_default_token_ref_that_resolves_to_nothing() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: "file:~/.frp/token".into(),
+        ..FrpConfig::default()
+    };
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let error = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect_err("an unresolved token ref must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("frp") && text.contains("token"), "{text}");
+}
+
+#[test]
+fn frp_default_token_ref_unresolved_means_no_auth() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        ..FrpConfig::default()
+    };
+    assert_eq!(frp.token, "env:FRP_TOKEN");
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let plan = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect("default token unset means no token");
+    assert!(!plan.files[0].contents.expose().contains("[auth]"));
 }

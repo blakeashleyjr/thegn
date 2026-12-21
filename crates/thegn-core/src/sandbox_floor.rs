@@ -524,11 +524,9 @@ pub fn home_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     }
     // A mount whose host path is (or contains) a protected path — the worktree
     // being `$HOME` itself, a `~` mount — would expose the secrets inside it.
-    if let Some(m) = spec
-        .mounts
-        .iter()
-        .find(|m| crate::sandbox_mounts::sealed_mount_covers_deny(m, home_path))
-    {
+    if let Some(m) = spec.mounts.iter().find(|m| {
+        crate::sandbox_mounts::sealed_mount_covers_deny_for(m, home_path, Some(&spec.worktree))
+    }) {
         return Some(format!(
             "sealed profile refused: mount `{}` contains protected $HOME paths (credentials, \
              keys, thegn state); mount something narrower or use a non-sealed profile. {}",

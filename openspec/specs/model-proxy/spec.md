@@ -16,22 +16,34 @@ the existing OS sandbox launch machinery. They SHALL NOT be ordinary plugin
 contributions, SHALL NOT allow `trusted_native`, and SHALL receive no provider
 credentials, ambient network, inherited shell environment or ungranted content.
 Negotiation SHALL require an exact supported major version and explicit
-capabilities; unknown versions, fields or capabilities SHALL fail validation
-before launch. This behavior contract is not a finalized wire ABI: exact JSON
-schemas, field paths, error codes and a compatibility snapshot MUST be
-published before accepting a hook implementation. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
+capabilities; unknown versions, keys, fields or capabilities SHALL fail
+validation before launch. The v1 request/result schemas, granted content field
+paths, typed error codes and compatibility snapshots are checked in under
+`crates/thegn-proxy/schemas/` and
+`crates/thegn-proxy/tests/fixtures/gateway-v1/`. These artifacts freeze the
+wire contract; they do not imply a hook runtime or enable third-party hook
+execution. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
 remain unchanged and SHALL NOT be migrated implicitly. There is no prior
-gateway-hook configuration; any future conversion MUST show an explicit grant
-diff.
+gateway-hook configuration; any future conversion MUST add a separate
+`gateway_hooks` entry with an explicit executable, API major, per-class failure
+policy, capability and granted fields, and MUST show a reviewable grant diff.
 
 The only v1 hook classes are `request.redact`, `route.advise`,
-`response.observe` and `completion.sink`. Request redaction sees only selected
-fields and content covered by its policy grant, and may replace/remove only
-those fields. Route advice sees a model alias, protocol/features and opaque
+`response.observe` and `completion.sink`. Request redaction grants may use the
+`request.messages[].content` wildcard, but each callback frame SHALL identify
+a message target by concrete index (for example,
+`request.messages[2].content`). A result SHALL refer to that same concrete
+request-only path; response and completion fields are invalid in redaction
+frames. Request redaction sees only selected fields and content covered by its
+policy grant, and may replace/remove only those fields. Route advice sees a model alias, protocol/features and opaque
 IDs for currently eligible lanes; it may return only an ordering/subset of
 those IDs. Response observation sees status, allowlisted headers, usage and
-event kinds; body content requires a separate grant and is redacted before
-delivery. Completion sinks receive a retention-filtered envelope and
+event kinds; only `content-type`, `retry-after`, `x-request-id`, `request-id`,
+`openai-processing-ms`, `anthropic-ratelimit-requests-remaining` and
+`anthropic-ratelimit-tokens-remaining` are visible in v1. Body content requires
+a separate grant and is redacted before delivery. Observation results contain
+no more than 32 annotations, each with a key and value of at most 256 UTF-8
+bytes. Completion sinks receive a retention-filtered envelope and
 explicitly granted redacted content. No hook may see raw provider credentials,
 change mandatory policy, loosen egress, select a prohibited lane, bypass a
 hold, mutate a receipt, or own settlement.
@@ -149,6 +161,12 @@ readiness probe. If stopping the prior daemon fails, the supervisor SHALL keep
 the prior applied configuration. If the replacement fails after shutdown, it
 SHALL attempt to restore the prior configuration and keep retrying the desired
 generation. Reload failures SHALL be logged with a useful reason.
+The configured `listen` value SHALL parse as a `SocketAddr`; invalid values
+MUST be reported by start, opted-in agent routing and doctor, and MUST NOT
+silently select the loopback default. A child that remains alive but fails its
+authenticated identity probe after spawn SHALL be terminated through its owned
+process handle and reaped before the next spawn attempt, including when the
+probe reports a foreign or nonresponsive listener.
 
 #### Scenario: A replacement fails after the old daemon stops
 
@@ -164,6 +182,18 @@ generation. Reload failures SHALL be logged with a useful reason.
 - **THEN** the supervisor does not start or mark the replacement configuration
   as applied
 
+#### Scenario: Invalid listen configuration is surfaced
+
+- **WHEN** `[model_proxy] listen` is not a socket address
+- **THEN** start and opted-in routing report the configuration error, doctor
+  reports it with reachability, and no probe uses the default address
+
+#### Scenario: An unready child does not block future starts
+
+- **WHEN** a spawned child remains alive through the readiness window without
+  serving the authenticated identity endpoint
+- **THEN** the host terminates and reaps that owned child before a later spawn
+
 ### Requirement: Providers form a declarative registry with seam semantics
 
 `[[model_proxy.providers]]` entries SHALL declare each upstream once — name,
@@ -174,7 +204,15 @@ SHALL derive from that single registry. `kind` MUST be either implemented
 local runtimes such as Ollama/vLLM) or `reserved`, producing the standard
 implemented-or-reserved diagnostic for anything else. Upstream dispatch SHALL
 be an object-safe seam trait with capability bits, and vendor-specific request
-shaping MUST live only inside the adapter implementation files.
+shaping MUST live only inside the adapter implementation files. Upstream
+dispatch MUST NOT follow HTTP redirects, and a provider `base_url` with embedded
+credentials, a query string, or a fragment MUST be refused before any request
+is sent.
+
+Recognized reserved provider kinds SHALL remain available through config
+admission so the proxy can omit their lanes while routing implemented providers.
+Unknown provider kinds SHALL still fail admission, and strict config validation
+SHALL retain the named reserved-kind diagnostic.
 
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
@@ -188,6 +226,33 @@ shaping MUST live only inside the adapter implementation files.
   route lists it after a cloud provider
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
+
+#### Scenario: Redirects and credential-bearing base URLs are refused
+
+- **WHEN** a provider base URL embeds credentials, a query string, or a
+  fragment, or an upstream answers with an HTTP redirect
+- **THEN** dispatch fails without sending the request or provider credentials to
+  another URL
+
+### Requirement: Configured context limits apply independently to every route lane
+
+A configured non-zero provider context limit SHALL be checked against the
+gateway's estimated request size before dispatch on both buffered and streaming
+routes. A lane that exceeds its own limit SHALL be skipped without upstream I/O,
+while later lanes remain eligible under their own limits. A zero limit means
+unknown and SHALL retain the existing unbounded behavior.
+
+#### Scenario: Context limit skips only the smaller lane
+
+- **WHEN** an estimated request exceeds the first lane's configured context
+  limit but fits a later lane's limit
+- **THEN** buffered and streaming routing skip the first lane without a request
+  and dispatch to the later lane
+
+#### Scenario: Context limit permits a fitting first lane
+
+- **WHEN** an estimated request fits the first lane's configured context limit
+- **THEN** the first lane is selected and later lanes receive no request
 
 ### Requirement: Cost receipts preserve versioned provider accounting
 
@@ -218,6 +283,14 @@ accounting.
 - **THEN** lookup by the receipt's revision still returns the old immutable
   tariff and its estimate/local billed amount remain unchanged
 
+#### Scenario: Explicit zero usage does not require a tariff rate
+
+- **WHEN** a provider reports a usage category as zero and the tariff has no
+  rate for that category
+- **THEN** that category adds no cost and does not make the receipt estimate
+  unknown; absent required counters and nonzero usage without a rate still make
+  the estimate unknown
+
 #### Scenario: Unknown usage is not free
 
 - **WHEN** a rated counter is missing, a required rate is absent, counters
@@ -234,20 +307,95 @@ accounting.
   latter as disjoint, keeps separate 5-minute and 1-hour writes when supplied,
   and leaves an aggregate cache-write count unknown when its window is absent
 
+### Requirement: Model proxy charges use an idempotent request and attempt ledger
+
+The durable accounting store SHALL separate metadata-only requests, provider
+attempts, immutable cost receipts, attempt-level budget holds, append-only
+receipt adjustments, scope memberships and rebuilt scope balances. A request
+idempotency key SHALL be unique within its principal and operation namespace;
+replay with the same
+canonical body digest SHALL return the existing request, while reuse with a
+different digest SHALL conflict. Each dispatched provider attempt SHALL have
+one canonical receipt, including unsuccessful attempts, and replaying its
+settlement SHALL not create a second receipt. Scope memberships SHALL refer to
+that receipt rather than copy a caller-supplied charge. Projection balances
+SHALL derive actual and local-billed values from receipts and immutable
+adjustments, keeping unknown actual and local-billed counts separate. Tenant
+identity SHALL be part of membership and balance keys.
+Legacy request cost values and known historical scope associations SHALL be
+retained with their original source and uncertainty; a legacy zero SHALL not be
+treated as known actual spend unless the source establishes that fact. Known
+zero local billing and unknown actual cost SHALL remain distinguishable. Jobs
+compute correlation SHALL remain separate from this model proxy ledger.
+
+#### Scenario: Duplicate submission and settlement survive restart
+
+- **WHEN** a request is inserted, the process restarts, and the same
+  idempotency key, body digest and attempt receipt are replayed
+- **THEN** the original request and receipt are retained and no second
+  settlement is created
+
+#### Scenario: Idempotency key is reused with a changed body
+
+- **WHEN** an existing request key is submitted with a different body digest
+- **THEN** the submission conflicts and does not replace the original request
+
+#### Scenario: Multiple scopes project one canonical charge
+
+- **WHEN** a receipt is allocated to tenant and worktree scopes and balances
+  are rebuilt more than once
+- **THEN** each scope points to the one receipt and each rebuild returns the
+  same totals, retaining known zero separately from unknown cost
+
+#### Scenario: Receipt adjustments are immutable and idempotent
+
+- **WHEN** a signed correction is appended to a receipt and the same correction
+  key is delivered again
+- **THEN** the correction is applied once, the original receipt is unchanged,
+  and every scope projection reflects the corrected total
+
+#### Scenario: Tenant namespaces and balances remain isolated
+
+- **WHEN** two principals submit the same client idempotency key and body and
+  allocate work to identically named worktrees
+- **THEN** their requests and balances remain independent
+
+#### Scenario: Legacy cost values migrate with uncertainty intact
+
+- **WHEN** a database with legacy request cost rows is upgraded
+- **THEN** each value and source is preserved, while missing provider actual
+  and local billed values remain unknown rather than being inferred as zero
+
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
-Provider `api_key` values MUST be SecretRefs (`env:VAR` or `file:PATH`). A raw
-literal key MUST fail `thegn config validate` and MUST prevent proxy start with
-a diagnostic naming the offending provider. Resolved key material SHALL exist
+Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty
+operands (`env:VAR` or `file:PATH`). A raw literal key or empty-operand SecretRef
+MUST fail `thegn config validate` and MUST prevent proxy start with a diagnostic
+naming the offending provider. An Azure OpenAI provider MUST have at least one
+configured key reference with a non-empty operand. Resolved key material SHALL exist
 only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
+The host-owned attribution secret SHALL be read only after validating its owner,
+private permissions (no group or world access), link count and bounded size
+with the strict shared secret-file policy. Up to 128 bytes MAY be read before
+trimming so a 64-digit key may include surrounding whitespace; the trimmed key
+MUST still contain exactly 64 hexadecimal digits.
+An existing file that fails that policy SHALL be refused; the host MUST NOT use
+or silently replace it.
 
 #### Scenario: A raw key is refused
 
 - **WHEN** a provider entry sets `api_key = "sk-live-abc123"`
 - **THEN** validation fails, the proxy does not start, and the diagnostic names
   the provider and the accepted SecretRef forms
+
+#### Scenario: An empty SecretRef operand is refused
+
+- **WHEN** a provider sets `api_key = "env:"` or `api_keys = ["file:"]`
+- **THEN** validation fails, the proxy does not start, and the diagnostic names
+  the provider; an Azure OpenAI provider with only empty-operand key references
+  also fails its required-key check
 
 #### Scenario: Status output never leaks a key
 
@@ -257,7 +405,7 @@ the daemon by reference, resolving SecretRefs inside the proxy process.
 
 ### Requirement: Requests route through named tiers with aliasing and a deterministic auto tier
 
-`[[model_proxy.routes]]` SHALL define named tiers, each a priority list of
+`[[model_proxy.routes]]` SHALL define uniquely named tiers, each a priority list of
 (provider, model) backends; the client's requested model id selects a route
 directly (`model-proxy/<route>`) or through the `[model_proxy.aliases]` map. A
 reserved `auto` target SHALL select a tier via a pure, deterministic classifier
@@ -266,7 +414,8 @@ flag, optional client mode header) — it MUST NOT issue model calls, and an
 explicit route or alias match MUST take precedence over `auto`. The routing
 strategy SHALL be configurable: `sequential` (declared order), `load_balanced`
 (rotating first choice), or `cost_aware` (cheapest lane first by the price
-table).
+table). Duplicate route names SHALL fail validation because route lookup would
+otherwise depend on declaration order.
 
 #### Scenario: Alias beats auto
 
@@ -291,13 +440,18 @@ The proxy SHALL attempt a route's lanes in strategy order, classifying each
 response: a usable success is served; a request-specific failure falls through
 with no penalty; an availability failure (rate limit, auth/credit exhaustion,
 upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
-and reset-window hints, with recovery probing after cooldown. For streaming
-requests the proxy SHALL wait a bounded first-byte window before falling
-through to the next lane, and MUST kill and account a committed stream that
-goes silent past the idle timeout. When every lane of a route is exhausted and
-a `last_resort` tier is configured, the proxy SHALL borrow other routes' lanes
-as a final tier; otherwise it MUST return a classified error to the client
-rather than hanging.
+and reset-window hints, with recovery probing after cooldown. Absolute reset
+hints in provider response bodies or HTTP-date `Retry-After` headers in the past
+SHALL be ignored and future hints SHALL be capped to the maximum supported
+duration from the current time. For
+streaming requests the proxy SHALL wait a bounded first-byte window before
+falling through to the next lane, cap each buffered SSE line at 1 MiB, and
+enforce the total stream deadline while sending to the client. Anthropic
+translation SHALL emit tool argument deltas only while the matching content
+block is open. It MUST kill and account a committed stream that goes silent past
+the idle timeout. When every lane of a route is exhausted and a `last_resort`
+tier is configured, the proxy SHALL borrow other routes' lanes as a final tier;
+otherwise it MUST return a classified error to the client rather than hanging.
 
 #### Scenario: Provider outage fails over
 
@@ -318,6 +472,19 @@ rather than hanging.
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
 
+#### Scenario: A committed stream still accounts after client disconnect
+
+- **WHEN** a client disconnects after a streaming lane has committed
+- **THEN** already-buffered SSE events are still parsed for usage and the
+  request finalizes once with the observed usage and cost information
+
+#### Scenario: Oversized SSE lines and blocked clients stay bounded
+
+- **WHEN** an upstream sends an SSE line longer than 1 MiB or the client stops
+  reading until the relay channel fills
+- **THEN** the oversized line is discarded or the stream terminates, and the
+  total deadline still ends the relay without retaining unbounded line data
+
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
 When `usage_aware = true`, lane ordering SHALL incorporate the `[usage]`
@@ -326,7 +493,9 @@ has crossed the warn threshold are deprioritized, and lanes past the critical
 threshold are skipped — except that at least one lane per request MUST always
 remain eligible, degrading to plain strategy order when every lane is
 throttled. The proxy MUST NOT fetch quota state itself; it consumes snapshots
-the shell already gathers.
+the shell already gathers. Pushed usage snapshots MUST reject non-finite or
+out-of-range percentages (outside 0–100) without replacing the previous
+snapshot.
 
 #### Scenario: A nearly-exhausted subscription account yields to a fresh one
 
@@ -339,6 +508,61 @@ the shell already gathers.
 - **WHEN** every lane's account is past the critical threshold
 - **THEN** the request is still routed using plain strategy order
 
+#### Scenario: Non-finite or out-of-range usage push is refused
+
+- **WHEN** a signed usage push reports a non-finite or out-of-range provider
+  percentage (below 0 or above 100)
+- **THEN** the proxy rejects the push and lane ordering keeps the previous
+  snapshot
+
+### Requirement: Protocol translation preserves caller instructions and disabled tools
+
+The OpenAI and Anthropic request bridge SHALL promote OpenAI `system` and
+`developer` messages to Anthropic system instructions and SHALL preserve an
+explicit disabled-tool choice in either direction, including when the request
+has no tool definitions. On MiniMax Anthropic-compatible lanes, a disabled-tool
+request SHALL be encoded without tool definitions when the history has no tool
+calls; if tool-call history makes that encoding incompatible, the request SHALL
+be rejected before upstream dispatch rather than sent with tools enabled.
+
+#### Scenario: Developer instructions retain system priority
+
+- **WHEN** an OpenAI request includes a `developer` message
+- **THEN** its content is placed in the Anthropic `system` field and is omitted
+  from the Anthropic user-message list
+
+#### Scenario: Disabled tools survive translation without definitions
+
+- **WHEN** an Anthropic request specifies `tool_choice` type `none` without a
+  nonempty `tools` array
+- **THEN** the OpenAI-shaped request preserves `tool_choice: "none"` so backend
+  defaults cannot enable tools
+
+#### Scenario: MiniMax receives no tools for an eligible opt-out
+
+- **WHEN** an OpenAI request selects `tool_choice: "none"` for MiniMax and its
+  history contains no tool calls
+- **THEN** the outbound Anthropic request omits both `tools` and `tool_choice`
+
+#### Scenario: MiniMax rejects incompatible tool history
+
+- **WHEN** an OpenAI request selects `tool_choice: "none"` for MiniMax and its
+  history contains tool calls or tool results
+- **THEN** dispatch is rejected before any upstream request is sent
+
+### Requirement: Reused rate-limit identities adopt the current policy
+
+When a rate-limit identity is reused with a changed policy, the limiter SHALL
+retune its existing bucket to the supplied policy before deciding whether the
+request can acquire capacity. A prior bucket policy MUST NOT remain effective
+after configuration changes.
+
+#### Scenario: A changed rate policy retunes an existing identity
+
+- **WHEN** an identity first acquires under one rate and burst policy, then is
+  acquired under a different policy
+- **THEN** the second acquisition uses the new rate and burst values
+
 ### Requirement: Every request is accounted as metadata; content is never recorded
 
 The proxy SHALL record one audit row per request — route, backend, model,
@@ -349,7 +573,9 @@ and outcome classification. Prompt, message, tool-call, and response content
 MUST NOT be logged or persisted at any log level in release builds. Stats
 rollups (spend, token throughput, latency percentiles, per-route/backend/scope
 breakdowns) SHALL be computed by one shared pure implementation consumed by
-the `/stats` endpoint, the CLI, and the usage panel alike.
+the `/stats` endpoint, the CLI, and the usage panel alike. Spend totals SHALL
+include only finite, non-negative `cost_usd` values so invalid persisted costs
+cannot poison aggregate spend.
 
 #### Scenario: Subscription lanes account at zero marginal cost
 
@@ -362,6 +588,56 @@ the `/stats` endpoint, the CLI, and the usage panel alike.
 - **WHEN** any request is proxied, successfully or not
 - **THEN** its stored row and all log lines contain identifiers, counts, and
   timings only — no prompt or completion text
+
+#### Scenario: Stats reports accounting storage failures
+
+- **WHEN** an accounting query fails while `/stats` reads its rollup
+- **THEN** `/stats` responds with HTTP 500 and reports that stats are unavailable
+
+### Requirement: Derived reuse and compression require scoped fidelity policy
+
+Exact response reuse and context compression SHALL remain disabled unless an
+explicit policy enables them for the verified caller scope. Reuse identity
+SHALL include the tenant/worktree trust domain, effective authorization and
+configuration generation, immutable provider/model revision, wire operation,
+ordered effective request representation, generation settings, tools, policy,
+and transform version. Unknown, mutable, external, or stateful tools and
+requests without qualified deterministic behavior SHALL bypass reuse. A hit
+SHALL avoid provider dispatch, record zero upstream charge, and identify the
+source response in its receipt.
+
+Derived response content SHALL be stored only under that explicit policy and
+bound to its source transcript and live authorization scope. Transcript purge
+or scope revocation SHALL invalidate derived entries. Lookup and publication
+SHALL be fenced against invalidation, including completions already in flight.
+Reversal SHALL be offered only when the original remains retained and currently
+authorized; otherwise the UI SHALL give the reason that reversal is
+unavailable. The metadata-only audit contract above remains in force when the
+policy is disabled.
+
+Compression SHALL run at the scoped provider dispatch boundary and publish a
+disclosure with before/after model-aware token counts (or a defensible bound on
+the complete request context), affected segments, and the context-ceiling
+decision. A context that remains over the selected provider's ceiling SHALL be
+rejected or routed through the existing explicit fallback policy; it SHALL NOT
+be silently sent over the ceiling. Tool-call/result identifiers and ordering
+and opaque or signed blocks SHALL be preserved byte-for-byte. Read collapse
+SHALL require matching provenance and unchanged content, and SHALL only occur
+when it reduces the dispatched representation.
+
+#### Scenario: Invalidated work cannot republish a derived response
+
+- **WHEN** a transcript is purged or its authorization scope is revoked while
+  an eligible provider request is in flight
+- **THEN** the completion cannot publish a reusable entry under the invalidated
+  scope, and later lookup misses
+
+#### Scenario: Compression cannot hide a context-ceiling failure
+
+- **WHEN** a transformed complete request still exceeds the selected
+  provider's context ceiling
+- **THEN** the disclosure reports the measured bound and the gateway follows
+  its explicit rejection or fallback policy without dispatching that request
 
 ### Requirement: Per-scope budgets alert through the usage path and optionally enforce
 
@@ -378,6 +654,12 @@ leak spend between windows.
 - **WHEN** a scope crosses its ceiling with `on_breach` unset
 - **THEN** a usage alert is raised and requests continue to be served
 
+#### Scenario: Budget alerts neutralize terminal-sensitive scope text
+
+- **WHEN** a breached scope contains a terminal-sensitive character
+- **THEN** the alert text and source reference escape that character, and a
+  worktree scope containing one does not route to a worktree
+
 #### Scenario: Refuse rejects with a classified error
 
 - **WHEN** a scope crosses its ceiling under `on_breach = "refuse"`
@@ -389,16 +671,19 @@ leak spend between windows.
 When enabled, the host SHALL launch and supervise the proxy off the UI event
 loop (never before the first frame), restarting crashes with backoff. The
 listen endpoint SHALL be the single-instance lock: a process that loses the
-bind exits successfully, deferring to the winner. `thegn proxy stop` SHALL
-terminate gracefully, and disabling the feature SHALL stop the daemon.
-Supervision events surface through the existing status/notification paths with
-waker delivery, adding zero idle wakes.
+bind fails closed rather than claiming the listener, and the supervisor SHALL
+verify an incumbent's authenticated identity before reusing it. `thegn proxy
+stop` SHALL terminate gracefully, and disabling the feature SHALL stop the
+daemon. Supervision events surface through the existing status/notification
+paths with waker delivery, adding zero idle wakes.
 
-#### Scenario: Second instance defers
+#### Scenario: Second instance fails closed
 
 - **WHEN** a proxy is already bound and another launch attempt occurs for the
-  same state dir
-- **THEN** the newcomer exits 0 without disturbing the incumbent
+  same listen address
+- **THEN** the newcomer exits unsuccessfully without disturbing the incumbent,
+  and the supervisor reuses the incumbent only when its authenticated identity
+  probe succeeds
 
 #### Scenario: Crash restarts with backoff
 
@@ -449,7 +734,13 @@ per-worktree attribution key carrying the caller scope. Injection MUST be
 preceded by a liveness probe of the endpoint: if the proxy is not reachable,
 thegn MUST skip injection, launch the agent unmodified, and surface a status
 warning — a down proxy MUST NOT strand an agent on a dead loopback endpoint.
-The default is off, and entries without the flag are never touched.
+The default is off, and entries without the flag are never touched. For a run
+with an applicable hard cost budget, the direct-provider fallback MUST be
+admitted only when the harness path supplies equivalent authenticated run
+attribution, usage bounds, and enforcement control; otherwise thegn MUST
+refuse launch and surface the reason. A warn-only run may launch directly, and
+available attributable harness usage is included in its accounting while
+unavailable usage is shown as unknown.
 
 #### Scenario: Opt-in injection routes the agent
 
@@ -464,6 +755,13 @@ The default is off, and entries without the flag are never touched.
 - **THEN** the agent starts with its normal direct-provider environment and a
   warning notes the skipped routing
 
+#### Scenario: Down proxy cannot bypass an unenforceable hard budget
+
+- **WHEN** an opted-in agent has an applicable hard cost budget, the proxy is
+  unreachable, and direct harness accounting cannot enforce that budget
+- **THEN** launch is refused with a status warning explaining that the hard
+  budget cannot be enforced
+
 ### Requirement: Signed attribution protects inference dispatch
 
 OpenAI Chat Completions and Anthropic Messages SHALL accept the attribution key
@@ -474,8 +772,10 @@ a challenge response proves the listener's HMAC identity and matching identity
 protocol version. These keys establish the current caller attribution boundary;
 issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, token-estimate,
-metrics, resolved-route, stats, and usage-snapshot endpoints do not consume this
-request attribution key in the current implementation. The sandbox owner
+metrics, resolved-route, and stats endpoints do not consume this request
+attribution key in the current implementation. The usage-snapshot push endpoint
+(`POST /usage`) SHALL require a valid signed attribution key and reject a push
+whose key is missing, malformed, or expired. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
 non-loopback address is currently accepted with a doctor/config warning, so
@@ -498,23 +798,30 @@ control boundary and backend-specific evidence.
 
 ### Requirement: Proxy spend is visible in the usage surfaces
 
-When the proxy is enabled, the System ▸ Usage panel section and the usage
-dashboard SHALL include a proxy-spend block — cost and token totals by route
-for the current day and trailing week — hydrated off the event loop from the
-audit rows on the existing usage refresh cadence with waker delivery. The
-block MUST be absent when the proxy is disabled, and the `docs/help/ai-usage.md`
-page SHALL describe it under the existing `panel:usage` help context. Under
-the e2e determinism freeze the proxy and its UI are disabled.
+When `[model_proxy] enabled = true` and `[usage] enabled = true`, the System ▸
+Usage panel section and the usage dashboard SHALL include a proxy-spend block
+for the trailing seven days, hydrated off the event loop from the audit rows on
+the existing usage refresh cadence with waker delivery. The block SHALL show
+aggregate cost, request, input-token, and output-token totals. The overlay may
+show cost for up to three routes; the panel SHALL show aggregate totals at
+every width and route costs at full width. The block MUST be absent when either
+setting is disabled. The `docs/help/ai-usage.md` page SHALL describe the
+prerequisite and behavior under the existing `panel:usage` help context. Under
+the e2e
+determinism freeze the proxy and its UI are disabled.
 
 #### Scenario: Spend appears beside quota
 
-- **WHEN** the proxy has served requests and the user opens System ▸ Usage
-- **THEN** per-route spend/token totals render alongside the per-account quota
-  windows without blocking the UI loop
+- **WHEN** both settings are enabled, the proxy has served requests, and the
+  user opens System ▸ Usage
+- **THEN** the trailing-seven-day aggregate spend and token totals render
+  alongside the per-account quota windows without blocking the UI loop
+- **AND** the overlay may show, and the full-width panel shows, cost for up to
+  three routes
 
-#### Scenario: Disabled means invisible
+#### Scenario: Either feature disabled means invisible
 
-- **WHEN** `[model_proxy]` is absent
+- **WHEN** either `[model_proxy] enabled` or `[usage] enabled` is false
 - **THEN** the usage surfaces render exactly as they do today, with no proxy
   block
 
@@ -536,6 +843,12 @@ and hourly refresh interval SHALL remain unchanged.
 
 - **WHEN** at least 60 seconds have passed after the first usage gather
 - **THEN** the transcript rollup may run if the hourly refresh interval is due
+
+#### Scenario: A failed transcript scan can retry
+
+- **WHEN** a due transcript scan returns no rollup
+- **THEN** the hourly interval is not consumed and a later usage gather may
+  retry the scan
 
 ### Requirement: Budget rolls up through the worktree's zone
 
@@ -583,8 +896,12 @@ reporting the number suppressed in the next window. Signal data SHALL contain
 only the worktree, route, and signal categories; argument values and tool-call
 names MUST NOT be logged. Signals are review context only: they MUST NOT
 dispatch a tool, change sandbox permissions, or authorize a proposal. The
-process-local log cap resets on proxy restart; it does not bound signal
-generation or provide durable notification delivery.
+process-local cap applies to stderr events and operator notifications and
+resets on proxy restart. On the normal supervised launch path, each permitted
+signal is also written to the notification inbox with only the worktree, route,
+signal categories, and suppressed count. Operators can inspect these entries in
+the notification panel or with `thegn notify list`; delivery failure is
+advisory and MUST NOT fail or alter the model request.
 
 #### Scenario: Completed injection-like proposal is flagged without disclosure
 
@@ -603,4 +920,11 @@ generation or provide durable notification delivery.
 
 - **WHEN** more than 20 completions produce signals in one process-local minute
 - **THEN** only 20 events are logged in that window and the next emitted event
-  reports the suppressed count
+  reports the suppressed count in stderr and the notification inbox
+
+#### Scenario: Review signals reach the operator without proposal content
+
+- **WHEN** a permitted review signal is produced by the supervised proxy
+- **THEN** the notification inbox contains the worktree, route, category, and
+  suppression metadata, with no tool name or argument values
+- **AND** an inbox write error does not alter the request outcome

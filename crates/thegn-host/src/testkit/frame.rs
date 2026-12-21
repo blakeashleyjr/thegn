@@ -25,7 +25,12 @@ fn check_frame(root: &Path, name: &str, rendered: &str, bless: bool) -> Result<(
             .ok_or_else(|| format!("frame path has no parent: {}", path.display()))?;
         fs::create_dir_all(parent)
             .map_err(|error| format!("create frame directory {}: {error}", parent.display()))?;
-        return fs::write(&path, format!("{}\n", rendered.join("\n")))
+        let serialized = if rendered.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", rendered.join("\n"))
+        };
+        return fs::write(&path, serialized)
             .map_err(|error| format!("write frame golden {}: {error}", path.display()));
     }
 
@@ -149,6 +154,17 @@ mod tests {
             fs::read_to_string(path).expect("read blessed golden"),
             "rendered\n"
         );
+    }
+
+    #[test]
+    fn frame_helper_bless_round_trips_zero_rows() {
+        let dir = tempfile::tempdir().expect("temporary golden directory");
+        let path = dir.path().join("empty.txt");
+
+        check_frame(dir.path(), "empty.txt", "", true).expect("bless zero-row frame");
+
+        assert_eq!(fs::read_to_string(&path).expect("read blessed golden"), "");
+        assert!(check_frame(dir.path(), "empty.txt", "", false).is_ok());
     }
 
     #[test]

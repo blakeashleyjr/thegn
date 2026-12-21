@@ -13,6 +13,9 @@ a POSIX shell script with `printf` is enough.
    warning). Directory plugins
    default their `cwd` to their own directory. Re-invoking a running one-shot
    reports that the contribution is already running.
+   A one-shot executable that is missing at launch, or exits with code 127,
+   disables that plugin until config reload; `thegn doctor` reports missing
+   configured commands.
    Plugin IDs are 1–64 ASCII bytes from `[A-Za-z0-9._-]`; contribution and
    surface IDs are bounded to 1–128 ASCII bytes from `[A-Za-z0-9._/-]` with
    non-empty segments, and capability IDs use the bounded `kind:target` grammar.
@@ -22,9 +25,11 @@ a POSIX shell script with `printf` is enough.
    non-zero on problems. Start from `examples/plugins/hello.sh` +
    `examples/plugins/hello/plugin.toml`.
 3. **Lifecycle**: read `activate` / `render` / `on_event` / `deactivate`
-   notifications on stdin; reply to `id`-bearing requests with
-   `{"id":n,"result":…}` or `{"id":n,"error":{"code":…,"message":…}}`; send
-   `update` / `notify` / `state.set` / `host.call` as you need.
+   notifications on stdin. A resident plugin can reply to `id`-bearing requests
+   with `{"id":n,"result":…}` or
+   `{"id":n,"error":{"code":…,"message":…}}`; one-shot output and
+   notifications have no reply channel. Send `update` / `notify` / `state.set` /
+   `host.call` as you need.
 4. **Host calls** require both an exact `control:<verb>` capability declaration
    and a matching `scopes` grant using the control scope lattice —
    `control:sessions.list` plus `read` for `sessions.list`, or
@@ -75,6 +80,14 @@ Plugins should keep strings concise because the host lays them out in terminal
 cells and may clip them to fit.
 
 ## Current host support (API 0.6)
+
+API 0.6 plugins do not acquire model-gateway hooks during an upgrade. There is
+no automatic conversion from `[[plugins]]` to gateway hook configuration. Any
+future migration must add a separate `gateway_hooks` entry with an explicit
+executable, API major, callback class and failure policy, capability, and
+granted fields. Review the resulting grant diff before enabling that hook;
+omitted grants remain absent. The gateway hook runtime is not currently
+available, so this contract does not enable third-party execution.
 
 The checked-in JSON schema carries this same table as
 `x-thegn-extension-support`; `thegn plugin check` applies it without launching
@@ -133,23 +146,43 @@ currently dispatchable catalog ids are in
 `x-thegn-host-call-capabilities` (`merge.add` is deliberately absent). The
 runtime implements `register`, `update`,
 `invalidate`, `notify`, and `state.set` for both modes. `io`, `emit`, and
-`host.value` are reserved and receive an `unsupported` error naming the
-reserved verb. The host does not seed host values. `subscribe`, `state.get`, and
-`host.call` require a resident reply/event channel. `host.call` can reach only
-non-streaming, non-admin capabilities explicitly listed for the plugin surface
-and backed by the generic control route spine; event streams use the resident
-`on_event` bridge. In particular, `tools.run` is the current `exec`-scoped
-call, while the CLI-first `launch.preset` is excluded.
+`host.value` are reserved; an id-bearing resident request receives an
+`unsupported` error naming the reserved verb. One-shot output and notifications
+have no reply channel. The host does not seed host values. `subscribe`,
+`state.get`, and `host.call` require a resident reply/event channel. `host.call`
+can reach only non-streaming, non-admin capabilities explicitly listed for the
+plugin surface and backed by the generic control route spine; event streams use
+the resident `on_event` bridge. In particular, `tools.run` is the current
+`exec`-scoped call, while the CLI-first `launch.preset` is excluded.
+
+The affected host verb support rows are:
+
+| Verb         | State    | Authority                                           | Permitted modes |
+| ------------ | -------- | --------------------------------------------------- | --------------- |
+| `subscribe`  | wired    | accepted WorktreeField contribution with valid caps | resident        |
+| `io`         | reserved | none                                                | —               |
+| `emit`       | reserved | none                                                | —               |
+| `host.value` | reserved | none                                                | —               |
 
 The `subscribe` verb currently accepts only the host-to-plugin custom event
 `thegn.worktree_scanned`, and only for a plugin with an accepted `WorktreeField`
-contribution. Its payload contains the changed worktree path and branch.
+contribution whose caps parse successfully. It is valid only for that resident
+session and must be re-established after a restart. Its payload contains the
+changed worktree path and branch.
 Subscriptions do not create a plugin-to-host event channel: `emit` is reserved
 until a host consumer exists, which prevents event feedback loops. Delivery is
 coalesced per plugin and worktree in a bounded queue; if the queue is full or
 closed the event is dropped, and a later changed scan can deliver fresh state.
 Other event names fail with `unsupported`; an ineligible subscription fails
 with `denied`.
+
+`IoRequest::required_capability` is legacy vocabulary. It has no live
+authorization role because `io` is refused before its payload or grants are
+evaluated. Enabling I/O requires THE-536's bounded target and operation policy,
+egress enforcement through resolution and redirects, budgets and cancellation,
+and typed terminal outcomes for performed, denied, unsupported, timed-out, or
+cancelled work. The `host.value` verb remains reserved until each value has
+defined provenance, initialization, refresh, redaction, and absence behavior.
 
 Plugin scopes and `control:<verb>` capabilities constrain calls made through
 the host. The process itself is contained by the plugin sandbox
@@ -163,7 +196,10 @@ read-only and its state directory read-write. On Linux the rest of the host is
 read-only and the plugin gets a private network namespace, PID namespace and
 session. On macOS the profile denies by default and grants only those paths
 plus read-only system paths (`sandbox::SANDBOX_EXEC_SYSTEM_PATHS`), keeps
-signals inside the sandbox, and denies sockets. `fs:/abs/path` and
+signals inside the sandbox, and denies sockets. Plugin cwd and program paths
+cannot overlap the hidden control or private directories. A directory plugin
+may bind paths inside its own canonical `<config>/plugins/<id>` directory;
+this does not expose other private directories. `fs:/abs/path` and
 `fs:rw:/abs/path` capabilities grant more paths, and `network:any` enables
 networking (IP only on macOS). Admission (`loader::native_trust_refusal`) and
 launch (`sandbox::resolve_launch`) both refuse, naming the missing piece and

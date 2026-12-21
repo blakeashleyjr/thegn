@@ -3,7 +3,6 @@
 //! Critical jobs whose database cannot be opened remain retained for retry, so their pending UI status
 //! stays until the database returns; this is intentional because those writes have not been lost.
 
-use std::path::Path;
 use thegn_core::store::{AccountStore, WorkspaceStore};
 
 /// Sends a terminal failure if a pending-result job disappears before its
@@ -57,11 +56,14 @@ pub(crate) enum PendingDbResult {
     },
     Template {
         tab: String,
+        worktree: String,
         fallback_commands: Vec<String>,
         spec: Option<crate::layout_spec::LayoutSpec>,
+        remember_agent: Option<String>,
     },
     Dropped {
         seq: u64,
+        status: String,
     },
     WriteFailed {
         status: String,
@@ -114,6 +116,19 @@ impl RequestFence {
     pub(crate) fn accepts_layout(&self, seq: u64) -> bool {
         self.latest_layout == seq
     }
+}
+
+pub(crate) fn apply_dropped_layout_status(
+    fence: &RequestFence,
+    seq: u64,
+    status: String,
+    ui_status: &mut String,
+) -> bool {
+    if !fence.accepts_layout(seq) {
+        return false;
+    }
+    *ui_status = status;
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +203,24 @@ pub(crate) fn account_gone_pane_status(provider: &str, name: &str) -> String {
     format!("Account {provider}:{name} registered; focused pane closed, run the login yourself")
 }
 
+/// The line typed into the focused pane to log a freshly added account in.
+/// The credential dir comes from `$XDG_STATE_HOME`/`$HOME` and may hold spaces
+/// or shell metacharacters, so every word is shell-quoted.
+pub(crate) fn account_login_line(home_env: &str, dir: &str, login_argv: &[&str]) -> Option<String> {
+    if dir.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!(
+        "{home_env}={} {}\n",
+        thegn_core::util::sh_quote(dir),
+        login_argv
+            .iter()
+            .map(|arg| thegn_core::util::sh_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountAddDrainStatus {
     LoginQueued,
@@ -207,6 +240,10 @@ pub(crate) fn dropped_layout_status() -> &'static str {
     "Apply layout: database busy, try again"
 }
 
+pub(crate) fn dropped_preset_status(preset: &str) -> String {
+    format!("Preset {preset}: database busy, try again")
+}
+
 pub(crate) fn template_spec(
     spec: Option<crate::layout_spec::LayoutSpec>,
     fallback_commands: &[String],
@@ -215,6 +252,17 @@ pub(crate) fn template_spec(
         (!fallback_commands.is_empty())
             .then(|| crate::layout_spec::LayoutSpec::even_split(fallback_commands))
     })
+}
+
+pub(crate) fn template_agent_claim(
+    template_agent: Option<&str>,
+    saved_layout: Option<&crate::layout_spec::LayoutSpec>,
+    preset_agent: Option<String>,
+) -> Option<String> {
+    let explicit_agent = template_agent.is_some_and(|agent| !agent.trim().is_empty());
+    (!explicit_agent && saved_layout.is_none())
+        .then_some(preset_agent)
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,12 +471,13 @@ fn run_host_add(
 async fn send_dropped_result(
     done_rx: tokio::sync::oneshot::Receiver<()>,
     seq: u64,
+    status: String,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
 ) -> bool {
     if done_rx.await.is_ok() {
         return false;
     }
-    if let Err(error) = tx.send(PendingDbResult::Dropped { seq }) {
+    if let Err(error) = tx.send(PendingDbResult::Dropped { seq, status }) {
         tracing::debug!(target: "thegn::db", %error, "pending DB result receiver is gone");
         return false;
     }
@@ -463,7 +512,13 @@ pub(crate) fn queue_apply_layout(
         }
     });
     tokio::spawn(async move {
-        if send_dropped_result(done_rx, seq, &fallback_tx).await
+        if send_dropped_result(
+            done_rx,
+            seq,
+            dropped_layout_status().to_owned(),
+            &fallback_tx,
+        )
+        .await
             && let Err(error) = fallback_wake.wake()
         {
             tracing::debug!(target: "thegn::db", %error, "pending DB result wake failed");
@@ -479,12 +534,27 @@ pub(crate) fn queue_preset_layout(
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
+    queue_preset_layout_with_enqueue(seq, group, worktree, preset, tx, waker, |job| {
+        crate::db_task::persist(job);
+    });
+}
+
+fn queue_preset_layout_with_enqueue(
+    seq: u64,
+    group: String,
+    worktree: String,
+    preset: thegn_core::config::Preset,
+    tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+    enqueue: impl FnOnce(Box<dyn FnOnce(&thegn_core::db::Db) + Send + 'static>),
+) {
     let job_tx = tx.clone();
     let job_wake = waker.clone();
     let fallback_tx = tx.clone();
     let fallback_wake = waker.clone();
+    let dropped_status = dropped_preset_status(&preset.name);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    crate::db_task::persist(move |db| {
+    enqueue(Box::new(move |db| {
         send_result(
             &job_tx,
             &job_wake,
@@ -493,9 +563,9 @@ pub(crate) fn queue_preset_layout(
         if done_tx.send(()).is_err() {
             tracing::debug!(target: "thegn::db", "preset completion receiver is gone");
         }
-    });
+    }));
     tokio::spawn(async move {
-        if send_dropped_result(done_rx, seq, &fallback_tx).await
+        if send_dropped_result(done_rx, seq, dropped_status, &fallback_tx).await
             && let Err(error) = fallback_wake.wake()
         {
             tracing::debug!(target: "thegn::db", %error, "pending DB result wake failed");
@@ -503,10 +573,14 @@ pub(crate) fn queue_preset_layout(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_template(
     tab: String,
+    worktree: String,
     layout_name: Option<String>,
     fallback_commands: Vec<String>,
+    template_agent: Option<String>,
+    preset_agent: Option<String>,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
@@ -516,16 +590,25 @@ pub(crate) fn queue_template(
         let fallback_tx = tx.clone();
         let fallback_wake = waker.clone();
         let job_tab = tab.clone();
+        let job_worktree = worktree.clone();
         let job_commands = fallback_commands.clone();
+        let fallback_worktree = worktree.clone();
+        let fallback_template_agent = template_agent.clone();
+        let fallback_agent = preset_agent.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         crate::db_task::persist(move |db| {
+            let spec = spec_from_db(db, &name);
+            let remember_agent =
+                template_agent_claim(template_agent.as_deref(), spec.as_ref(), preset_agent);
             send_result(
                 &job_tx,
                 &job_wake,
                 PendingDbResult::Template {
                     tab: job_tab,
+                    worktree: job_worktree,
                     fallback_commands: job_commands,
-                    spec: spec_from_db(db, &name),
+                    spec,
+                    remember_agent,
                 },
             );
             if done_tx.send(()).is_err() {
@@ -539,8 +622,14 @@ pub(crate) fn queue_template(
                     &fallback_wake,
                     PendingDbResult::Template {
                         tab,
+                        worktree: fallback_worktree,
                         fallback_commands,
                         spec: None,
+                        remember_agent: template_agent_claim(
+                            fallback_template_agent.as_deref(),
+                            None,
+                            fallback_agent,
+                        ),
                     },
                 );
             }
@@ -551,8 +640,10 @@ pub(crate) fn queue_template(
             waker,
             PendingDbResult::Template {
                 tab,
+                worktree,
                 fallback_commands,
                 spec: None,
+                remember_agent: None,
             },
         );
     }
@@ -561,13 +652,40 @@ pub(crate) fn queue_template(
 pub(crate) fn queue_account_add(
     pane: u32,
     provider: String,
+    cfg: thegn_core::config::Config,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
+    crate::db_task::persist_critical(account_add_job(pane, provider, cfg, tx, waker));
+}
+
+/// The account-add writer job. Like `host_add_job`, a job that is dropped
+/// before it runs (closed writer, panic in `add_account`) still reports a
+/// terminal failure, so the "Adding … account…" status never sticks.
+fn account_add_job(
+    pane: u32,
+    provider: String,
+    cfg: thegn_core::config::Config,
+    tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+) -> impl FnOnce(&thegn_core::db::Db) + Send + 'static {
     let tx = tx.clone();
     let wake = waker.clone();
-    crate::db_task::persist_critical(move |db| {
-        let result = add_account(db, &provider);
+    let failure_tx = tx.clone();
+    let failure_waker = waker.clone();
+    let failure_provider = provider.clone();
+    let mut result_on_drop = ResultOnDrop::new(move || {
+        send_result(
+            &failure_tx,
+            &failure_waker,
+            PendingDbResult::AccountAddFailed {
+                provider: failure_provider,
+                error: "not saved (database writer unavailable)".into(),
+            },
+        );
+    });
+    move |db| {
+        let result = add_account(db, &provider, &cfg);
         let message = match result {
             Ok((name, dir)) => PendingDbResult::AccountAdded {
                 pane,
@@ -584,33 +702,57 @@ pub(crate) fn queue_account_add(
             }
         };
         send_result(&tx, &wake, message);
-    });
+        result_on_drop.disarm();
+    }
 }
 
 const MAX_NEW_ACCOUNT_PROBES: usize = 64;
 
-fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(String, String)> {
+fn add_account(
+    db: &thegn_core::db::Db,
+    provider: &str,
+    cfg: &thegn_core::config::Config,
+) -> anyhow::Result<(String, String)> {
     if thegn_core::account::provider(provider).is_none() {
         anyhow::bail!("unknown account provider \"{provider}\"");
     }
-    let taken: std::collections::HashSet<String> = db
+    let mut taken: std::collections::HashSet<String> = db
         .list_accounts(provider)?
         .into_iter()
         .map(|(name, _, _)| name)
         .collect();
+    taken.extend(
+        cfg.accounts
+            .iter()
+            .filter(|account| account.provider == provider)
+            .map(|account| account.name.clone()),
+    );
     let attempts = taken.len() + MAX_NEW_ACCOUNT_PROBES;
     for n in 1..=attempts {
         let name = format!("acct{n}");
         if taken.contains(&name) {
             continue;
         }
-        let dir = match thegn_core::account::create_managed_home(provider, &name) {
-            Ok(dir) => dir,
-            Err(thegn_core::account::AccountHomeError::HomeExists { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        };
+        let (dir, identity) =
+            match thegn_core::account::create_managed_home_with_identity(provider, &name) {
+                Ok(created) => created,
+                Err(thegn_core::account::AccountHomeError::HomeExists { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
         let dir_string = dir.to_string_lossy().into_owned();
-        db.put_account(provider, &name, &dir_string, true, thegn_core::util::now())?;
+        if let Err(error) =
+            db.put_account(provider, &name, &dir_string, true, thegn_core::util::now())
+        {
+            // Without a row the fresh home would read as a forgotten one and
+            // burn this name for every later add; release it while it still
+            // holds only the owner marker.
+            if let Err(cleanup) =
+                thegn_core::account::discard_created_home(provider, &name, &identity)
+            {
+                tracing::warn!(target: "thegn::db", %cleanup, %provider, %name, "unregistered account home cleanup failed");
+            }
+            return Err(error);
+        }
         return Ok((name, dir_string));
     }
     anyhow::bail!("no free managed account name for {provider} after {attempts} attempts")
@@ -624,29 +766,13 @@ pub(crate) fn persist_account_binding(worktree: String, provider: String, name: 
     });
 }
 
-fn set_account_binding(
+pub(crate) fn set_account_binding(
     db: &thegn_core::db::Db,
     worktree: &str,
     provider: &str,
     name: &str,
 ) -> anyhow::Result<()> {
-    let repo_root = match db.repo_root_for(worktree) {
-        Ok(root) => root.filter(|root| !root.is_empty()),
-        Err(error) => {
-            tracing::debug!(target: "thegn::db", %error, "account binding workspace lookup failed; using global scope");
-            None
-        }
-    };
-    let slug = repo_root.and_then(|root| {
-        let base = Path::new(&root).file_name()?.to_string_lossy().into_owned();
-        match db.slug_for_repo(&root, &base) {
-            Ok(slug) => Some(slug),
-            Err(error) => {
-                tracing::debug!(target: "thegn::db", %error, "account binding slug lookup failed; using global scope");
-                None
-            }
-        }
-    });
+    let slug = super::bundle_scope_slug(db, worktree)?;
     let bind = if slug.is_some() {
         thegn_core::account::Bind::Workspace
     } else {
@@ -657,42 +783,57 @@ fn set_account_binding(
 
 pub(crate) fn persist_bundle_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::bundle::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::bundle::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_bundle_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "bundle binding persist failed");
         }
     });
 }
 
+/// Pin (`Some`) or clear (`None`) the env bundle for `worktree` at the scope
+/// its workspace gives it. The DB half of [`persist_bundle_binding`], shared
+/// with the control API's `bindings.set`.
+pub(crate) fn set_bundle_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::bundle::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::bundle::clear_active(db, bind, worktree, slug.as_deref()),
+    }
+}
+
 pub(crate) fn persist_identity_binding(worktree: String, name: Option<String>) {
     crate::db_task::persist_critical(move |db| {
-        let slug = super::bundle_scope_slug(db, &worktree);
-        let bind = if slug.is_some() {
-            thegn_core::bundle::Bind::Workspace
-        } else {
-            thegn_core::bundle::Bind::Global
-        };
-        let result = match name {
-            Some(name) => {
-                thegn_core::identity::set_active(db, bind, &worktree, slug.as_deref(), &name)
-            }
-            None => thegn_core::identity::clear_active(db, bind, &worktree, slug.as_deref()),
-        };
-        if let Err(error) = result {
+        if let Err(error) = set_identity_binding(db, &worktree, name.as_deref()) {
             tracing::warn!(target: "thegn::db", %error, "identity binding persist failed");
         }
     });
+}
+
+/// Pin (`Some`) or clear (`None`) the identity for `worktree`; the DB half of
+/// [`persist_identity_binding`], shared with the control API's `bindings.set`.
+pub(crate) fn set_identity_binding(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let slug = super::bundle_scope_slug(db, worktree)?;
+    let bind = if slug.is_some() {
+        thegn_core::bundle::Bind::Workspace
+    } else {
+        thegn_core::bundle::Bind::Global
+    };
+    match name {
+        Some(name) => thegn_core::identity::set_active(db, bind, worktree, slug.as_deref(), name),
+        None => thegn_core::identity::clear_active(db, bind, worktree, slug.as_deref()),
+    }
 }
 
 #[cfg(test)]
@@ -825,10 +966,120 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(async { send_dropped_result(done_rx, 7, &result_tx).await });
+            .block_on(async {
+                send_dropped_result(done_rx, 7, dropped_layout_status().to_owned(), &result_tx)
+                    .await
+            });
         assert!(matches!(
             result_rx.try_recv(),
-            Ok(PendingDbResult::Dropped { seq: 7 })
+            Ok(PendingDbResult::Dropped { seq: 7, status }) if status == dropped_layout_status()
+        ));
+    }
+
+    #[test]
+    fn dropped_preset_queue_fallback_reaches_ui_with_preset_status() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut fence = RequestFence::default();
+        let seq = fence.begin_layout();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                queue_preset_layout_with_enqueue(
+                    seq,
+                    "group".into(),
+                    "/repo/main".into(),
+                    thegn_core::config::Preset {
+                        name: "review".into(),
+                        ..Default::default()
+                    },
+                    &result_tx,
+                    &waker,
+                    drop,
+                );
+                let result = result_rx.recv().await.expect("preset fallback result");
+                let PendingDbResult::Dropped { seq, status } = result else {
+                    panic!("expected a dropped preset result");
+                };
+                let mut ui_status = String::new();
+                assert!(apply_dropped_layout_status(
+                    &fence,
+                    seq,
+                    status,
+                    &mut ui_status,
+                ));
+                assert_eq!(ui_status, "Preset review: database busy, try again");
+                assert!(!ui_status.contains("Apply layout"));
+            });
+    }
+
+    #[test]
+    fn dropped_account_add_job_reports_failure_once_and_running_job_reports_once() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+
+        drop(account_add_job(
+            7,
+            "claude".into(),
+            thegn_core::config::Config::default(),
+            &tx,
+            &waker,
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, error })
+                if provider == "claude" && error == "not saved (database writer unavailable)"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        account_add_job(
+            7,
+            "not-a-provider".into(),
+            thegn_core::config::Config::default(),
+            &tx,
+            &waker,
+        )(&db);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, error })
+                if provider == "not-a-provider" && error.contains("unknown account provider")
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn closed_writer_drops_account_add_job_and_guard_reports_failure() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        assert!(!crate::db_task::persist_critical_to_closed_writer_for_test(
+            account_add_job(
+                3,
+                "claude".into(),
+                thegn_core::config::Config::default(),
+                &tx,
+                &waker,
+            )
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, .. }) if provider == "claude"
         ));
     }
 
@@ -837,6 +1088,60 @@ mod tests {
         let commands = vec!["one".to_string(), "two".to_string()];
         assert!(template_spec(None, &commands).is_some());
         assert!(template_spec(None, &[]).is_none());
+    }
+
+    #[test]
+    fn template_preset_agent_claim_depends_on_saved_layout_resolution() {
+        let saved_layout = sample_spec();
+        assert_eq!(
+            template_agent_claim(None, Some(&saved_layout), Some("claude".into())),
+            None,
+            "a resolved saved layout decides what runs"
+        );
+        assert_eq!(
+            template_agent_claim(None, None, Some("claude".into())),
+            Some("claude".into()),
+            "missing saved layout uses the preset fallback commands"
+        );
+        assert_eq!(
+            template_agent_claim(Some("codex"), None, Some("claude".into())),
+            None,
+            "an explicit template agent remains authoritative"
+        );
+    }
+
+    #[test]
+    fn account_login_line_quotes_the_credential_dir() {
+        assert_eq!(
+            account_login_line(
+                "CLAUDE_CONFIG_DIR",
+                "/home/John Smith/.local/state/thegn/accounts/claude/acct1",
+                &["claude", "/login"],
+            ),
+            Some(
+                concat!(
+                    "CLAUDE_CONFIG_DIR='/home/John Smith/.local/state/thegn/accounts/claude/acct1' ",
+                    "claude /login\n"
+                )
+                .into()
+            )
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/s/it's;$(x)", &["codex", "login"]),
+            Some("CODEX_HOME='/s/it'\\''s;$(x)' codex login\n".into())
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/acct1", &["codex", "login"]),
+            Some("CODEX_HOME=/state/acct1 codex login\n".into())
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/has\tcontrol", &["codex", "login"]),
+            None
+        );
+        assert_eq!(
+            account_login_line("CODEX_HOME", "/state/has\rcontrol", &["codex", "login"]),
+            None
+        );
     }
 
     #[test]
@@ -852,6 +1157,18 @@ mod tests {
         assert_eq!(
             account_add_drain_status(true, true),
             AccountAddDrainStatus::LoginQueued
+        );
+    }
+
+    #[test]
+    fn account_login_line_quotes_state_paths_with_spaces() {
+        assert_eq!(
+            account_login_line(
+                "CODEX_HOME",
+                "/state dir/codex/accounts/work",
+                &["codex", "login"]
+            ),
+            Some("CODEX_HOME='/state dir/codex/accounts/work' codex login\n".into())
         );
     }
 
@@ -887,10 +1204,84 @@ mod tests {
     }
 
     #[test]
+    fn binding_writes_preserve_global_bindings_when_repo_slug_decode_fails() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("bindings.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.put_worktree("repo/main", "/repo", "/repo/main", "main", None, None)
+            .unwrap();
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/repo/main",
+            None,
+            "claude",
+            "global-account",
+        )
+        .unwrap();
+        thegn_core::bundle::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-bundle",
+        )
+        .unwrap();
+        thegn_core::identity::set_active(
+            &db,
+            thegn_core::bundle::Bind::Global,
+            "/repo/main",
+            None,
+            "global-identity",
+        )
+        .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO repo_slugs(repo_path, slug) VALUES('/other', X'00ff')",
+                [],
+            )
+            .unwrap();
+
+        assert!(set_account_binding(&db, "/repo/main", "claude", "workspace-account").is_err());
+        assert!(set_bundle_binding(&db, "/repo/main", Some("workspace-bundle")).is_err());
+        assert!(set_identity_binding(&db, "/repo/main", None).is_err());
+
+        assert_eq!(
+            thegn_core::account::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None,
+                "claude"
+            ),
+            Some("global-account".to_string())
+        );
+        assert_eq!(
+            thegn_core::bundle::active_name(
+                &thegn_core::config::Config::default(),
+                &db,
+                "/repo/main",
+                None
+            ),
+            Some("global-bundle".to_string())
+        );
+        assert_eq!(
+            thegn_core::identity::active_name(&db, "/repo/main", None),
+            Some("global-identity".to_string())
+        );
+    }
+
+    #[test]
     fn account_add_helper_rejects_unknown_provider_with_db_open_at() {
         let dir = tempfile::tempdir().unwrap();
         let db = thegn_core::db::Db::open_at(&dir.path().join("thegn.db")).unwrap();
-        let error = add_account(&db, "not-a-provider").unwrap_err();
+        let error = add_account(
+            &db,
+            "not-a-provider",
+            &thegn_core::config::Config::default(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("unknown account provider"));
     }
 
@@ -903,7 +1294,7 @@ mod tests {
         db.put_account("claude", "acct2", &existing_dir_string, true, 1)
             .unwrap();
 
-        let (name, _) = add_account(&db, "claude").unwrap();
+        let (name, _) = add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap();
 
         assert_eq!(name, "acct1");
         let accounts = db.list_accounts("claude").unwrap();
@@ -912,12 +1303,38 @@ mod tests {
     }
 
     #[test]
+    fn account_add_releases_the_home_when_the_row_insert_fails() {
+        let state = crate::testenv::IsolatedState::new();
+        let db_path = state.root().join("accounts.db");
+        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_account_insert BEFORE INSERT ON accounts \
+             BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+        )
+        .unwrap();
+
+        let error = add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("injected insert failure"),
+            "{error}"
+        );
+        assert!(!thegn_core::account::managed_dir("claude", "acct1").exists());
+        raw.execute_batch("DROP TRIGGER fail_account_insert;")
+            .unwrap();
+        let (name, _) = add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap();
+        assert_eq!(name, "acct1");
+    }
+
+    #[test]
     fn account_add_never_adopts_a_forgotten_home() {
         let state = crate::testenv::IsolatedState::new();
         let db = thegn_core::db::Db::open_at(&state.root().join("accounts.db")).unwrap();
         let forgotten = thegn_core::account::ensure_managed_home("claude", "acct1").unwrap();
 
-        let (name, dir) = add_account(&db, "claude").unwrap();
+        let (name, dir) =
+            add_account(&db, "claude", &thegn_core::config::Config::default()).unwrap();
 
         assert_eq!(name, "acct2");
         let expected_dir = thegn_core::account::managed_dir("claude", "acct2");
@@ -933,6 +1350,23 @@ mod tests {
             )]
         );
         assert!(forgotten.join(".thegn-account-owner").is_file());
+    }
+
+    #[test]
+    fn account_add_reserves_config_names_before_creating_homes() {
+        let state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open_at(&state.root().join("accounts.db")).unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "acct1".into(),
+            provider: "claude".into(),
+            dir: Some("/existing/acct1".into()),
+        });
+
+        let (name, _) = add_account(&db, "claude", &cfg).unwrap();
+
+        assert_eq!(name, "acct2");
+        assert!(!thegn_core::account::managed_dir("claude", "acct1").exists());
     }
 
     #[test]

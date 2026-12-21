@@ -5,9 +5,10 @@ name: ci
 # OWNER MUST APPROVE THE CI SPEND BEFORE THIS MERGES.
 # Triggers and jobs:
 #   pull_request = fmt, lint, test, smoke.
-#   schedule and workflow_dispatch = all non-extras jobs.
+#   schedule and workflow_dispatch = all non-extras jobs; nightly also runs
+#     the x86/macOS release flood budget gate.
 #   workflow_dispatch with extras = also e2e, macos, windows,
-#     windows-artifact-smoke.
+#     windows-artifact-smoke, and the release flood gate.
 #
 # Measured on the run for 4c3fe2bc: ~101 billable minutes per push, with ~55
 # fixed minutes of overhead (11 jobs x ~5 min for nix install and the full dev
@@ -46,6 +47,8 @@ name: ci
 #    (`just sandbox-userns-e2e`, test/userns-e2e.d/); dispatch/nightly only.
 #  - sandbox-e2e-full (Tier-2 podman suites): not part of `just ci` either;
 #    the Tier-1 db test (no container runtime needed) DOES run here.
+#  - perf-flood: a four-pane release input-latency and failed-frame budget on
+#    x86_64 Linux + Apple silicon, nightly or dispatch with `extras: true`.
 #  - macos: the aarch64-darwin build + unit tests. Opt-in per run (`extras:
 #    true`) like windows/e2e — 10x runner cost. The openspec OOM that had it
 #    hard-disabled is fixed (it runs on the lean `devShells.ci` now).
@@ -70,7 +73,7 @@ on:
   workflow_dispatch:
     inputs:
       extras:
-        description: "Also run the expensive opt-in jobs (windows, e2e, macos). Costs extra."
+        description: "Also run the opt-in jobs (windows, e2e, macOS, release flood perf). Costs extra."
         type: boolean
         default: false
 permissions:
@@ -78,7 +81,11 @@ permissions:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-# Runner selection. Self-hosted runners are selected only for a dispatch of the
+# Runner selection. This expression constrains this workflow only. GitHub
+# runner-group access must also limit who can target registered runners. The
+# setup script currently refuses registration because that server-side policy
+# is not verifiable here; keep CI_RUNNER_ISOLATION_READY unset. Self-hosted
+# runners are selected only for a dispatch of the
 # canonical workflow on this repository's `main`, with matching workflow/run
 # SHAs, an explicitly approved actor, and the isolation-ready toggle. Every
 # other context uses GitHub-hosted `ubuntu-latest`. Re-runs must be initiated by
@@ -211,6 +218,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just term-check
+  perf-flood:
+    # Nightly/dispatch release latency gate on x86_64 and Apple silicon.
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extras) }} # yamllint disable-line rule:line-length
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          cache-lane: perf-flood
+          gc-max-store-size: 8G
+      - name: run four-pane release flood budget
+        run: nix develop .#ci --command just perf-flood-gate
   check-cross:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-
@@ -218,13 +242,16 @@ jobs:
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Typechecks the leaf crates' macOS/Windows code paths from Linux
     # (`cargo check --target`, no cross linker needed; targets come from the
-    # flake's rust toolchain).
+    # flake's rust toolchain). The Linux CI leg requires Darwin rust-std so a
+    # skipped macOS leg cannot be reported as a pass.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
+      - name: Require Darwin rust-std for check-cross
+        run: nix develop --command bash -lc 'test -d "$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin"'
       - run: nix develop --command just check-cross
   openspec:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -260,6 +287,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just smoke
+  release-smoke-linux:
+    # Pre-tag candidate gate, opt-in with the same extras dispatch used for
+    # macOS. Build the GNU release candidate at its shipped glibc floor.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.extras }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+      - name: git identity for the shell test legs
+        run: |
+          git config --global init.defaultBranch main
+          git config --global user.email ci@thegn.local
+          git config --global user.name "thegn CI"
+      - name: Install zig and cargo-zigbuild
+        run: |
+          python3 -m pip install --user 'ziglang==0.13.0'
+          cargo install cargo-zigbuild --version 0.19.8 --locked
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke the GNU release candidate
+        run: |
+          nix develop --command bash -lc '
+            set -e
+            cargo zigbuild --release --locked -p thegn-host --bin thegn \
+              --features iroh --no-default-features \
+              --target x86_64-unknown-linux-gnu.2.28
+            just release-gate target/x86_64-unknown-linux-gnu/release/thegn
+          '
   sandbox-e2e:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-
@@ -344,6 +399,10 @@ jobs:
       # gets it, bridge included.
       - run: nix build .#thegn-nobridge --print-build-logs
         if: ${{ github.event_name != 'workflow_dispatch' }}
+      # Keep the Nix cross-built bridge itself in the release gate. The direct
+      # Cargo bridge build in release.yml does not exercise this derivation.
+      - run: nix build .#thegn-musl --print-build-logs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
       - run: nix build .#default --print-build-logs
         if: ${{ github.event_name == 'workflow_dispatch' }}
       # Realize the closures a provider dev-env needs so cachix pushes them: the
@@ -410,6 +469,8 @@ jobs:
     # silicon; covers the aarch64-darwin build + unit tests. What a headless job CANNOT prove — a
     # real terminal, panes, the `apple` container backend — is the on-device
     # checklist in CONTRIBUTING.md ("macOS notes" → "On-device checklist").
+    # This is also the Darwin half of the required pre-tag candidate gate in
+    # RELEASING.md. Its release build compiles thegn-host for aarch64-apple-darwin.
     # The OOM that got this job disabled is fixed: its first real run (4c3fe2bc)
     # died building `openspec` with exit 137 on the 7 GB runner — a tool this job
     # never invokes — and it now runs on `devShells.ci`, a lean shell carrying
@@ -423,8 +484,8 @@ jobs:
     #
     #     gh workflow run ci.yml --ref <branch> -f extras=true
     #
-    # Make it unconditional only once darwin is a supported target rather than a
-    # best-effort one, and once the lean remote CI set is established.
+    # Keep it opt-in for routine development; release operators must enable it
+    # for the pre-tag candidate run described in RELEASING.md.
     if: ${{ inputs.extras }}
     runs-on: macos-15
     timeout-minutes: 40
@@ -439,6 +500,16 @@ jobs:
           git config --global user.email ci@thegn.local
           git config --global user.name "thegn CI"
       - run: nix develop .#ci --command bash -lc "just build && just test"
+      - name: Install GNU timeout for the native smoke
+        run: brew install coreutils
+      - name: Build and smoke the Darwin release candidate
+        run: |
+          nix develop .#ci --command bash -lc '
+            set -e
+            cargo build --release --locked -p thegn-host --bin thegn \
+              --features iroh --target aarch64-apple-darwin
+            just release-gate target/aarch64-apple-darwin/release/thegn
+          '
   windows:
     # The msvc truth gate for the native Windows port. OPT-IN (like `macos`):
     # dispatch with `extras: true`. It was briefly routine, but the port has
@@ -470,6 +541,21 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --locked
+      # Native managed-SSH custody ledger semantics: cross-process locking,
+      # atomic row replacement/deletion, torn JSON, and provision/revoke and
+      # compare-and-swap races on the Windows filesystem.
+      - run: "cargo test -p thegn-core --lib --locked managed_ssh::"
+      # Native long-lived Job Object ownership fixtures: setup failures,
+      # leader-exits-first pipe lifetime, bounded cleanup and unverifiable
+      # accounting all exercise Windows-only process code.
+      - run: >-
+          cargo test -p thegn-proc --lib --locked fallback::tests::tree_spawn_
+      - run: >-
+          cargo test -p thegn-proc --lib --locked fallback::tests::tree_stop_keeps_job_after_leader_exit_and_closes
+      - run: >-
+          cargo test -p thegn-proc --lib --locked fallback::tests::tree_stop_reports_unverified_when_job_accounting
+      - run: >-
+          cargo test -p thegn-proc --lib --locked fallback::tests::setup_failure_payload_creates_its_relative_marker
       # Named-pipe IPC round-trip + bind-lock semantics (cfg(windows) tests) —
       # the real-pipe truth gate for the daemon IPC seam. Scoped to the ipc
       # module until the full suite is validated on Windows.

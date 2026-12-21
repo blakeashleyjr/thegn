@@ -43,6 +43,9 @@ use crate::hydrate::RefreshKind;
 /// The grid shows leading and trailing days from the neighbouring months, so an
 /// event on Jan 31 has to be in February's answer.
 const GRID_SLACK_DAYS: u64 = 7;
+/// Keep request fences for recent/in-flight months without retaining every
+/// month the popup has visited for the process lifetime.
+const MAX_TRACKED_MONTH_REQUESTS: usize = 32;
 
 #[derive(Default)]
 struct CalendarRequests {
@@ -101,6 +104,12 @@ pub(crate) fn register_month_request(month: (i32, u32)) -> u64 {
         .expect("calendar request id overflow");
     let request = requests.next;
     requests.latest.insert(month, request);
+    while requests.latest.len() > MAX_TRACKED_MONTH_REQUESTS {
+        let Some(oldest) = requests.latest.values().min().copied() else {
+            break;
+        };
+        requests.latest.retain(|_, candidate| *candidate != oldest);
+    }
     // The global navigation fence is only read by workers. Release here pairs
     // with navigation_superseded's Acquire load.
     LATEST_NAVIGATION.store(request, Ordering::Release);
@@ -191,15 +200,21 @@ struct MonthCoverage {
 /// Fetch one month's events for the open popup.
 ///
 /// Reads the cache first and answers immediately from it when the month is
-/// already covered; otherwise it syncs. Nothing here is on a latency path — the
+/// already covered; otherwise it syncs. `force` (the popup's `r` key) bypasses
+/// the `ttl_secs` freshness guard so the accounts are re-fetched. Nothing here is on a latency path — the
 /// grid is already painted, only the markers and agenda are waiting — so it
 /// takes the slow lane and posts no status message.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site: the popup's month request, field for field"
+)]
 pub(crate) fn spawn_month_fetch(
     cfg: CalendarConfig,
     year: i32,
     month: u32,
     from: NaiveDate,
     to: NaiveDate,
+    force: bool,
     tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) -> crate::sched::Admission {
@@ -216,6 +231,7 @@ pub(crate) fn spawn_month_fetch(
             cfg,
             coverage,
             request,
+            force,
             worker_tx,
             Some(worker_waker),
             || Db::open().ok(),
@@ -239,6 +255,7 @@ fn run_month_fetch(
     cfg: CalendarConfig,
     coverage: MonthCoverage,
     request: u64,
+    force: bool,
     tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: Option<TerminalWaker>,
     open_db: impl FnOnce() -> Option<Db>,
@@ -260,7 +277,8 @@ fn run_month_fetch(
 
     // Sync first when anything is stale, so the popup shows current data
     // rather than yesterday's; `sync_accounts` no-ops when everything is
-    // fresh within `ttl_secs`.
+    // fresh within `ttl_secs`, unless `force` (the `r` key) asks for a real
+    // re-fetch.
     //
     // The sync spans the whole configured HORIZON, not the month being shown.
     // The narrow window is for READING the cache, never for fetching into it.
@@ -269,7 +287,7 @@ fn run_month_fetch(
         match horizon(&cfg, today) {
             Ok((h_from, h_to)) => {
                 let outcome =
-                    sync_accounts_with_generation(db, &cfg, h_from, h_to, false, None, &mut |m| {
+                    sync_accounts_with_generation(db, &cfg, h_from, h_to, force, None, &mut |m| {
                         if let Some(waker) = waker.as_ref() {
                             toast(&tx, waker, m, None);
                         }
@@ -547,8 +565,9 @@ impl Drop for PassClaim {
 }
 
 /// Claim `names` for the window. A non-forced pass skips an account another pass already
-/// holds for the same window; a forced pass is never skipped. Returns the guard, names this
-/// pass must fetch, and names whose cache writes this pass must wait for before reading.
+/// holds for the same window; a forced pass waits for existing claims and then fetches.
+/// Returns the guard, names this pass must fetch, and names whose cache writes this pass
+/// must wait for before reading.
 fn claim_accounts(
     names: Vec<String>,
     from: NaiveDate,
@@ -559,6 +578,17 @@ fn claim_accounts(
         .active
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if force {
+        while names
+            .iter()
+            .any(|name| claims.contains_key(&(name.clone(), from, to)))
+        {
+            claims = pass_claims()
+                .released
+                .wait(claims)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
     let mut held = Vec::new();
     let mut wanted = Vec::new();
     let mut coalesced = Vec::new();
@@ -716,6 +746,21 @@ fn sync_accounts(
     sync_accounts_with_generation(db, cfg, from, to, force, None, notify).changed()
 }
 
+/// Refresh the configured provider cache before a daemon calendar view reads
+/// it. This deliberately reuses the TUI's provider router, TTL and admission
+/// policy; the view builder does not fork a second provider implementation.
+pub(crate) fn sync_for_view(db: &Db, cfg: &CalendarConfig) {
+    let home = home_zone(cfg);
+    let today = chrono::Utc::now().with_timezone(&home).date_naive();
+    let Ok((from, to)) = horizon(cfg, today) else {
+        return;
+    };
+    let outcome = sync_accounts_with_generation(db, cfg, from, to, false, None, &mut |_| {});
+    if let Some(accounts) = outcome.coalesced_accounts() {
+        wait_for_accounts(accounts, from, to);
+    }
+}
+
 fn sync_accounts_with_generation(
     db: &Db,
     cfg: &CalendarConfig,
@@ -739,8 +784,6 @@ fn sync_accounts_with_generation(
     let now = thegn_core::util::now();
 
     // Which accounts actually need a fetch, and their resume cursors.
-    let mut tokens: BTreeMap<String, String> = BTreeMap::new();
-    let mut prior_errors: BTreeMap<String, String> = BTreeMap::new();
     let mut wanted: Vec<String> = Vec::new();
     for a in &accounts {
         // Rule 1: gate the NETWORK-backed accounts only. A local file or a
@@ -762,14 +805,6 @@ fn sync_accounts_with_generation(
         if fresh {
             continue;
         }
-        if let Some(s) = &sync {
-            prior_errors.insert(a.name.clone(), s.last_error.clone());
-        }
-        if let Some(s) = &sync
-            && !s.sync_token.is_empty()
-        {
-            tokens.insert(a.name.clone(), s.sync_token.clone());
-        }
         wanted.push(a.name.clone());
     }
     if wanted.is_empty() {
@@ -782,6 +817,19 @@ fn sync_accounts_with_generation(
         return SyncOutcome::Coalesced {
             accounts: coalesced,
         };
+    }
+
+    // Read the cursor and prior error only after claiming. A forced refresh may
+    // have waited for another pass, whose result can have advanced both values.
+    let mut tokens: BTreeMap<String, String> = BTreeMap::new();
+    let mut prior_errors: BTreeMap<String, String> = BTreeMap::new();
+    for account in accounts.iter().filter(|a| wanted.contains(&a.name)) {
+        if let Some(sync) = db.get_calendar_sync(&account.name).ok().flatten() {
+            prior_errors.insert(account.name.clone(), sync.last_error.clone());
+            if !sync.sync_token.is_empty() {
+                tokens.insert(account.name.clone(), sync.sync_token);
+            }
+        }
     }
 
     // Build a router over only the accounts we intend to fetch, so a fresh one

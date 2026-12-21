@@ -2,19 +2,18 @@
 //! stacked-sections popup covering daemon identity + health + policy, the
 //! daemon's live session table, both processes' memory/CPU trends, and the full
 //! event-loop rollup. A child module of `detail` (like `ci_drill` / `usage_dash`)
-//! so it reaches the private [`DetailOverlay`] fields.
+//! so it reaches the private `DetailOverlay` fields.
 //!
 //! **Where the session numbers come from.** Not the lease table — that records
 //! only *detached* sessions (`kind = "relay"`, deleted again on attach), so a
 //! daemon busy serving panes used to report `sessions 0 (0 attached)`. The
-//! daemon's in-memory registry is the source of truth; the compositor asks for
-//! it over the control socket when the user opens this modal
-//! (`handlers::status::probe_sessions`) and parks the answer in
-//! [`DaemonSessions`]. No timer, no poll: the socket is touched exactly when a
-//! human is looking, which is what keeps the 0%-idle invariant intact.
+//! daemon's in-memory registry is the source of truth; the compositor receives
+//! it from the shared sessions view stream and parks the latest body in
+//! [`DaemonSessions`]. The stream pump wakes the loop only when a view frame
+//! arrives, so an open modal adds no polling timer.
 
 use super::{
-    Cell, DetailContent, DetailOverlay, GraphSection, Placement, Section, SectionsDetail,
+    Cell, DetailOverlay, GraphSection, Placement, RowActs, Section, SectionsCursor, SectionsDetail,
     TableSection, fmt_eta, plot_cols, spacer, trunc,
 };
 use crate::chrome::{FrameModel, S};
@@ -22,12 +21,12 @@ use crate::seg::Tok;
 use thegn_core::theme::Hue;
 use thegn_svc::control::SessionInfo;
 
-/// The overlay title — also the marker [`refresh_open`] uses to recognise a
+/// The overlay title — also the marker `refresh_open` uses to recognise a
 /// still-open status modal when fresh data lands.
 pub(crate) const TITLE: &str = "thegn status";
 
 /// Requested content width. The popup clamps this to the screen (see
-/// [`super::sections`]), and every derived size reads the CLAMPED width back —
+/// `super::sections`), and every derived size reads the CLAMPED width back —
 /// feeding a sample count derived from 88 into a plot the layer shrank to 68
 /// cells would silently drop the newest samples, because `viz::braille_graph`
 /// truncates rather than resamples.
@@ -44,18 +43,14 @@ const WIDE_AT: usize = 70;
 /// Body rows the session table shows before collapsing the tail into `+N more`.
 const MAX_SESSION_ROWS: usize = 6;
 
-/// The daemon's live session list, fetched on demand over the control socket.
-/// The probe states are distinct on purpose: "we never asked" must not render
-/// the same as "we asked and the daemon owns nothing".
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The daemon's live session list, carried by the shared view stream.
+/// The states are distinct on purpose: "no roster yet" must not render the
+/// same as "the daemon owns nothing".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DaemonSessions {
     /// Not asked yet (or the daemon answered `/health` but not `/v1/sessions`).
     #[default]
     Unknown,
-    /// A probe is in flight; the modal is already painted from cached status.
-    Probing,
-    /// The probe found no daemon at all — panes here run inline.
-    NoDaemon,
     /// The daemon's own registry, newest last (the daemon sorts by open time).
     Live(Vec<SessionInfo>),
 }
@@ -190,8 +185,21 @@ fn health_note(status: &crate::chrome::DaemonStatus, now_ms: i64) -> (String, To
 
 /// Shorten a path for display, collapsing `$HOME` to `~`.
 fn tilde(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+    tilde_with(p, std::env::var("HOME").ok().as_deref())
+}
+
+/// `tilde` with `$HOME` injected. Collapses only on a whole-component match:
+/// `HOME=/home/bob` must leave `/home/bobby/x` alone rather than render it as
+/// `~by/x`. A trailing `/` on `$HOME` is ignored.
+fn tilde_with(p: &str, home: Option<&str>) -> String {
+    let Some(h) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    else {
+        return p.to_string();
+    };
+    match p.strip_prefix(h) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
         _ => p.to_string(),
     }
 }
@@ -209,14 +217,14 @@ fn policy_cells(
     let grace = if cfg.lease_grace_secs == 0 {
         "never reap".to_string()
     } else {
-        fmt_eta(cfg.lease_grace_secs)
+        fmt_policy(cfg.lease_grace_secs)
     };
     let idle = if !status.tcp_addr.is_empty() {
         "n/a (serve mode)".to_string()
     } else if cfg.idle_exit_secs == 0 {
         "never".to_string()
     } else {
-        fmt_eta(cfg.idle_exit_secs)
+        fmt_policy(cfg.idle_exit_secs)
     };
     let route = if cfg.enabled {
         ("panes route to daemon".to_string(), Tok::Hue(Hue::Green))
@@ -228,6 +236,16 @@ fn policy_cells(
         ("idle exit".into(), idle, Tok::Slot(S::Text)),
         ("routing".into(), route.0, route.1),
     ]
+}
+
+/// A non-zero policy duration: `fmt_eta`'s coarse minutes, except below one
+/// minute, where `fmt_eta` would print `0m` for a valid `lease_grace_secs = 30`.
+fn fmt_policy(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        fmt_eta(secs)
+    }
 }
 
 /// Daemon identity + endpoint, as key/value pairs for the wide grid.
@@ -326,16 +344,23 @@ fn identity_cells(
 /// The session table's heading note: `N live · N attached · N warm`, or the
 /// probe state when there is no list to summarise.
 /// `age_secs` is how old the live list is (the probe is re-run while the modal
-/// is open, so this normally reads "just now"); past [`SESSIONS_STALE_SECS`]
+/// is open, so this normally reads "just now"); past `SESSIONS_STALE_SECS`
 /// the note says so in amber rather than letting an old table look live.
 fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
     match s {
         DaemonSessions::Unknown => ("unavailable".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Probing => ("probing daemon…".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::NoDaemon => ("no daemon — inline panes only".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Live(v) if v.is_empty() => ("none".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Live(v) => {
-            let attached: u32 = v.iter().map(|s| s.attached_clients).sum();
+        DaemonSessions::Live(all) => {
+            let v = live_only(all);
+            if v.is_empty() {
+                return match age_secs {
+                    Some(a) if a >= SESSIONS_STALE_SECS => (
+                        format!("none · as of {} ago", fmt_uptime(a)),
+                        Tok::Hue(Hue::Amber),
+                    ),
+                    _ => ("none".into(), Tok::Slot(S::Ghost)),
+                };
+            }
+            let attached: u64 = v.iter().map(|s| u64::from(s.attached_clients)).sum();
             let warm = v.iter().filter(|s| s.attached_clients == 0).count();
             let base = format!("{} live · {attached} attached · {warm} warm", v.len());
             match age_secs {
@@ -347,6 +372,13 @@ fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
             }
         }
     }
+}
+
+/// The sessions still running. The daemon's roster also carries recently
+/// finished sessions (tombstones, `exited_at_ms` set) so supervisors can see
+/// which workers are done; those are neither live nor warm.
+fn live_only(v: &[SessionInfo]) -> Vec<&SessionInfo> {
+    v.iter().filter(|s| s.exited_at_ms.is_none()).collect()
 }
 
 /// Age past which the live session table is flagged as stale.
@@ -416,7 +448,7 @@ fn child_rows(
             g.group.clone(),
             g.count.to_string(),
             g.rss_bytes,
-            Some(g.cpu_pct),
+            g.cpu_pct,
             Tok::Slot(S::Text),
         ));
     }
@@ -436,7 +468,7 @@ fn child_rows(
     }
 }
 
-fn session_rows(v: &[SessionInfo], now_ms: i64, wide: bool) -> TableSection {
+fn session_rows(v: &[&SessionInfo], now_ms: i64, wide: bool) -> TableSection {
     let mut header: Vec<String> = vec!["id".into(), "program".into()];
     if wide {
         header.push("worktree".into());
@@ -459,7 +491,10 @@ fn session_rows(v: &[SessionInfo], now_ms: i64, wide: bool) -> TableSection {
             // `lease_grace_secs = 0`, stays warm indefinitely.
             let lease = match (s.attached_clients, s.lease_expires_at) {
                 (n, _) if n > 0 => "—".to_string(),
-                (_, Some(at)) => format!("warm {}", fmt_eta(((at - now_ms).max(0) / 1000) as u64)),
+                (_, Some(at)) => format!(
+                    "warm {}",
+                    fmt_eta((at.saturating_sub(now_ms).max(0) / 1000) as u64)
+                ),
                 (_, None) => "warm".to_string(),
             };
             let mut row = vec![
@@ -595,8 +630,7 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
     } else {
         Tok::Hue(Hue::Red)
     };
-    let budget_us = crate::perf::frame_budget_us();
-    let over = p.frame_samples > 0 && p.render_p50_us > budget_us;
+    let over = p.render_p50_over_budget;
     vec![
         (
             "render".into(),
@@ -684,7 +718,11 @@ fn loop_cells(p: &crate::perf::PerfSnapshot) -> Vec<(String, String, Tok)> {
             format!("{:.1}%", p.render_busy_ratio * 100.0),
             dim,
         ),
-        ("budget".into(), fmt_us(budget_us), Tok::Slot(S::Ghost)),
+        (
+            "budget".into(),
+            fmt_us(crate::perf::frame_budget_us()),
+            Tok::Slot(S::Ghost),
+        ),
         (
             "hot source".into(),
             format!("{} · {:.0}/s", p.hot_source, p.hot_items_per_s),
@@ -701,17 +739,12 @@ pub(super) fn status_detail(
     ctx: &super::StatusCtx,
     near: Placement,
 ) -> DetailOverlay {
-    super::sections(
-        TITLE,
-        WANT_COLS,
-        build_sections(model, ctx),
-        near,
-        ctx.screen,
-    )
+    let detail = build_sections(model, ctx);
+    super::sections_detail(TITLE, WANT_COLS, detail, near, ctx.screen)
 }
 
 /// Rebuild the status modal in place, iff the user still has it open. Called
-/// whenever fresh data lands (the session probe, the daemon snapshot, a stats
+/// whenever fresh data lands (the sessions view, the daemon snapshot, a stats
 /// sample), so the table fills and the graphs animate without a new wake source
 /// — every caller rides a drain that already happens. Returns `true` when it
 /// repainted.
@@ -726,10 +759,10 @@ pub(crate) fn refresh_open(
     if ov.title != TITLE {
         return false;
     }
-    let secs = build_sections(model, ctx);
-    let content: usize = secs.iter().map(Section::height).sum();
-    ov.content = DetailContent::Sections(SectionsDetail::plain(secs));
+    let detail = build_sections(model, ctx);
+    let content: usize = detail.sections.iter().map(Section::height).sum();
     ov.rows = content.min(ctx.screen.rows.saturating_sub(3)).max(1);
+    ov.set_sections(detail);
     // The stack can shrink under the user (a session closed); keep the viewport
     // inside the new content rather than stranding it past the end.
     ov.scroll = ov.scroll.min(ov.scroll_max());
@@ -737,7 +770,7 @@ pub(crate) fn refresh_open(
 }
 
 /// The section stack, shared by the initial build and every in-place refresh.
-fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
+fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> SectionsDetail {
     let d = ctx.daemon;
     // Read the CLAMPED width back: `sections` shrinks the request to fit the
     // screen, and every derived size (grid columns, plot samples) must agree
@@ -749,6 +782,7 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
     let gcols = if wide { 2 } else { 1 };
     let n = plot_cols(w);
     let mut secs: Vec<Section> = Vec::new();
+    let mut cursor = None;
 
     // --- Daemon identity, health, policy -----------------------------------
     let (note, tone) = health_note(d, ctx.now_ms);
@@ -780,10 +814,23 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
         note: snote,
         tone: stone,
     });
-    if let DaemonSessions::Live(v) = ctx.sessions
-        && !v.is_empty()
-    {
-        secs.push(Section::Table(session_rows(v, ctx.now_ms, wide)));
+    if let DaemonSessions::Live(all) = ctx.sessions {
+        let v = live_only(all);
+        if !v.is_empty() {
+            let table = secs.len();
+            let shown = v.len().min(MAX_SESSION_ROWS);
+            let rows = v
+                .iter()
+                .take(shown)
+                .map(|session| RowActs {
+                    id: session.id.clone(),
+                    enter: None,
+                    keys: Vec::new(),
+                })
+                .collect();
+            cursor = Some(SectionsCursor { table, rows });
+            secs.push(Section::Table(session_rows(&v, ctx.now_ms, wide)));
+        }
     }
 
     // --- Both processes' footprint -----------------------------------------
@@ -905,19 +952,263 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
             note: Some("profiler off — set THEGN_PERF=1".into()),
         });
     }
-    secs
+    SectionsDetail {
+        sections: secs,
+        cursor,
+    }
+}
+
+#[cfg(test)]
+mod session_roster_tests {
+    use super::*;
+    use crate::compositor::Rect;
+    use crate::detail::StatusCtx;
+    use crate::panel::docs::PanelDocs;
+    use thegn_svc::control::SessionInfo;
+
+    fn session(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn selected_id(overlay: &DetailOverlay) -> Option<&str> {
+        overlay
+            .sections_cursor()?
+            .rows
+            .get(overlay.sel)
+            .map(|row| row.id.as_str())
+    }
+
+    #[test]
+    fn live_roster_refresh_keeps_selection_by_session_id_and_recovers_after_reconnect() {
+        let model = FrameModel::default();
+        let mut docs = PanelDocs {
+            daemon_sessions: crate::detail::DaemonSessions::Live(vec![
+                session("one"),
+                session("selected"),
+                session("three"),
+            ]),
+            ..PanelDocs::default()
+        };
+        let cfg = thegn_core::config::DaemonConfig::default();
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        let mut overlay = status_detail(&model, &ctx, Placement::Center);
+        overlay.sel = 1;
+        overlay.sync_sections_sel();
+        assert_eq!(selected_id(&overlay), Some("selected"));
+
+        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![
+            session("inserted"),
+            session("three"),
+            session("one"),
+            session("selected"),
+        ]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        let mut slot = Some(overlay);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("selected")
+        );
+
+        // Removing the selected session clamps the cursor to a remaining row.
+        docs.daemon_sessions =
+            crate::detail::DaemonSessions::Live(vec![session("three"), session("one")]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("one")
+        );
+
+        // A reconnect snapshot replaces stale rows and establishes a new
+        // selectable roster.
+        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![session("reconnected")]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("reconnected")
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{loop_cells, plugin_rows_table, plugin_sections, tail_cell, tail_only};
-    use crate::chrome::S;
+    use super::{
+        DaemonSessions, build_sections, child_rows, fmt_policy, live_only, loop_cells,
+        plugin_rows_table, plugin_sections, policy_cells, session_rows, sessions_note, tail_cell,
+        tail_only, tilde_with,
+    };
+    use crate::chrome::{DaemonStatus, FrameModel, S};
+    use crate::compositor::Rect;
+    use crate::detail::StatusCtx;
     use crate::perf::PerfSnapshot;
     use crate::plugin_stats::{PluginCounters, Totals};
     use crate::sections::{Cell, Section};
     use crate::seg::Tok;
     use std::collections::BTreeMap;
     use thegn_core::theme::Hue;
+    use thegn_svc::control::SessionInfo;
+
+    fn session(id: &str, attached: u32, exited: Option<i64>) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            program: "zsh".into(),
+            attached_clients: attached,
+            exited_at_ms: exited,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finished_sessions_are_not_counted_live_or_warm() {
+        let all = DaemonSessions::Live(vec![
+            session("live-a", 1, None),
+            session("done-b", 0, Some(5)),
+            session("done-c", 0, Some(6)),
+        ]);
+        let (note, _) = sessions_note(&all, None);
+        assert_eq!(note, "1 live · 1 attached · 0 warm");
+        let only_done = DaemonSessions::Live(vec![session("done-b", 0, Some(5))]);
+        assert_eq!(sessions_note(&only_done, None).0, "none");
+        let DaemonSessions::Live(v) = &all else {
+            unreachable!()
+        };
+        let table = session_rows(&live_only(v), 0, true);
+        assert_eq!(table.rows.len(), 1, "a tombstone is not a table row");
+    }
+
+    #[test]
+    fn stale_tombstone_only_roster_keeps_amber_summary_without_table() {
+        let sessions = DaemonSessions::Live(vec![session("done", 0, Some(5))]);
+        let hist = crate::telemetry::TelemetryHistory::default();
+        let loop_perf = crate::telemetry::LoopPerfHistory::default();
+        let daemon = DaemonStatus::default();
+        let daemon_cfg = thegn_core::config::DaemonConfig::default();
+        let cal = crate::calendar_docs::CalendarDocs::default();
+        let ctx = StatusCtx {
+            hist: &hist,
+            loop_perf: &loop_perf,
+            daemon: &daemon,
+            sessions: &sessions,
+            sessions_age_secs: Some(30),
+            daemon_cfg: &daemon_cfg,
+            cal: &cal,
+            screen: Rect::full(120, 40),
+            now_ms: 0,
+            uptime_secs: 0,
+        };
+
+        let sections = build_sections(&FrameModel::default(), &ctx).sections;
+        let sessions_heading = sections
+            .iter()
+            .position(|section| {
+                matches!(section, Section::HeadingToned { label, .. } if label == "sessions")
+            })
+            .expect("sessions heading");
+        assert!(matches!(
+            &sections[sessions_heading],
+            Section::HeadingToned {
+                note,
+                tone: Tok::Hue(Hue::Amber),
+                ..
+            } if note == "none · as of 30s ago"
+        ));
+        assert!(matches!(
+            sections.get(sessions_heading + 1),
+            Some(Section::Heading { label, note: None }) if label.is_empty()
+        ));
+    }
+
+    #[test]
+    fn attached_session_total_exceeds_u32_without_wrapping() {
+        let sessions = DaemonSessions::Live(vec![
+            session("live-a", u32::MAX, None),
+            session("live-b", u32::MAX, None),
+        ]);
+        assert_eq!(
+            sessions_note(&sessions, None).0,
+            "2 live · 8589934590 attached · 0 warm"
+        );
+    }
+
+    #[test]
+    fn a_hostile_lease_expiry_does_not_overflow() {
+        let mut s = session("warm-a", 0, None);
+        s.lease_expires_at = Some(i64::MIN);
+        let table = session_rows(&[&s], 1_000, false);
+        assert!(
+            matches!(table.rows[0].last(), Some(Cell::Text(t, _)) if t == "warm 0m"),
+            "an expiry in the past reads as zero"
+        );
+    }
+
+    #[test]
+    fn sub_minute_policy_durations_are_not_zero() {
+        assert_eq!(fmt_policy(30), "30s");
+        assert_eq!(fmt_policy(1), "1s");
+        assert_eq!(fmt_policy(60), "1m");
+        assert_eq!(fmt_policy(1800), "30m");
+    }
+
+    #[test]
+    fn policy_cells_keep_distinct_sub_minute_durations() {
+        let cfg = thegn_core::config::DaemonConfig {
+            lease_grace_secs: 23,
+            idle_exit_secs: 41,
+            ..Default::default()
+        };
+        let status = DaemonStatus::default();
+        let cells = policy_cells(&cfg, &status);
+        assert_eq!(cells[0].0, "lease grace");
+        assert_eq!(cells[0].1, "23s");
+        assert_eq!(cells[1].0, "idle exit");
+        assert_eq!(cells[1].1, "41s");
+    }
+
+    #[test]
+    fn tilde_collapses_only_whole_home_components() {
+        let home = Some("/home/bob");
+        assert_eq!(tilde_with("/home/bob/x/y", home), "~/x/y");
+        assert_eq!(tilde_with("/home/bob", home), "~");
+        assert_eq!(tilde_with("/home/bobby/x", home), "/home/bobby/x");
+        assert_eq!(tilde_with("/home/bob/x", Some("/home/bob/")), "~/x");
+        assert_eq!(tilde_with("/srv/x", home), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", Some("")), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", Some("/")), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", None), "/srv/x");
+    }
+
+    #[test]
+    fn unprimed_child_group_cpu_renders_a_dash_not_zero() {
+        let group = |name: &str, cpu| thegn_metrics::ChildGroup {
+            group: name.into(),
+            count: 2,
+            rss_bytes: 1024,
+            cpu_pct: cpu,
+        };
+        let table = child_rows(
+            4096,
+            None,
+            &[group("lsp", None), group("plugin", Some(3.0))],
+        );
+        let cpu_of = |label: &str| {
+            let row = table
+                .rows
+                .iter()
+                .find(|row| matches!(&row[0], Cell::Text(text, _) if text == label))
+                .unwrap();
+            match &row[3] {
+                Cell::Text(text, _) => text.clone(),
+                _ => panic!("cpu cell is not text"),
+            }
+        };
+        assert_eq!(cpu_of("lsp"), "—");
+        assert_eq!(cpu_of("plugin"), "3%");
+    }
 
     #[test]
     fn tail_cell_uses_the_count_not_a_zero_percentile() {
@@ -937,6 +1228,23 @@ mod tests {
         assert_eq!(tail_only(0, 0, 0), "no samples");
         assert!(tail_only(3, 0, 8192).contains("n=3 (sparse)"));
         assert_eq!(tail_only(40, 1024, 8192), "p95 1.0ms · p99 8.2ms");
+    }
+
+    #[test]
+    fn over_budget_render_tone_uses_exact_flag_when_bucket_is_below_budget() {
+        let snapshot = PerfSnapshot {
+            frame_samples: 1,
+            render_p50_us: 16_384,
+            render_p50_over_budget: true,
+            ..Default::default()
+        };
+        let cells = loop_cells(&snapshot);
+        let render = cells
+            .iter()
+            .find(|(label, _, _)| label == "render")
+            .expect("render cell");
+        assert_eq!(render.2, Tok::Hue(Hue::Red));
+        assert_eq!(render.1, "p50 16.4ms · n=1 (sparse)");
     }
 
     #[test]

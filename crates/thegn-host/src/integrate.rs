@@ -76,10 +76,31 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
         {
             validate_driver_name(name)?;
             out.names.insert(name.to_owned());
+        } else if let Some(name) = key
+            .strip_prefix("merge.")
+            .and_then(|key| key.strip_suffix(".name"))
+        {
+            // Git registers a custom driver when its subsection has metadata,
+            // even if the `driver` command is missing. In particular, this
+            // takes precedence over a built-in named by `merge.default`.
+            validate_driver_name(name)?;
+            out.names.insert(name.to_owned());
         } else if key == "merge.default" {
             validate_driver_name(value)?;
             out.default = Some(value.to_owned());
         }
+    }
+    // Git resolves `merge.default` to a configured custom driver first and
+    // otherwise to a built-in (`text`, `binary`, `union`) or plain 3-way merge.
+    // Only a configured driver is repository-controlled; overriding any other
+    // name would define a new always-failing `false` driver and turn every
+    // both-sides edit into a conflict.
+    if out
+        .default
+        .as_ref()
+        .is_some_and(|name| !out.names.contains(name))
+    {
+        out.default = None;
     }
     Ok(out)
 }
@@ -100,7 +121,6 @@ fn configured_merge_drivers(dir: &Path) -> Result<RefusedDrivers> {
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match (&result.end, &result.leader) {
         (End::LeaderExited, Leader::Reaped(status)) if status.success() => {
@@ -638,24 +658,27 @@ fn configured_conflict_drivers(
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     anyhow::ensure!(
         matches!((&result.end, &result.leader), (End::LeaderExited, Leader::Reaped(status)) if status.success()),
         "git check-attr failed"
     );
-    let fields: Vec<&[u8]> = result
-        .stdout
-        .bytes
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty())
-        .collect();
+    // `-z` emits `<path> NUL <attr> NUL <value> NUL` per path, and a value can
+    // legitimately be empty (`merge=`). Split on every terminator instead of
+    // dropping empty fields, which would misalign every following record.
+    let bytes = &result.stdout.bytes;
+    let fields: Vec<&[u8]> = match bytes.split_last() {
+        None => Vec::new(),
+        Some((0, body)) => body.split(|byte| *byte == 0).collect(),
+        Some(_) => anyhow::bail!("truncated git check-attr output"),
+    };
     anyhow::ensure!(
         fields.len().is_multiple_of(3),
         "invalid git check-attr output"
     );
     let mut matches = BTreeMap::new();
     for item in fields.as_chunks::<3>().0 {
+        anyhow::ensure!(!item[0].is_empty(), "invalid git check-attr output");
         let path = std::str::from_utf8(item[0])?.to_owned();
         let value = std::str::from_utf8(item[2])?;
         if refused.names.contains(value) || (value == "unspecified" && refused.default.is_some()) {
@@ -861,7 +884,6 @@ fn run_driver_merge(dir: &Path, args: &[&str], timeout: Duration) -> DriverRun {
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
-    thegn_core::util::note_core_git_spawn_at_site();
     run_driver_command(command, timeout)
 }
 
@@ -885,6 +907,9 @@ fn run_driver_command(command: std::process::Command, timeout: Duration) -> Driv
             DriverRun::Failed { reason, log }
         }
         crate::gate_capture::CaptureResult::Poisoned { reason, log } => {
+            DriverRun::Poisoned { reason, log }
+        }
+        crate::gate_capture::CaptureResult::CancelledPoisoned { reason, log } => {
             DriverRun::Poisoned { reason, log }
         }
     }
@@ -1006,16 +1031,14 @@ fn regenerate_merge(
         // (not conflict-marked), then the regen command reconciles it.
         for p in conflict_paths {
             scratch.verify().ok()?;
-            thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
-                .args(["checkout", "--theirs", "--", p])
+                .args(["--literal-pathspecs", "checkout", "--theirs", "--", p])
                 .output();
         }
         // Resolve only the declared conflict entries to establish the clean
         // merge baseline before running the configured command.
         let mut add_args = vec!["--literal-pathspecs", "add", "--"];
         add_args.extend(conflict_paths.iter().map(String::as_str));
-        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1096,7 +1119,6 @@ fn regenerate_merge(
             return None;
         }
         scratch.verify().ok()?;
-        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1107,7 +1129,6 @@ fn regenerate_merge(
         scratch.verify().ok()?;
         // With -z, rename records include a second NUL field containing only
         // the old path. Disable rename detection so every field has a status.
-        thegn_core::util::note_core_git_spawn_at_site();
         let status = git_fence::cmd(&tmp)
             .args([
                 "status",
@@ -1177,7 +1198,6 @@ fn regenerate_merge(
 /// failed Git probe rejects the result.
 #[expect(clippy::disallowed_methods)]
 fn tree_changes_confined(dir: &Path, baseline_tree: &str, tree: &str, approved: &[String]) -> bool {
-    thegn_core::util::note_core_git_spawn_at_site();
     let diff = git_fence::cmd(dir)
         .args([
             "diff-tree",
@@ -1441,7 +1461,12 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
     if has_host_execution_header {
         log = &log[host_execution_header.len()..];
         if !diagnostics.starts_with(host_execution_header) {
-            diagnostics.insert_str(0, host_execution_header);
+            let mut prefixed =
+                String::with_capacity(host_execution_header.len() + diagnostics.len());
+            prefixed.push_str(host_execution_header);
+            prefixed.push_str(diagnostics);
+            diagnostics.clear();
+            append_bounded_diagnostic(diagnostics, &prefixed, MAX_DIAGNOSTICS, TRUNCATED);
         }
     }
     let entry = format!("[{phase}] {headline}\n{}\n", tail(log, 4000));
@@ -1451,11 +1476,7 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
             clean.push(c);
         }
     }
-    if diagnostics.len() + clean.len() + TRUNCATED.len() > MAX_DIAGNOSTICS {
-        diagnostics.push_str(TRUNCATED);
-    } else {
-        diagnostics.push_str(&clean);
-    }
+    append_bounded_diagnostic(diagnostics, &clean, MAX_DIAGNOSTICS, TRUNCATED);
 }
 
 /// Bind the union gate diagnostics to the target base and ordered captured
@@ -1467,28 +1488,81 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
     if diagnostics.ends_with(TRUNCATED) {
         return;
     }
-    let mut line = format!("[union provenance] target base {base}; sources");
+    let heading = format!("[union provenance] target base {base}; sources");
+    let remaining = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
+    let full_line_budget = MAX_LINE.min(remaining);
+    let mut complete = heading.clone();
+    let mut complete_fits = complete.len() < full_line_budget;
     for landed in &plan.landed {
         let item = format!(" {}={}", landed.branch.name, landed.branch.tip);
         let sanitized: String = item.chars().filter(|c| diagnostic_char(*c)).collect();
-        if line.len() + sanitized.len() > MAX_LINE {
-            line.push_str(" [source list truncated]");
+        if complete.len() + sanitized.len() + 1 > full_line_budget {
+            complete_fits = false;
+            break;
+        }
+        complete.push_str(&sanitized);
+    }
+    if complete_fits {
+        complete.push('\n');
+        append_bounded_diagnostic(diagnostics, &complete, MAX_DIAGNOSTICS, TRUNCATED);
+        return;
+    }
+
+    // Leave room for both the global omission marker and the source-list
+    // notice. Append only whole source pairs so neither marker is cut in half.
+    let line_budget = MAX_LINE.min(
+        MAX_DIAGNOSTICS
+            .saturating_sub(diagnostics.len())
+            .saturating_sub(TRUNCATED.len()),
+    );
+    let source_marker = " [source list truncated]";
+    let mut line = heading;
+    let mut truncated = false;
+    for landed in &plan.landed {
+        let item = format!(" {}={}", landed.branch.name, landed.branch.tip);
+        let sanitized: String = item.chars().filter(|c| diagnostic_char(*c)).collect();
+        if line.len() + sanitized.len() + source_marker.len() + 1 > line_budget {
+            truncated = true;
             break;
         }
         line.push_str(&sanitized);
     }
+    if truncated && line.len() + source_marker.len() < line_budget {
+        line.push_str(source_marker);
+    }
     line.push('\n');
-    if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
-        diagnostics.push_str(&line);
-    } else {
-        let keep = MAX_DIAGNOSTICS - TRUNCATED.len();
+    append_bounded_diagnostic(diagnostics, &line, MAX_DIAGNOSTICS, TRUNCATED);
+}
+
+fn append_bounded_diagnostic(
+    diagnostics: &mut String,
+    line: &str,
+    max_bytes: usize,
+    truncation_marker: &str,
+) {
+    if diagnostics.ends_with(truncation_marker) {
+        return;
+    }
+    if diagnostics.len() + line.len() <= max_bytes {
+        diagnostics.push_str(line);
+        return;
+    }
+
+    let keep = max_bytes.saturating_sub(truncation_marker.len());
+    if diagnostics.len() > keep {
         let mut boundary = keep;
         while !diagnostics.is_char_boundary(boundary) {
             boundary -= 1;
         }
         diagnostics.truncate(boundary);
-        diagnostics.push_str(TRUNCATED);
     }
+    let remaining = keep.saturating_sub(diagnostics.len()).min(line.len());
+    let mut boundary = remaining;
+    while !line.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    diagnostics.push_str(&line[..boundary]);
+    diagnostics.push_str(truncation_marker);
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1572,17 +1646,27 @@ pub fn main_checkout(start: &Path) -> Option<PathBuf> {
         start,
         thegn_core::git_memo::fingerprint(start),
         || {
-            // off-loop: callers are merge-queue / CLI paths already off the loop
-            // (this was `util::git_out`, which the lint cannot see through).
-            #[expect(clippy::disallowed_methods)]
-            let out = util::git_cmd(start).args(util::WORKTREE_LIST_Z).output();
-            let Ok(out) = out else {
-                return (None, false); // could not spawn git: transient, never memoised
+            // off-loop: callers are merge-queue / CLI paths already off the loop.
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let outcome = thegn_core::git_run::git_run(
+                start,
+                &util::WORKTREE_LIST_Z,
+                &thegn_core::git_run::GitPolicy::read(thegn_core::git_run::READ_DEADLINE),
+                &cancel,
+            );
+            let porc = match outcome {
+                thegn_core::git_run::GitOutcome::Ok(bytes) => {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                thegn_core::git_run::GitOutcome::EmptyOk => String::new(),
+                thegn_core::git_run::GitOutcome::Spawn(_)
+                | thegn_core::git_run::GitOutcome::Supervise(_)
+                | thegn_core::git_run::GitOutcome::Timeout
+                | thegn_core::git_run::GitOutcome::Cancelled
+                | thegn_core::git_run::GitOutcome::OutputLimit(_) => return (None, false),
+                thegn_core::git_run::GitOutcome::Exit { .. }
+                | thegn_core::git_run::GitOutcome::EmptyRefused => return (None, true),
             };
-            if !out.status.success() {
-                return (None, true);
-            }
-            let porc = String::from_utf8_lossy(&out.stdout);
             let Some(worktrees) = util::parse_worktree_branches(&porc) else {
                 return (None, true);
             };
@@ -1607,6 +1691,12 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
+    let db = Db::open()
+        .context("merge queue database unavailable during preparation; integration held")?;
+    let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
+        anyhow::bail!("{message}");
+    }
     let target = resolve_target_checked(mq, &repo_root).map_err(anyhow::Error::msg)?;
     let override_gpg = cfg.repo_git(&repo_root).override_gpg;
     let mut cands = candidate_branches(mq, &repo_root, &target)?;
@@ -1615,9 +1705,8 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = Db::open()
-            .map(|db| enqueued_worktrees(&db, &target))
-            .unwrap_or_default();
+        let enqueued = enqueued_worktrees(&db, &target)
+            .context("merge queue read failed during preparation; integration held")?;
         hold_unenqueued(&mut cands, &enqueued);
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
@@ -1653,13 +1742,13 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
 /// `gate_failed` one is a branch that already had its turn and stopped — those
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
-pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> HashSet<String> {
-    db.list_merge_queue()
-        .unwrap_or_default()
+pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> Result<HashSet<String>> {
+    Ok(db
+        .list_merge_queue()?
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)
-        .collect()
+        .collect())
 }
 
 /// Collect a repo's foldable worktree branches: every linked worktree (not the
@@ -2006,9 +2095,16 @@ struct DiagnosisBudget {
 
 impl DiagnosisBudget {
     fn new(gates: usize, duration: Duration) -> Self {
+        let now = Instant::now();
+        // `diagnosis_timeout_secs` is user config: a huge value means
+        // "effectively unbounded" and must not overflow `Instant` (a panic).
+        let deadline = now
+            .checked_add(duration)
+            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
+            .unwrap_or(now);
         Self {
             gates_left: gates,
-            deadline: Instant::now() + duration,
+            deadline,
             base_verdicts: HashMap::new(),
             exhausted_recorded: false,
         }
@@ -2043,7 +2139,12 @@ impl DiagnosisBudget {
 
     fn record_exhaustion(&mut self, diagnostics: &mut String) {
         if !self.exhausted_recorded {
-            diagnostics.push_str("[diagnosis] failure not localized within budget\n");
+            append_bounded_diagnostic(
+                diagnostics,
+                "[diagnosis] failure not localized within budget\n",
+                32 * 1024,
+                "\n[additional gate diagnostics omitted]\n",
+            );
             self.exhausted_recorded = true;
         }
     }
@@ -3350,7 +3451,7 @@ fn attempt_land_admitted(
 mod enqueue_guard_tests {
     use super::*;
 
-    fn cands(pairs: &[(&str, &str)]) -> Candidates {
+    pub(super) fn cands(pairs: &[(&str, &str)]) -> Candidates {
         Candidates {
             branches: pairs
                 .iter()
@@ -3432,6 +3533,7 @@ mod enqueue_guard_tests {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use thegn_core::store::WorkspaceStore;
 
     #[test]
     fn host_gate_result_label_is_untrusted_and_sealed_gate_is_not() {
@@ -3447,12 +3549,23 @@ mod tests {
 
     #[test]
     fn parse_merge_config_collects_driver_names_and_default() {
-        let parsed = parse_merge_config(b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.default\nfallback\0").unwrap();
+        let parsed = parse_merge_config(
+            b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.metadata-only.name\nMetadata only\0merge.default\nfallback\0",
+        )
+        .unwrap();
         assert_eq!(
             parsed.names,
-            HashSet::from(["foo".into(), "dotted.name".into()])
+            HashSet::from(["foo".into(), "dotted.name".into(), "metadata-only".into()])
         );
-        assert_eq!(parsed.default.as_deref(), Some("fallback"));
+        // `fallback` names no configured driver, so Git falls back to its
+        // built-in merge and there is nothing to refuse.
+        assert_eq!(parsed.default, None);
+        let custom =
+            parse_merge_config(b"merge.default\nfoo\0merge.foo.driver\ncommand\0").unwrap();
+        assert_eq!(custom.default.as_deref(), Some("foo"));
+        let builtin = parse_merge_config(b"merge.default\ntext\0").unwrap();
+        assert!(builtin.is_empty(), "{builtin:?}");
+        assert!(builtin.overrides().is_empty());
         assert!(parse_merge_config(b"").unwrap().is_empty());
         assert!(parse_merge_config(b"merge.bad=name.driver\ncmd\0").is_err());
         assert!(parse_merge_config(b"merge.bad.driver\ncmd\0merge.bad.driver\ncmd=evil\0").is_ok());
@@ -3473,6 +3586,32 @@ mod tests {
         assert!(
             !skip_gate_if_tree_unchanged(dir.path(), "main", "HEAD", "HEAD", Some("other"))
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn fold_entry_rejects_malformed_target_metadata_before_folding() {
+        let repo = Repo::new("malformed-target-location");
+        repo.feature("feature", "feature.txt", "feature\n");
+        let db = Db::open().unwrap();
+        let root = repo.dir.to_string_lossy();
+        db.put_worktree("main", &root, &root, "main", Some("not-json"), None)
+            .unwrap();
+        let main_before = repo.out(&["rev-parse", "refs/heads/main"]);
+        let feature_before = repo.out(&["rev-parse", "refs/heads/feature"]);
+
+        let error =
+            fold_active_repo(&thegn_core::config::Config::default(), &repo.dir).unwrap_err();
+
+        assert!(
+            error
+                .chain()
+                .any(|cause| { cause.is::<crate::merge_ops::InvalidTargetLocation>() })
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), main_before);
+        assert_eq!(
+            repo.out(&["rev-parse", "refs/heads/feature"]),
+            feature_before
         );
     }
 
@@ -4679,6 +4818,87 @@ mod tests {
                 .out(&["worktree", "list", "--porcelain"])
                 .contains("tg-drivermerge-")
         );
+    }
+
+    /// `merge.default = text` names Git's built-in merge, not a custom driver.
+    /// Refusing it used to inject `merge.text.driver=false`, which defines a
+    /// user driver that always fails, so a clean both-sides edit was deferred.
+    #[test]
+    fn builtin_merge_default_does_not_turn_clean_merges_into_conflicts() {
+        let repo = Repo::new("builtin-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit("data.txt", "one\ntwo\nthree\nfour\nfive\n", "seed");
+        repo.feature("feat", "data.txt", "ONE\ntwo\nthree\nfour\nfive\n");
+        repo.commit("data.txt", "one\ntwo\nthree\nfour\nFIVE\n", "main edit");
+        git(&repo.dir, &["config", "merge.default", "text"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced, "{report:?}");
+        assert_eq!(report.landed.len(), 1, "{report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn metadata_only_custom_driver_with_builtin_default_defers_branch() {
+        let repo = Repo::new("metadata-only-driver-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit("data.txt", "base\n", "seed");
+        repo.feature("feat", "data.txt", "feature\n");
+        repo.commit("data.txt", "main\n", "main edit");
+        git(&repo.dir, &["config", "merge.default", "text"]);
+        git(&repo.dir, &["config", "merge.text.name", "Text driver"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced, "{report:?}");
+        assert!(report.landed.is_empty(), "{report:?}");
+        assert_eq!(report.deferred.len(), 1, "{report:?}");
+        assert!(
+            report.deferred[0]
+                .driver_refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("data.txt") && reason.contains("text")),
+            "{report:?}"
+        );
+    }
+
+    /// An empty attribute value (`merge=`) is a real `-z` field. Dropping it
+    /// misaligned the records, so the probe failed (or misread later paths)
+    /// and an ordinary conflict was reported as a refused custom driver.
+    #[test]
+    fn conflict_driver_probe_keeps_empty_attribute_values_aligned() {
+        let repo = Repo::new("empty-merge-attr");
+        git(&repo.dir, &["config", "merge.custom.driver", "false"]);
+        repo.commit(
+            ".gitattributes",
+            "a.txt merge=\nb.txt merge=\nc.txt merge=\nd.txt merge=custom\n",
+            "attrs",
+        );
+        let refused = configured_merge_drivers(&repo.dir).unwrap();
+        let one = configured_conflict_drivers(&repo.dir, &["a.txt".into()], &refused).unwrap();
+        assert!(one.is_empty(), "{one:?}");
+        let paths: Vec<String> = ["a.txt", "b.txt", "c.txt", "d.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let all = configured_conflict_drivers(&repo.dir, &paths, &refused).unwrap();
+        assert_eq!(
+            all,
+            BTreeMap::from([("d.txt".to_string(), "custom".to_string())])
+        );
+    }
+
+    #[test]
+    fn huge_diagnosis_timeout_is_unbounded_not_a_panic() {
+        let max_toml = Duration::from_secs(i64::MAX as u64);
+        let budget = DiagnosisBudget::new(1, max_toml);
+        assert!(!budget.exhausted());
+        assert!(!budget.deadline_reached());
+        let budget = DiagnosisBudget::new(1, Duration::MAX);
+        assert!(!budget.exhausted());
     }
 
     #[test]
@@ -6157,6 +6377,82 @@ mod tests {
     }
 
     #[test]
+    fn union_provenance_keeps_complete_sources_and_its_truncation_notice_near_the_cap() {
+        let mut diagnostics = "u".repeat(30 * 1024);
+        let mut plan = empty_plan("tip");
+        for index in 0..36 {
+            plan.landed.push(thegn_core::fold::Landed {
+                branch: Branch {
+                    name: format!("source-branch-{index:02}"),
+                    tip: format!("{index:040x}"),
+                },
+                commit: "commit".into(),
+            });
+        }
+
+        record_gate_sources(&mut diagnostics, "base", &plan);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[union provenance] target base base; sources"));
+        assert!(diagnostics.contains("source-branch-00="));
+        assert!(diagnostics.contains("[source list truncated]"));
+        // The source line reserves the omission marker's room, so it fits whole.
+        assert!(diagnostics.ends_with("[source list truncated]\n"));
+    }
+
+    #[test]
+    fn exhaustion_then_gate_append_stays_bounded_at_a_utf8_boundary() {
+        let mut diagnostics = format!("{}é", "x".repeat(32 * 1024 - 62));
+        let mut budget = DiagnosisBudget::new(0, Duration::from_secs(3600));
+
+        budget.record_exhaustion(&mut diagnostics);
+        record_gate(
+            &mut diagnostics,
+            "union",
+            &GateVerdict::Failed {
+                log: "é".repeat(40),
+            },
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+        assert!(std::str::from_utf8(diagnostics.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn host_execution_header_is_included_in_the_diagnostic_byte_budget() {
+        let mut diagnostics = "x".repeat(32 * 1024 - 20);
+        record_gate(
+            &mut diagnostics,
+            "union",
+            &GateVerdict::Failed {
+                log: format!(
+                    "{}{}",
+                    thegn_core::gate::HOST_EXECUTION_LOG_HEADER,
+                    "gate output"
+                ),
+            },
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.starts_with(thegn_core::gate::HOST_EXECUTION_LOG_HEADER));
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn diagnosis_exhaustion_is_bounded_near_the_diagnostic_cap() {
+        let mut diagnostics = "x".repeat(32 * 1024 - 60);
+        let mut budget = DiagnosisBudget::new(0, Duration::from_secs(3600));
+
+        budget.record_exhaustion(&mut diagnostics);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        // 48 bytes fit within the 60 left, so the line is kept whole, unmarked.
+        assert!(diagnostics.ends_with("[diagnosis] failure not localized within budget\n"));
+        assert!(budget.exhausted_recorded);
+    }
+
+    #[test]
     fn gate_diagnostics_drop_bidi_formatting_and_preserve_readable_unicode() {
         for c in [
             '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
@@ -6282,6 +6578,63 @@ mod tests {
         assert!(
             !worktrees.contains("tg-foldregen-"),
             "regeneration scratch worktree leaked: {worktrees}"
+        );
+    }
+
+    #[test]
+    fn regeneration_checkout_treats_pathspec_magic_filename_literally() {
+        let repo = Repo::new("regen-literal-pathspec");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        let path = ":(glob)*.lock";
+        std::fs::write(repo.dir.join(path), "base\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"],
+        );
+        git(&repo.dir, &["checkout", "-q", "-b", "incoming"]);
+        std::fs::write(repo.dir.join(path), "incoming\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "incoming",
+            ],
+        );
+        let theirs = repo.out(&["rev-parse", "HEAD"]);
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        std::fs::write(repo.dir.join(path), "ours\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "ours"],
+        );
+        let ours = repo.out(&["rev-parse", "HEAD"]);
+
+        let tree = regenerate_merge(
+            &repo.dir,
+            &ours,
+            &theirs,
+            &[path.into()],
+            // Output must stay inside the conflict set (regenerate_merge
+            // refuses untracked output), so rewrite the conflicted file itself.
+            "test \"$(cat -- ':(glob)*.lock')\" = incoming && printf 'regenerated\\n' > ':(glob)*.lock'",
+            DRIVER_SUBPROCESS_TIMEOUT,
+            &[],
+            // Host execution: the sealed default needs an admitted gate config.
+            thegn_core::config::GateSandbox::Off,
+        );
+        let tree = tree.expect("regeneration should observe the incoming file");
+        assert_eq!(
+            repo.out(&["show", &format!("{tree}:{path}")]),
+            "regenerated"
         );
     }
 

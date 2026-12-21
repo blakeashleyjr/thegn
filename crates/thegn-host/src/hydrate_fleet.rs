@@ -1,7 +1,7 @@
 //! The masthead `fleet` badge's read, off the event loop.
 //!
 //! Threading contract: one `tokio::task::spawn_blocking` pass runs
-//! [`crate::fleet_read::read`] (a provider API round trip per env, 20 s budget
+//! `crate::fleet_read::read` (a provider API round trip per env, 20 s budget
 //! each, plus a DB read for the worktree join), sends one
 //! [`RefreshKind::Fleet`] through the schedule fence and pulses the waker.
 //! No new thread and no new wake source: the poll is asked for by the shared
@@ -48,7 +48,11 @@ impl LastRead {
         Self {
             at_ms: snap.generated_ms,
             // Metered AI burning in the trailing hour keeps the cadence live.
-            running: running_rows(&snap.view) + usize::from(snap.ai.burn_hourly > 0.0),
+            running: running_rows(&snap.view)
+                + usize::from(snap.ai.burn_hourly > 0.0)
+                // A partial read does not establish that the fleet is idle.
+                // Keep the fast cadence until a complete read confirms it.
+                + usize::from(!snap.view.partial.is_empty()),
         }
     }
 }
@@ -88,7 +92,11 @@ pub(crate) fn should_poll(last: Option<LastRead>, now_ms: i64, popup_open: bool)
 /// Consider a fleet read: start one unless [`should_poll`] declines or a
 /// read is already in flight.
 pub(crate) fn spawn_poll(params: PollParams) {
-    if !should_poll(params.last, params.now_ms, params.popup_open) {
+    let worker_producer = params.cfg.env.values().any(|envc| {
+        envc.placement == thegn_core::config::PlacementMode::AgentOnly
+            && thegn_svc::worker::provider_for(envc.provider.provider.trim(), true).is_some()
+    });
+    if !worker_producer && !should_poll(params.last, params.now_ms, params.popup_open) {
         return;
     }
     if IN_FLIGHT.swap(true, Ordering::AcqRel) {
@@ -108,6 +116,9 @@ pub(crate) fn spawn_poll(params: PollParams) {
             let _flight = FlightGuard;
             read_or_partial(&cfg)
         };
+        // Worker budget alerts ride the same off-loop cadence as the spend
+        // they report.
+        crate::usage_budget::notify_worker_budgets(&cfg.workers);
         deliver(&tx, &waker, snap, generation.as_ref());
     });
 }
@@ -121,7 +132,7 @@ impl Drop for FlightGuard {
     }
 }
 
-/// [`crate::fleet_read::read`], with a whole-read failure folded into the
+/// `crate::fleet_read::read`, with a whole-read failure folded into the
 /// snapshot (rule 3).
 fn read_or_partial(cfg: &Config) -> FleetSnapshot {
     match crate::fleet_read::read(cfg) {
@@ -152,6 +163,7 @@ fn failed_snapshot(reason: &str, now_ms: i64) -> FleetSnapshot {
         ),
         view,
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 
@@ -246,6 +258,8 @@ mod tests {
         assert_eq!(snap.view.partial.len(), 1);
         assert!(snap.view.partial[0].reason.contains("no runtime"));
         assert!(snap.cost.total_hourly.abs() < 1e-9);
-        assert_eq!(LastRead::of(&snap).running, 0);
+        let last = LastRead::of(&snap);
+        assert_eq!(last.running, 1);
+        assert!(should_poll(Some(last), NOW + 60_000, false));
     }
 }

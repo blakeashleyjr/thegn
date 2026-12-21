@@ -130,7 +130,7 @@ fn unmount_sshfs(spec: &ProjectionSpec) -> Result<()> {
     let slug_legacy_path = thegn_core::projection::legacy_mountpoint(&ssh.host, &spec.remote_dir);
     let legacy_paths: Vec<_> = candidates
         .into_iter()
-        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        .filter(|path| is_legacy_unmount_candidate(std::fs::symlink_metadata(path)))
         .collect();
     let plan = sshfs_unmount_plan(spec, &legacy_paths);
     let primary_result = run_unmount_bounded(&plan[0]);
@@ -164,6 +164,16 @@ fn unmount_sshfs(spec: &ProjectionSpec) -> Result<()> {
         slug_legacy_succeeded,
         v1_legacy_succeeded,
     )
+}
+
+/// A legacy path is worth an unmount attempt when it is a real directory or a
+/// dead FUSE root: `lstat` on a mount whose sshfs daemon died fails with
+/// `ENOTCONN`, and that stale mount is exactly the one that needs `fusermount`.
+fn is_legacy_unmount_candidate(metadata: std::io::Result<std::fs::Metadata>) -> bool {
+    match metadata {
+        Ok(metadata) => metadata.is_dir() && !metadata.file_type().is_symlink(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotConnected,
+    }
 }
 
 fn finish_sshfs_unmount(
@@ -528,15 +538,32 @@ fn rsync_ssh_opt(s: &SshPlacement) -> Vec<String> {
     ssh.extend(s.extra_args.iter().cloned());
     let command = ssh
         .iter()
-        .map(|arg| thegn_core::util::sh_quote(arg))
+        .map(|arg| rsync_rsh_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
     vec!["-e".into(), command]
 }
 
+/// Quote one word of an `rsync -e` command. rsync splits that string itself
+/// (no shell): words break on spaces, `'`/`"` group, and a doubled quote
+/// character inside a quoted run is a literal quote. Backslash is not special,
+/// so POSIX `'\''` escaping would leave an unterminated quote.
+fn rsync_rsh_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+    {
+        return arg.to_string();
+    }
+    let quote = if arg.starts_with('\'') { '"' } else { '\'' };
+    let doubled = format!("{quote}{quote}");
+    format!("{quote}{}{quote}", arg.replace(quote, &doubled))
+}
+
 /// `host:remote_dir/` (trailing slash → sync directory *contents*).
 fn rsync_remote(s: &SshPlacement, remote_dir: &str) -> String {
-    format!("{}:{}/", s.host, remote_dir.trim_end_matches('/'))
+    format!("{}:{}/", s.file_transfer_host(), remote_dir.trim_end_matches('/'))
 }
 
 /// Local working-copy dir as `path/` (trailing slash, contents).
@@ -546,11 +573,9 @@ fn local_dir(mountpoint: &str) -> String {
 
 /// Reference `sync` projection: stage the initial pull before replacing the
 /// empty local working copy, so a failed `--delete` mirror cannot damage the
-/// live tree. Later pulls sync in place to keep existing pane working
-/// directories valid. A changed-files manifest is what `rsync` computes
-/// internally; provider file-API adapters override this. One-direction-each
-/// (pull on mount, push on refresh/close) — true bidirectional conflict
-/// resolution is out of scope.
+/// live tree. An existing working copy is never re-pulled in place: without a
+/// durable sync baseline, the local tree cannot be distinguished from stale
+/// cache or edits, and an editor may write while a transfer is running.
 fn mount_sync(spec: &ProjectionSpec) -> Result<Mounted> {
     mount_sync_with(spec, run_rsync_pull)
 }
@@ -572,15 +597,29 @@ fn mount_sync_with(
             mountpoint.display()
         )
     })?;
-    if was_claimed || entries.next().is_some() {
-        let mut argv = vec!["rsync".into(), "-az".into(), "--delete".into()];
-        argv.extend(rsync_ssh_opt(s));
-        argv.push(rsync_remote(s, &spec.remote_dir));
-        argv.push(local_dir(&spec.mountpoint));
-        run(&argv)?;
-        return Ok(Mounted {
-            local_cwd: Some(spec.mountpoint.clone()),
-        });
+    if was_claimed {
+        let paths = projection_paths(mountpoint)?;
+        let listed_paths = if paths.is_empty() {
+            "(working copy is empty; concurrent writes cannot be excluded)".to_owned()
+        } else {
+            paths.join(", ")
+        };
+        bail!(
+            "refusing to re-pull sync projection {} because its working copy cannot be verified safely; local paths: {listed_paths}",
+            spec.mountpoint
+        );
+    }
+    if entries.next().is_some() {
+        let paths = projection_paths(mountpoint)?;
+        let listed_paths = if paths.is_empty() {
+            "(working copy changed during inspection)".to_owned()
+        } else {
+            paths.join(", ")
+        };
+        bail!(
+            "refusing to pull sync projection {} into a non-empty working copy; local paths: {listed_paths}",
+            spec.mountpoint
+        );
     }
 
     let mut nonce = [0_u8; 8];
@@ -671,11 +710,56 @@ fn mount_sync_with(
             )),
         };
     }
-    cleanup_projection_dir(&old, "previous projection directory");
+    // The displaced mountpoint was empty when inspected, but the pull can run
+    // for minutes; anything written there since (a concurrent launch's
+    // in-place pull and edits) must not be deleted recursively.
+    if let Err(error) = std::fs::remove_dir(&old) {
+        tracing::warn!(
+            path = %old.display(),
+            %error,
+            "previous projection directory is no longer empty; left in place for recovery"
+        );
+    }
 
     Ok(Mounted {
         local_cwd: Some(spec.mountpoint.clone()),
     })
+}
+
+fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
+    fn collect(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        paths: &mut Vec<String>,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(dir).map_err(|error| {
+            anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
+        })? {
+            let entry = entry.map_err(|error| {
+                anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
+            })?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).map_err(|error| {
+                anyhow::anyhow!("could not make sync working-copy path relative: {error}")
+            })?;
+            paths.push(relative.display().to_string());
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "could not inspect sync working-copy path {}: {error}",
+                    path.display()
+                )
+            })?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                collect(root, &path, paths)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut paths = Vec::new();
+    collect(root, root, &mut paths)?;
+    paths.sort();
+    Ok(paths)
 }
 
 fn cleanup_projection_dir(path: &std::path::Path, description: &str) {
@@ -817,6 +901,12 @@ mod tests {
     }
 
     #[test]
+    fn rsync_remote_brackets_ipv6_host() {
+        let p = SshPlacement::plain("me@2001:db8::7".into(), 2222, false, TransportKind::Ssh);
+        assert_eq!(rsync_remote(&p, "/srv/work/"), "me@[2001:db8::7]:/srv/work/");
+    }
+
+    #[test]
     fn rsync_ssh_opt_carries_config_and_jump_host() {
         let mut placement = SshPlacement::plain("dev-box".into(), 22, false, TransportKind::Ssh);
         placement.ssh_config = Some("/cfg".into());
@@ -838,6 +928,100 @@ mod tests {
             rsync_ssh_opt(&placement),
             vec!["-e", "ssh -o BatchMode=yes -i '/k/my id' -v"]
         );
+    }
+
+    /// Mirror of rsync's own `-e` splitter (main.c `do_cmd`): spaces separate
+    /// words, `'`/`"` group, a doubled quote inside a quoted run is literal,
+    /// and an unterminated quote is a syntax error.
+    fn rsync_split_rsh(cmd: &str) -> Result<Vec<String>, char> {
+        let bytes: Vec<char> = cmd.chars().collect();
+        let mut words = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == ' ' {
+                index += 1;
+                continue;
+            }
+            let mut word = String::new();
+            let mut in_quote: Option<char> = None;
+            while index < bytes.len() && (bytes[index] != ' ' || in_quote.is_some()) {
+                let c = bytes[index];
+                if c == '\'' || c == '"' {
+                    match in_quote {
+                        None => {
+                            in_quote = Some(c);
+                            index += 1;
+                            continue;
+                        }
+                        Some(q) if q == c => {
+                            index += 1;
+                            if bytes.get(index) != Some(&q) {
+                                in_quote = None;
+                                continue;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                word.push(bytes[index]);
+                index += 1;
+            }
+            if let Some(q) = in_quote {
+                return Err(q);
+            }
+            words.push(word);
+        }
+        Ok(words)
+    }
+
+    #[test]
+    fn rsync_ssh_opt_round_trips_quotes_through_rsyncs_splitter() {
+        let mut placement = SshPlacement::plain("dev-box".into(), 22, false, TransportKind::Ssh);
+        placement.identity = Some("/home/o'brien/my id".into());
+        placement.ssh_config = Some("/cfg/\"x\"".into());
+        placement.extra_args = vec!["-o".into(), "ProxyCommand=a\\b c".into()];
+
+        let opt = rsync_ssh_opt(&placement);
+        let words = rsync_split_rsh(&opt[1]).expect("rsync accepts the -e command");
+        assert_eq!(
+            words,
+            vec![
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-F",
+                "/cfg/\"x\"",
+                "-i",
+                "/home/o'brien/my id",
+                "-o",
+                "ProxyCommand=a\\b c",
+            ]
+        );
+    }
+
+    /// Mirror Apple's openrsync `-e` parser, which requires a nonempty first
+    /// quoted run before it advances the argument walker.
+    fn openrsync_split_rsh(cmd: &str) -> Result<Vec<String>, char> {
+        if cmd.contains("'''") {
+            return Err('\'');
+        }
+        rsync_split_rsh(cmd)
+    }
+
+    #[test]
+    fn leading_apostrophe_identity_round_trips_through_both_rsync_parsers() {
+        let mut placement = SshPlacement::plain("dev-box".into(), 22, false, TransportKind::Ssh);
+        placement.identity = Some("'backup key".into());
+
+        let argv = rsync_ssh_opt(&placement);
+        assert_eq!(argv[0], "-e");
+        let expected = vec!["ssh", "-o", "BatchMode=yes", "-i", "'backup key"];
+        assert_eq!(rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"), expected);
+        assert_eq!(
+            openrsync_split_rsh(&argv[1]).expect("Apple openrsync accepts -e"),
+            expected
+        );
+        assert!(argv[1].contains("\"'backup key\""));
     }
 
     #[test]
@@ -871,6 +1055,18 @@ mod tests {
             sshfs_mount_argv_for(&plain, "/srv/work", "/tmp/mount"),
             plain.sshfs_mount_argv("/srv/work", "/tmp/mount")
         );
+    }
+
+    #[test]
+    fn projection_sshfs_operand_brackets_ipv6_host() {
+        let placement = SshPlacement::plain(
+            "me@[2001:db8::7]".into(),
+            2222,
+            false,
+            TransportKind::Ssh,
+        );
+        let argv = sshfs_mount_argv_for(&placement, "/srv/work", "/tmp/mount");
+        assert_eq!(argv[1], "me@[2001:db8::7]:/srv/work");
     }
 
     #[test]
@@ -1160,10 +1356,13 @@ mod tests {
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
         let mut captured = Vec::new();
 
-        mount_sync_with(&projection, |argv| {
-            captured = argv.to_vec();
-            Ok(())
-        })
+        mount_sync_with(
+            &projection,
+            |argv| {
+                captured = argv.to_vec();
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(captured.iter().any(|arg| arg == "--delete"));
@@ -1191,11 +1390,14 @@ mod tests {
         let mut projection = spec(DataMode::Sync, ssh());
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
 
-        let result = mount_sync_with(&projection, |argv| {
-            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
-            Err(anyhow::anyhow!("simulated rsync failure"))
-        });
+        let result = mount_sync_with(
+            &projection,
+            |argv| {
+                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+                std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
+                Err(anyhow::anyhow!("simulated rsync failure"))
+            },
+        );
 
         assert!(result.is_err());
         let working_copy = std::path::Path::new(&projection.mountpoint);
@@ -1209,7 +1411,81 @@ mod tests {
     }
 
     #[test]
-    fn staged_pull_second_pull_keeps_mountpoint_inode() {
+    fn staged_pull_swap_never_recursively_deletes_files_written_during_the_pull() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let working_copy = std::path::PathBuf::from(&projection.mountpoint);
+
+        mount_sync_with(&projection, |argv| {
+            // A concurrent launch saw the manifest, pulled in place and the
+            // user edited inside the live working copy while this pull ran.
+            std::fs::write(working_copy.join("unpushed-edit.txt"), b"keep me").unwrap();
+            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+            std::fs::write(destination.join("remote.txt"), b"remote").unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(working_copy.join("remote.txt")).unwrap(),
+            b"remote"
+        );
+        let preserved = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("mount.thegn-old-")
+            })
+            .map(|old| std::fs::read(old.join("unpushed-edit.txt")).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(preserved, vec![b"keep me".to_vec()]);
+    }
+
+    #[test]
+    fn staged_pull_swap_removes_the_untouched_empty_mountpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+
+        mount_sync_with(&projection, |_| Ok(())).unwrap();
+
+        assert!(std::fs::read_dir(temp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".thegn-old-")
+        }));
+    }
+
+    #[test]
+    fn legacy_unmount_candidates_include_dead_fuse_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(is_legacy_unmount_candidate(std::fs::symlink_metadata(
+            temp.path()
+        )));
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!is_legacy_unmount_candidate(std::fs::symlink_metadata(
+            &file
+        )));
+        assert!(!is_legacy_unmount_candidate(std::fs::symlink_metadata(
+            temp.path().join("absent")
+        )));
+        // `lstat` on a stale sshfs root (daemon gone) fails with ENOTCONN.
+        assert!(is_legacy_unmount_candidate(Err(std::io::Error::from(
+            std::io::ErrorKind::NotConnected
+        ))));
+    }
+
+    #[test]
+    fn claimed_sync_working_copy_refuses_re_pull_without_touching_local_tree() {
         let temp = tempfile::tempdir().unwrap();
         thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
         let mut projection = spec(DataMode::Sync, ssh());
@@ -1223,34 +1499,109 @@ mod tests {
         .unwrap();
         let mountpoint = std::path::Path::new(&projection.mountpoint);
         let before = thegn_core::util::file_identity(mountpoint).unwrap();
-        let mut second_destination = String::new();
+        let pull_called = std::cell::Cell::new(false);
+        let error = mount_sync_with(&projection, |_| {
+            pull_called.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("refusing to re-pull"), "{message}");
+        assert!(message.contains("keep.txt"), "{message}");
+        assert!(!pull_called.get());
+        assert_eq!(thegn_core::util::file_identity(mountpoint).unwrap(), before);
+        assert_eq!(std::fs::read(mountpoint.join("keep.txt")).unwrap(), b"keep");
+        assert!(manifest::verify(&projection).is_ok());
+    }
+
+    #[test]
+    fn deleted_remote_file_is_not_resurrected_by_an_unchanged_local_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let remote = temp.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::write(remote.join("old.txt"), b"old remote file").unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+
         mount_sync_with(&projection, |argv| {
-            second_destination = argv.last().unwrap().clone();
             let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("new.txt"), b"new").unwrap();
+            std::fs::copy(remote.join("old.txt"), destination.join("old.txt")).unwrap();
             Ok(())
         })
         .unwrap();
+        std::fs::remove_file(remote.join("old.txt")).unwrap();
 
-        let working_copy = std::path::Path::new(&projection.mountpoint);
-        assert_eq!(second_destination, local_dir(&projection.mountpoint));
+        let pull_called = std::cell::Cell::new(false);
+        let error = mount_sync_with(&projection, |_| {
+            pull_called.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("old.txt"));
+        assert!(!pull_called.get());
+        assert!(!remote.join("old.txt").exists());
         assert_eq!(
-            thegn_core::util::file_identity(working_copy).unwrap(),
-            before
+            std::fs::read(mountpoint.join("old.txt")).unwrap(),
+            b"old remote file"
         );
-        assert_eq!(std::fs::read(working_copy.join("new.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn rsync_update_skipped_local_edit_is_reported_and_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+
+        mount_sync_with(&projection, |_| Ok(())).unwrap();
+        // A remote-newer mtime can make `rsync --update` skip this different-size edit.
+        std::fs::write(mountpoint.join("edited.txt"), b"larger local edit").unwrap();
+        let pull_called = std::cell::Cell::new(false);
+        let error = mount_sync_with(&projection, |_| {
+            pull_called.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("edited.txt"), "{message}");
+        assert!(!pull_called.get());
         assert_eq!(
-            std::fs::read(working_copy.join("keep.txt")).unwrap(),
-            b"keep"
+            std::fs::read(mountpoint.join("edited.txt")).unwrap(),
+            b"larger local edit"
         );
-        let siblings = std::fs::read_dir(working_copy.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(siblings.len(), 2);
-        assert!(!siblings.iter().any(|name| name.contains(".thegn-stage-")));
-        assert!(!siblings.iter().any(|name| name.contains(".thegn-old-")));
-        assert!(manifest::verify(&projection).is_ok());
+    }
+
+    #[test]
+    fn claimed_empty_working_copy_refuses_transfer_before_a_concurrent_write_race() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+
+        mount_sync_with(&projection, |_| Ok(())).unwrap();
+        let pull_called = std::cell::Cell::new(false);
+        let error = mount_sync_with(&projection, |_| {
+            pull_called.set(true);
+            std::fs::write(mountpoint.join("saved-during-repull.txt"), b"new save")?;
+            Ok(())
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("refusing to re-pull"), "{message}");
+        assert!(
+            message.contains("concurrent writes cannot be excluded"),
+            "{message}"
+        );
+        assert!(!pull_called.get());
+        assert!(!mountpoint.join("saved-during-repull.txt").exists());
     }
 
     #[test]

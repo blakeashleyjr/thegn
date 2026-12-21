@@ -18,7 +18,9 @@
 //! or timer. `in_flight` is `admitted - finished`; `queued` is
 //! `admitted - started`. Zero wait samples with nonzero finished work means it
 //! ran untimed (diagnostics off), not that it waited zero. Work refused before
-//! submission never appears in admitted.
+//! submission never appears in admitted. A closure the runtime drops unrun
+//! (shutdown) is settled as started and finished, with no wait or service
+//! sample, so it never lingers as a phantom queued or in-flight job.
 //!
 //! Caller policy matrix (all ordinary refresh callers use a periodic or
 //! event-driven trigger to retry after refusal):
@@ -218,6 +220,62 @@ impl Drop for Finish {
     }
 }
 
+/// Owned by an admitted closure until it starts. If the executor drops the
+/// closure unrun (a runtime shutting down drops queued `spawn_blocking` work),
+/// this settles `started` and `finished` so the job does not stay counted as
+/// queued and in flight for the rest of the process. No wait or service
+/// sample is recorded: the job neither waited to completion nor ran.
+struct Unrun {
+    ledger: &'static AdmissionLedger,
+    armed: bool,
+}
+
+impl Unrun {
+    /// Consume the guard by value: the closure must own the whole guard, not
+    /// just a copy of its `armed` field, or it would fire at submission.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unrun {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.started.fetch_add(1, Ordering::Relaxed);
+            self.ledger.finished.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Wrap an admitted closure so the ledger advances exactly once whether the
+/// closure runs, unwinds, or is dropped without running. The permit lives for
+/// the whole closure and is released on any of those outcomes.
+fn ledgered_job<F>(
+    permit: OwnedSemaphorePermit,
+    f: F,
+    ledger: &'static AdmissionLedger,
+    queued_at: Option<std::time::Instant>,
+) -> Box<dyn FnOnce() + Send + 'static>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let unrun = Unrun {
+        ledger,
+        armed: true,
+    };
+    Box::new(move || {
+        let _permit = permit;
+        unrun.disarm();
+        ledger.started.fetch_add(1, Ordering::Relaxed);
+        let started_at = queued_at.map(|queued_at| {
+            ledger.record_wait(queued_at.elapsed());
+            std::time::Instant::now()
+        });
+        let _finish = Finish { ledger, started_at };
+        f();
+    })
+}
+
 /// Result of a non-blocking background submission attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use = "background admission outcomes must be handled"]
@@ -317,16 +375,7 @@ where
     };
     ledger.admitted.fetch_add(1, Ordering::Relaxed);
     let queued_at = timed.then(std::time::Instant::now);
-    submit(Box::new(move || {
-        let _permit = permit;
-        ledger.started.fetch_add(1, Ordering::Relaxed);
-        let started_at = queued_at.map(|queued_at| {
-            ledger.record_wait(queued_at.elapsed());
-            std::time::Instant::now()
-        });
-        let _finish = Finish { ledger, started_at };
-        f();
-    }));
+    submit(ledgered_job(permit, f, ledger, queued_at));
     Admission::Admitted
 }
 
@@ -362,16 +411,7 @@ where
 {
     ledger.admitted.fetch_add(1, Ordering::Relaxed);
     let queued_at = timed.then(std::time::Instant::now);
-    submit(Box::new(move || {
-        let _permit = permit;
-        ledger.started.fetch_add(1, Ordering::Relaxed);
-        let started_at = queued_at.map(|queued_at| {
-            ledger.record_wait(queued_at.elapsed());
-            std::time::Instant::now()
-        });
-        let _finish = Finish { ledger, started_at };
-        f();
-    }));
+    submit(ledgered_job(permit, f, ledger, queued_at));
     Admission::Admitted
 }
 
@@ -540,6 +580,73 @@ mod tests {
         assert_eq!(snapshot.started, 1);
         assert_eq!(snapshot.finished, 1);
         assert_eq!(snapshot.in_flight(), 0);
+    }
+
+    /// THE-3534: a closure the runtime drops unrun (Tokio shutting down) must
+    /// not stay counted as queued / in flight for the rest of the process.
+    #[test]
+    fn ledger_settles_closure_dropped_without_running() {
+        static L: AdmissionLedger = AdmissionLedger::new();
+        let sem = Arc::new(Semaphore::new(1));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_job = ran.clone();
+        let result = admit_and_submit(
+            move || {
+                ran_job.fetch_add(1, Ordering::Relaxed);
+            },
+            || sem.clone().try_acquire_owned().ok(),
+            drop,
+            &L,
+            true,
+        );
+        assert_eq!(result, Admission::Admitted);
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        let snapshot = L.snapshot();
+        assert_eq!(snapshot.admitted, 1);
+        assert_eq!(snapshot.queued(), 0, "dropped closure is not queued");
+        assert_eq!(snapshot.in_flight(), 0, "dropped closure is not in flight");
+        assert_eq!(snapshot.wait_samples, 0, "an unrun closure never waited");
+        assert_eq!(snapshot.service_samples, 0, "an unrun closure never ran");
+        assert_eq!(sem.available_permits(), 1, "permit released on drop");
+    }
+
+    #[test]
+    fn reserved_ledger_settles_closure_dropped_without_running() {
+        static L: AdmissionLedger = AdmissionLedger::new();
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().unwrap();
+        let result = submit_reserved(permit, || {}, drop, &L, false);
+        assert_eq!(result, Admission::Admitted);
+        let snapshot = L.snapshot();
+        assert_eq!(snapshot.admitted, 1);
+        assert_eq!(snapshot.queued(), 0);
+        assert_eq!(snapshot.in_flight(), 0);
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    /// The real-runtime shape of the bug: `spawn_blocking` on a runtime that
+    /// has already shut down drops the closure without running it.
+    #[test]
+    fn ledger_settles_closure_spawned_on_shut_down_runtime() {
+        static L: AdmissionLedger = AdmissionLedger::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        rt.shutdown_background();
+        let sem = Arc::new(Semaphore::new(1));
+        let result = admit_and_submit(
+            || panic!("must not run on a shut-down runtime"),
+            || sem.clone().try_acquire_owned().ok(),
+            move |job| drop(handle.spawn_blocking(job)),
+            &L,
+            false,
+        );
+        assert_eq!(result, Admission::Admitted);
+        let snapshot = L.snapshot();
+        assert_eq!(snapshot.queued(), 0);
+        assert_eq!(snapshot.in_flight(), 0);
+        assert_eq!(sem.available_permits(), 1);
     }
 
     #[test]

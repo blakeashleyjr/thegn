@@ -11,9 +11,11 @@ The lookup SHALL use literal path matching, SHALL NOT follow replacement
 objects or trigger lazy fetches, and SHALL NOT modify the checkout or index.
 The Git operation SHALL run through the bounded process runner with a deadline
 and a maximum captured size of 32 MiB. Paths outside the image preview route
-and paths that escape the worktree SHALL be rejected. A path absent from the
-commit SHALL be reported as absent, allowing the caller to identify an added
-image.
+and paths that escape the worktree SHALL be rejected. Paths ending in a path
+separator SHALL be rejected. On Unix, the discovered worktree root SHALL be
+handled as an operating-system path so non-UTF-8 directory names remain valid.
+A path absent from the commit SHALL be reported as absent, allowing the caller
+to identify an added image.
 
 #### Scenario: Read a tracked image
 
@@ -39,6 +41,13 @@ image.
 - **WHEN** the requested path is not a normalized relative image path, Git
   cannot resolve the repository, or the blob exceeds 32 MiB
 - **THEN** the reader returns an error without returning partial image bytes
+
+#### Scenario: Accept non-UTF-8 worktree roots and reject trailing separators
+
+- **WHEN** the authorized Unix worktree root contains non-UTF-8 bytes
+- **THEN** the reader can resolve an image committed at that root
+- **WHEN** the requested image path ends in a path separator
+- **THEN** the reader rejects it as an invalid image path
 
 ### Requirement: Compare the working image with its pinned baseline
 

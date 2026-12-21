@@ -96,12 +96,12 @@ pub fn drain_logs(
     let mut dirty = false;
     while applied < budget.max_records {
         let count = LOG_CHUNK.min(budget.max_records - applied);
-        let slice = ingress.take(count);
+        let (slice, has_gap_marker) = ingress.take(count);
         if slice.is_empty() {
             break;
         }
         took = true;
-        let records = slice.len() - usize::from(slice.first().is_some_and(is_gap_marker));
+        let records = slice.len() - usize::from(has_gap_marker);
         dirty |= apply_log_slice(rows, first_seq, slice, visible);
         applied += records;
         if applied >= budget.max_records
@@ -116,14 +116,6 @@ pub fn drain_logs(
         dirty,
         backlog: ingress.has_pending(),
     }
-}
-
-/// Identifies the leading overload marker created by `thegn_svc::log::ingress::gap_marker`.
-fn is_gap_marker(log: &ParsedLog) -> bool {
-    log.timestamp.is_empty()
-        && log.level == thegn_core::log::parser::LogLevel::Warn
-        && log.target.is_none()
-        && log.message.contains("log lines dropped under overload")
 }
 
 /// Whether a parsed log belongs to a target that must not dirty the frame.
@@ -545,6 +537,31 @@ mod tests {
         assert_eq!(rows.len(), 257);
         assert!(rows[0].message.contains("25 log lines dropped"));
         assert_eq!(rows[1].message, "record-25");
+    }
+
+    #[test]
+    fn real_record_matching_gap_marker_shape_counts_against_budget() {
+        let ingress = LogIngress::new();
+        let mut records = vec![ParsedLog {
+            timestamp: String::new(),
+            level: thegn_core::log::parser::LogLevel::Warn,
+            original: "3 log lines dropped under overload".to_string(),
+            message: "3 log lines dropped under overload".to_string(),
+            worktree: None,
+            target: None,
+        }];
+        records.extend((1..300).map(|index| record(&format!("record-{index}"))));
+        ingress.push(records);
+
+        let mut rows = Vec::new();
+        let fixed = Instant::now();
+        let result = drain_logs(&ingress, &mut rows, &mut 0, log_budget(false), true, || {
+            fixed
+        });
+
+        assert_eq!(result.applied, log_budget(false).max_records);
+        assert_eq!(rows.len(), log_budget(false).max_records);
+        assert!(result.backlog);
     }
 
     #[test]

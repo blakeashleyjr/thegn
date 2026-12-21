@@ -25,7 +25,7 @@ use crate::envplan::{self, EnvRequirements};
 use crate::sandbox_build::{self, SandboxBuild};
 
 /// Bumped whenever the derivation recipe changes, so every key changes with it.
-pub const RECIPE_VERSION: u32 = 1;
+pub const RECIPE_VERSION: u32 = 2;
 
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
@@ -59,6 +59,10 @@ const SYNTHESIZED_INPUTS: [&str; 21] = [
     "project/build.properties",
     ".scala-version",
 ];
+
+// Files beside the entry file that pin a Nix flake or devenv environment.
+const NIX_FLAKE_INPUTS: [&str; 1] = ["flake.lock"];
+const DEVENV_INPUTS: [&str; 2] = ["devenv.lock", "devenv.yaml"];
 
 /// The kind of repo artefact a builder image can be derived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +118,32 @@ pub struct BuilderImageSpec {
     /// Local content tag, present only for a Dockerfile source, built with
     /// `sandbox_build::content_tag`.
     pub dockerfile_tag: Option<String>,
+}
+
+/// The identity of one image built for a specific builder, workspace and platform.
+///
+/// The workspace is an opaque stable identifier supplied by the caller; it is
+/// not interpreted as a local filesystem path here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuilderImageTarget {
+    pub builder: String,
+    pub workspace: String,
+    pub platform: String,
+}
+
+impl BuilderImageTarget {
+    /// Identify an image record for one builder, workspace and platform.
+    pub fn new(
+        builder: impl Into<String>,
+        workspace: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Self {
+        Self {
+            builder: builder.into(),
+            workspace: workspace.into(),
+            platform: platform.into(),
+        }
+    }
 }
 
 struct Found {
@@ -250,7 +280,7 @@ fn source_digest(
             langs.sort();
             hash_field(&mut hasher, langs.join(",").as_bytes());
             for name in SYNTHESIZED_INPUTS {
-                if worktree.join(name).exists() {
+                if input_present_without_following(&worktree.join(name)) {
                     hash_field(&mut hasher, name.as_bytes());
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
@@ -265,11 +295,35 @@ fn source_digest(
             }
             crate::util::hex_lower(hasher.finalize())
         }
+        SourceKind::NixFlake | SourceKind::Devenv => {
+            // `nix flake update` / `devenv update` rewrite only the lockfile,
+            // so the pinned inputs must move the key along with the entry file.
+            let mut hasher = Sha256::new();
+            if let Some(path) = &source.path {
+                hash_field(&mut hasher, file_digest(&worktree.join(path)).as_bytes());
+            }
+            let inputs: &[&str] = match source.kind {
+                SourceKind::NixFlake => &NIX_FLAKE_INPUTS,
+                _ => &DEVENV_INPUTS,
+            };
+            for name in inputs {
+                if input_present_without_following(&worktree.join(name)) {
+                    hash_field(&mut hasher, name.as_bytes());
+                    hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
+                }
+            }
+            crate::util::hex_lower(hasher.finalize())
+        }
         _ => match &source.path {
             Some(path) => file_digest(&worktree.join(path)),
             None => String::new(),
         },
     }
+}
+
+/// Check whether an input directory entry exists without resolving a symlink.
+fn input_present_without_following(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Hash a single file without following symlinks. An unreadable file is
@@ -500,6 +554,113 @@ mod tests {
         );
         let changed = detect_root(dir.path()).unwrap();
         assert_ne!(first.image_key, changed.image_key);
+    }
+
+    #[test]
+    fn nix_flake_key_changes_when_flake_lock_changes() {
+        // THE-3290: `nix flake update` rewrites only flake.lock; the key must
+        // follow it or a stale toolchain image is reused.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "flake.nix",
+            "{ outputs = { self }: { devShells.default = {}; }; }",
+        );
+        let unlocked = detect_root(dir.path()).unwrap();
+        write(dir.path(), "flake.lock", r#"{"nodes":{"nixpkgs":"a"}}"#);
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::NixFlake, "flake.nix"));
+        assert_ne!(unlocked.image_key, first.image_key);
+        write(dir.path(), "flake.lock", r#"{"nodes":{"nixpkgs":"b"}}"#);
+        let updated = detect_root(dir.path()).unwrap();
+        assert_ne!(first.image_key, updated.image_key);
+    }
+
+    #[test]
+    fn devenv_key_changes_when_devenv_lock_or_yaml_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "devenv.nix", "{ pkgs, ... }: { }\n");
+        write(dir.path(), "devenv.lock", r#"{"nodes":{"nixpkgs":"a"}}"#);
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::Devenv, "devenv.nix"));
+        write(dir.path(), "devenv.lock", r#"{"nodes":{"nixpkgs":"b"}}"#);
+        let relocked = detect_root(dir.path()).unwrap();
+        assert_ne!(first.image_key, relocked.image_key);
+        write(dir.path(), "devenv.yaml", "inputs: {}\n");
+        let configured = detect_root(dir.path()).unwrap();
+        assert_ne!(relocked.image_key, configured.image_key);
+        write(dir.path(), "devenv.yaml", "inputs: { devenv: latest }\n");
+        let updated = detect_root(dir.path()).unwrap();
+        assert_ne!(configured.image_key, updated.image_key);
+    }
+
+    #[test]
+    fn nix_lockfile_symlink_keys_ignore_target_presence() {
+        let flake = tempfile::tempdir().unwrap();
+        let devenv = tempfile::tempdir().unwrap();
+        let targets = tempfile::tempdir().unwrap();
+        write(
+            flake.path(),
+            "flake.nix",
+            "{ outputs = { self }: { devShells.default = {}; }; }",
+        );
+        write(devenv.path(), "devenv.nix", "{ pkgs, ... }: { }\n");
+        if !crate::testenv::symlink_file(
+            &targets.path().join("flake-target"),
+            &flake.path().join("flake.lock"),
+        )
+        .unwrap()
+        {
+            return; // no unprivileged symlinks on this platform
+        }
+        assert!(
+            crate::testenv::symlink_file(
+                &targets.path().join("devenv-lock-target"),
+                &devenv.path().join("devenv.lock"),
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::testenv::symlink_file(
+                &targets.path().join("devenv-yaml-target"),
+                &devenv.path().join("devenv.yaml"),
+            )
+            .unwrap()
+        );
+
+        let dangling_flake = detect_root(flake.path()).unwrap();
+        let dangling_devenv = detect_root(devenv.path()).unwrap();
+        write(targets.path(), "flake-target", "flake lock bytes");
+        write(targets.path(), "devenv-lock-target", "devenv lock bytes");
+        write(targets.path(), "devenv-yaml-target", "devenv yaml bytes");
+        let targets_present_flake = detect_root(flake.path()).unwrap();
+        let targets_present_devenv = detect_root(devenv.path()).unwrap();
+        assert_eq!(dangling_flake.image_key, targets_present_flake.image_key);
+        assert_eq!(dangling_devenv.image_key, targets_present_devenv.image_key);
+
+        std::fs::remove_file(targets.path().join("flake-target")).unwrap();
+        std::fs::remove_file(targets.path().join("devenv-lock-target")).unwrap();
+        std::fs::remove_file(targets.path().join("devenv-yaml-target")).unwrap();
+        let targets_removed_flake = detect_root(flake.path()).unwrap();
+        let targets_removed_devenv = detect_root(devenv.path()).unwrap();
+        assert_eq!(dangling_flake.image_key, targets_removed_flake.image_key);
+        assert_eq!(dangling_devenv.image_key, targets_removed_devenv.image_key);
+    }
+
+    #[test]
+    fn classic_nix_key_ignores_flake_lock() {
+        // NixClassic does not read flake.lock, so it must not move the key.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "shell.nix",
+            "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell {}\n",
+        );
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::NixClassic, "shell.nix"));
+        write(dir.path(), "flake.lock", "{}");
+        let again = detect_root(dir.path()).unwrap();
+        assert_eq!(first.image_key, again.image_key);
     }
 
     #[test]
