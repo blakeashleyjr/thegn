@@ -115,16 +115,29 @@ fn restrict_database_to_owner(_path: &Path) -> Result<(), QueueError> {
     Ok(())
 }
 
-// Mirrors the confined guest path rule used by job submissions and results.
+// Mirrors the confined guest path rule used by job submissions and results
+// (`thegn_job_spec::validation::check_path`, private to a crate this one does
+// not depend on): the same characters, control-character, whole-path and
+// per-component byte limits. Keep the two in step.
+const MAX_ARTIFACT_PATH_BYTES: usize = 1024;
+const MAX_ARTIFACT_COMPONENT_BYTES: usize = 255;
+
 fn valid_artifact_name(name: &str) -> bool {
+    if name.len() > MAX_ARTIFACT_PATH_BYTES {
+        return false;
+    }
     let name = name.strip_suffix('/').unwrap_or(name);
     !name.is_empty()
         && !name.starts_with(['/', '~'])
         && !name.contains(['\0', '\\', ':'])
+        && !name.chars().any(char::is_control)
         && name.trim() == name
-        && name
-            .split('/')
-            .all(|part| !part.trim().is_empty() && part != "." && part != "..")
+        && name.split('/').all(|part| {
+            !part.trim().is_empty()
+                && part.len() <= MAX_ARTIFACT_COMPONENT_BYTES
+                && part != "."
+                && part != ".."
+        })
 }
 
 impl Queue {
@@ -394,9 +407,7 @@ impl Queue {
         }
         let mut artifact_names = HashSet::with_capacity(artifacts.len());
         if artifacts.iter().any(|(name, digest)| {
-            digest.is_empty()
-                || !valid_artifact_name(name)
-                || !artifact_names.insert(name.as_str())
+            digest.is_empty() || !valid_artifact_name(name) || !artifact_names.insert(name.as_str())
         }) {
             return Err(QueueError::Invalid);
         }
@@ -410,21 +421,17 @@ impl Queue {
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
             let stored_artifacts: HashSet<(String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT name,digest FROM job_artifact WHERE run_id=?1",
-                )?;
+                let mut stmt =
+                    tx.prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1")?;
                 stmt.query_map([attempt.run_id.as_str()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<Result<HashSet<_>, _>>()?
             };
             let same_artifacts = stored_artifacts.len() == artifacts.len()
-                && artifacts
-                    .iter()
-                    .all(|(name, digest)| stored_artifacts.contains(&(name.clone(), digest.clone())));
+                && artifacts.iter().all(|(name, digest)| {
+                    stored_artifacts.contains(&(name.clone(), digest.clone()))
+                });
             if old_fp != fingerprint || old_receipt != receipt || !same_artifacts {
                 return Err(QueueError::Conflict);
             }
@@ -551,6 +558,28 @@ mod publish_tests {
 #[cfg(test)]
 mod tests {
     use super::{Queue, QueueError};
+
+    /// The artifact-name rule mirrors `thegn_job_spec`'s `check_path`,
+    /// including its control-character and byte limits.
+    #[test]
+    fn artifact_names_follow_the_guest_path_limits() {
+        use super::valid_artifact_name;
+        assert!(valid_artifact_name("out/report.txt"));
+        assert!(valid_artifact_name("out/"));
+        assert!(!valid_artifact_name("out/\u{7}bell"));
+        assert!(!valid_artifact_name("out\nreport"));
+        assert!(!valid_artifact_name("out/\u{9b}csi"));
+        let component = "a".repeat(255);
+        assert!(valid_artifact_name(&component));
+        assert!(!valid_artifact_name(&"a".repeat(256)));
+        assert!(!valid_artifact_name(&format!("dir/{}", "b".repeat(256))));
+        let long = vec!["c".repeat(200); 6].join("/");
+        assert!(long.len() > 1024);
+        assert!(!valid_artifact_name(&long));
+        let fits = vec!["c".repeat(200); 5].join("/");
+        assert!(fits.len() <= 1024);
+        assert!(valid_artifact_name(&fits));
+    }
     use std::{
         sync::{
             Arc,

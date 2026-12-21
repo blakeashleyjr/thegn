@@ -680,12 +680,13 @@ fn compose_inner(
         };
     }
     for name in &order {
-        if cfg
-            .bundle
-            .get(name)
-            .is_some_and(|bundle| bundle.home == "managed")
-            && managed_home_checked(cfg, name).is_none()
-        {
+        let Some(bundle) = cfg.bundle.get(name) else {
+            continue;
+        };
+        if !crate::zone::bundle_visible(&bundle.zone, &worktree_zone) {
+            continue;
+        }
+        if bundle.home == "managed" && managed_home_checked(cfg, name).is_none() {
             return ResolvedEnv {
                 unreadable: vec![format!(
                     "bundle admission failed: managed HOME for {name:?} has an ambiguous legacy owner or invalid identity"
@@ -3660,6 +3661,68 @@ mod tests {
         );
         assert!(r.authorized.is_empty());
         assert!(dotfile_targets(&cfg, &r).is_empty());
+    }
+
+    #[test]
+    fn zone_denied_managed_home_bundle_does_not_block_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+
+        let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
+        foreign.home = "managed".into();
+        let (db, cfg) = zoned_setup(
+            &[
+                ("a-secrets", foreign),
+                ("shared", bundle_with_env(&[("EDITOR", "vim")])),
+            ],
+            "/repo",
+            "/repo/wt",
+            Some("clientB"),
+        );
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(util::slugify("a-secrets"))
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        set_active(&db, Bind::Global, "/repo/wt", Some("repo"), "a-secrets").unwrap();
+        set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "shared").unwrap();
+
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable.is_empty(),
+            "foreign denial must not fail admission: {:?}",
+            r.unreadable
+        );
+        assert_eq!(
+            r.denied,
+            vec![("a-secrets".to_string(), "clientA".to_string())]
+        );
+        assert_eq!(get(&r.overrides, "A_KEY"), None);
+        assert_eq!(get(&r.overrides, "EDITOR"), Some("vim"));
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+
+        // The owning zone still refuses the ambiguous legacy HOME and keeps
+        // the legacy data untouched.
+        let a = db.create_zone("clientA", 1).unwrap();
+        db.assign_workspace_zone("/repo", Some(a)).unwrap();
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("managed HOME for \"a-secrets\""))
+        );
+        assert!(get(&r.overrides, "A_KEY").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
     }
 
     // --- decoupled identities: per-tool credential resolution ----------------

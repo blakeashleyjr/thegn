@@ -55,17 +55,41 @@ fn virtual_key(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn model_of(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
+#[cfg(test)]
+mod request_parse_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        PARSES.with(|parses| parses.replace(0))
+    }
+}
+
+fn parse_json(body: &[u8]) -> Value {
+    #[cfg(test)]
+    request_parse_probe::record();
+    serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)
+}
+
+fn model_of(parsed: &Value) -> String {
+    parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(String::from)
         .unwrap_or_default()
 }
 
-fn wants_stream(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("stream").and_then(Value::as_bool))
+fn wants_stream(parsed: &Value) -> bool {
+    parsed
+        .get("stream")
+        .and_then(Value::as_bool)
         .unwrap_or(false)
 }
 
@@ -75,14 +99,15 @@ fn resolve_route<'a>(
     state: &'a SharedState,
     model: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    parsed: &Value,
+    body_len: usize,
+    streaming: bool,
 ) -> Option<&'a Route> {
     if state.config.is_auto(model) {
-        let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let features = RequestFeatures {
-            est_tokens: transform::estimated_request_tokens(body.len()),
-            has_tools: transform::request_has_tools(&parsed),
-            streaming: wants_stream(body),
+            est_tokens: transform::estimated_request_tokens(body_len),
+            has_tools: transform::request_has_tools(parsed),
+            streaming,
             mode_hint: headers
                 .get("x-thegn-mode")
                 .and_then(|v| v.to_str().ok())
@@ -130,17 +155,26 @@ async fn chat_completions(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
-    let model = model_of(&body);
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let parsed = parse_json(&body);
+    let model = model_of(&parsed);
+    let streaming = wants_stream(&parsed);
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed,
+        body.len(),
+        streaming,
+    ) else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         match route_streaming(
             state.clone(),
             identity,
             Surface::OpenAi,
-            &route,
+            route,
             &model,
             &body,
             downgrade,
@@ -151,7 +185,7 @@ async fn chat_completions(
             StreamOutcome::Failed => error_json(503, "all backends failed", "proxy_error"),
         }
     } else {
-        let r = route_nonstreaming(&state, &identity, "openai", &route, &body, downgrade).await;
+        let r = route_nonstreaming(&state, &identity, "openai", route, &body, downgrade).await;
         json_response(r.status, r.body)
     }
 }
@@ -169,6 +203,8 @@ async fn anthropic_messages(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
+    let parsed_raw = parse_json(&body);
+    let streaming = wants_stream(&parsed_raw);
     let mut openai_req = match translate::anthropic_to_openai(&body) {
         Ok(v) => v,
         Err(e) => return anthropic_error(400, &format!("invalid request: {e}")),
@@ -178,18 +214,25 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(&state, &model, &headers, &body).cloned() else {
+    let Some(route) = resolve_route(
+        &state,
+        &model,
+        &headers,
+        &parsed_raw,
+        body.len(),
+        streaming,
+    ) else {
         return anthropic_error(400, "no route for model");
     };
 
-    if wants_stream(&body) {
+    if streaming {
         openai_req["stream"] = json!(true);
         let openai_body = serde_json::to_vec(&openai_req).unwrap_or_default();
         return match route_streaming(
             state.clone(),
             identity,
             Surface::Anthropic,
-            &route,
+            route,
             &model,
             &openai_body,
             downgrade,
@@ -206,7 +249,7 @@ async fn anthropic_messages(
         &state,
         &identity,
         "anthropic",
-        &route,
+        route,
         &openai_body,
         downgrade,
     )
@@ -358,6 +401,17 @@ async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: 
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
+            if push
+                .providers
+                .values()
+                .any(|used| !used.is_finite() || !(0.0..=100.0).contains(used))
+            {
+                return error_json(
+                    400,
+                    "invalid usage snapshot: provider percentages must be between 0 and 100",
+                    "invalid_request",
+                );
+            }
             state.set_usage_snapshot(push.providers);
             json_response(200, br#"{"status":"ok"}"#.to_vec())
         }
@@ -795,6 +849,31 @@ mod tests {
         upstream_task.abort();
     }
 
+    #[tokio::test]
+    async fn routing_reads_each_request_body_once() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let (upstream, _accepted, upstream_task) = mock_upstream().await;
+        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            super::request_parse_probe::take();
+            let status = request_status(
+                &upstream,
+                endpoint,
+                Some(valid.clone()),
+                RefusalSetup::None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}");
+            assert_eq!(
+                super::request_parse_probe::take(),
+                1,
+                "{endpoint} should parse the request body once"
+            );
+        }
+        upstream_task.abort();
+    }
+
     fn bare_state() -> SharedState {
         let raw = ModelProxyConfig {
             enabled: true,
@@ -839,6 +918,58 @@ mod tests {
         let response = push(Some(valid), 42.0).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn usage_push_rejects_out_of_range_values_without_replacing_snapshot() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let state = bare_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = state.clone();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(served)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let push = |percent: f32| {
+            client
+                .post(format!("http://{address}/usage"))
+                .bearer_auth(test_key(
+                    TEST_ATTRIBUTION_SECRET,
+                    crate::shared::now_ms() + 60_000,
+                ))
+                .json(&json!({"providers": {"anthropic": percent}}))
+                .send()
+        };
+
+        let response = push(42.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for invalid in [-1.0_f32, 101.0_f32] {
+            let response = push(invalid).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        }
+        let overflow = client
+            .post(format!("http://{address}/usage"))
+            .bearer_auth(test_key(
+                TEST_ATTRIBUTION_SECRET,
+                crate::shared::now_ms() + 60_000,
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"providers":{"anthropic":1e39}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+        for accepted in [0.0_f32, 100.0_f32] {
+            let response = push(accepted).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{accepted}");
+            assert_eq!(state.provider_used_percent("anthropic"), Some(accepted));
+        }
         service.abort();
     }
 
