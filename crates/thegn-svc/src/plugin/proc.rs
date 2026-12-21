@@ -621,12 +621,7 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     // Inherited git state would make a plugin that shells out to git operate on
     // whatever repo thegn happened to be looking at — the same scrub
     // `agent_run` does.
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-    ] {
+    for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
     set_process_group(&mut cmd);
