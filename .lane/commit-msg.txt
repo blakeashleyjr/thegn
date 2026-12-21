@@ -1,1 +1,9 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(devcontainer): keep digest feature refs and harden JSONC comments
+
+Digest-pinned devcontainer features were rendered with `:` instead of `@`
+for ORAS, bare `localhost/...` refs were treated as ghcr.io paths, and
+JSONC block comments were concatenated into adjacent tokens (merging
+`1/*c*/2` into `12`) while unterminated block comments were silently
+accepted. Fix all three and cover them with unit regressions.
+
+Refs: HUNT2-bug-core-43

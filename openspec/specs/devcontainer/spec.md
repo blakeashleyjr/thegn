@@ -143,8 +143,10 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 `.devcontainer/<name>/devcontainer.json` variants only when neither primary
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
-container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. For shorthand
+container, or performing network I/O. Block comments separate adjacent tokens,
+and an unterminated block comment is a parse failure. Lifecycle command,
+forwarded-port, and mount polymorphic forms SHALL be normalized for later
+phases. For shorthand
 mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
 explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
