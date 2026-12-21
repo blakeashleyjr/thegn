@@ -299,10 +299,14 @@ fn git_text(
 }
 
 fn has_gitlinks(worktree: &Path) -> std::result::Result<bool, thegn_core::git_run::GitTextError> {
-    let entries = git_text(worktree, &["ls-files", "--stage", "-z", "--"])?;
-    Ok(entries
-        .split('\0')
-        .any(|entry| entry.starts_with("160000 ")))
+    // One quoted line per entry rather than `-z`: raw NUL-separated paths make
+    // a tracked file name that is not UTF-8 fail the read, and so every gate.
+    // Quoting also escapes newlines, so a path cannot forge an entry line.
+    let entries = git_text(
+        worktree,
+        &["-c", "core.quotePath=true", "ls-files", "--stage", "--"],
+    )?;
+    Ok(entries.lines().any(|entry| entry.starts_with("160000 ")))
 }
 
 fn observed_text(
@@ -894,6 +898,50 @@ mod tests {
         assert_eq!(runner_error.outcome, GateOutcome::Error);
         assert!(runner_error.reason.contains("runner error: runner crashed"));
         assert_eq!(db.gate_attestations_for(id, 10).unwrap().len(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gate_accepts_a_tracked_file_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_repo_dir, repo_path) = repo();
+        // `core.quotePath=false` makes Git print the raw bytes wherever it can.
+        git(&repo_path, &["config", "core.quotePath", "false"]);
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(repo_path.join(name), "latin-1 name\n").unwrap();
+        git(&repo_path, &["add", "-A"]);
+        git(
+            &repo_path,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "latin-1 name"],
+        );
+        assert!(!super::has_gitlinks(&repo_path).unwrap());
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        let stored = gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        assert_eq!(stored.outcome, GateOutcome::Passed);
+    }
+
+    #[test]
+    fn gitlink_scan_still_finds_a_gitlink_entry() {
+        let (_repo_dir, repo_path) = repo();
+        let head = git(&repo_path, &["rev-parse", "HEAD"]);
+        git(
+            &repo_path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},modules/example"),
+            ],
+        );
+        assert!(super::has_gitlinks(&repo_path).unwrap());
     }
 
     #[test]
