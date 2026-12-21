@@ -92,14 +92,40 @@ fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
                 ));
             }
             if !facts.model_present {
+                if cfg.model_path.is_some() {
+                    return Some(
+                        "local model file is missing; run `thegn voice setup --model-path PATH`"
+                            .into(),
+                    );
+                }
                 return Some(format!(
                     "model `{}` is not installed; run `thegn voice model pull {}`",
                     cfg.model, cfg.model
                 ));
             }
         }
-        VoiceKind::Http if cfg.endpoint.is_empty() => {
-            return Some("no endpoint; run `thegn voice setup --kind http --endpoint URL`".into());
+        VoiceKind::Http => {
+            if cfg.endpoint.is_empty() {
+                return Some(
+                    "no endpoint; run `thegn voice setup --kind http --endpoint URL`".into(),
+                );
+            }
+            if let Err(error) = thegn_svc::voice_http::validate_endpoint(&cfg.endpoint) {
+                return Some(format!(
+                    "invalid endpoint ({error}); run `thegn voice setup --kind http --endpoint URL`"
+                ));
+            }
+            if let Err(error) = cfg.validate_credential_transport() {
+                return Some(format!(
+                    "credential transport rejected ({error}); run `thegn voice setup --kind http --endpoint URL`"
+                ));
+            }
+            if cfg.model.trim().is_empty() {
+                return Some(
+                    "no model; run `thegn voice setup --kind http --model MODEL --endpoint URL`"
+                        .into(),
+                );
+            }
         }
         VoiceKind::Command if cfg.command.is_empty() => {
             return Some("no [voice] command configured for kind = \"command\"".into());
@@ -170,10 +196,11 @@ fn validate_language(language: &str) -> Result<()> {
 }
 
 fn validate_credential_reference(reference: &str) -> Result<()> {
+    let operand = ["env:", "file:", "keyring:"]
+        .iter()
+        .find_map(|prefix| reference.strip_prefix(prefix));
     anyhow::ensure!(
-        ["env:", "file:", "keyring:"]
-            .iter()
-            .any(|prefix| reference.starts_with(prefix)),
+        operand.is_some_and(|operand| !operand.trim().is_empty()),
         "credential must be an env:, file:, or keyring: reference"
     );
     Ok(())
@@ -331,6 +358,7 @@ fn run_with_current_dir(
                     )?,
                 },
             };
+            anyhow::ensure!(!selected.trim().is_empty(), "model name must not be empty");
             let provider = match kind.as_str() {
                 "embedded" => VoiceKind::Embedded,
                 "http" => VoiceKind::Http,
@@ -495,6 +523,9 @@ mod tests {
         assert!(validate_credential_reference("env:STT_TOKEN").is_ok());
         assert!(validate_credential_reference("file:/tmp/token").is_ok());
         assert!(validate_credential_reference("literal-token").is_err());
+        assert!(validate_credential_reference("env:").is_err());
+        assert!(validate_credential_reference("file:  ").is_err());
+        assert!(validate_credential_reference("keyring:").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
     }
@@ -647,6 +678,32 @@ mod tests {
                 .to_string()
                 .contains("model path must be UTF-8")
         );
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn setup_rejects_empty_model_without_writing_config() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        let result = run_with_current_dir(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("  ".into()),
+                kind: "http".into(),
+                endpoint: Some("https://build-host-1/stt".into()),
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: true,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        );
+
+        assert!(result.unwrap_err().to_string().contains("model"));
         assert!(!config_path.exists());
     }
 
@@ -828,6 +885,43 @@ mod tests {
                 .contains("Hex CLI not found")
         );
         assert_eq!(readiness(&cfg, &facts(true, false, false)), None);
+    }
+
+    #[test]
+    fn readiness_points_at_local_model_path_when_missing() {
+        let cfg = VoiceConfig {
+            enabled: true,
+            kind: VoiceKind::Embedded,
+            model: "local-ggml".into(),
+            model_path: Some("~/missing-ggml.bin".into()),
+            ..VoiceConfig::default()
+        };
+        let step = readiness(&cfg, &facts(true, true, false)).unwrap();
+        assert!(step.contains("model-path"), "{step}");
+        assert!(!step.contains("voice model pull"), "{step}");
+    }
+
+    #[test]
+    fn readiness_checks_http_endpoint_model_and_credential_transport() {
+        let mut cfg = VoiceConfig {
+            enabled: true,
+            kind: VoiceKind::Http,
+            endpoint: "not a url".into(),
+            model: "server-model".into(),
+            ..VoiceConfig::default()
+        };
+        let step = readiness(&cfg, &facts(true, true, false)).unwrap();
+        assert!(step.contains("endpoint"), "{step}");
+        cfg.endpoint = "http://build-host-1/stt".into();
+        cfg.credential = Some("env:TOKEN".into());
+        let step = readiness(&cfg, &facts(true, true, false)).unwrap();
+        assert!(step.contains("https"), "{step}");
+        cfg.credential = None;
+        cfg.model.clear();
+        let step = readiness(&cfg, &facts(true, true, false)).unwrap();
+        assert!(step.contains("model"), "{step}");
+        cfg.model = "server-model".into();
+        assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
     }
 
     #[test]
