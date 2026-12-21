@@ -299,8 +299,10 @@ pub fn build(inputs: &AttribInputs<'_>, sort: SortKey, top_per_pane: usize) -> A
 /// totals, background jobs or sampled processes) are dropped, only the
 /// `max_worktrees` heaviest of the rest (across all workspaces) are listed,
 /// workspaces left empty go, and one "N idle worktrees" row stands in for the
-/// dropped ones. Folding happens before the [`MAX_ROWS`] cap, so hundreds of
-/// idle worktrees never squeeze out the live ones' panes and processes.
+/// dropped ones ("N unsampled worktrees" when per-pane totals are missing, so
+/// nothing says they are idle). Folding happens before the [`MAX_ROWS`] cap,
+/// so hundreds of idle worktrees never squeeze out the live ones' panes and
+/// processes.
 pub fn build_compact(
     inputs: &AttribInputs<'_>,
     sort: SortKey,
@@ -357,13 +359,16 @@ fn fold_worktrees<'a>(
     (trimmed, idle)
 }
 
-/// The summary row's label for `trimmed` live and `idle` worktrees.
-fn fold_label(trimmed: usize, idle: usize) -> String {
+/// The summary row's label for `trimmed` live and `idle` worktrees. Without
+/// per-pane totals (`partial`) a worktree with no reading is not known to be
+/// idle, so those are called unsampled.
+fn fold_label(trimmed: usize, idle: usize, partial: bool) -> String {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let quiet = if partial { "unsampled" } else { "idle" };
     match (trimmed, idle) {
         (t, 0) => format!("+{t} more worktree{}", plural(t)),
-        (0, i) => format!("{i} idle worktree{}", plural(i)),
-        (t, i) => format!("+{t} more · {i} idle worktree{}", plural(i)),
+        (0, i) => format!("{i} {quiet} worktree{}", plural(i)),
+        (t, i) => format!("+{t} more · {i} {quiet} worktree{}", plural(i)),
     }
 }
 
@@ -525,7 +530,7 @@ fn build_inner(
         tree_rows.push(row(
             0,
             RowKind::More,
-            fold_label(trimmed, idle),
+            fold_label(trimmed, idle, partial),
             Usage::default(),
         ));
     }
@@ -1077,6 +1082,10 @@ mod tests {
         let jobs = help.find("gate/agent job rows").unwrap();
         let panes = help[jobs..].find("then panes").unwrap() + jobs;
         assert!(processes < jobs && jobs < panes);
+        // The trimmed job rows are the ones under a worktree; the `thegn`
+        // group's job rows sit in the tail, which the cap never touches.
+        assert!(!help[jobs..panes].contains("`thegn`"));
+        assert!(help[jobs..panes].contains("worktree"));
     }
 
     fn scope(kind: Option<ScopeKind>, slug: Option<&str>, cpu: f32, rss: u64) -> ScopeUsage {
@@ -1270,6 +1279,13 @@ mod tests {
         let tree = build_compact(&inputs(&owners, None, &procs), SortKey::Cpu, 3, 8);
         find(&tree.rows, "w/a");
         assert!(tree.rows.iter().all(|r| r.label != "w/b"));
+        // Without pane totals `w/b` is not known to be idle, only unsampled.
+        assert!(tree.partial);
+        assert_eq!(find(&tree.rows, "1 unsampled worktree").kind, RowKind::More);
+        assert!(tree.rows.iter().all(|r| !r.label.contains("idle")));
+        // With totals for `w/a` only, `w/b` really has no processes: idle.
+        let only_a = [pane(1, 1.0, 1)];
+        let tree = build_compact(&inputs(&owners, Some(&only_a), &procs), SortKey::Cpu, 3, 8);
         assert_eq!(find(&tree.rows, "1 idle worktree").kind, RowKind::More);
 
         let panes = [pane(1, 1.0, 1), pane(2, 2.0, 2)];
