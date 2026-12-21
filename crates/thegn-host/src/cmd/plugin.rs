@@ -168,6 +168,14 @@ fn safe_failure_text(text: &str) -> String {
     thegn_core::identity::display_label(redacted.as_bytes()).to_string()
 }
 
+/// Make untrusted manifest or problem text safe for a terminal line: redact
+/// secret-shaped values and neutralize controls and bidi/invisible format
+/// characters while keeping ordinary text unchanged.
+fn safe_output_text(text: &str) -> String {
+    let redacted = thegn_core::log_redact::redact_text_line(text);
+    thegn_core::terminal_text::display_text(&redacted).into_owned()
+}
+
 #[derive(Debug, Serialize)]
 struct PluginListRow {
     id: String,
@@ -199,6 +207,20 @@ fn negotiation_status(decision: &PluginDecision) -> String {
         PluginDecision::RefusedUntrusted(problem) => problem.problem.clone(),
         PluginDecision::Disabled => "disabled (not negotiated)".to_string(),
     }
+}
+
+fn list_text_line(row: &PluginListRow, source: &str) -> String {
+    safe_output_text(&format!(
+        "{:<20} {:<10} {:<18} {:<22} {:<30} gated by [{}] {} | {}",
+        row.id,
+        format!("{:?}", row.mode).to_lowercase(),
+        row.health.state.as_str(),
+        row.trust,
+        row.status,
+        row.gated_by.join(", "),
+        source,
+        human_health(&row.health),
+    ))
 }
 
 fn list_row(admitted: &AdmittedPlugin) -> PluginListRow {
@@ -275,6 +297,13 @@ fn config_dir(config_path: &Path) -> PathBuf {
 }
 
 fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
+    inspection_lines_raw(admitted)
+        .into_iter()
+        .map(|line| safe_output_text(&line))
+        .collect()
+}
+
+fn inspection_lines_raw(admitted: &AdmittedPlugin) -> Vec<String> {
     let plugin = &admitted.plugin;
     let id = plugin.spec.manifest.id.as_str();
     let gated_by = plugin.spec.gated_by();
@@ -376,12 +405,13 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
                 return Ok(());
             }
             if admitted.plugins.is_empty() {
-                outln!(
+                let line = format!(
                     "no plugins configured (add [[plugins]] or {}/plugins/<dir>/plugin.toml)",
                     dir.display()
                 );
+                outln!("{}", safe_output_text(&line));
                 for problem in &admitted.set_problems {
-                    outln!("set: {problem}");
+                    outln!("{}", safe_output_text(&format!("set: {problem}")));
                 }
                 return Ok(());
             }
@@ -393,21 +423,11 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
                     .as_ref()
                     .map(|d| d.display().to_string())
                     .unwrap_or_else(|| "[[plugins]]".into());
-                outln!(
-                    "{:<20} {:<10} {:<18} {:<22} {:<30} gated by [{}] {} | {}",
-                    row.id,
-                    format!("{:?}", row.mode).to_lowercase(),
-                    row.health.state.as_str(),
-                    row.trust,
-                    row.status,
-                    row.gated_by.join(", "),
-                    source,
-                    human_health(&row.health),
-                );
+                outln!("{}", list_text_line(&row, &source));
             }
             outln!("{}", list_containment_note());
             for problem in &admitted.set_problems {
-                outln!("set: {problem}");
+                outln!("{}", safe_output_text(&format!("set: {problem}")));
             }
             Ok(())
         }
@@ -428,7 +448,7 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
                 return Ok(());
             }
             for p in &problems {
-                outln!("{p}");
+                outln!("{}", safe_output_text(&p.to_string()));
             }
             anyhow::bail!("{} plugin problem(s)", problems.len());
         }
@@ -473,7 +493,7 @@ fn status_lines(reply: &thegn_svc::control::PluginsStatusReply) -> Vec<String> {
             .into(),
     ];
     for row in &reply.rows {
-        lines.push(format!(
+        lines.push(safe_output_text(&format!(
             "{}  {}  {}  {}  {}  {}  {}  {}  {}/{}/{}/{}/{}",
             row.plugin,
             row.in_flight,
@@ -488,7 +508,7 @@ fn status_lines(reply: &thegn_svc::control::PluginsStatusReply) -> Vec<String> {
             row.bridge.late_replies,
             row.bridge.malformed,
             row.bridge.closed_wakeups,
-        ));
+        )));
     }
     lines.push(format!(
         "live: {} (pid {})",
@@ -798,6 +818,38 @@ mod tests {
         assert!(failure.contains(thegn_core::log_redact::REDACTED));
         assert_eq!(health.restart_count, Some(2));
         assert_eq!(health.backoff_ms, Some(5_000));
+    }
+
+    #[test]
+    fn list_check_and_status_output_neutralize_controls_in_manifest_text() {
+        let mut plugin = inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
+        plugin.spec.manifest.id = PluginId::new("evil\u{1b}[2J\u{202e}id --token supersecret");
+        let admitted = admitted_plugin(plugin);
+
+        let row = list_row(&admitted);
+        let line = list_text_line(&row, "[[plugins]]");
+        let sensitive = |text: &str| {
+            text.chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        };
+        assert!(!sensitive(&line), "{line:?}");
+        assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+
+        let inspected = inspection_lines(&admitted).join("\n");
+        assert!(!sensitive(&inspected), "{inspected:?}");
+
+        let reply = thegn_svc::control::PluginsStatusReply {
+            published: true,
+            live: true,
+            pid: Some(7),
+            published_at_ms: Some(1),
+            rows: vec![thegn_core::plugin_status::PluginStatusRow {
+                plugin: "bad\u{1b}[31m\u{202e}".into(),
+                ..Default::default()
+            }],
+        };
+        let lines = status_lines(&reply);
+        assert!(lines[1..].iter().all(|line| !sensitive(line)));
     }
 
     #[test]

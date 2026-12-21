@@ -746,9 +746,11 @@ and `addr` fields. If Iroh has no selected path when the reply completes,
 `--json` reports `"path": null`.
 
 The bearer is stored through Thegn's OS keyring, with its protected secret-file
-fallback; it is not printed or accepted in argv. Profile metadata is kept in a
-private state directory. The client pins the invited peer ID and uses only the
-explicit IP addresses and relay URLs. Requests use the existing scoped token and revocation
+fallback; it is not printed or accepted in argv. The client rejects a malformed
+or mismatched control token in the pairing reply and neutralizes terminal
+controls and bidi formatting in peer-supplied text before printing it. Profile
+metadata is kept in a private state directory. The client pins the invited peer
+ID and uses only the explicit IP addresses and relay URLs. Requests use the existing scoped token and revocation
 state. Revoke it on the server with `thegn pair revoke <pairing-id>`. This
 experimental surface requires the dev release channel.
 

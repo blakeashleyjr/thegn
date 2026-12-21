@@ -123,6 +123,20 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Redact secret-shaped values and neutralize terminal controls and
+/// bidi/invisible format characters in text from a peer or the state DB.
+fn safe_terminal_text(text: &str) -> String {
+    let redacted = thegn_core::log_redact::redact_text_line(text);
+    thegn_core::terminal_text::display_text(&redacted).into_owned()
+}
+
+/// One JSON document for terminal display with control and format characters
+/// escaped inside strings, keeping the parsed value unchanged.
+fn terminal_safe_json_pretty<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
+    let json = serde_json::to_string_pretty(value)?;
+    Ok(thegn_core::pipeline_report::json_terminal_safe(&json).into_owned())
+}
+
 /// Route a pairing state change through the running service, so its
 /// `Approved` / `Revoked` frame reaches the streams that watch the pairing
 /// (a revoke drops a live stream on the next event). `Ok(true)`: the service did
@@ -239,33 +253,13 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             let rows = db.pairings()?;
             if json {
                 let out: Vec<_> = rows.iter().map(pairing_json).collect();
-                outln!("{}", serde_json::to_string_pretty(&out)?);
+                outln!("{}", terminal_safe_json_pretty(&out)?);
             } else if rows.is_empty() {
                 outln!("no pairings");
             } else {
                 let now = now_ms();
                 for p in rows {
-                    let state = if p.revoked_at.is_some() {
-                        "revoked"
-                    } else if p.kind == "code" && p.redeemed_at.is_some() {
-                        "redeemed"
-                    } else if p.expires_at.is_some_and(|e| e <= now) {
-                        "expired"
-                    } else if p.kind == "token" && p.approved_at.is_none() {
-                        "pending approval"
-                    } else {
-                        "live"
-                    };
-                    outln!(
-                        "{}  {:5}  {:5}  [{}]  topics=[{}]  {}  {}",
-                        p.pairing_id,
-                        p.kind,
-                        device_cell(&p),
-                        p.scope,
-                        p.allow_topics.join(","),
-                        state,
-                        p.label
-                    );
+                    outln!("{}", pairing_list_line(&p, now));
                 }
             }
         }
@@ -292,7 +286,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             } else {
                 db.revoke_pairing(&id, now_ms())?;
             }
-            outln!("revoked {id}");
+            outln!("{}", safe_terminal_text(&format!("revoked {id}")));
         }
         PairAction::Approve { id } => {
             // Same reasoning as Revoke: don't report success for a missing id
@@ -315,7 +309,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                     "pairing {id} is expired or cannot be approved"
                 );
             }
-            outln!("approved {id}");
+            outln!("{}", safe_terminal_text(&format!("approved {id}")));
         }
         #[cfg(feature = "iroh")]
         PairAction::Direct { .. } => unreachable!("direct pairing returned above"),
@@ -467,7 +461,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
             thegn_core::fsperm::write_owner_only_new(&out, encoded.as_bytes()).with_context(
                 || format!("create owner-only direct invitation {}", out.display()),
             )?;
-            outln!(
+            let line = format!(
                 "created direct invitation {} · peer {} · scopes [{}] · expires in {} min{}",
                 out.display(),
                 id,
@@ -479,6 +473,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                     format!(" · relays {relay_count}")
                 }
             );
+            outln!("{}", safe_terminal_text(&line));
         }
         DirectAction::Redeem {
             name,
@@ -508,6 +503,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 .get("scopes")
                 .and_then(serde_json::Value::as_str)
                 .context("pair response omitted scopes")?;
+            validate_pair_token(token, pairing_id)?;
             let secret_name = format!("thegn-iroh-{pairing_id}");
             let token_ref = crate::secret::store(&secret_name, token)
                 .context("store direct peer token in the OS keyring or owner-only secret file")?;
@@ -520,11 +516,8 @@ fn run_direct(action: DirectAction) -> Result<()> {
             };
             let dir = profile_dir()?;
             dir.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
-            outln!(
-                "paired {name} · peer {} · scopes [{}]",
-                profile.endpoint.id,
-                profile.scopes
-            );
+            let line = direct_redeem_line(name, &profile.endpoint.id.to_string(), &profile.scopes);
+            outln!("{}", line);
         }
         DirectAction::Me { name, json } => {
             let name = profile_name(&name)?;
@@ -553,17 +546,42 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 super::emit_json(&me_json(reply.me, reply.path.as_ref())?)?;
                 return Ok(());
             }
-            outln!(
-                "peer {} · pairing {} · scopes [{}]",
-                profile.endpoint.id,
-                profile.pairing_id,
-                profile.scopes
+            let line = direct_peer_line(
+                &profile.endpoint.id.to_string(),
+                &profile.pairing_id,
+                &profile.scopes,
             );
-            outln!("{}", path_line(reply.path.as_ref()));
-            outln!("{}", serde_json::to_string(&reply.me)?);
+            outln!("{}", line);
+            outln!("{}", safe_terminal_text(&path_line(reply.path.as_ref())));
+            outln!("{}", safe_terminal_text(&serde_json::to_string(&reply.me)?));
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "iroh")]
+fn validate_pair_token(token: &str, pairing_id: &str) -> Result<()> {
+    let (kind, parts) = thegn_core::control::parse_token(token)
+        .context("pair response token is malformed")?;
+    anyhow::ensure!(
+        kind == TokenKind::Control,
+        "pair response token must be a control token"
+    );
+    anyhow::ensure!(
+        parts.id == pairing_id,
+        "pair response pairing id does not match its token"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "iroh")]
+fn direct_redeem_line(name: &str, peer: &str, scopes: &str) -> String {
+    safe_terminal_text(&format!("paired {name} · peer {peer} · scopes [{scopes}]"))
+}
+
+#[cfg(feature = "iroh")]
+fn direct_peer_line(peer: &str, pairing_id: &str, scopes: &str) -> String {
+    safe_terminal_text(&format!("peer {peer} · pairing {pairing_id} · scopes [{scopes}]"))
 }
 
 #[cfg(feature = "iroh")]
@@ -584,6 +602,32 @@ fn me_json(
         .context("/v1/me response must be a JSON object")?;
     object.insert("path".to_owned(), serde_json::to_value(path)?);
     Ok(me)
+}
+
+/// One human-readable `thegn pair list` row, with terminal controls and
+/// bidi/invisible format characters from labels or remote metadata neutralized.
+fn pairing_list_line(p: &PairingRow, now: i64) -> String {
+    let state = if p.revoked_at.is_some() {
+        "revoked"
+    } else if p.kind == "code" && p.redeemed_at.is_some() {
+        "redeemed"
+    } else if p.expires_at.is_some_and(|e| e <= now) {
+        "expired"
+    } else if p.kind == "token" && p.approved_at.is_none() {
+        "pending approval"
+    } else {
+        "live"
+    };
+    safe_terminal_text(&format!(
+        "{}  {:5}  {:5}  [{}]  topics=[{}]  {}  {}",
+        p.pairing_id,
+        p.kind,
+        device_cell(p),
+        p.scope,
+        p.allow_topics.join(","),
+        state,
+        p.label
+    ))
 }
 
 /// The `device` cell of `thegn pair list`: the device kind, or `-` for an
@@ -625,6 +669,32 @@ mod direct_tests {
     use thegn_svc::control::client::ControlPath;
 
     const INVITATION: &str = r#"{"endpoint_id":"peer-id","addresses":["192.0.2.7:4567"],"code":"tgc1_single-use-code","label":"laptop"}"#;
+
+    #[test]
+    fn direct_pair_reply_token_and_id_are_validated() {
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        validate_pair_token(&token, "01234567").unwrap();
+        assert!(validate_pair_token(&token, "76543210").is_err());
+        assert!(validate_pair_token(&token, "bad\u{1b}[2Jid").is_err());
+        assert!(validate_pair_token("not-a-token", "01234567").is_err());
+    }
+
+    #[test]
+    fn direct_pair_summaries_neutralize_remote_text() {
+        let hostile = "scope\u{1b}[31m\u{202e} --token supersecret";
+        let sensitive = |line: &str| {
+            line.chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        };
+        for line in [
+            direct_redeem_line("home", "peer-id", hostile),
+            direct_peer_line("peer-id", hostile, hostile),
+        ] {
+            assert!(!sensitive(&line), "{line:?}");
+            assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+        }
+    }
 
     #[test]
     fn direct_me_path_line_names_direct_relay_and_unknown() {
@@ -858,6 +928,26 @@ mod tests {
         assert_eq!(device_cell(&p), "-");
         p.device_kind = Some("phone".into());
         assert_eq!(device_cell(&p), "phone");
+    }
+
+    #[test]
+    fn pair_list_text_and_json_neutralize_control_characters() {
+        let mut p = row();
+        p.label = "laptop\u{1b}[31m\u{202e} --token supersecret".into();
+        p.device_kind = Some("phone\u{1b}[2J".into());
+        let line = pairing_list_line(&p, 2);
+        let sensitive = |text: &str| {
+            text.chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        };
+        assert!(!sensitive(&line), "{line:?}");
+        assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+
+        let value = serde_json::json!({"label": p.label.clone(), "scope": "read\u{202e}"});
+        let json = terminal_safe_json_pretty(&value).unwrap();
+        assert!(!sensitive(&json), "{json:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, value);
     }
 }
 

@@ -302,9 +302,11 @@ one issue id twice is refused.
 The standalone `thegn doctor` does not start resident plugins. Use
 `thegn plugin list --json` or `thegn plugin check` to inspect per-plugin
 containment; the human-readable plugin list shows trust, validation status,
-source, and `gated by`, with a generic containment note. The human-readable
-doctor report shows trust and `gated_by`; `thegn doctor --json` includes
-per-plugin containment and detailed admission status.
+source, and `gated by`, with a generic containment note. Human-readable plugin
+inspection output neutralizes terminal controls and bidi/invisible formatting
+in manifest- and plugin-derived text and redacts secret-shaped values. The
+human-readable doctor report shows trust and `gated_by`; `thegn doctor --json`
+includes per-plugin containment and detailed admission status.
 
 Plugin issue providers are served only by the running UI; the standalone
 `thegn issue list --status …` uses only your configured `[issues]` accounts
