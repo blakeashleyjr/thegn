@@ -1205,6 +1205,8 @@ fn plan_tailscale(
 
 /// A configured host path for a read-only bind mount, with a leading `~`
 /// expanded: the OCI runtime treats an unexpanded `~/x` as a volume name.
+/// A relative path is refused for the same reason: `-v wg0.conf:dest` names
+/// a (silently created, empty) volume rather than the file.
 fn host_config_path(path: &str, home: &Path) -> Result<String> {
     let path = path.trim();
     let expanded = if path == "~" {
@@ -1214,6 +1216,11 @@ fn host_config_path(path: &str, home: &Path) -> Result<String> {
     } else {
         PathBuf::from(path)
     };
+    if !expanded.is_absolute() {
+        bail!(
+            "vpn: bind-mount config path {path:?} must be absolute or start with `~/`; container runtimes read a relative source as a volume name"
+        );
+    }
     expanded.into_os_string().into_string().map_err(|_| {
         anyhow!("vpn: bind-mount config path contains non-UTF-8 bytes and cannot be passed to OCI")
     })
@@ -1773,17 +1780,26 @@ fn state_root() -> Result<PathBuf> {
 }
 
 fn state_root_path() -> Result<PathBuf> {
-    let base = std::env::var("XDG_STATE_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
+    state_root_path_from(
+        std::env::var("XDG_STATE_HOME").ok(),
+        std::env::var("HOME").ok(),
+    )
+}
+
+/// XDG: an empty or relative `XDG_STATE_HOME` is invalid and is ignored. A
+/// relative root would put sidecar records under whatever directory thegn
+/// runs in, and its staged secret files would become relative bind-mount
+/// sources that the container runtime reads as volume names.
+fn state_root_path_from(xdg_state_home: Option<String>, home: Option<String>) -> Result<PathBuf> {
+    let base = xdg_state_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|home| !home.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
+            home.map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/state"))
         })
-        .ok_or_else(|| anyhow!("vpn: XDG_STATE_HOME and HOME are unset"))?;
+        .ok_or_else(|| anyhow!("vpn: XDG_STATE_HOME and HOME are unset or not absolute paths"))?;
     Ok(base.join("thegn"))
 }
 

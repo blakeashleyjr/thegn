@@ -956,6 +956,48 @@ fn config_path_expansion_rejects_non_utf8_home() {
     assert!(error.to_string().contains("non-UTF-8"));
 }
 
+/// Regression: a relative `config_path` is refused when planning instead of
+/// becoming `-v wg0.conf:dest`, which the runtime reads as a named volume.
+#[test]
+fn config_path_relative_mount_source_is_refused() {
+    let home = Path::new("/home/build-host-1");
+    for relative in ["wg0.conf", "vpn/dev.conf", "./dev.ovpn", "~other/dev.conf"] {
+        let error = host_config_path(relative, home).unwrap_err();
+        assert!(error.to_string().contains("must be absolute"), "{error}");
+    }
+    assert_eq!(
+        host_config_path("/etc/wireguard/wg0.conf", home).unwrap(),
+        "/etc/wireguard/wg0.conf"
+    );
+    let mut wg = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        ..VpnConfig::default()
+    };
+    wg.wireguard.config_path = "wg0.conf".into();
+    assert!(for_provider(&spec(wg)).sidecar_plan("c-tgvpn").is_err());
+}
+
+/// Regression: an empty or relative `XDG_STATE_HOME` is ignored, as XDG
+/// requires, so records and staged secrets never land under the cwd.
+#[test]
+fn state_root_ignores_empty_and_relative_xdg_state_home() {
+    let home = || Some("/home/build-host-1".to_string());
+    let fallback = PathBuf::from("/home/build-host-1/.local/state/thegn");
+    for invalid in ["", "relative/state", "./state"] {
+        assert_eq!(
+            state_root_path_from(Some(invalid.into()), home()).unwrap(),
+            fallback
+        );
+    }
+    assert_eq!(state_root_path_from(None, home()).unwrap(), fallback);
+    assert_eq!(
+        state_root_path_from(Some("/var/state".into()), home()).unwrap(),
+        PathBuf::from("/var/state/thegn")
+    );
+    assert!(state_root_path_from(Some("relative".into()), Some("relative-home".into())).is_err());
+    assert!(state_root_path_from(None, None).is_err());
+}
+
 #[test]
 fn in_container_mode_moves_caps_to_worktree() {
     let mut c = ts_cfg();
