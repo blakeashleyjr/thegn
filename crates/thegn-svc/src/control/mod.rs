@@ -254,6 +254,7 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
             name: a.agent.as_str(),
             prompt_len: a.prompt.len(),
             widen_permissions: a.widen_permissions,
+            permissions_set: !a.permissions.is_empty(),
             fork: a.fork,
             native_session_id: a.native_session_id.is_some(),
             resume: a.resume.is_some(),
@@ -2418,6 +2419,35 @@ pub trait ControlApi: Send + Sync + 'static {
 
     /// Graceful daemon shutdown (admin).
     fn shutdown(&self) -> BoxFuture<'_, ()>;
+}
+
+#[cfg(test)]
+mod lead_open_shape_tests {
+    use super::{AgentLaunch, OpenSpec, lead_open_shape};
+
+    #[test]
+    fn per_launch_permissions_mark_the_agent_shape() {
+        let mut spec = OpenSpec {
+            agent: Some(AgentLaunch {
+                agent: "coder".into(),
+                backend: None,
+                prompt: String::new(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!lead_open_shape(&spec).agent.unwrap().permissions_set);
+        spec.agent.as_mut().unwrap().permissions = vec!["Bash".into()];
+        assert!(lead_open_shape(&spec).agent.unwrap().permissions_set);
+    }
 }
 
 #[cfg(test)]

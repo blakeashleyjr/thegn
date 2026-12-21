@@ -10357,6 +10357,26 @@ async fn a_lead_agent_open_cannot_resume_or_continue_a_harness_session() {
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
 
+/// A Lead may not add per-launch `agent.permissions`: an agent entry with no
+/// configured grants would accept the list as its complete allow-list, which
+/// is a permission widening the Lead must not perform.
+#[tokio::test]
+async fn a_lead_agent_open_cannot_add_launch_permissions() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let mut body = agent_open_body();
+    body["agent"]["permissions"] = serde_json::json!(["Bash"]);
+    let (status, reply) = post_json(&r, "/v1/sessions", &lead, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let text = refusal_text(&reply);
+    assert!(
+        text.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX)
+            && text.contains("`permissions`"),
+        "{reply}"
+    );
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
 /// Nothing in the request can lift the confinement: body fields and a
 /// caller header are ignored; only the stored label and the listener count.
 #[tokio::test]
